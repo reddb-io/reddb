@@ -414,10 +414,10 @@ mod tests {
                 format!("\"{lower}\"("),
             ] {
                 let sql = format!("SELECT length({call}'a')) FROM t WHERE id = 1");
-                assert_eq!(super::may_answer_anew(&sql), anew, "{sql:?}");
+                assert_eq!(super::may_answer_anew(&sql), anew);
             }
         }
-        assert!(found > 30, "{found}");
+        assert!(found > 30);
         for name in [
             "UUIDV7",
             "gen_random_uuid",
@@ -425,7 +425,7 @@ mod tests {
             "KV",
             "PG_TRY_ADVISORY_LOCK",
         ] {
-            assert!(super::answers_anew(name), "{name}");
+            assert!(super::answers_anew(name));
         }
         for (sql, anew) in [
             ("SELECT CURRENT_DATE", true),
@@ -440,14 +440,14 @@ mod tests {
             ("SELECT kv FROM t", false),
             ("SELECT CURRENT_USER, current_tenant()", false),
         ] {
-            assert_eq!(super::may_answer_anew(sql), anew, "{sql}");
+            assert_eq!(super::may_answer_anew(sql), anew);
         }
     }
 
     #[test]
     fn every_schema_function_and_every_catalog_entry_can_be_called() {
         for entry in reddb_types::function_catalog::FUNCTION_CATALOG {
-            assert!(super::is_function(entry.name), "{}", entry.name);
+            assert!(super::is_function(entry.name));
             assert!(super::is_function(&entry.name.to_ascii_lowercase()));
         }
         assert!(!super::is_function("FREQ") && super::may_be_called("freq"));
@@ -488,7 +488,7 @@ mod tests {
             "SELECT NOPE(n) FROM t",
         ] {
             let error = parse(sql).expect_err(sql);
-            assert!(error.message.contains("does not exist"), "{sql}: {error}");
+            assert!(error.message.contains("does not exist"));
         }
         let error = parse("DELETE FROM t WHERE NOT (Nope(n) = 1)").unwrap_err();
         assert_eq!(error.kind, ParseErrorKind::FunctionCall);
@@ -517,7 +517,7 @@ mod tests {
                 format!("UPDATE t SET n = {call}"),
             ] {
                 let error = parse(&sql).expect_err(&sql);
-                assert_eq!(error.to_string(), takes, "{sql}");
+                assert_eq!(error.to_string(), takes);
             }
         }
     }
@@ -614,7 +614,7 @@ mod tests {
             "SELECT JSON_VALID() FROM t",
             "SELECT JSON_VALID(raw, 1) FROM t",
         ] {
-            assert!(parse(sql).is_err(), "{sql} should be rejected");
+            assert!(parse(sql).is_err());
         }
     }
 
@@ -659,7 +659,7 @@ mod tests {
             ),
         ] {
             let error = parse(sql).expect_err(sql);
-            assert_eq!(error.to_string(), expected, "{sql}");
+            assert_eq!(error.to_string(), expected);
         }
     }
 }

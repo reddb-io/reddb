@@ -8,7 +8,7 @@ use reddb_types::Value;
 fn bool_value(row: &UnifiedRecord, column: &str) -> bool {
     match row.get(column) {
         Some(Value::Boolean(value)) => *value,
-        other => panic!("expected bool column {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 

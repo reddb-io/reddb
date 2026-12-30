@@ -1,6 +1,5 @@
-use std::fs;
-use std::io;
 use std::path::Path;
+use std::{fs, io};
 
 pub fn local_backend_download(remote_key: &str, local_path: &Path) -> io::Result<bool> {
     let source = Path::new(remote_key);

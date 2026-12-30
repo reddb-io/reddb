@@ -81,8 +81,8 @@ fn assert_shape(config: &ServerCommandConfig, expected: &[TransportKind]) {
                 &descriptor.bind_addr,
                 descriptor.explicit,
             )
-            .expect("descriptor bind")
-            .expect("free loopback address")
+            .expect("")
+            .expect("")
         })
         .collect();
 
@@ -130,11 +130,7 @@ fn dual_transport_set_signals_readiness() {
     dual.http_bind_addr = Some("127.0.0.1:0".to_string());
     dual.grpc_bind_addr = Some("127.0.0.1:0".to_string());
 
-    assert_eq!(
-        kinds(&dual),
-        vec![TransportKind::Http, TransportKind::Grpc],
-        "descriptor order is HTTP then gRPC"
-    );
+    assert_eq!(kinds(&dual), vec![TransportKind::Http, TransportKind::Grpc]);
     assert_eq!(primary(&dual), Some(TransportKind::Grpc));
 }
 

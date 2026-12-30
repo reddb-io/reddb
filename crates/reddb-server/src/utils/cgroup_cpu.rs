@@ -160,15 +160,14 @@ mod tests {
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
-            std::fs::create_dir(&path).expect("create isolated fixture");
+            std::fs::create_dir(&path).expect("");
             Self(path)
         }
 
         fn write(&self, path: &str, value: &str) {
             let path = self.0.join(path);
-            std::fs::create_dir_all(path.parent().expect("fixture parent"))
-                .expect("create controller dirs");
-            std::fs::write(path, value).expect("write fixture value");
+            std::fs::create_dir_all(path.parent().expect("")).expect("");
+            std::fs::write(path, value).expect("");
         }
     }
 

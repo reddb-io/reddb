@@ -247,7 +247,7 @@ mod tests {
             zm.observe(format!("user{i}").as_bytes());
         }
         let est = zm.distinct_estimate();
-        assert!(est > 900 && est < 1100, "estimate={est}");
+        assert!(est > 900 && est < 1100);
     }
 
     #[test]

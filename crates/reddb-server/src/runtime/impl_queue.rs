@@ -5296,7 +5296,7 @@ mod presence_integration_tests {
             let v = "x".repeat(1024);
             rt.exec(&format!("INSERT INTO t (id, v) VALUES ({id}, '{v}')"));
             let popped = rt.exec("QUEUE POP t_events");
-            assert_eq!(popped.result.records.len(), 1, "event {id} is missing");
+            assert_eq!(popped.result.records.len(), 1);
         }
         assert!(rt
             .db()
@@ -5307,7 +5307,7 @@ mod presence_integration_tests {
 
     #[test]
     fn reading_a_queue_does_not_block_writers_forever() {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = tempfile::tempdir().expect("");
         for options in [
             RedDBOptions::in_memory(),
             RedDBOptions::persistent(directory.path().join("queue.rdb")),
@@ -5336,7 +5336,7 @@ mod presence_integration_tests {
             }
             for _ in 0..4 {
                 wait.recv_timeout(std::time::Duration::from_secs(60))
-                    .expect("a command still waits for another one");
+                    .expect("");
             }
             assert_eq!(queue_len(&rt, "jobs"), 500);
         }
@@ -5344,7 +5344,7 @@ mod presence_integration_tests {
 
     #[test]
     fn a_queue_reader_lets_a_write_in_progress_finish() {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = tempfile::tempdir().expect("");
         let persistent = |name: &str| RedDBOptions::persistent(directory.path().join(name));
         let mut wrong = Vec::new();
         for (server, options) in [
@@ -5395,7 +5395,7 @@ mod presence_integration_tests {
                 }
             }
         }
-        assert!(wrong.is_empty(), "blocked forever: {wrong:?}");
+        assert!(wrong.is_empty());
     }
 
     #[test]
@@ -5415,7 +5415,7 @@ mod presence_integration_tests {
             .result
             .records
             .iter()
-            .map(|record| record.get("attempts").expect("attempts").display_string())
+            .map(|record| record.get("attempts").expect("").display_string())
             .collect();
         assert_eq!(attempts, ["1", "0"]);
     }
@@ -5424,7 +5424,7 @@ mod presence_integration_tests {
         let answer = rt.exec(&format!("QUEUE LEN {queue}"));
         match answer.result.records[0].get("len") {
             Some(Value::UnsignedInteger(len)) => *len,
-            other => panic!("length of {queue}: {other:?}"),
+            other => panic!("{queue} {other:?}"),
         }
     }
 
@@ -5443,8 +5443,8 @@ mod presence_integration_tests {
             if hidden {
                 rt.exec("ALTER TABLE t_events DISABLE ROW LEVEL SECURITY");
             }
-            assert_eq!(queue_len(&rt, "t_events"), 5, "hidden: {hidden}");
-            assert_eq!(queue_len(&rt, "t_events_outbox_dlq"), 3, "hidden: {hidden}");
+            assert_eq!(queue_len(&rt, "t_events"), 5);
+            assert_eq!(queue_len(&rt, "t_events_outbox_dlq"), 3);
         }
     }
 
@@ -5467,7 +5467,7 @@ mod presence_integration_tests {
             }
         });
         let kept = queue_len(&rt, "t_events");
-        assert!((5..5 + WRITERS).contains(&kept), "{kept}");
+        assert!((5..5 + WRITERS).contains(&kept));
         assert_eq!(kept + queue_len(&rt, "t_events_outbox_dlq"), WRITERS * EACH);
     }
 
@@ -5508,7 +5508,7 @@ mod presence_integration_tests {
             CollectionModel::CONFIG,
         ] {
             let error = create("plain", model).unwrap_err();
-            assert!(error.contains("model mismatch"), "{error}");
+            assert!(error.contains("model mismatch"));
         }
         assert!(rt.execute_query("KV PUT plain.a = 1").is_err());
         let rows = rt.exec("SELECT * FROM plain");
@@ -5541,7 +5541,7 @@ mod presence_integration_tests {
                 }
             });
         }
-        assert!(errors.is_empty(), "{errors:?}");
+        assert!(errors.is_empty());
     }
 
     #[test]
@@ -5577,7 +5577,7 @@ mod presence_integration_tests {
         rt.exec("QUEUE READ tasks GROUP workers CONSUMER w1");
 
         let snap = rt.queue_consumer_presence_snapshot(DEFAULT_PRESENCE_TTL_MS);
-        assert_eq!(snap.len(), 1, "exactly one heartbeat recorded");
+        assert_eq!(snap.len(), 1);
         let row = &snap[0];
         assert_eq!(row.queue, "tasks");
         assert_eq!(row.group, "workers");
@@ -5585,11 +5585,7 @@ mod presence_integration_tests {
         assert_eq!(row.state, PresenceState::Active);
 
         let counts = rt.queue_active_consumer_counts(DEFAULT_PRESENCE_TTL_MS);
-        assert_eq!(
-            counts[&("tasks".to_string(), "workers".to_string())],
-            1,
-            "active count reflects the live consumer"
-        );
+        assert_eq!(counts[&("tasks".to_string(), "workers".to_string())], 1);
     }
 
     #[test]
@@ -5631,16 +5627,9 @@ mod presence_integration_tests {
         rt.exec("QUEUE READ empty_q GROUP workers CONSUMER w1");
 
         let snap = rt.queue_consumer_presence_snapshot(DEFAULT_PRESENCE_TTL_MS);
-        assert_eq!(
-            snap.len(),
-            1,
-            "empty read still registers consumer presence"
-        );
+        assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].state, PresenceState::Active);
-        assert_eq!(
-            snap[0].lease_count, 0,
-            "no messages delivered → zero leases"
-        );
+        assert_eq!(snap[0].lease_count, 0);
     }
 }
 
@@ -5699,23 +5688,16 @@ mod redwire_wait_async_tests {
                 QueueCaller::default(),
             )
             .await
-            .expect("live wait");
+            .expect("");
         let elapsed = started.elapsed();
 
-        assert!(
-            matches!(outcome, RedwireWaitOutcome::TimedOut),
-            "{outcome:?}"
-        );
+        assert!(matches!(outcome, RedwireWaitOutcome::TimedOut));
         assert!(
             elapsed >= Duration::from_millis(WAIT_MS)
-                && elapsed < Duration::from_millis(WAIT_MS + 500),
-            "a stalled probe held the wait past its budget: {elapsed:?}"
+                && elapsed < Duration::from_millis(WAIT_MS + 500)
         );
-        let ticked = ticker.await.expect("ticker");
-        assert!(
-            ticked < Duration::from_millis(250),
-            "a stalled probe pinned the tokio worker: 50ms timer took {ticked:?}"
-        );
+        let ticked = ticker.await.expect("");
+        assert!(ticked < Duration::from_millis(250));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -5764,31 +5746,25 @@ mod redwire_wait_async_tests {
                 .map(|_| ())
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!live.is_finished(), "live wait parked before shutdown");
+        assert!(!live.is_finished());
 
         let shutdown_rt = rt.clone();
         let started = Instant::now();
         tokio::task::spawn_blocking(move || shutdown_rt.graceful_shutdown(false))
             .await
-            .expect("shutdown task")
-            .expect("graceful shutdown");
+            .expect("")
+            .expect("");
 
         let live = tokio::time::timeout(Duration::from_secs(2), live)
             .await
-            .expect("live wait resolves promptly on shutdown")
-            .expect("live wait task")
-            .expect("live wait result");
-        assert!(matches!(live, RedwireWaitOutcome::Cancelled), "{live:?}");
-        let sql = sql.join().expect("sql wait thread");
+            .expect("")
+            .expect("")
+            .expect("");
+        assert!(matches!(live, RedwireWaitOutcome::Cancelled));
+        let sql = sql.join().expect("");
         let error = sql.expect_err("sql wait is cancelled");
-        assert!(
-            error.to_string().contains(QUEUE_READ_WAIT_CANCELLED),
-            "unexpected sql wait error: {error}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "waits must not sit out their 30s budget"
-        );
+        assert!(error.to_string().contains(QUEUE_READ_WAIT_CANCELLED));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     fn first_message_id(result: &crate::runtime::RuntimeQueryResult) -> u64 {
@@ -5929,7 +5905,7 @@ mod redwire_wait_async_tests {
         let mut dead_entity = store
             .try_get(QUEUE_META_COLLECTION, dead_id, usize::MAX)
             .unwrap()
-            .expect("seeded tombstone");
+            .expect("");
         dead_entity.set_xmax(99);
         manager.update(dead_entity).unwrap();
 
@@ -5937,8 +5913,7 @@ mod redwire_wait_async_tests {
             pending_counts_by_group(store.as_ref())
                 .get(&("metrics_legacy_q".to_string(), "workers".to_string()))
                 .copied(),
-            Some(2),
-            "should count live queue_pending_lc + distinct legacy queue_pending, deduping overlap and skipping tombstones"
+            Some(2)
         );
 
         store.delete(QUEUE_META_COLLECTION, legacy_row_id).unwrap();

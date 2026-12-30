@@ -10,7 +10,7 @@ fn server_does_not_own_backup_or_wal_archive_manifest_codecs() {
     let runtime_dir = root.join("crates/reddb-server/src/runtime");
     let mut runtime_core = String::new();
     let mut entries: Vec<_> = std::fs::read_dir(&runtime_dir)
-        .expect("runtime dir readable")
+        .expect("")
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("rs"))
         .collect();
@@ -22,14 +22,8 @@ fn server_does_not_own_backup_or_wal_archive_manifest_codecs() {
     let service_cli = read(root.join("crates/reddb-server/src/service_cli.rs"));
     let recovery = read(root.join("crates/reddb-server/src/storage/wal/recovery.rs"));
     let file = read(root.join("crates/reddb-file/src/backup_manifest.rs"));
-    let non_test_archiver = text
-        .split("#[cfg(test)]")
-        .next()
-        .expect("archiver has non-test source");
-    let non_test_recovery = recovery
-        .split("#[cfg(test)]")
-        .next()
-        .expect("recovery has non-test source");
+    let non_test_archiver = text.split("#[cfg(test)]").next().expect("");
+    let non_test_recovery = recovery.split("#[cfg(test)]").next().expect("");
 
     for forbidden in [
         "pub struct BackupHead",
@@ -59,10 +53,7 @@ fn server_does_not_own_backup_or_wal_archive_manifest_codecs() {
         "encode_backup_head_json(head)",
         "encode_snapshot_manifest_json(manifest)",
     ] {
-        assert!(
-            !non_test_archiver.contains(forbidden),
-            "backup/WAL archive manifest codecs belong in reddb-file, found {forbidden:?}"
-        );
+        assert!(!non_test_archiver.contains(forbidden));
     }
 
     for required in [
@@ -85,10 +76,7 @@ fn server_does_not_own_backup_or_wal_archive_manifest_codecs() {
         "backup_snapshot_prefix",
         "backup_wal_prefix",
     ] {
-        assert!(
-            text.contains(required),
-            "backup/WAL archive manifest runtime should route through {required}"
-        );
+        assert!(text.contains(required));
     }
     for required in [
         "pub struct BackupJsonArtifact",
@@ -97,10 +85,7 @@ fn server_does_not_own_backup_or_wal_archive_manifest_codecs() {
         "pub fn backup_head_artifact",
         "pub fn snapshot_manifest_artifact",
     ] {
-        assert!(
-            file.contains(required),
-            "backup/WAL archive manifest artifact contract should live in reddb-file: {required}"
-        );
+        assert!(file.contains(required));
     }
     for forbidden in [
         "BackupHead",
@@ -116,106 +101,64 @@ fn server_does_not_own_backup_or_wal_archive_manifest_codecs() {
         "sha256_bytes_hex",
         "sha256_file_hex",
     ] {
-        assert!(
-            !wal_mod.contains(forbidden),
-            "storage::wal must not reexport backup manifest file contract {forbidden:?}"
-        );
+        assert!(!wal_mod.contains(forbidden));
     }
     for forbidden in [
         "crate::storage::wal::BackupHead",
         "crate::storage::wal::SnapshotManifest",
     ] {
-        assert!(
-            !runtime_backup.contains(forbidden),
-            "runtime backup should use reddb_file manifest types directly, found {forbidden:?}"
-        );
+        assert!(!runtime_backup.contains(forbidden));
     }
     for required in ["parse_archived_snapshot_key"] {
-        assert!(
-            text.contains(required) || non_test_recovery.contains(required),
-            "backup snapshot archive key parsing should route through {required}"
-        );
+        assert!(text.contains(required) || non_test_recovery.contains(required));
     }
 
     for forbidden in ["manifests/head.json", "snapshots/", "wal/"] {
-        assert!(
-            !api.contains(forbidden),
-            "backup namespace defaults belong in reddb-file, found {forbidden:?}"
-        );
+        assert!(!api.contains(forbidden));
     }
-    assert!(
-        !non_test_recovery.contains("manifests/head.json"),
-        "backup head key derivation belongs in reddb-file"
-    );
+    assert!(!non_test_recovery.contains("manifests/head.json"));
     for forbidden in [
         "join(\"manifests\")",
         "snapshots/000",
         "wal/000",
         "format!(\"{}/wal/\"",
     ] {
-        assert!(
-            !text.contains(forbidden) && !recovery.contains(forbidden),
-            "backup artifact test keys should route through reddb-file, found {forbidden:?}"
-        );
+        assert!(!text.contains(forbidden) && !recovery.contains(forbidden));
     }
     for forbidden in ["1-100.snapshot", "2-200.snapshot"] {
-        assert!(
-            !recovery.contains(forbidden),
-            "backup snapshot test keys should route through reddb-file, found {forbidden:?}"
-        );
+        assert!(!recovery.contains(forbidden));
     }
     for required in [
         "reddb_file::backup_head_key",
         "reddb_file::backup_snapshot_prefix",
         "reddb_file::backup_wal_prefix",
     ] {
-        assert!(
-            api.contains(required),
-            "API backup defaults should route through {required}"
-        );
+        assert!(api.contains(required));
     }
-    assert!(
-        !runtime_core.contains("\"prefix\": \"wal/\""),
-        "runtime WAL archive default prefix belongs in reddb-file"
-    );
-    assert!(
-        runtime_core.contains("reddb_file::backup_wal_prefix(\"\")"),
-        "runtime WAL archive default prefix should route through reddb-file"
-    );
+    assert!(!runtime_core.contains("\"prefix\": \"wal/\""));
+    assert!(runtime_core.contains("reddb_file::backup_wal_prefix(\"\")"));
     assert!(
         non_test_recovery.contains("reddb_file::backup_head_key")
-            && non_test_recovery.contains("reddb_file::backup_root_from_snapshot_prefix"),
-        "recovery backup head lookup should route through reddb-file"
+            && non_test_recovery.contains("reddb_file::backup_root_from_snapshot_prefix")
     );
     assert!(
         recovery.contains("reddb_file::backup_snapshot_dir")
-            && recovery.contains("reddb_file::backup_wal_dir"),
-        "recovery backup test paths should route through reddb-file"
+            && recovery.contains("reddb_file::backup_wal_dir")
     );
     assert!(
         recovery.contains("reddb_file::backup_snapshot_dir_prefix")
-            && recovery.contains("reddb_file::backup_wal_dir_prefix"),
-        "recovery local backend test prefixes should route through reddb-file"
+            && recovery.contains("reddb_file::backup_wal_dir_prefix")
     );
     for forbidden in ["join(\"snapshots\")", "join(\"wal\")"] {
-        assert!(
-            !text.contains(forbidden) && !recovery.contains(forbidden),
-            "backup artifact path joins belong in reddb-file, found {forbidden:?}"
-        );
+        assert!(!text.contains(forbidden) && !recovery.contains(forbidden));
     }
     for forbidden in [
         "format!(\"{}/data.rdb\"",
         "\"clusters/dev/data.rdb\".to_string()",
     ] {
-        assert!(
-            !service_cli.contains(forbidden),
-            "remote database key defaults belong in reddb-file, found {forbidden:?}"
-        );
+        assert!(!service_cli.contains(forbidden));
     }
-    assert!(
-        service_cli.contains("reddb_file::remote_database_key"),
-        "service CLI remote database key defaults should route through reddb-file"
-    );
+    assert!(service_cli.contains("reddb_file::remote_database_key"));
 
     for forbidden in [
         ".strip_suffix(\".snapshot\")",
@@ -223,19 +166,10 @@ fn server_does_not_own_backup_or_wal_archive_manifest_codecs() {
         "!key.ends_with(\".wal\")",
         "key.ends_with(\".manifest.json\")",
     ] {
-        assert!(
-            !non_test_archiver.contains(forbidden),
-            "archived WAL key parsing belongs in reddb-file, found {forbidden:?}"
-        );
-        assert!(
-            !non_test_recovery.contains(forbidden),
-            "archived WAL key parsing belongs in reddb-file, found {forbidden:?}"
-        );
+        assert!(!non_test_archiver.contains(forbidden));
+        assert!(!non_test_recovery.contains(forbidden));
     }
     for forbidden in [".ends_with(\".wal\")"] {
-        assert!(
-            !text.contains(forbidden) && !recovery.contains(forbidden),
-            "archived WAL key suffix checks belong in reddb-file, found {forbidden:?}"
-        );
+        assert!(!text.contains(forbidden) && !recovery.contains(forbidden));
     }
 }

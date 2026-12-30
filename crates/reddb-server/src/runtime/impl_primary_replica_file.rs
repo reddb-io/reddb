@@ -2164,7 +2164,7 @@ fn coalesced_wal_backed_relay_batches_and_recovers_via_validate_history() {
             dummy_action(),
             true,
         )
-        .expect("first deferred batch");
+        .expect("");
     assert_eq!(d1, RelayDeferral::Buffered);
 
     let cursor2 = crate::json!({ "last_applied_lsn": 4 });
@@ -2177,29 +2177,23 @@ fn coalesced_wal_backed_relay_batches_and_recovers_via_validate_history() {
             dummy_action(),
             true,
         )
-        .expect("second deferred batch");
+        .expect("");
     assert_eq!(d2, RelayDeferral::Buffered);
 
     let manifest = runtime
         .replica_relay_manifest(replica)
-        .expect("manifest read")
-        .expect("manifest present");
+        .expect("")
+        .expect("");
     assert_eq!(manifest.segments.len(), 1);
     assert_eq!(manifest.segments[0].start_lsn, 1);
     assert_eq!(manifest.segments[0].end_lsn, 4);
     let seg_path = plan
         .relay_dir(replica)
         .join(&manifest.segments[0].relative_path);
-    assert!(
-        !seg_path.exists(),
-        "buffered WAL-backed relay segment should not create a file before sealing"
-    );
-    runtime
-        .validate_replica_relay_history(replica)
-        .expect("validate_replica_relay_history materializes coalesced tail");
+    assert!(!seg_path.exists());
+    runtime.validate_replica_relay_history(replica).expect("");
     assert!(seg_path.is_file());
-    let decoded = reddb_file::ReplicaRelayLogSegment::read_from_path(&seg_path)
-        .expect("read materialized coalesced segment");
+    let decoded = reddb_file::ReplicaRelayLogSegment::read_from_path(&seg_path).expect("");
     assert_eq!(decoded.records.len(), 4);
     assert_eq!(decoded.start_lsn, 1);
     assert_eq!(decoded.end_lsn, 4);
@@ -2216,38 +2210,36 @@ mod tests {
 
     #[test]
     fn basebackup_preserves_existing_v11_primary_across_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("primary.rdb");
-        let store = UnifiedStore::open(&path).expect("legacy store");
+        let store = UnifiedStore::open(&path).expect("");
         let row = UnifiedEntity::table_row(EntityId::new(1), "items", 1, vec![Value::Integer(7)]);
-        let id = store.insert_auto("items", row).expect("seed row");
-        store.persist().expect("persist legacy data");
+        let id = store.insert_auto("items", row).expect("");
+        store.persist().expect("");
         let legacy = reddb_file::STORE_VERSION_V11;
         assert_eq!(store.format_version(), legacy);
         drop(store);
 
         let options = RedDBOptions::persistent(&path)
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
-            .expect("primary/replica profile")
+            .expect("")
             .with_replication(ReplicationConfig::primary());
-        let primary = RedDBRuntime::with_options(options.clone()).expect("primary");
+        let primary = RedDBRuntime::with_options(options.clone()).expect("");
         assert_eq!(primary.db().store().format_version(), legacy);
         let backup = primary
             .create_primary_replica_basebackup(64 * 1024)
-            .expect("basebackup")
-            .expect("manifest");
-        let plan = primary.primary_replica_file_plan().expect("plan");
-        let bytes = backup
-            .read_snapshot_parts(plan.basebackup_dir())
-            .expect("dump");
-        let restored = UnifiedStore::load_from_bytes(&bytes).expect("load dump");
+            .expect("")
+            .expect("");
+        let plan = primary.primary_replica_file_plan().expect("");
+        let bytes = backup.read_snapshot_parts(plan.basebackup_dir()).expect("");
+        let restored = UnifiedStore::load_from_bytes(&bytes).expect("");
         assert_eq!(restored.format_version(), reddb_file::STORE_VERSION_CURRENT);
         assert!(restored.get("items", id).is_some());
         assert_eq!(primary.db().store().format_version(), legacy);
-        primary.checkpoint().expect("checkpoint");
+        primary.checkpoint().expect("");
         drop(primary);
 
-        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        let reopened = RedDBRuntime::with_options(options).expect("");
         assert_eq!(reopened.db().store().format_version(), legacy);
         assert!(reopened.db().store().get("items", id).is_some());
     }
@@ -2307,19 +2299,19 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn paged_replica_bootstrap_preserves_timeseries_fields_on_both_followers() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let options = |name: &str| {
             RedDBOptions::persistent(dir.path().join(name))
                 .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
-                .expect("primary/replica profile")
+                .expect("")
         };
         let primary = RedDBRuntime::with_options(
             options("primary.rdb").with_replication(ReplicationConfig::primary()),
         )
-        .expect("primary");
+        .expect("");
         primary.exec("CREATE TIMESERIES latency");
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("address");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let address = listener.local_addr().expect("");
         let server = RedDBGrpcServer::with_options(
             primary.clone(),
             GrpcServerOptions {
@@ -2333,17 +2325,16 @@ mod tests {
             })),
         );
         let task = tokio::spawn(async move {
-            server.serve_on(listener).await.expect("gRPC server");
+            server.serve_on(listener).await.expect("");
         });
         let mut replicas = Vec::new();
         for name in ["first.rdb", "second.rdb"] {
             let config = ReplicationConfig::replica(format!("http://{address}"));
             let opts = options(name).with_replication(config);
-            let replica = tokio::task::spawn_blocking(move || {
-                RedDBRuntime::with_options(opts).expect("bootstrap replica")
-            })
-            .await
-            .expect("bootstrap task");
+            let replica =
+                tokio::task::spawn_blocking(move || RedDBRuntime::with_options(opts).expect(""))
+                    .await
+                    .expect("");
             replicas.push(replica);
         }
         let id = primary
@@ -2356,7 +2347,7 @@ mod tests {
                 ],
                 vec![],
             )
-            .expect("insert point");
+            .expect("");
         let head = primary.primary_logical_head_lsn();
         assert!(head > 0);
         for replica in &replicas {
@@ -2371,14 +2362,14 @@ mod tests {
             .await;
             assert!(
                 ready.is_ok() && replica.config_u64("replication.last_applied_lsn", 0) == head,
-                "primary v{}, replica v{}: {}",
+                "{} {} {}",
                 primary.db().store().format_version(),
                 replica.db().store().format_version(),
                 replica.config_string("replication.last_error", "")
             );
-            let point = replica.db().store().get("latency", id).expect("point");
+            let point = replica.db().store().get("latency", id).expect("");
             let EntityData::TimeSeries(data) = &point.data else {
-                panic!("expected a time-series point");
+                panic!();
             };
             assert_eq!(data.fields.get("region"), Some(&Value::text("south")));
         }
@@ -2508,17 +2499,17 @@ mod tests {
 
     #[test]
     fn a_replica_gets_the_repaired_index_of_the_primary() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let options = |name: &str| {
             let folder = dir.path().join(name);
-            std::fs::create_dir_all(&folder).expect("folder");
+            std::fs::create_dir_all(&folder).expect("");
             RedDBOptions::persistent(folder.join("data.rdb"))
                 .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
-                .expect("primary/replica profile")
+                .expect("")
         };
         let columns = |runtime: &RedDBRuntime| {
             let indexes = runtime.index_store_ref().list_indices("t");
-            assert_eq!(indexes.len(), 1, "one index");
+            assert_eq!(indexes.len(), 1);
             indexes[0].columns.clone()
         };
         let insert = |no: i64, level: &str| {
@@ -2527,7 +2518,7 @@ mod tests {
         let primary = RedDBRuntime::with_options(
             options("primary").with_replication(ReplicationConfig::primary()),
         )
-        .expect("primary");
+        .expect("");
         for sql in [
             "CREATE DOCUMENT t",
             "CREATE UNIQUE INDEX i ON t (\"LEVEL\") USING HASH",
@@ -2541,18 +2532,18 @@ mod tests {
             options("replica")
                 .with_replication(ReplicationConfig::replica(format!("http://{address}"))),
         )
-        .expect("replica");
+        .expect("");
         catch_up(&primary, &replica);
         assert_eq!(columns(&replica), ["LEVEL"]);
         primary.repair_keyword_indexes();
         primary.exec(&insert(3, "c"));
         catch_up(&primary, &replica);
         for (name, runtime) in [("primary", &primary), ("replica", &replica)] {
-            assert_eq!(columns(runtime), ["level"], "{name}");
+            assert_eq!(columns(runtime), ["level"]);
             for level in ["a", "b", "c"] {
                 let sql = format!("SELECT no FROM t WHERE level = '{level}'");
                 let found = runtime.execute_query(&sql).expect(&sql).result.records;
-                assert_eq!(found.len(), 1, "{name}: {level}");
+                assert_eq!(found.len(), 1);
             }
         }
         assert!(primary.execute_query(&insert(4, "a")).is_err());
@@ -2561,7 +2552,7 @@ mod tests {
             options("replica")
                 .with_replication(ReplicationConfig::replica(format!("http://{address}"))),
         )
-        .expect("replica after a restart");
+        .expect("");
         assert_eq!(columns(&replica), ["level"]);
     }
 
@@ -2600,22 +2591,22 @@ mod tests {
 
     #[test]
     fn a_checkpoint_saves_a_logged_update_of_a_primary() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let open = |folder: &std::path::Path| {
             let options = RedDBOptions::persistent(folder.join("data.rdb"))
                 .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
-                .expect("primary/replica profile")
+                .expect("")
                 .with_replication(ReplicationConfig::primary());
-            let mut runtime = RedDBRuntime::with_options(options).expect("primary");
+            let mut runtime = RedDBRuntime::with_options(options).expect("");
             runtime.stop_background_tasks_for_test();
             runtime
         };
         let (live, killed) = (dir.path().join("live"), dir.path().join("killed"));
-        std::fs::create_dir_all(&live).expect("folder");
+        std::fs::create_dir_all(&live).expect("");
         let primary = open(&live);
         create_logged_rows(&primary);
         during_a_logged_update(&primary, || {
-            primary.checkpoint().expect("checkpoint in between");
+            primary.checkpoint().expect("");
             copy_folder(&live, &killed);
         });
         check_logged_rows(&primary, &[1], "running primary");
@@ -2661,10 +2652,10 @@ mod tests {
     #[test]
     fn a_backup_made_during_a_logged_update_has_every_row() {
         use crate::storage::{backend::LocalBackend, wal::PointInTimeRecovery};
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let folder = |name: &str| {
             let folder = dir.path().join(name);
-            std::fs::create_dir_all(&folder).expect("folder");
+            std::fs::create_dir_all(&folder).expect("");
             folder
         };
         let remote = folder("remote");
@@ -2682,17 +2673,16 @@ mod tests {
                 "red.config.backup.head_key",
                 remote.join("HEAD.json").to_string_lossy(),
             );
-        let runtime = RedDBRuntime::with_options(options).expect("source");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         create_logged_rows(&runtime);
         let restore_a_backup = |name: &str, allowed: &[i64]| {
-            let backup = runtime.trigger_backup().expect("backup");
-            assert!(backup.uploaded, "{name}");
+            let backup = runtime.trigger_backup().expect("");
+            assert!(backup.uploaded);
             let path = folder(name).join("data.rdb");
             PointInTimeRecovery::new(Arc::new(LocalBackend), &snapshots, &wal)
                 .restore_to(0, &path)
-                .expect("restore");
-            let restored =
-                RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("restored");
+                .expect("");
+            let restored = RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("");
             check_logged_rows(&restored, allowed, name);
         };
         during_a_logged_update(&runtime, || restore_a_backup("during", &[0, 1]));
@@ -2777,7 +2767,7 @@ mod tests {
     fn replica_stage_wal_recovers_torn_tail_and_replays_unapplied_records_on_validate() {
         use std::io::Write;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let primary_path = dir.path().join("primary.rdb");
         let replica_path = dir.path().join("replica.rdb");
 
@@ -2785,14 +2775,13 @@ mod tests {
             RedDBOptions::persistent(&primary_path)
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
-        .expect("primary");
+        .expect("");
         primary.exec("CREATE TABLE stage_t (id INTEGER PRIMARY KEY, v TEXT)");
         for i in 1..=4i64 {
             primary.exec(&format!("INSERT INTO stage_t (id, v) VALUES ({i}, 'v{i}')"));
         }
-        let repl = primary.primary_replication().expect("primary repl");
-        repl.sync_durable_projections()
-            .expect("sync primary projections");
+        let repl = primary.primary_replication().expect("");
+        repl.sync_durable_projections().expect("");
         let head = primary.primary_logical_head_lsn();
         assert!(head >= 5);
         assert!(repl.durable_projection_lsn() >= head);
@@ -2806,20 +2795,16 @@ mod tests {
                 ))
                 .with_replica_loop_enabled(false),
         )
-        .expect("replica");
+        .expect("");
         let replica_id = replica.resolve_replica_id();
-        let stage_path = replica
-            .replica_stage_wal_path(&replica_id)
-            .expect("stage wal path");
+        let stage_path = replica.replica_stage_wal_path(&replica_id).expect("");
         {
-            let mut stage_wal = ReplicaStageWal::open(&stage_path, 0).expect("open stage wal");
+            let mut stage_wal = ReplicaStageWal::open(&stage_path, 0).expect("");
             let refs: Vec<(u64, u64, &[u8])> = records
                 .iter()
                 .map(|(lsn, raw)| (*lsn, 1u64, raw.as_slice()))
                 .collect();
-            let (staged, start_off, end_off) = stage_wal
-                .append_batch_and_sync(&refs)
-                .expect("stage records");
+            let (staged, start_off, end_off) = stage_wal.append_batch_and_sync(&refs).expect("");
             assert_eq!(staged, head);
             assert_eq!(start_off, 0);
             assert!(end_off > 0);
@@ -2830,36 +2815,24 @@ mod tests {
                 .read(true)
                 .write(true)
                 .open(&stage_path)
-                .expect("open stage wal for torn tail");
-            let valid_end = scan_stage_wal_valid_end(&mut f).expect("scan valid end");
-            f.seek(std::io::SeekFrom::Start(valid_end))
-                .expect("seek valid end");
+                .expect("");
+            let valid_end = scan_stage_wal_valid_end(&mut f).expect("");
+            f.seek(std::io::SeekFrom::Start(valid_end)).expect("");
             f.write_all(b"RRW1\x99\x00\x00\x00\x00\x00\x00\x00truncated-tail")
-                .expect("write torn tail");
+                .expect("");
         }
-        let decoded_staged =
-            read_staged_wal_records_after(&stage_path, 0).expect("read staged wal");
-        assert_eq!(
-            decoded_staged.len(),
-            records.len(),
-            "torn tail must be ignored while all valid CRC frames recover"
-        );
+        let decoded_staged = read_staged_wal_records_after(&stage_path, 0).expect("");
+        assert_eq!(decoded_staged.len(), records.len());
         replica
             .validate_replica_relay_history(&replica_id)
-            .expect("validate + recover staged WAL");
+            .expect("");
         assert_eq!(replica.config_u64("replication.last_applied_lsn", 0), head);
         let count_res = replica.exec("SELECT COUNT(*) AS cnt FROM stage_t");
         assert_eq!(
             count_res.result.records[0].get("cnt"),
             Some(&Value::Integer(4))
         );
-        assert_eq!(
-            std::fs::metadata(&stage_path)
-                .expect("stage metadata")
-                .len(),
-            0,
-            "stage WAL must be truncated after durable recovery"
-        );
+        assert_eq!(std::fs::metadata(&stage_path).expect("").len(), 0);
     }
 
     #[test]
@@ -2941,7 +2914,7 @@ mod tests {
 
     #[test]
     fn stage_backed_rrp1_bookmark_stays_56_bytes_and_recovers_with_later_staged_frames() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let primary_path = dir.path().join("primary_rrp1.rdb");
         let replica_path = dir.path().join("replica_rrp1.rdb");
 
@@ -2949,7 +2922,7 @@ mod tests {
             RedDBOptions::persistent(&primary_path)
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
-        .expect("primary");
+        .expect("");
         primary.exec("CREATE TABLE rrp_t (id INTEGER PRIMARY KEY, v TEXT)");
         let ddl_lsn = primary.primary_logical_head_lsn();
         for i in 1..=20i64 {
@@ -2957,14 +2930,13 @@ mod tests {
                 "INSERT INTO rrp_t (id, v) VALUES ({i}, 'row-{i}')"
             ));
         }
-        let repl = primary.primary_replication().expect("primary repl");
-        repl.sync_durable_projections()
-            .expect("sync primary projections");
+        let repl = primary.primary_replication().expect("");
+        repl.sync_durable_projections().expect("");
         let head = primary.primary_logical_head_lsn();
         let all_records = repl.wal_buffer.read_since(0, 64);
         assert_eq!(all_records.len() as u64, head);
-        assert_eq!(head, ddl_lsn + 20, "each INSERT is one record");
-        let (ddl, dml) = all_records.split_at(usize::try_from(ddl_lsn).expect("ddl records"));
+        assert_eq!(head, ddl_lsn + 20);
+        let (ddl, dml) = all_records.split_at(usize::try_from(ddl_lsn).expect(""));
 
         let replica = RedDBRuntime::with_options(
             RedDBOptions::persistent(&replica_path)
@@ -2973,16 +2945,13 @@ mod tests {
                 ))
                 .with_replica_loop_enabled(false),
         )
-        .expect("replica");
+        .expect("");
         let replica_id = replica.resolve_replica_id();
-        let stage_path = replica
-            .replica_stage_wal_path(&replica_id)
-            .expect("stage wal path");
-        let plan = replica.primary_replica_file_plan().expect("plan");
+        let stage_path = replica.replica_stage_wal_path(&replica_id).expect("");
+        let plan = replica.primary_replica_file_plan().expect("");
         let applier = crate::replication::logical::LogicalChangeApplier::new(0);
         for (_, raw) in ddl {
-            let ddl_change =
-                crate::replication::cdc::ChangeRecord::decode(raw).expect("decode ddl");
+            let ddl_change = crate::replication::cdc::ChangeRecord::decode(raw).expect("");
             applier
                 .apply_fenced_with_progress(
                     replica.inner.db.snapshot().as_ref(),
@@ -2991,7 +2960,7 @@ mod tests {
                     None,
                     None,
                 )
-                .expect("apply ddl");
+                .expect("");
         }
         let ddl_records: Vec<(u64, &[u8])> = ddl
             .iter()
@@ -3007,12 +2976,11 @@ mod tests {
                 crate::storage::unified::DeferredStoreWalActions::default(),
                 false,
             )
-            .expect("record ddl relay");
-        let mut stage_wal = ReplicaStageWal::open(&stage_path, ddl_lsn).expect("open stage wal");
+            .expect("");
+        let mut stage_wal = ReplicaStageWal::open(&stage_path, ddl_lsn).expect("");
         assert_eq!(
-            std::fs::metadata(&stage_path).expect("prealloc meta").len(),
-            REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES,
-            "fresh wal_stage.bin must preallocate fixed extent to avoid ext4 i_size journal commits"
+            std::fs::metadata(&stage_path).expect("").len(),
+            REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES
         );
         let mut prev_end_off = 0u64;
         for wave in dml[..15].chunks(5) {
@@ -3021,7 +2989,7 @@ mod tests {
                 .map(|(lsn, raw)| (*lsn, 1u64, raw.as_slice()))
                 .collect();
             let (staged_lsn, start_off, end_off) =
-                stage_wal.append_batch_and_sync(&refs).expect("stage wave");
+                stage_wal.append_batch_and_sync(&refs).expect("");
             assert_eq!(start_off, prev_end_off);
             prev_end_off = end_off;
 
@@ -3057,19 +3025,15 @@ mod tests {
                             as &mut crate::replication::logical::ReplicaProgressPublisher<'_>,
                     ),
                 )
-                .expect("apply staged wave");
+                .expect("");
             let pending_bytes = crate::replication::metadata::read(
                 &replica.inner.db.snapshot().store(),
                 &replica_relay_wal_key(&replica_id),
             )
-            .expect("read pending")
-            .expect("pending present");
-            assert_eq!(
-                pending_bytes.len(),
-                STAGE_RELAY_BOOKMARK_LEN,
-                "stage-backed relay pending entry must stay constant 56-byte RRP1 bookmark"
-            );
-            let bm = StageRelayBookmark::decode(&pending_bytes).expect("decode RRP1");
+            .expect("")
+            .expect("");
+            assert_eq!(pending_bytes.len(), STAGE_RELAY_BOOKMARK_LEN);
+            let bm = StageRelayBookmark::decode(&pending_bytes).expect("");
             assert_eq!(bm.start_lsn, ddl_lsn + 1);
             assert_eq!(bm.end_lsn, wave_last);
             assert_eq!(bm.stage_start_offset, 0);
@@ -3080,14 +3044,12 @@ mod tests {
             .iter()
             .map(|(lsn, raw)| (*lsn, 1u64, raw.as_slice()))
             .collect();
-        let (tail_lsn, _, _) = stage_wal
-            .append_batch_and_sync(&tail_refs)
-            .expect("stage tail");
+        let (tail_lsn, _, _) = stage_wal.append_batch_and_sync(&tail_refs).expect("");
         assert_eq!(tail_lsn, head);
         drop(stage_wal);
         replica
             .validate_replica_relay_history(&replica_id)
-            .expect("validate_replica_relay_history must seal RRP1 and replay staged tail");
+            .expect("");
         assert_eq!(replica.config_u64("replication.last_applied_lsn", 0), head);
         let count_res = replica.exec("SELECT COUNT(*) AS cnt FROM rrp_t");
         assert_eq!(
@@ -3096,20 +3058,16 @@ mod tests {
         );
         let manifest = replica
             .replica_relay_manifest(&replica_id)
-            .expect("manifest")
-            .expect("manifest present");
+            .expect("")
+            .expect("");
         assert_eq!(manifest.applied_lsn, head);
-        assert!(
-            manifest
-                .segments
-                .iter()
-                .any(|s| s.start_lsn == ddl_lsn + 1 && s.end_lsn == ddl_lsn + 15),
-            "expected one sealed RRP1 segment with the 15 records after {ddl_lsn}: {:?}",
-            manifest.segments
-        );
+        assert!(manifest
+            .segments
+            .iter()
+            .any(|s| s.start_lsn == ddl_lsn + 1 && s.end_lsn == ddl_lsn + 15));
         manifest
             .validate_segments(plan.relay_dir(&replica_id))
-            .expect("all materialized relay segments must pass CRC32 validation");
+            .expect("");
     }
 
     #[test]

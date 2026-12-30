@@ -40,19 +40,16 @@ mod tests {
             assert!(unsaved_accounts_warning(&AuthStore::new(config(login))).is_some());
         }
 
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let open = |name: &str| {
-            Arc::new(
-                Pager::open(directory.path().join(name), PagerConfig::default()).expect("pager"),
-            )
+            Arc::new(Pager::open(directory.path().join(name), PagerConfig::default()).expect(""))
         };
-        let sealed = AuthStore::with_vault_passphrase(config(true), open("sealed.rdb"), "phrase")
-            .expect("vault");
+        let sealed =
+            AuthStore::with_vault_passphrase(config(true), open("sealed.rdb"), "phrase").expect("");
         assert!(sealed.is_vault_backed());
         assert!(unsaved_accounts_warning(&sealed).is_none());
 
-        let waiting = AuthStore::with_vault(config(true), open("waiting.rdb"))
-            .expect("vault without a first administrator");
+        let waiting = AuthStore::with_vault(config(true), open("waiting.rdb")).expect("");
         assert!(!waiting.is_vault_backed());
         assert!(unsaved_accounts_warning(&waiting).is_none());
     }

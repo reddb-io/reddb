@@ -1029,12 +1029,12 @@ mod tests {
                 8 << 20,
                 dataset.iter().map(|(id, v)| (*id, v.as_slice())),
             )
-            .expect("sq8 index");
+            .expect("");
             if dim >= 128 {
                 let raw_fp32_bytes = n * dim * std::mem::size_of::<f32>();
                 assert!(
                     idx.payload_bytes() * 3 < raw_fp32_bytes,
-                    "dim={dim}: SQ8 bytes ({}) should be well below 1/3 of raw FP32 ({raw_fp32_bytes})",
+                    "{dim} {} {raw_fp32_bytes}",
                     idx.payload_bytes()
                 );
             }
@@ -1062,7 +1062,7 @@ mod tests {
                         a.1.total_cmp(&b.1).then_with(|| a.0.raw().cmp(&b.0.raw()))
                     });
 
-                    let sq8_query = idx.prepare(query, metric).expect("prepare");
+                    let sq8_query = idx.prepare(query, metric).expect("");
                     let mut candidates = Vec::new();
                     for rows in [0..1, 1..7, 7..n] {
                         idx.score_rows(&sq8_query, rows, &mut candidates);
@@ -1071,12 +1071,7 @@ mod tests {
                     for cand in &candidates {
                         let exact =
                             prepared.distance(&dataset[(cand.entity_id.raw() - 1) as usize].1);
-                        assert!(
-                            exact + 1e-6 >= cand.lower_bound,
-                            "lower bound violation dim={dim} metric={metric:?} id={:?}: exact={exact} < lb={}",
-                            cand.entity_id,
-                            cand.lower_bound
-                        );
+                        assert!(exact + 1e-6 >= cand.lower_bound);
                     }
                     let k = 10usize;
                     candidates.sort_by(cmp_sq8_candidate);
@@ -1099,14 +1094,10 @@ mod tests {
                     }
                     assert_eq!(
                         top.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-                        oracle[..k].iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-                        "exact-bound top-{k} mismatch dim={dim} metric={metric:?}"
+                        oracle[..k].iter().map(|(id, _)| *id).collect::<Vec<_>>()
                     );
                     if dim >= 128 && query != &dataset[0].1 {
-                        assert!(
-                            pruned > n / 2,
-                            "expected >50% exact-bound pruning at dim={dim} metric={metric:?}, got pruned={pruned}/{n}"
-                        );
+                        assert!(pruned > n / 2);
                     }
                 }
             }
@@ -1128,7 +1119,7 @@ mod tests {
             segment_revisions: vec![(1, n as u64)],
         };
         let rows = dataset.iter().map(|(id, v)| (*id, v.as_slice()));
-        let idx = Sq8Index::build_from_iter(dim, generation, 8 << 20, rows).expect("sq8 index");
+        let idx = Sq8Index::build_from_iter(dim, generation, 8 << 20, rows).expect("");
         let order = |candidates: &[Sq8Candidate]| -> Vec<u64> {
             candidates.iter().map(|c| c.entity_id.raw()).collect()
         };
@@ -1138,7 +1129,7 @@ mod tests {
             DistanceMetric::InnerProduct,
         ] {
             for row in [SQ8_SCORE_BLOCK + 1, n - 1, 2] {
-                let query = idx.prepare(&dataset[row].1, metric).expect("prepare");
+                let query = idx.prepare(&dataset[row].1, metric).expect("");
                 let mut all = Vec::new();
                 idx.score_rows(&query, 0..n, &mut all);
                 all.sort_by(cmp_sq8_candidate);
@@ -1156,11 +1147,7 @@ mod tests {
                         let after = start.checked_sub(1).map(|last| &all[last]);
                         let mut nearest = idx.nearest_after(&query, after, count);
                         nearest.sort_by(cmp_sq8_candidate);
-                        assert_eq!(
-                            order(&nearest),
-                            order(&all[start..(start + count).min(n)]),
-                            "{metric:?}, row {row}, start {start}, count {count}"
-                        );
+                        assert_eq!(order(&nearest), order(&all[start..(start + count).min(n)]));
                     }
                 }
             }
@@ -1178,15 +1165,12 @@ mod tests {
         };
         let row = [1.0f32];
         let ids = (1..=6400).map(|id| (EntityId::new(id), row.as_slice()));
-        let copy = Sq8Index::build_from_iter(1, generation, 8 << 20, ids).expect("sq8 index");
+        let copy = Sq8Index::build_from_iter(1, generation, 8 << 20, ids).expect("");
         assert!(copy.worth_using(100));
-        assert!(!copy.worth_using(101), "the first search makes a new copy");
-        assert!(copy.worth_using(101), "the others don't wait for it");
+        assert!(!copy.worth_using(101));
+        assert!(copy.worth_using(101));
         assert!(copy.worth_using(800));
-        assert!(
-            !copy.worth_using(801),
-            "too many rows to compare one by one"
-        );
+        assert!(!copy.worth_using(801));
     }
 
     #[test]
@@ -1206,18 +1190,8 @@ mod tests {
             let scalar = sq8_dot_tile4_scalar(&query, refs);
             for lane in 0..4 {
                 let one = sq8_dot_one(&query, refs[lane]);
-                assert!(
-                    (tiled[lane] - scalar[lane]).abs() < 1e-2,
-                    "dim={dim} lane={lane}: tiled={} scalar={}",
-                    tiled[lane],
-                    scalar[lane]
-                );
-                assert!(
-                    (one - scalar[lane]).abs() < 1e-2,
-                    "dim={dim} lane={lane}: one={} scalar={}",
-                    one,
-                    scalar[lane]
-                );
+                assert!((tiled[lane] - scalar[lane]).abs() < 1e-2);
+                assert!((one - scalar[lane]).abs() < 1e-2);
             }
         }
     }
@@ -1228,7 +1202,7 @@ mod tests {
         let rt = RedDBRuntime::with_options(
             RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024),
         )
-        .expect("runtime");
+        .expect("");
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec("CREATE VECTOR embeddings DIM 64 METRIC cosine");
 
@@ -1309,10 +1283,7 @@ mod tests {
             "INSERT INTO embeddings VECTOR (embedding, content) VALUES ([{query_lit}], 'exact_twin')"
         ));
         let r3 = rt.exec(&exact_sql);
-        assert!(
-            vector_sq8_stats_snapshot().evictions_total > pre_evict,
-            "insert must invalidate stale SQ8 cache entry"
-        );
+        assert!(vector_sq8_stats_snapshot().evictions_total > pre_evict);
         assert_eq!(rt.db().vector_sq8_cache_vectors(), (N + 1) as u64);
         assert_eq!(r3.result.records.len(), 5);
         let freed = rt.db().shed_vector_sq8_cache_under_pressure(1);

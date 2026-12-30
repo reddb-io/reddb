@@ -90,7 +90,7 @@ fn clean_handover_swaps_roles_with_no_lost_write() {
         120,
     );
 
-    let outcome = FailoverCoordinator::run(&req, &mut cluster).expect("clean handover succeeds");
+    let outcome = FailoverCoordinator::run(&req, &mut cluster).expect("");
     assert!(outcome.is_zero_rpo());
     assert_eq!(outcome.skipped_lsn, 0);
     assert_eq!(outcome.new_term, 8);
@@ -112,10 +112,7 @@ fn clean_handover_swaps_roles_with_no_lost_write() {
             term: 8,
         },
     );
-    assert!(
-        cluster.writes_paused,
-        "writes stay paused on the demoted old primary after a clean handover",
-    );
+    assert!(cluster.writes_paused);
 }
 
 #[test]
@@ -141,11 +138,11 @@ fn coordinated_handover_aborts_without_losing_writes_when_target_lags() {
             assert_eq!(frontier_lsn, 200);
             assert_eq!(reached_lsn, 160);
         }
-        FailoverError::TimelineHistory(err) => panic!("unexpected timeline error: {err}"),
+        FailoverError::TimelineHistory(err) => panic!("{err}"),
     }
     assert_eq!(cluster.primary_role, NodeRole::Primary { term: 7 });
     assert!(matches!(cluster.target_role, NodeRole::Replica { .. }));
-    assert!(!cluster.writes_paused, "writes resume on the old primary");
+    assert!(!cluster.writes_paused);
 }
 
 #[test]
@@ -159,22 +156,18 @@ fn forced_handover_completes_within_timeout_surfacing_skipped_catch_up() {
         120,
     );
 
-    let outcome = FailoverCoordinator::run(&req, &mut cluster).expect("forced handover succeeds");
+    let outcome = FailoverCoordinator::run(&req, &mut cluster).expect("");
 
     assert!(outcome.forced);
     assert_eq!(outcome.frontier_lsn, 200);
     assert_eq!(outcome.reached_lsn, 170);
-    assert_eq!(outcome.skipped_lsn, 30, "skipped catch-up surfaced");
+    assert_eq!(outcome.skipped_lsn, 30);
     assert!(!outcome.is_zero_rpo());
     assert_eq!(
         outcome.timeline_history.ancestor_lsn(reddb::TimelineId(2)),
-        Some(170),
-        "forced timeline forks where the target actually reached"
+        Some(170)
     );
-    assert!(
-        outcome.waited <= Duration::from_millis(50),
-        "forced handover completes within the timeout window",
-    );
+    assert!(outcome.waited <= Duration::from_millis(50));
     assert_eq!(cluster.target_role, NodeRole::Primary { term: 8 });
     assert_eq!(
         cluster.primary_role,

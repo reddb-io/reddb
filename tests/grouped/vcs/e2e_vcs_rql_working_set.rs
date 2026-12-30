@@ -17,19 +17,19 @@ fn checkout_branch(rt: &RedDBRuntime, conn: u64, branch: &str) {
             target: CheckoutTarget::Branch(branch.to_string()),
             force: false,
         })
-        .expect("checkout branch");
+        .expect("");
 }
 
 fn text<'a>(record: &'a UnifiedRecord, field: &str) -> &'a str {
     match record.get(field) {
         Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected text field {field}, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
 fn head_field(rt: &RedDBRuntime, field: &str) -> String {
     let status = rt.exec(&format!("SELECT {field} FROM red.status"));
-    assert_eq!(status.result.records.len(), 1, "expected one status row");
+    assert_eq!(status.result.records.len(), 1);
     text(&status.result.records[0], field).to_string()
 }
 
@@ -62,7 +62,7 @@ fn rql_checkout_switches_head_ref() {
             from: Some(c1),
             connection_id: 2,
         })
-        .expect("branch");
+        .expect("");
 
     rt.exec("CHECKOUT feature");
 
@@ -96,7 +96,7 @@ fn rql_merge_fast_forward_then_checkpoint_round_trip() {
             from: None,
             connection_id: 4,
         })
-        .expect("branch");
+        .expect("");
     checkout_branch(&rt, 4, "feature");
     let feat = commit(&rt, 4, "feat-1");
 
@@ -121,16 +121,13 @@ fn rql_cherry_pick_creates_commit_on_head() {
             from: None,
             connection_id: 5,
         })
-        .expect("branch");
+        .expect("");
     checkout_branch(&rt, 5, "feature");
     let feat = commit(&rt, 5, "feat payload");
     checkout_branch(&rt, 5, "main");
 
     rt.exec(&format!("CHERRY PICK {feat}"));
-    assert!(
-        head_commit_message(&rt).starts_with("cherry-pick: "),
-        "expected cherry-pick commit at head"
-    );
+    assert!(head_commit_message(&rt).starts_with("cherry-pick: "));
     clear_current_connection_id();
 }
 
@@ -143,10 +140,7 @@ fn rql_revert_creates_commit_on_head() {
     commit(&rt, 6, "unrelated");
 
     rt.exec(&format!("REVERT {target}"));
-    assert!(
-        head_commit_message(&rt).starts_with("Revert \""),
-        "expected revert commit at head"
-    );
+    assert!(head_commit_message(&rt).starts_with("Revert \""));
     clear_current_connection_id();
 }
 
@@ -156,14 +150,8 @@ fn rql_resolve_conflict_reaches_port() {
     set_current_connection_id(7);
     commit(&rt, 7, "root");
     let theirs = rt.exec_err("RESOLVE CONFLICT 'missing/1' USING THEIRS");
-    assert!(
-        format!("{theirs}").to_lowercase().contains("not found"),
-        "expected not-found error, got `{theirs}`"
-    );
+    assert!(format!("{theirs}").to_lowercase().contains("not found"));
     let ours = rt.exec_err("RESOLVE CONFLICT 'missing/2' USING OURS");
-    assert!(
-        format!("{ours}").to_lowercase().contains("not found"),
-        "expected not-found error, got `{ours}`"
-    );
+    assert!(format!("{ours}").to_lowercase().contains("not found"));
     clear_current_connection_id();
 }

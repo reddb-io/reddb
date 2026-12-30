@@ -41,12 +41,12 @@ mod tests {
                 allow_empty: true,
                 ..Default::default()
             })
-            .expect("commit")
+            .expect("")
     }
 
     #[test]
     fn failed_opt_in_restores_rows_and_setting() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.exec("CREATE TABLE items (value INT)");
         runtime.exec("INSERT INTO items (value) VALUES (1)");
         let store = runtime.db().store();
@@ -54,22 +54,17 @@ mod tests {
             .test_fail_deferred_wal_append
             .store(true, std::sync::atomic::Ordering::Release);
         assert!(runtime.vcs_set_versioned("items", true).is_err());
-        assert!(!runtime
-            .vcs_is_versioned("items")
-            .expect("unchanged setting"));
+        assert!(!runtime.vcs_is_versioned("items").expect(""));
         let manager = store.get_collection("items").unwrap();
         manager
             .try_for_each_entity(usize::MAX, |entity| {
                 assert!(entity.branch_version().is_none());
                 true
             })
-            .expect("restored provenance");
-        runtime.vcs_set_versioned("items", true).expect("retry");
+            .expect("");
+        runtime.vcs_set_versioned("items", true).expect("");
         assert_eq!(
-            runtime
-                .scan_collection("items", None, 10)
-                .expect("single state")
-                .total,
+            runtime.scan_collection("items", None, 10).expect("").total,
             1
         );
     }
@@ -92,14 +87,14 @@ mod tests {
                 "len",
             ),
         ] {
-            let directory = tempfile::tempdir().expect("directory");
+            let directory = tempfile::tempdir().expect("");
             let path = directory.path().join("state.rdb");
             let options = || crate::RedDBOptions::persistent(&path);
             let before;
             {
-                let runtime = RedDBRuntime::with_options(options()).expect("runtime");
+                let runtime = RedDBRuntime::with_options(options()).expect("");
                 runtime.exec(create);
-                runtime.vcs_set_versioned("items", true).expect("versioned");
+                runtime.vcs_set_versioned("items", true).expect("");
                 runtime.exec(seed);
                 before = runtime.exec(query).result.records[0]
                     .get(field)
@@ -110,14 +105,14 @@ mod tests {
                     .store()
                     .test_fail_deferred_wal_append
                     .store(true, std::sync::atomic::Ordering::Release);
-                assert!(runtime.execute_query(mutation).is_err(), "{mutation}");
+                assert!(runtime.execute_query(mutation).is_err());
                 assert_eq!(
                     runtime.exec(query).result.records[0].get(field),
                     Some(&before)
                 );
-                runtime.checkpoint().expect("checkpoint");
+                runtime.checkpoint().expect("");
             }
-            let runtime = RedDBRuntime::with_options(options()).expect("reopen");
+            let runtime = RedDBRuntime::with_options(options()).expect("");
             assert_eq!(
                 runtime.exec(query).result.records[0].get(field),
                 Some(&before)
@@ -127,15 +122,15 @@ mod tests {
 
     #[test]
     fn failed_queue_reservation_and_ack_recover_the_prior_delivery() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("queue.rdb");
         let options = || crate::RedDBOptions::persistent(&path);
         let message_id;
         {
-            let runtime = RedDBRuntime::with_options(options()).expect("runtime");
+            let runtime = RedDBRuntime::with_options(options()).expect("");
             runtime.exec("CREATE QUEUE items LOCK_DEADLINE_MS 600000");
             runtime.exec("QUEUE GROUP CREATE items workers");
-            runtime.vcs_set_versioned("items", true).expect("versioned");
+            runtime.vcs_set_versioned("items", true).expect("");
             runtime.exec("QUEUE PUSH items 'base'");
             let fail_next = || {
                 runtime
@@ -155,7 +150,7 @@ mod tests {
                 .is_empty());
             let delivery = runtime.exec("QUEUE READ items GROUP workers CONSUMER c COUNT 1");
             let Some(Value::Text(id)) = delivery.result.records[0].get("message_id") else {
-                panic!("message handle")
+                panic!()
             };
             message_id = id.to_string();
             fail_next();
@@ -163,10 +158,7 @@ mod tests {
                 .execute_query(&format!("QUEUE ACK items GROUP workers '{message_id}'"))
                 .is_err());
             assert_eq!(
-                runtime
-                    .scan_collection("items", None, 10)
-                    .expect("retained payload")
-                    .total,
+                runtime.scan_collection("items", None, 10).expect("").total,
                 1
             );
             assert_eq!(
@@ -177,9 +169,9 @@ mod tests {
                     .len(),
                 1
             );
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
         }
-        let runtime = RedDBRuntime::with_options(options()).expect("reopen");
+        let runtime = RedDBRuntime::with_options(options()).expect("");
         assert_eq!(
             runtime
                 .exec("QUEUE PENDING items GROUP workers")
@@ -190,21 +182,18 @@ mod tests {
         );
         runtime.exec(&format!("QUEUE ACK items GROUP workers '{message_id}'"));
         assert_eq!(
-            runtime
-                .scan_collection("items", None, 10)
-                .expect("retired payload")
-                .total,
+            runtime.scan_collection("items", None, 10).expect("").total,
             0
         );
     }
 
     #[test]
     fn failed_head_publication_restores_branch_view_and_reference() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let connection = 8401;
         crate::runtime::execution_context::set_current_connection_id(connection);
         runtime.exec("CREATE TABLE items (value INT)");
-        runtime.vcs_set_versioned("items", true).expect("versioned");
+        runtime.vcs_set_versioned("items", true).expect("");
         let base = commit(&runtime, connection);
         runtime
             .vcs_branch_create(CreateBranchInput {
@@ -212,7 +201,7 @@ mod tests {
                 from: None,
                 connection_id: connection,
             })
-            .expect("branch");
+            .expect("");
         let checkout = |name: &str| {
             runtime
                 .vcs_checkout(CheckoutInput {
@@ -220,7 +209,7 @@ mod tests {
                     target: CheckoutTarget::Branch(name.into()),
                     force: false,
                 })
-                .expect("checkout")
+                .expect("")
         };
         checkout("agent");
         runtime.exec("INSERT INTO items (value) VALUES (7)");
@@ -245,32 +234,26 @@ mod tests {
                 .vcs_status(StatusInput {
                     connection_id: connection
                 })
-                .expect("status")
+                .expect("")
                 .head_commit,
             Some(base.hash)
         );
         assert_eq!(
-            runtime
-                .scan_collection("items", None, 10)
-                .expect("unchanged rows")
-                .total,
+            runtime.scan_collection("items", None, 10).expect("").total,
             0
         );
-        assert!(merge().expect("retry").fast_forward);
+        assert!(merge().expect("").fast_forward);
         assert_eq!(
             runtime
                 .vcs_status(StatusInput {
                     connection_id: connection
                 })
-                .expect("status")
+                .expect("")
                 .head_commit,
             Some(source.hash)
         );
         assert_eq!(
-            runtime
-                .scan_collection("items", None, 10)
-                .expect("merged rows")
-                .total,
+            runtime.scan_collection("items", None, 10).expect("").total,
             1
         );
         crate::runtime::execution_context::clear_current_connection_id();
@@ -278,11 +261,11 @@ mod tests {
 
     #[test]
     fn failed_divergent_merge_restores_versions_and_commit_metadata() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let connection = 8402;
         crate::runtime::execution_context::set_current_connection_id(connection);
         runtime.exec("CREATE TABLE items (id INT, a INT, b INT)");
-        runtime.vcs_set_versioned("items", true).expect("versioned");
+        runtime.vcs_set_versioned("items", true).expect("");
         runtime.exec("INSERT INTO items (id,a,b) VALUES (1,1,1)");
         commit(&runtime, connection);
         runtime
@@ -291,7 +274,7 @@ mod tests {
                 name: "source".into(),
                 from: None,
             })
-            .expect("fork");
+            .expect("");
         let checkout = |branch: &str| {
             runtime
                 .vcs_checkout(CheckoutInput {
@@ -299,7 +282,7 @@ mod tests {
                     target: CheckoutTarget::Branch(branch.into()),
                     force: false,
                 })
-                .expect("checkout")
+                .expect("")
         };
         checkout("source");
         runtime.exec("UPDATE items SET a = 2 WHERE id = 1");
@@ -309,8 +292,8 @@ mod tests {
         runtime.exec("UPDATE items SET b = 3 WHERE id = 1");
         let target = commit(&runtime, connection);
         let store = runtime.db().store();
-        let commits_before = store.get_collection(vc::COMMITS).expect("commits").count();
-        let rows_before = store.get_collection("items").expect("items").count();
+        let commits_before = store.get_collection(vc::COMMITS).expect("").count();
+        let rows_before = store.get_collection("items").expect("").count();
         store
             .test_fail_deferred_wal_append
             .store(true, std::sync::atomic::Ordering::Release);
@@ -341,7 +324,7 @@ mod tests {
         assert_eq!(before.len(), 1);
         assert_eq!(before[0].get("a"), Some(&Value::Integer(1)));
         assert_eq!(before[0].get("b"), Some(&Value::Integer(3)));
-        assert!(merge().expect("retry").conflicts.is_empty());
+        assert!(merge().expect("").conflicts.is_empty());
         let after = runtime
             .exec("SELECT a,b FROM items WHERE id = 1")
             .result
@@ -354,14 +337,14 @@ mod tests {
 
     #[test]
     fn failed_versioned_insert_callback_does_not_commit_partial_data() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("aborted-insert.rdb");
         crate::runtime::execution_context::set_current_connection_id(8403);
         {
-            let runtime = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path))
-                .expect("runtime");
+            let runtime =
+                RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).expect("");
             runtime.exec("CREATE GRAPH items");
-            runtime.vcs_set_versioned("items", true).expect("versioned");
+            runtime.vcs_set_versioned("items", true).expect("");
             let result: RedDBResult<()> = runtime.with_versioned_graph_insert(|| {
                 runtime.execute_query(
                     "INSERT INTO items NODE (label,node_type) VALUES ('partial','Person')",
@@ -370,21 +353,14 @@ mod tests {
             });
             assert!(result.is_err());
             assert_eq!(
-                runtime
-                    .scan_collection("items", None, 10)
-                    .expect("live view")
-                    .total,
+                runtime.scan_collection("items", None, 10).expect("").total,
                 0
             );
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
         }
-        let runtime =
-            RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).expect("reopen");
+        let runtime = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).expect("");
         assert_eq!(
-            runtime
-                .scan_collection("items", None, 10)
-                .expect("recovered view")
-                .total,
+            runtime.scan_collection("items", None, 10).expect("").total,
             0
         );
         crate::runtime::execution_context::clear_current_connection_id();

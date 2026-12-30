@@ -8,11 +8,11 @@ use std::path::Path;
 pub(crate) fn log_up_to_its_last_record(log: &[u8]) -> &[u8] {
     let mut reader = io::Cursor::new(log);
     let header = reddb_file::read_wal_file_header(&mut reader)
-        .expect("log header")
-        .expect("log header");
+        .expect("")
+        .expect("");
     let mut frames = WalFrames::new(reader, header, WAL_DEFAULT_TERM);
     for frame in frames.by_ref() {
-        frame.expect("log record");
+        frame.expect("");
     }
     &log[..frames.records_end() as usize]
 }
@@ -215,7 +215,7 @@ mod tests {
         assert_eq!(records.len(), 3);
         match &records[0].as_ref().unwrap().1 {
             WalRecord::Begin { tx_id } => assert_eq!(*tx_id, 1),
-            _ => panic!("Expected Begin"),
+            _ => panic!(),
         }
         match &records[1].as_ref().unwrap().1 {
             WalRecord::PageWrite {
@@ -227,11 +227,11 @@ mod tests {
                 assert_eq!(*page_id, 10);
                 assert_eq!(data, &vec![1, 2, 3]);
             }
-            _ => panic!("Expected PageWrite"),
+            _ => panic!(),
         }
         match &records[2].as_ref().unwrap().1 {
             WalRecord::Commit { tx_id } => assert_eq!(*tx_id, 1),
-            _ => panic!("Expected Commit"),
+            _ => panic!(),
         }
     }
 
@@ -338,7 +338,7 @@ mod tests {
             WalRecord::PageWrite { data, .. } => {
                 assert_eq!(*data, large_data);
             }
-            _ => panic!("Expected PageWrite"),
+            _ => panic!(),
         }
     }
 }

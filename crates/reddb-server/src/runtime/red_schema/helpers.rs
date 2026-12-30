@@ -130,11 +130,7 @@ fn creator_in(record: &str, created_at: u128) -> Option<String> {
 fn a_record_counts_only_with_the_time_of_the_collection() {
     assert_eq!(creator_in("7 acme", 7).as_deref(), Some("acme"));
     for (record, created_at) in [("7 acme", 8), ("0 acme", 0), ("0 acme", 7), ("acme", 0)] {
-        assert_eq!(
-            creator_in(record, created_at),
-            None,
-            "{record} {created_at}"
-        );
+        assert_eq!(creator_in(record, created_at), None);
     }
 }
 
@@ -154,7 +150,7 @@ fn an_owner_of_another_time_does_not_count() {
         (0, 0, false),
         (1_000, 0, false),
     ] {
-        assert_eq!(recorded_with(entry, created), counts, "{entry} {created}");
+        assert_eq!(recorded_with(entry, created), counts);
     }
 }
 

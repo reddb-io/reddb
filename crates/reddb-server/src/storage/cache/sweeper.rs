@@ -252,7 +252,7 @@ mod tests {
         );
         budget.tick();
         thread::sleep(Duration::from_millis(5));
-        assert!(budget.exhausted(), "millis bound should fire first");
+        assert!(budget.exhausted());
     }
 
     #[test]
@@ -278,16 +278,8 @@ mod tests {
         let started = Instant::now();
         let report = BlobCacheSweeper::sweep_expired(&cache, SweepLimit::Millis(limit_ms));
         let observed_ms = started.elapsed().as_millis() as u32;
-        assert!(
-            observed_ms <= limit_ms + 50,
-            "sweep_expired should not block beyond limit; observed {observed_ms}ms vs cap {limit_ms}ms",
-        );
-        assert!(
-            report.elapsed_ms <= limit_ms + 50,
-            "report.elapsed_ms ({}) should be near or under cap ({})",
-            report.elapsed_ms,
-            limit_ms,
-        );
+        assert!(observed_ms <= limit_ms + 50);
+        assert!(report.elapsed_ms <= limit_ms + 50);
     }
 
     #[test]
@@ -298,7 +290,7 @@ mod tests {
             .unwrap();
 
         let _ = BlobCacheSweeper::sweep_expired(&cache, SweepLimit::Entries(100));
-        let hit = cache.get("alive", "k").expect("entry survives sweep");
+        let hit = cache.get("alive", "k").expect("");
         assert_eq!(hit.value(), b"v");
     }
 
@@ -350,19 +342,9 @@ mod tests {
         assert_eq!(report.namespace, "ns");
         assert_eq!(report.generation_before, 0);
         assert_eq!(report.generation_after, 1);
-        assert!(
-            observed < Duration::from_millis(5),
-            "flush_namespace should be foreground-fast; observed {observed:?}",
-        );
-        assert!(
-            report.elapsed_micros < 5_000,
-            "report.elapsed_micros should be <5ms; observed {}µs",
-            report.elapsed_micros,
-        );
-        assert!(
-            cache.get("ns", "k").is_none(),
-            "entry should be invisible after generation bump",
-        );
+        assert!(observed < Duration::from_millis(5));
+        assert!(report.elapsed_micros < 5_000);
+        assert!(cache.get("ns", "k").is_none());
     }
 
     #[test]
@@ -406,7 +388,7 @@ mod tests {
             }
         });
 
-        running.recv().expect("sweeper started");
+        running.recv().expect("");
         let reader_handles: Vec<_> = (0..READER_THREADS)
             .map(|tid| {
                 let reader_cache = Arc::clone(&cache);
@@ -415,7 +397,7 @@ mod tests {
                     for i in 0..READS_PER_THREAD {
                         let index = (tid * 7 + i) % 64;
                         let key = format!("k{index}");
-                        let hit = reader_cache.get("ns", &key).expect("live cache entry");
+                        let hit = reader_cache.get("ns", &key).expect("");
                         assert_eq!(hit.value(), &[index as u8; 32]);
                     }
                     started.elapsed()
@@ -427,16 +409,12 @@ mod tests {
             .map(|handle| handle.join())
             .collect();
         stop.store(true, Ordering::Relaxed);
-        sweeper.join().expect("sweeper thread panicked");
+        sweeper.join().expect("");
 
         for (tid, reader) in readers.into_iter().enumerate() {
-            let elapsed = reader.expect("reader thread panicked");
+            let elapsed = reader.expect("");
             if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
-                assert!(
-                    elapsed < READER_SOFT_CAP,
-                    "reader {tid} took {elapsed:?}, exceeding soft cap {READER_SOFT_CAP:?} \
-                 — sweeper appears to be blocking reads",
-                );
+                assert!(elapsed < READER_SOFT_CAP);
             }
         }
     }
@@ -462,17 +440,14 @@ mod tests {
 
         let started = Instant::now();
         for _ in 0..10_000 {
-            let hit = cache.get("readers", "k").expect("reader namespace alive");
+            let hit = cache.get("readers", "k").expect("");
             assert_eq!(hit.value(), b"hello");
         }
         let elapsed = started.elapsed();
 
         stop.store(true, Ordering::Relaxed);
-        flusher.join().expect("flusher panicked");
+        flusher.join().expect("");
 
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "10k reads on a quiet namespace took {elapsed:?} — flush storm appears to block reads",
-        );
+        assert!(elapsed < Duration::from_millis(500));
     }
 }

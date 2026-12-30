@@ -118,7 +118,7 @@ pub fn grpc_cluster_uri() -> impl Strategy<Value = (String, ConnectionTarget)> {
                     let port = p.unwrap_or(default_port);
                     format!("{endpoint_scheme}://{h}:{port}")
                 });
-                let primary = endpoints.next().expect("at least 2 hosts");
+                let primary = endpoints.next().expect("");
                 let replicas: Vec<String> = endpoints.collect();
                 let target = ConnectionTarget::GrpcCluster {
                     primary,

@@ -36,12 +36,8 @@ fn deterministic_crash_offsets_preserve_tm_commit_atomicity() {
             for cut in crash_offsets(&model, wal.len()) {
                 let crash_dir = tempfile::tempdir().unwrap();
                 std::fs::write(crash_dir.path().join("wal.log"), &wal[..cut]).unwrap();
-                recover_and_check(crash_dir.path()).unwrap_or_else(|err| {
-                    panic!(
-                        "structural oracle failed for SEED={seed} scenario={} cut={cut}: {err}",
-                        scenario.name()
-                    )
-                });
+                recover_and_check(crash_dir.path())
+                    .unwrap_or_else(|err| panic!("{seed} {} {cut} {err}", scenario.name()));
                 let recovered = recover_tm_commit_path(crash_dir.path()).unwrap();
                 assert_tm_recovery_matches(seed, &model, &recovered);
             }
@@ -63,21 +59,13 @@ fn simvfs_power_cuts_preserve_tm_commit_atomicity() {
             let vfs = SimVfs::new(seed, cfg);
             match run_tm_commit_path_workload_on(&vfs, Path::new(SIM_DIR), seed, scenario) {
                 Ok(_) => {}
-                Err(err) => assert!(
-                    err.to_string().contains(POWER_CUT_MESSAGE),
-                    "SEED={seed} scenario={} unexpected workload error: {err}",
-                    scenario.name()
-                ),
+                Err(err) => assert!(err.to_string().contains(POWER_CUT_MESSAGE)),
             }
 
             let crash_dir = tempfile::tempdir().unwrap();
             vfs.materialize(crash_dir.path()).unwrap();
-            recover_and_check(crash_dir.path()).unwrap_or_else(|err| {
-                panic!(
-                    "structural oracle failed for SEED={seed} scenario={}: {err}",
-                    scenario.name()
-                )
-            });
+            recover_and_check(crash_dir.path())
+                .unwrap_or_else(|err| panic!("{seed} {} {err}", scenario.name()));
             let recovered = recover_tm_commit_path(crash_dir.path()).unwrap();
             assert_tm_recovery_matches(seed, &model, &recovered);
         }
@@ -92,12 +80,7 @@ fn fault_free_run_recovers_the_full_tm_model() {
             let model = run_tm_commit_path_workload(dir.path(), seed, scenario).unwrap();
             recover_and_check(dir.path()).unwrap();
             let recovered = recover_tm_commit_path(dir.path()).unwrap();
-            assert_eq!(
-                recovered,
-                model.all_committed(),
-                "SEED={seed} scenario={} did not recover the full model",
-                scenario.name()
-            );
+            assert_eq!(recovered, model.all_committed());
         }
     }
 }
@@ -155,12 +138,8 @@ mod powercut {
 
                 let crashed = tempfile::tempdir().unwrap();
                 let _status = spawn_powercut(seed, scenario, crashed.path());
-                recover_and_check(crashed.path()).unwrap_or_else(|err| {
-                    panic!(
-                        "structural oracle failed for SEED={seed} scenario={}: {err}",
-                        scenario.name()
-                    )
-                });
+                recover_and_check(crashed.path())
+                    .unwrap_or_else(|err| panic!("{seed} {} {err}", scenario.name()));
                 let recovered = recover_tm_commit_path(crashed.path()).unwrap();
                 assert_tm_recovery_matches(seed, &model, &recovered);
             }
@@ -184,11 +163,6 @@ mod powercut {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .unwrap_or_else(|e| {
-                panic!(
-                    "failed to spawn tm_commit_path_workload for SEED={seed} scenario={}: {e}",
-                    scenario.name()
-                )
-            })
+            .unwrap_or_else(|e| panic!("{seed} {} {e}", scenario.name()))
     }
 }

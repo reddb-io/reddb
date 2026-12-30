@@ -715,7 +715,7 @@ mod tests {
                 .with_max_namespaces(4)
                 .with_l2_path(path),
         )
-        .expect("l2_cache test helper")
+        .expect("")
     }
 
     fn l2_cache_with_compression(path: &Path, mode: L2Compression) -> BlobCache {
@@ -727,7 +727,7 @@ mod tests {
                 .with_l2_path(path)
                 .with_l2_compression(mode),
         )
-        .expect("l2_cache_with_compression test helper")
+        .expect("")
     }
 
     fn lorem_4kb() -> Vec<u8> {
@@ -772,7 +772,7 @@ mod tests {
         }
         {
             let cache = l2_cache(&path);
-            let hit = cache.get("n", "k").expect("rehydrates from L2");
+            let hit = cache.get("n", "k").expect("");
             assert_eq!(&*hit.bytes, b"durable");
             assert_eq!(cache.stats().l2_bytes_in_use, 7);
         }
@@ -876,18 +876,13 @@ mod tests {
                 BlobCachePut::new(payload.clone())
                     .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
             )
-            .expect("put");
+            .expect("");
 
-        let hit = cache.get("n", "doc").expect("L2 hit");
+        let hit = cache.get("n", "doc").expect("");
         assert_eq!(&*hit.bytes, &payload[..]);
 
         let stats = cache.stats();
-        assert!(
-            stats.l2_bytes_in_use < payload.len() as u64,
-            "expected stored bytes < {}, got {}",
-            payload.len(),
-            stats.l2_bytes_in_use
-        );
+        assert!(stats.l2_bytes_in_use < payload.len() as u64);
         assert_eq!(stats.l2_compression_skipped_total(), 0);
         assert!(stats.l2_compression_ratio_observed() > 1.0);
         assert!(stats.l2_bytes_saved_total() > 0);
@@ -909,9 +904,9 @@ mod tests {
                 BlobCachePut::new(payload.clone())
                     .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
             )
-            .expect("put");
+            .expect("");
 
-        let hit = cache.get("n", "doc").expect("L2 hit");
+        let hit = cache.get("n", "doc").expect("");
         assert_eq!(&*hit.bytes, &payload[..]);
 
         let stats = cache.stats();
@@ -939,9 +934,9 @@ mod tests {
                     .with_content_metadata(metadata)
                     .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
             )
-            .expect("put");
+            .expect("");
 
-        let hit = cache.get("n", "img").expect("L2 hit");
+        let hit = cache.get("n", "img").expect("");
         assert_eq!(&*hit.bytes, &payload[..]);
 
         let stats = cache.stats();
@@ -966,9 +961,9 @@ mod tests {
                 BlobCachePut::new(payload.clone())
                     .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
             )
-            .expect("put");
+            .expect("");
 
-        let hit = cache.get("n", "noise").expect("L2 hit");
+        let hit = cache.get("n", "noise").expect("");
         assert_eq!(&*hit.bytes, &payload[..]);
 
         let stats = cache.stats();

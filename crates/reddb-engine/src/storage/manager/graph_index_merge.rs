@@ -210,7 +210,7 @@ mod tests {
                         Ok(true)
                     },
                 )
-                .expect("complete cursor"));
+                .expect(""));
         }
         expected.sort_unstable();
         expected
@@ -228,14 +228,10 @@ mod tests {
                             .map(|id| edge(id, if id % 3 == 0 { "10" } else { "20" }, "10"))
                             .collect(),
                     )
-                    .expect("edges");
-                manager.force_seal().expect("seal");
-                manager
-                    .insert(edge(5, "20", "10"))
-                    .expect("duplicate physical ID in growing source");
-                manager
-                    .insert(edge(u64::MAX, "20", "10"))
-                    .expect("maximum physical ID");
+                    .expect("");
+                manager.force_seal().expect("");
+                manager.insert(edge(5, "20", "10")).expect("");
+                manager.insert(edge(u64::MAX, "20", "10")).expect("");
                 (index, manager)
             })
             .collect();
@@ -254,12 +250,9 @@ mod tests {
                 Ok(true)
             },
         )
-        .expect("merge"));
+        .expect(""));
         assert_eq!(actual, expected);
-        assert!(
-            actual.windows(2).any(|pair| pair[0] == pair[1]),
-            "alias/segment duplicates retained"
-        );
+        assert!(actual.windows(2).any(|pair| pair[0] == pair[1]));
         assert_eq!(actual.last(), Some(&(EntityId::new(u64::MAX), 7)));
     }
 
@@ -269,10 +262,8 @@ mod tests {
         let second = Arc::new(SegmentManager::new("second"));
         first
             .bulk_insert((1..=1024).map(|id| edge(id, "10", "20")).collect())
-            .expect("edges");
-        second
-            .insert(edge(2048, "30", "40"))
-            .expect("later collection");
+            .expect("");
+        second.insert(edge(2048, "30", "40")).expect("");
         let managers = [(0, Arc::clone(&first)), (1, Arc::clone(&second))];
         let keys = [10, 20, 30, 9999].map(EntityId::new);
         let expected = complete(&managers, &keys);
@@ -287,21 +278,17 @@ mod tests {
             |batch| {
                 if !changed {
                     changed = true;
-                    first.insert(edge(4096, "10", "20")).expect("append");
-                    second
-                        .insert(edge(4097, "30", "40"))
-                        .expect("append to later collection");
-                    second
-                        .insert(edge(4098, "9999", "40"))
-                        .expect("append to initially empty alias");
-                    first.force_seal().expect("seal first");
-                    second.force_seal().expect("seal second");
+                    first.insert(edge(4096, "10", "20")).expect("");
+                    second.insert(edge(4097, "30", "40")).expect("");
+                    second.insert(edge(4098, "9999", "40")).expect("");
+                    first.force_seal().expect("");
+                    second.force_seal().expect("");
                 }
                 actual.extend_from_slice(batch);
                 Ok(true)
             },
         )
-        .expect("captured merge"));
+        .expect(""));
         assert_eq!(actual, expected);
     }
 
@@ -310,8 +297,8 @@ mod tests {
         let manager = Arc::new(SegmentManager::new("graph"));
         manager
             .bulk_insert((1..=1024).map(|id| edge(id, "10", "20")).collect())
-            .expect("edges");
-        let source = Arc::downgrade(manager.growing.read().as_ref().expect("growing source"));
+            .expect("");
+        let source = Arc::downgrade(manager.growing.read().as_ref().expect(""));
         let owners = source.strong_count();
         let managers = [(0, Arc::clone(&manager))];
         let keys = [EntityId::new(10), EntityId::new(20)];
@@ -321,7 +308,7 @@ mod tests {
             &keys,
             || true,
             |_| Err("memory denied"),
-            |_| panic!("no delivery after admission failure"),
+            |_| panic!(),
         );
         assert_eq!(denied, Err("memory denied"));
         let mut work = 0;
@@ -340,8 +327,8 @@ mod tests {
                 Ok(true)
             },
         )
-        .expect("cancelled"));
-        assert_eq!(delivered, 0, "cancelled partial batch stays private");
+        .expect(""));
+        assert_eq!(delivered, 0);
         let stopped = SegmentManager::visit_ordered_graph_index_batches(
             &managers,
             GraphEntityKind::Edge,
@@ -350,7 +337,7 @@ mod tests {
             |_| {
                 assert!(manager.growing.try_write().is_some());
                 assert!(manager.sealed.try_write().is_some());
-                assert!(source.upgrade().expect("source").try_write().is_some());
+                assert!(source.upgrade().expect("").try_write().is_some());
                 Ok(())
             },
             |batch| {
@@ -360,11 +347,7 @@ mod tests {
         );
         assert_eq!(stopped, Err("consumer error"));
         assert_eq!(delivered, SCAN_BATCH_SIZE);
-        assert_eq!(
-            source.strong_count(),
-            owners,
-            "error releases pinned sources"
-        );
+        assert_eq!(source.strong_count(), owners);
         assert!(!SegmentManager::visit_ordered_graph_index_batches(
             &managers,
             GraphEntityKind::Edge,
@@ -373,12 +356,8 @@ mod tests {
             |_| Ok::<_, ()>(()),
             |_| Ok(false),
         )
-        .expect("early stop"));
-        assert_eq!(
-            source.strong_count(),
-            owners,
-            "early stop releases pinned sources"
-        );
+        .expect(""));
+        assert_eq!(source.strong_count(), owners);
     }
 
     #[test]
@@ -393,10 +372,10 @@ mod tests {
         ));
         manager
             .bulk_insert((1..=1024).map(|id| edge(id, "10", "20")).collect())
-            .expect("edges");
-        manager.force_seal().expect("seal");
+            .expect("");
+        manager.force_seal().expect("");
         for id in 1..=300 {
-            manager.delete(EntityId::new(id)).expect("fragment");
+            manager.delete(EntityId::new(id)).expect("");
         }
         let source = Arc::downgrade(&manager.sealed.read()[0]);
         let mut changed = false;
@@ -407,22 +386,22 @@ mod tests {
             |batch| {
                 assert!(manager.growing.try_write().is_some());
                 assert!(manager.sealed.try_write().is_some());
-                assert!(source.upgrade().expect("source pinned").try_write().is_some());
+                assert!(source.upgrade().expect("").try_write().is_some());
                 if !changed {
                     changed = true;
                     let mut ticks = 0;
                     while ticks == 0 || manager.consolidation.read().is_some() {
-                        manager.run_maintenance().expect("maintenance");
+                        manager.run_maintenance().expect("");
                         ticks += 1;
-                        assert!(ticks < 1000, "consolidation converges");
+                        assert!(ticks < 1000);
                     }
                     assert!(manager.stats().consolidation.runs_completed > 0);
-                    let mut updated = manager.get(EntityId::new(1024)).expect("future edge");
+                    let mut updated = manager.get(EntityId::new(1024)).expect("");
                     if let EntityKind::GraphEdge(edge) = &mut updated.kind { edge.weight = 2000; }
-                    manager.update(updated).expect("update authoritative merged copy");
+                    manager.update(updated).expect("");
                 }
                 for (id, _) in batch {
-                    let entity = manager.get(*id).expect("live hydration");
+                    let entity = manager.get(*id).expect("");
                     if id.raw() == 1024 {
                         assert!(matches!(&entity.kind, EntityKind::GraphEdge(edge) if edge.weight == 2000));
                     }
@@ -430,12 +409,9 @@ mod tests {
                 }
                 Ok(true)
             },
-        ).expect("merge with consolidation"));
+        ).expect(""));
         let expected: Vec<_> = (301..=1024).flat_map(|id| [id, id]).collect();
         assert_eq!(actual, expected);
-        assert!(
-            source.upgrade().is_none(),
-            "completion releases retired source"
-        );
+        assert!(source.upgrade().is_none());
     }
 }

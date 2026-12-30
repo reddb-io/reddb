@@ -21,12 +21,12 @@ fn parser_does_not_panic_on_adversarial_corpus() {
                     assert_no_panic_on::<SqlParser>(&input);
                 }));
                 if result.is_err() {
-                    panic!("adversarial corpus entry {} panicked", name);
+                    panic!("{}", name);
                 }
             }
         })
-        .expect("spawn corpus thread");
-    handle.join().expect("corpus thread panic");
+        .expect("");
+    handle.join().expect("");
 }
 
 #[test]
@@ -79,7 +79,7 @@ fn migration_oom_reproducers_parse_with_bounded_work() {
         let (prefix_byte, tail) = input
             .as_bytes()
             .split_first()
-            .unwrap_or_else(|| panic!("{name}: empty reproducer"));
+            .unwrap_or_else(|| panic!("{name}"));
         let tail = std::str::from_utf8(tail).unwrap_or_else(|err| panic!("{name}: {err}"));
         let selected_prefix = PREFIXES[*prefix_byte as usize % PREFIXES.len()];
 
@@ -92,10 +92,7 @@ fn migration_oom_reproducers_parse_with_bounded_work() {
         }
     }
 
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "migration parser OOM reproducers exceeded bounded parse time"
-    );
+    assert!(started.elapsed() < Duration::from_secs(10));
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, String> {

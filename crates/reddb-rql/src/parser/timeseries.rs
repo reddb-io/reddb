@@ -502,7 +502,7 @@ mod tests {
         .unwrap();
 
         let QueryExpr::CreateTimeSeries(timeseries) = query else {
-            panic!("expected create timeseries");
+            panic!();
         };
         assert_eq!(timeseries.name, "readings");
         assert!(timeseries.if_not_exists);
@@ -519,7 +519,7 @@ mod tests {
     fn create_timeseries_accepts_no_columnar_opt_out() {
         let query = parse_query("CREATE TIMESERIES readings NO COLUMNAR").unwrap();
         let QueryExpr::CreateTimeSeries(timeseries) = query else {
-            panic!("expected create timeseries");
+            panic!();
         };
         assert!(!timeseries.columnar);
     }
@@ -533,11 +533,8 @@ mod tests {
             let err = parse_query(sql)
                 .expect_err("COLUMNAR is retired")
                 .to_string();
-            assert!(
-                err.contains("COLUMNAR is no longer accepted"),
-                "{sql}: {err}"
-            );
-            assert!(err.contains("automatic"), "{sql}: {err}");
+            assert!(err.contains("COLUMNAR is no longer accepted"));
+            assert!(err.contains("automatic"));
         }
     }
 
@@ -550,7 +547,7 @@ mod tests {
         .unwrap();
 
         let QueryExpr::CreateTable(metrics) = query else {
-            panic!("expected metrics collection");
+            panic!();
         };
         assert_eq!(metrics.collection_model, CollectionModel::METRICS);
         assert_eq!(metrics.name, "telemetry");
@@ -570,7 +567,7 @@ mod tests {
         )
         .unwrap();
         let QueryExpr::CreateMetric(metric) = query else {
-            panic!("expected create metric");
+            panic!();
         };
         assert_eq!(metric.path, "svc.latency.p99");
         assert_eq!(metric.kind, "gauge");
@@ -582,7 +579,7 @@ mod tests {
 
         let query = parse_query("ALTER METRIC Svc.Latency.P99 SET PATH svc.latency.p95").unwrap();
         let QueryExpr::AlterMetric(alter) = query else {
-            panic!("expected alter metric");
+            panic!();
         };
         assert_eq!(alter.path, "svc.latency.p99");
         assert_eq!(alter.set_role, None);
@@ -593,7 +590,7 @@ mod tests {
             parse_query("CREATE SLO Api.Availability ON Svc.Latency.P99 TARGET 0.999 WINDOW 28 d")
                 .unwrap();
         let QueryExpr::CreateSlo(slo) = query else {
-            panic!("expected create slo");
+            panic!();
         };
         assert_eq!(slo.path, "api.availability");
         assert_eq!(slo.metric_path, "svc.latency.p99");
@@ -609,9 +606,9 @@ mod tests {
         )
         .unwrap();
         let QueryExpr::CreateTimeSeries(timeseries) = query else {
-            panic!("expected hypertable as timeseries");
+            panic!();
         };
-        let hypertable = timeseries.hypertable.expect("hypertable ddl");
+        let hypertable = timeseries.hypertable.expect("");
         assert_eq!(timeseries.name, "events");
         assert!(timeseries.if_not_exists);
         assert!(timeseries.columnar);
@@ -626,7 +623,7 @@ mod tests {
         )
         .unwrap();
         let QueryExpr::CreateTimeSeries(timeseries) = query else {
-            panic!("expected hypertable with space_column");
+            panic!();
         };
         assert_eq!(
             timeseries.hypertable.unwrap().space_column.as_deref(),
@@ -638,7 +635,7 @@ mod tests {
         )
         .unwrap();
         let QueryExpr::CreateTimeSeries(timeseries) = query else {
-            panic!("expected hypertable with partition by hash");
+            panic!();
         };
         let ht = timeseries.hypertable.unwrap();
         assert_eq!(ht.space_column.as_deref(), Some("device_id"));
@@ -649,7 +646,7 @@ mod tests {
         )
         .unwrap();
         let QueryExpr::CreateTimeSeries(timeseries) = query else {
-            panic!("expected hypertable as timeseries");
+            panic!();
         };
         assert!(!timeseries.columnar);
 
@@ -671,7 +668,7 @@ mod tests {
             "CREATE SLO api.availability ON svc.latency WINDOW 1 h",
             "CREATE HYPERTABLE events TIME_COLUMN ts CHUNK_INTERVAL 'not-duration'",
         ] {
-            assert!(parse_query(sql).is_err(), "{sql} should not parse");
+            assert!(parse_query(sql).is_err());
         }
     }
 }

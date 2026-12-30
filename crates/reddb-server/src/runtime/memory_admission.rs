@@ -2161,7 +2161,7 @@ mod tests {
     fn concurrent_growth_cannot_spend_the_same_headroom() {
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(128 * 1024))
-                .expect("runtime");
+                .expect("");
         runtime.refresh_memory_accounting();
         let headroom = runtime.memory_accounting().budget().resolved_bytes
             - runtime.memory_accounting().total_used_bytes();
@@ -2184,20 +2184,16 @@ mod tests {
                 });
             }
         });
-        assert_eq!(
-            admitted.load(std::sync::atomic::Ordering::Relaxed),
-            1,
-            "only one writer may reserve the available headroom"
-        );
+        assert_eq!(admitted.load(std::sync::atomic::Ordering::Relaxed), 1);
         let _reservation = runtime
             .admit_non_evictable_growth(MemoryPool::SegmentArena, "released growth", headroom)
-            .expect("unused reservations are reusable");
+            .expect("");
     }
 
     fn runtime_with_headroom() -> (RedDBRuntime, u64) {
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(128 * 1024))
-                .expect("runtime");
+                .expect("");
         runtime.refresh_memory_accounting();
         let headroom = runtime.memory_accounting().budget().resolved_bytes
             - runtime.memory_accounting().total_used_bytes();
@@ -2210,10 +2206,10 @@ mod tests {
         let segment_bytes = headroom / 2;
         let segment = runtime
             .admit_non_evictable_growth(MemoryPool::SegmentArena, "segment", segment_bytes)
-            .expect("segment reservation");
+            .expect("");
         let index = runtime
             .admit_non_evictable_growth(MemoryPool::IndexMemory, "index", headroom - segment_bytes)
-            .expect("index uses only remaining headroom");
+            .expect("");
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 for _ in 0..16 {
@@ -2239,21 +2235,21 @@ mod tests {
                 "reuse only completed segment",
                 segment_bytes,
             )
-            .expect("completed reservation can be reconciled while index remains active");
+            .expect("");
         assert!(runtime
             .admit_non_evictable_growth(MemoryPool::IndexMemory, "index is still reserved", 1,)
             .is_err());
         drop((index, replacement));
         let _reservation = runtime
             .admit_non_evictable_growth(MemoryPool::SegmentArena, "all released", headroom)
-            .expect("all unused headroom returns");
+            .expect("");
     }
 
     #[test]
     fn failed_growth_is_resampled_before_its_reservation_returns() {
         let (runtime, _) = runtime_with_headroom();
         let store = runtime.db().store();
-        store.create_collection("partial").expect("collection");
+        store.create_collection("partial").expect("");
         runtime.refresh_memory_accounting();
         let budget = runtime.memory_accounting().budget().resolved_bytes;
         let before = runtime.memory_accounting().total_used_bytes();
@@ -2272,22 +2268,15 @@ mod tests {
                         vec![1.0; 1024],
                     ),
                 )
-                .expect("resident write before error");
+                .expect("");
             Err(RedDBError::InvalidOperation(
                 "failure after write".to_string(),
             ))
         })();
         assert!(result.is_err());
-        assert!(
-            runtime
-                .admit_non_evictable_growth(
-                    MemoryPool::SegmentArena,
-                    "old headroom",
-                    budget - before,
-                )
-                .is_err(),
-            "a failed operation can still leave resident data"
-        );
+        assert!(runtime
+            .admit_non_evictable_growth(MemoryPool::SegmentArena, "old headroom", budget - before,)
+            .is_err());
         let after = runtime.memory_accounting().total_used_bytes();
         assert!(after > before);
         let _reservation = runtime
@@ -2296,7 +2285,7 @@ mod tests {
                 "actual remaining headroom",
                 budget - after,
             )
-            .expect("completed reservation is replaced by resident usage, not leaked");
+            .expect("");
     }
 
     #[test]
@@ -2305,13 +2294,13 @@ mod tests {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _reservation = runtime
                 .admit_non_evictable_growth(MemoryPool::SegmentArena, "unwinding", headroom)
-                .expect("reservation");
-            panic!("operation failed");
+                .expect("");
+            panic!();
         }));
         assert!(result.is_err());
         let _reservation = runtime
             .admit_non_evictable_growth(MemoryPool::SegmentArena, "after unwind", headroom)
-            .expect("unwinding cannot leak an unused reservation");
+            .expect("");
     }
 
     #[test]
@@ -2334,10 +2323,10 @@ mod tests {
                 "competing writer",
                 headroom - segment_bytes - index_bytes / 2,
             )
-            .expect("leave enough for the segment alone");
+            .expect("");
         let sql = "INSERT INTO samples (metric, value, body) VALUES ('cpu', 1.0, 'pending')";
         let error = runtime.exec_err(sql);
-        assert!(error.to_string().contains("bytes reserved"), "{error}");
+        assert!(error.to_string().contains("bytes reserved"));
         assert!(runtime
             .exec("SELECT * FROM samples")
             .result
@@ -2349,7 +2338,7 @@ mod tests {
                 "returned segment",
                 segment_bytes + index_bytes / 2,
             )
-            .expect("failed insert releases its unused reservation");
+            .expect("");
         drop((_remaining, held));
         runtime.exec(sql);
         assert_eq!(
@@ -2382,27 +2371,23 @@ mod tests {
                         "competing operation",
                         headroom - row_bytes,
                     )
-                    .expect("leave room for rows but no indexes");
+                    .expect("");
                 let rows = (1..=batch_size)
                     .map(|id| format!("({id}, 'payload')"))
                     .collect::<Vec<_>>()
                     .join(", ");
                 let sql = format!("INSERT INTO indexed_rows (id, body) VALUES {rows}");
-                assert!(runtime.execute_query(&sql).is_err(),
-                    "index growth must be reserved: batch={batch_size}, explicit={explicit_indexes}");
+                assert!(runtime.execute_query(&sql).is_err());
                 assert!(runtime
                     .exec("SELECT * FROM indexed_rows")
                     .result
                     .records
                     .is_empty());
                 if !explicit_indexes {
-                    assert!(
-                        runtime
-                            .index_store_ref()
-                            .list_indices("indexed_rows")
-                            .is_empty(),
-                        "rejection must precede implicit index creation"
-                    );
+                    assert!(runtime
+                        .index_store_ref()
+                        .list_indices("indexed_rows")
+                        .is_empty());
                 }
                 drop(held);
                 runtime.exec(&sql);
@@ -2425,7 +2410,7 @@ mod tests {
                 .with_memory_budget(128 * 1024)
                 .with_auto_index_id(false),
         )
-        .expect("runtime");
+        .expect("");
         runtime.exec("CREATE TABLE unindexed_rows (id INT)");
         runtime.refresh_memory_accounting();
         let headroom =
@@ -2437,7 +2422,7 @@ mod tests {
                 "competing operation",
                 headroom - row_bytes,
             )
-            .expect("leave exactly the row estimate");
+            .expect("");
         runtime.exec("INSERT INTO unindexed_rows (id) VALUES (1)");
         assert!(runtime
             .index_store_ref()
@@ -2452,11 +2437,11 @@ mod tests {
                 .with_memory_budget(128 * 1024)
                 .with_auto_index_id(false),
         )
-        .expect("runtime");
+        .expect("");
         let ops = crate::runtime::impl_kv::KvAtomicOps::new(&runtime);
         let model = crate::catalog::CollectionModel::KV;
         ops.set(model, "keyed_rows", "seed", Value::Integer(0), None, false)
-            .expect("keyed collection");
+            .expect("");
         runtime.refresh_memory_accounting();
         let headroom =
             runtime.memory_budget().resolved_bytes - runtime.memory_accounting().total_used_bytes();
@@ -2474,7 +2459,7 @@ mod tests {
                 "competing operation",
                 headroom - row_without_lookup,
             )
-            .expect("leave space for the row but not its key lookup");
+            .expect("");
         let result = ops.set(
             model,
             "keyed_rows",
@@ -2487,11 +2472,7 @@ mod tests {
             .expect_err("key lookup growth exceeds remaining headroom")
             .to_string()
             .contains("over budget"));
-        assert_eq!(
-            ops.get(model, "keyed_rows", "wanted")
-                .expect("read after rejection"),
-            None
-        );
+        assert_eq!(ops.get(model, "keyed_rows", "wanted").expect(""), None);
         drop(held);
         ops.set(
             model,
@@ -2501,10 +2482,9 @@ mod tests {
             None,
             false,
         )
-        .expect("retry after releasing headroom");
+        .expect("");
         assert_eq!(
-            ops.get(model, "keyed_rows", "wanted")
-                .expect("read after retry"),
+            ops.get(model, "keyed_rows", "wanted").expect(""),
             Some(Value::Integer(7))
         );
     }
@@ -2514,24 +2494,18 @@ mod tests {
         let mut runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory().with_memory_budget(2 * 1024 * 1024),
         )
-        .expect("bounded runtime");
+        .expect("");
         drop(runtime.background_tasks.take());
         runtime.exec("CREATE TABLE growing_churn (id INTEGER, payload TEXT)");
-        runtime
-            .vcs_set_versioned("growing_churn", false)
-            .expect("no retained history");
+        runtime.vcs_set_versioned("growing_churn", false).expect("");
         let manager = runtime
             .db()
             .store()
             .get_collection("growing_churn")
-            .expect("manager");
+            .expect("");
         for cycle in 0..96 {
             let deleted = runtime.execute_query("DELETE FROM growing_churn WHERE id >= 0");
-            assert!(
-                deleted.is_ok(),
-                "cycle {cycle}: {deleted:?}; manager={:?}",
-                manager.stats()
-            );
+            assert!(deleted.is_ok(), "{cycle} {deleted:?} {:?}", manager.stats());
             let payload = format!("cycle{cycle:03}_{}", "x".repeat(2048));
             let values = (1..=32)
                 .map(|id| format!("({id}, '{payload}')"))
@@ -2540,11 +2514,7 @@ mod tests {
             let result = runtime.execute_query(&format!(
                 "INSERT INTO growing_churn (id,payload) VALUES {values}"
             ));
-            assert!(
-                result.is_ok(),
-                "cycle {cycle}: {result:?}; manager={:?}",
-                manager.stats()
-            );
+            assert!(result.is_ok(), "{cycle} {result:?} {:?}", manager.stats());
             let count = runtime.exec("SELECT COUNT(*) AS n FROM growing_churn");
             assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(32)));
             drop(count);
@@ -2553,11 +2523,7 @@ mod tests {
         for _ in 0..64 {
             runtime.try_reclaim_history_tick();
             runtime.db().store().pressure_consolidation_tick();
-            runtime
-                .db()
-                .store()
-                .run_maintenance()
-                .expect("settle consolidation");
+            runtime.db().store().run_maintenance().expect("");
         }
         assert_eq!(manager.count(), 32);
         let selected = runtime.exec("SELECT payload FROM growing_churn WHERE id = 1");
@@ -2573,11 +2539,11 @@ mod tests {
         let budget = 128 * 1024;
         let mut runtime =
             RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(budget))
-                .expect("runtime");
+                .expect("");
         drop(runtime.background_tasks.take());
         let store = runtime.db().store();
-        store.create_collection("pressure").expect("collection");
-        let manager = store.get_collection("pressure").expect("manager");
+        store.create_collection("pressure").expect("");
+        let manager = store.get_collection("pressure").expect("");
         let ids = manager
             .bulk_insert(
                 (1..=10)
@@ -2590,10 +2556,10 @@ mod tests {
                     })
                     .collect(),
             )
-            .expect("bulk");
-        manager.force_seal().expect("seal");
+            .expect("");
+        manager.force_seal().expect("");
         for id in &ids[..8] {
-            manager.delete(*id).expect("delete");
+            manager.delete(*id).expect("");
         }
         assert!(manager.reclaimable_bytes() > 0);
         let before = manager.stats().consolidation;
@@ -2601,12 +2567,12 @@ mod tests {
         let accounting = runtime.memory_accounting();
         let counters = accounting.enforcement_snapshot();
         let used = accounting.total_used_bytes();
-        let growth = budget.checked_sub(used).expect("seed fits") + 1024;
+        let growth = budget.checked_sub(used).expect("") + 1024;
         assert!(runtime.try_reserve_memory_growth(growth).is_none());
 
         let reservation = runtime
             .admit_non_evictable_growth(MemoryPool::SegmentArena, "test growth", growth)
-            .expect("pressure should recover the missing KiB");
+            .expect("");
         let after = manager.stats().consolidation;
         let now = accounting.enforcement_snapshot();
         assert!(after.runs_completed > before.runs_completed);
@@ -2626,14 +2592,11 @@ mod tests {
         for id in 1..=10 {
             let row = manager.get(crate::storage::EntityId::new(id));
             if id <= 8 {
-                assert!(row.is_none(), "deleted row {id}");
+                assert!(row.is_none());
             } else {
-                let row = row.expect("surviving row");
+                let row = row.expect("");
                 assert_eq!(row.id.raw(), id);
-                assert_eq!(
-                    row.data.as_vector().expect("vector").dense,
-                    vec![id as f32; 256]
-                );
+                assert_eq!(row.data.as_vector().expect("").dense, vec![id as f32; 256]);
             }
         }
         drop(reservation);
@@ -2644,10 +2607,10 @@ mod tests {
         let budget = 128 * 1024;
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(budget))
-                .expect("runtime");
+                .expect("");
         let store = runtime.db().store();
-        store.create_collection("pressure").expect("collection");
-        let manager = store.get_collection("pressure").expect("manager");
+        store.create_collection("pressure").expect("");
+        let manager = store.get_collection("pressure").expect("");
         let ids = manager
             .bulk_insert(
                 (1..=10)
@@ -2660,40 +2623,34 @@ mod tests {
                     })
                     .collect(),
             )
-            .expect("bulk");
-        manager.force_seal().expect("seal");
+            .expect("");
+        manager.force_seal().expect("");
         for id in ids.iter().take(8) {
-            manager.delete(*id).expect("delete");
+            manager.delete(*id).expect("");
         }
         assert!(manager.reclaimable_bytes() > 0);
         let result =
             runtime.admit_non_evictable_growth(MemoryPool::SegmentArena, "test growth", budget);
-        assert!(
-            result.is_err(),
-            "reclamation cannot make budget plus live data fit"
-        );
-        assert!(
-            manager.stats().consolidation.runs_completed > 0,
-            "pressure ran consolidation"
-        );
+        assert!(result.is_err());
+        assert!(manager.stats().consolidation.runs_completed > 0);
         let _reservation = runtime
             .admit_non_evictable_growth(MemoryPool::SegmentArena, "small growth", 1)
-            .expect("small growth still fits after reclamation");
+            .expect("");
     }
 
     #[test]
     fn b35c_first_publication_try_lock_miss_recovers_after_backoff_without_30s_stall() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let mut options = RedDBOptions::persistent(dir.path().join("first_pub_hysteresis.rdb"))
             .with_memory_budget(256 * 1024 * 1024)
             .with_bounded_disk_residency(true)
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
         options.group_commit.window_us_override = Some(0);
-        let mut runtime = RedDBRuntime::with_options(options).expect("runtime");
+        let mut runtime = RedDBRuntime::with_options(options).expect("");
         runtime.stop_background_tasks_for_test();
         runtime.exec("CREATE TABLE big_unbacked (id INTEGER PRIMARY KEY, v INTEGER)");
         let store = runtime.db().store();
-        let manager = store.get_collection("big_unbacked").expect("collection");
+        let manager = store.get_collection("big_unbacked").expect("");
         let rows = 33_000u64;
         let schema = manager.column_schema();
         let mut batch = Vec::with_capacity(rows as usize);
@@ -2714,60 +2671,45 @@ mod tests {
             entity.set_logical_id(entity.id);
             batch.push(entity);
         }
-        manager.bulk_insert(batch).expect("seed unbacked rows");
-        assert!(
-            !manager.has_backing(),
-            "collection must start without paged backing"
-        );
+        manager.bulk_insert(batch).expect("");
+        assert!(!manager.has_backing());
         let hold_store = std::sync::Arc::clone(&store);
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
             let _guard = hold_store.vault_publication_lock.lock();
-            locked_tx.send(()).expect("signal locked");
-            release_rx.recv().expect("wait release");
+            locked_tx.send(()).expect("");
+            release_rx.recv().expect("");
         });
-        locked_rx.recv().expect("holder acquired lock");
+        locked_rx.recv().expect("");
 
-        runtime
-            .checkpoint_before_statement()
-            .expect("contended check returns Ok");
+        runtime.checkpoint_before_statement().expect("");
         let after_busy = store.first_publication_telemetry();
         assert_eq!(after_busy.asked, 1);
         assert_eq!(after_busy.busy, 1);
         assert_eq!(after_busy.installed, 0);
         assert!(!manager.has_backing());
         std::thread::sleep(std::time::Duration::from_millis(8));
-        runtime
-            .checkpoint_before_statement()
-            .expect("backoff suppresses immediate retry");
+        runtime.checkpoint_before_statement().expect("");
         let during_backoff = store.first_publication_telemetry();
-        assert_eq!(
-            during_backoff.asked, 1,
-            "must not spin during busy backoff window"
-        );
+        assert_eq!(during_backoff.asked, 1);
         assert_eq!(during_backoff.busy, 1);
-        release_tx.send(()).expect("release holder");
-        holder.join().expect("join holder");
+        release_tx.send(()).expect("");
+        holder.join().expect("");
         std::thread::sleep(std::time::Duration::from_millis(65));
 
-        runtime
-            .checkpoint_before_statement()
-            .expect("post-backoff first publication");
+        runtime.checkpoint_before_statement().expect("");
         let after_install = store.first_publication_telemetry();
         assert_eq!(after_install.asked, 2);
         assert_eq!(after_install.busy, 1);
         assert_eq!(after_install.installed, 1);
-        assert!(
-            manager.has_backing(),
-            "first publication must install backing after bounded backoff instead of 30s stall"
-        );
+        assert!(manager.has_backing());
     }
 
     #[test]
     fn a_checkpoint_at_the_memory_limit_lets_the_statements_inside_finish_first() {
         const LONG: std::time::Duration = std::time::Duration::from_secs(20);
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let mut runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(dir.path().join("limit.rdb"))
                 .with_memory_budget(64 * 1024 * 1024)
@@ -2775,11 +2717,11 @@ mod tests {
                 .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
                 .with_auto_checkpoint(0),
         )
-        .expect("runtime");
+        .expect("");
         runtime.stop_background_tasks_for_test();
         runtime.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)");
         let store = runtime.db().store();
-        let manager = store.get_collection("notes").expect("notes");
+        let manager = store.get_collection("notes").expect("");
         let schema = manager.column_schema();
         let body = "x".repeat(8 * 1024);
         let rows = (1..=4_000u64).map(|id| {
@@ -2799,37 +2741,31 @@ mod tests {
             entity.set_logical_id(entity.id);
             entity
         });
-        manager.bulk_insert(rows.collect()).expect("rows");
-        assert!(!manager.has_backing(), "no checkpoint yet");
+        manager.bulk_insert(rows.collect()).expect("");
+        assert!(!manager.has_backing());
 
         let index_store = runtime.index_store_ref();
         let (marked, is_marked) = std::sync::mpsc::channel();
         let saved_first = std::thread::scope(|scope| {
             let statement = scope.spawn(|| {
                 let _inside = index_store.begin_indexed_mutation("notes");
-                marked.send(()).expect("test waits");
+                marked.send(()).expect("");
                 let started = std::time::Instant::now();
                 while !index_store.checkpoint_closed_the_gate() && !manager.has_backing() {
-                    assert!(started.elapsed() < LONG, "no checkpoint began");
+                    assert!(started.elapsed() < LONG);
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 let _fence = store.vault_publication_lock.lock();
                 manager.has_backing()
             });
-            is_marked.recv_timeout(LONG).expect("the statement marks");
+            is_marked.recv_timeout(LONG).expect("");
             runtime
                 .checkpoint_after_commit_for(WritePaceScope::None)
-                .expect("checkpoint");
-            statement.join().expect("statement")
+                .expect("");
+            statement.join().expect("")
         });
-        assert!(
-            manager.has_backing(),
-            "the memory limit asks for a checkpoint"
-        );
-        assert!(
-            !saved_first,
-            "the statement waited for a checkpoint that waited for it"
-        );
+        assert!(manager.has_backing());
+        assert!(!saved_first);
     }
 
     #[test]
@@ -2847,7 +2783,7 @@ mod tests {
             std::path::PathBuf,
             tempfile::TempDir,
         ) {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let path = dir.path().join(if off_lock_handoff {
                 "m14_off_lock.rdb"
             } else {
@@ -2859,7 +2795,7 @@ mod tests {
                 .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
                 .with_auto_checkpoint(0);
             options.group_commit.window_us_override = Some(0);
-            let mut runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+            let mut runtime = RedDBRuntime::with_options(options.clone()).expect("");
             if !off_lock_handoff {
                 runtime.stop_background_tasks_for_test();
             }
@@ -2908,12 +2844,12 @@ mod tests {
                             }
                             lats_us
                         })
-                        .expect("spawn writer"),
+                        .expect(""),
                 );
             }
             let mut all_lats = Vec::with_capacity(threads * batches_per_thread);
             for h in handles {
-                all_lats.extend(h.join().expect("join writer"));
+                all_lats.extend(h.join().expect(""));
             }
             let total_ms = started_all.elapsed().as_millis() as u64;
             all_lats.sort_unstable();
@@ -2922,7 +2858,7 @@ mod tests {
             let p99 = all_lats[(all_lats.len() * 99) / 100];
             let max_lat = *all_lats.last().unwrap_or(&0);
             let store = runtime.db().store();
-            let manager = store.get_collection("accounts").expect("accounts");
+            let manager = store.get_collection("accounts").expect("");
             let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
             while (!manager.has_backing()
                 || (off_lock_handoff && store.first_publication_telemetry().installed == 0))
@@ -2930,10 +2866,7 @@ mod tests {
             {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            assert!(
-                manager.has_backing(),
-                "off_lock={off_lock_handoff}: paged backing must install"
-            );
+            assert!(manager.has_backing());
 
             let fp = store.first_publication_telemetry();
             let pp = store.paced_primary_telemetry();
@@ -2945,35 +2878,22 @@ mod tests {
                 max_lat as f64 / 1000.0
             );
             if off_lock_handoff {
-                assert!(
-                    fp.handoff_enqueued >= 1,
-                    "expected off-lock handoff to be enqueued: {fp:?}"
-                );
-                assert!(
-                    fp.installed >= 1,
-                    "expected off-lock first publication to install backing: {fp:?}"
-                );
-                assert!(
-                    pp.staged_collections >= 1 && pp.cut_accepted >= 1,
-                    "expected off-lock staged cut to be accepted: {pp:?}"
-                );
+                assert!(fp.handoff_enqueued >= 1);
+                assert!(fp.installed >= 1);
+                assert!(pp.staged_collections >= 1 && pp.cut_accepted >= 1);
             }
             drop(manager);
             drop(store);
-            runtime.checkpoint().expect("final checkpoint");
-            runtime.graceful_shutdown(true).expect("graceful shutdown");
+            runtime.checkpoint().expect("");
+            runtime.graceful_shutdown(true).expect("");
             drop(runtime);
 
-            let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub");
-            assert!(
-                scrub.trees.findings.is_empty(),
-                "scrub findings: {:?}",
-                scrub.trees.findings
-            );
+            let scrub = crate::storage::compact::scrub_paged(&path).expect("");
+            assert!(scrub.trees.findings.is_empty());
             assert!(scrub.assets_verified);
             assert_eq!(scrub.unclassified_pages, 0);
 
-            let reopened = RedDBRuntime::with_options(options).expect("reopen");
+            let reopened = RedDBRuntime::with_options(options).expect("");
             let count = reopened.exec("SELECT COUNT(*) AS c FROM accounts");
             assert_eq!(
                 count.result.records[0].get("c"),
@@ -2984,7 +2904,7 @@ mod tests {
                 t0_count.result.records[0].get("c"),
                 Some(&Value::Integer(56_000 / 32))
             );
-            reopened.graceful_shutdown(true).expect("reopened shutdown");
+            reopened.graceful_shutdown(true).expect("");
             drop(reopened);
 
             (
@@ -3044,7 +2964,7 @@ mod tests {
         }
 
         fn run_case(label: &str, threads: usize, batches_per_thread: usize, payload_len: usize) {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let path = dir.path().join("c3.rdb");
             let mut options = RedDBOptions::persistent(&path)
                 .with_memory_budget(4 * 1024 * 1024 * 1024)
@@ -3052,7 +2972,7 @@ mod tests {
                 .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
                 .with_auto_checkpoint(0);
             options.group_commit.window_us_override = Some(0);
-            let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("");
             runtime
                 .exec(
                     "CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant INTEGER, balance INTEGER, payload TEXT)",
@@ -3070,13 +2990,10 @@ mod tests {
                     "INSERT INTO accounts (id, tenant, balance, payload) VALUES {values}"
                 ));
             }
-            runtime.checkpoint().expect("initial publish checkpoint");
+            runtime.checkpoint().expect("");
             let store = runtime.db().store();
-            let manager = store.get_collection("accounts").expect("accounts");
-            assert!(
-                manager.has_backing(),
-                "accounts must be published before c3"
-            );
+            let manager = store.get_collection("accounts").expect("");
+            assert!(manager.has_backing());
             let files_before = dir_file_sizes(dir.path());
             let fp_before = store.first_publication_telemetry();
             let pp_before = store.paced_primary_telemetry();
@@ -3110,12 +3027,12 @@ mod tests {
                             }
                             lats_us
                         })
-                        .expect("spawn writer"),
+                        .expect(""),
                 );
             }
             let mut all_lats = Vec::with_capacity(threads * batches_per_thread);
             for h in handles {
-                all_lats.extend(h.join().expect("join writer"));
+                all_lats.extend(h.join().expect(""));
             }
             let total_us = started_all.elapsed().as_micros().max(1) as u64;
             all_lats.sort_unstable();
@@ -3159,31 +3076,21 @@ mod tests {
             eprintln!("[c3 {label}] files_before={files_before:?}");
             eprintln!("[c3 {label}] files_after ={files_after:?}");
             if total_rows >= 28_000 {
-                assert!(
-                    vd_final.off_lock_prepared >= 1 && vd_final.off_lock_consumed >= 1,
-                    "{label}: expected off-lock sparse delta prep to be consumed without journal overflow: {vd_final:?}"
-                );
-                assert_eq!(
-                    vd_final.off_lock_aborted, 0,
-                    "{label}: unexpected off-lock sparse delta abort: {vd_final:?}"
-                );
+                assert!(vd_final.off_lock_prepared >= 1 && vd_final.off_lock_consumed >= 1);
+                assert_eq!(vd_final.off_lock_aborted, 0);
             }
             drop(manager);
             drop(store);
-            runtime.checkpoint().expect("final c3 checkpoint");
-            runtime.graceful_shutdown(true).expect("shutdown");
+            runtime.checkpoint().expect("");
+            runtime.graceful_shutdown(true).expect("");
             drop(runtime);
 
-            let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub c3");
-            assert!(
-                scrub.trees.findings.is_empty(),
-                "{label}: scrub findings: {:?}",
-                scrub.trees.findings
-            );
+            let scrub = crate::storage::compact::scrub_paged(&path).expect("");
+            assert!(scrub.trees.findings.is_empty());
             assert!(scrub.assets_verified);
             assert_eq!(scrub.unclassified_pages, 0);
 
-            let reopened = RedDBRuntime::with_options(options).expect("reopen c3");
+            let reopened = RedDBRuntime::with_options(options).expect("");
             let expected_total = initial_rows + total_rows as i64;
             let count = reopened.exec("SELECT COUNT(*) AS c FROM accounts");
             assert_eq!(
@@ -3195,7 +3102,7 @@ mod tests {
                 tenant_count.result.records[0].get("c"),
                 Some(&Value::Integer(expected_total / 32))
             );
-            reopened.graceful_shutdown(true).expect("reopened shutdown");
+            reopened.graceful_shutdown(true).expect("");
         }
 
         run_case("control_below_delta_9600", 8, 12, 96);
@@ -3205,7 +3112,7 @@ mod tests {
 
     #[test]
     fn m14_c3_concurrent_update_delete_supersedes_off_lock_delta_and_edge_budget_safe() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("c3_edge.rdb");
         let mut options = RedDBOptions::persistent(&path)
             .with_memory_budget(256 * 1024 * 1024)
@@ -3213,7 +3120,7 @@ mod tests {
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
             .with_auto_checkpoint(0);
         options.group_commit.window_us_override = Some(0);
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
         runtime.exec(
             "CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER, note TEXT)",
         );
@@ -3228,7 +3135,7 @@ mod tests {
                 "INSERT INTO items (id, grp, val, note) VALUES {values}"
             ));
         }
-        runtime.checkpoint().expect("publish base");
+        runtime.checkpoint().expect("");
         let mut handles = Vec::new();
         for t in 0..4usize {
             let rt = runtime.clone();
@@ -3250,7 +3157,7 @@ mod tests {
                             ));
                         }
                     })
-                    .expect("spawn inserter"),
+                    .expect(""),
             );
         }
         let rt_mut = runtime.clone();
@@ -3267,10 +3174,10 @@ mod tests {
                         rt_mut.exec(&format!("DELETE FROM items WHERE id = {id}"));
                     }
                 })
-                .expect("spawn mutator"),
+                .expect(""),
         );
         for h in handles {
-            h.join().expect("join worker");
+            h.join().expect("");
         }
 
         let store = runtime.db().store();
@@ -3290,25 +3197,18 @@ mod tests {
             store.wait_for_in_flight_volume_delta("items", std::time::Duration::from_secs(30));
             vd = store.volume_delta_telemetry();
         }
-        assert!(
-            vd.off_lock_prepared >= 1 && vd.off_lock_consumed >= 1,
-            "edge 256 MiB budget must still run bounded off-lock sparse delta cleanly: {vd:?}"
-        );
+        assert!(vd.off_lock_prepared >= 1 && vd.off_lock_consumed >= 1);
         drop(store);
-        runtime.checkpoint().expect("final edge checkpoint");
-        runtime.graceful_shutdown(true).expect("shutdown edge");
+        runtime.checkpoint().expect("");
+        runtime.graceful_shutdown(true).expect("");
         drop(runtime);
 
-        let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub edge");
-        assert!(
-            scrub.trees.findings.is_empty(),
-            "{:?}",
-            scrub.trees.findings
-        );
+        let scrub = crate::storage::compact::scrub_paged(&path).expect("");
+        assert!(scrub.trees.findings.is_empty());
         assert!(scrub.assets_verified);
         assert_eq!(scrub.unclassified_pages, 0);
 
-        let reopened = RedDBRuntime::with_options(options).expect("reopen edge");
+        let reopened = RedDBRuntime::with_options(options).expect("");
         let total = reopened.exec("SELECT COUNT(*) AS c FROM items");
         assert_eq!(
             total.result.records[0].get("c"),
@@ -3321,12 +3221,12 @@ mod tests {
         );
         let deleted = reopened.exec("SELECT id FROM items WHERE id = 250");
         assert!(deleted.result.records.is_empty());
-        reopened.graceful_shutdown(true).expect("shutdown reopened");
+        reopened.graceful_shutdown(true).expect("");
     }
 
     #[test]
     fn m14_stage1b_high_concurrency_16w_first_publication_never_aborts_to_full_rebuild() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("m14_stage1b_16w.rdb");
         let mut options = RedDBOptions::persistent(&path)
             .with_memory_budget(4 * 1024 * 1024 * 1024)
@@ -3334,7 +3234,7 @@ mod tests {
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
             .with_auto_checkpoint(0);
         options.group_commit.window_us_override = Some(0);
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
 
         runtime
             .exec(
@@ -3381,13 +3281,13 @@ mod tests {
                         }
                         lats_us
                     })
-                    .expect("spawn writer"),
+                    .expect(""),
             );
         }
 
         let mut all_lats = Vec::with_capacity(threads * batches_per_thread);
         for h in handles {
-            all_lats.extend(h.join().expect("join writer"));
+            all_lats.extend(h.join().expect(""));
         }
         let total_ms = started_all.elapsed().as_millis() as u64;
         all_lats.sort_unstable();
@@ -3396,7 +3296,7 @@ mod tests {
         let p99 = all_lats[(all_lats.len() * 99) / 100];
         let max_lat = *all_lats.last().unwrap_or(&0);
         let store = runtime.db().store();
-        let manager = store.get_collection("orders").expect("orders");
+        let manager = store.get_collection("orders").expect("");
         let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while (!manager.has_backing() || store.first_publication_telemetry().installed == 0)
             && std::time::Instant::now() < wait_deadline
@@ -3413,40 +3313,24 @@ mod tests {
             p99 as f64 / 1000.0,
             max_lat as f64 / 1000.0
         );
-        assert!(manager.has_backing(), "orders must install paged backing");
-        assert!(fp.installed >= 1, "expected installed >= 1: {fp:?}");
-        assert!(
-            pp.staged_collections >= 1 && pp.cut_accepted >= 1,
-            "16w flood must converge via fused off-lock staging without falling back to full rebuild: {pp:?}"
-        );
-        assert_eq!(
-            pp.cut_aborted_journal_lost, 0,
-            "headroom pacing must prevent mutation journal overflow: {pp:?}"
-        );
-        assert_eq!(
-            pp.cut_aborted_delta_limit, 0,
-            "headroom pacing must prevent delta limit abort: {pp:?}"
-        );
-        assert_eq!(
-            pp.cut_aborted_pass_budget, 0,
-            "catch-up must converge cleanly without aborting: {pp:?}"
-        );
+        assert!(manager.has_backing());
+        assert!(fp.installed >= 1);
+        assert!(pp.staged_collections >= 1 && pp.cut_accepted >= 1);
+        assert_eq!(pp.cut_aborted_journal_lost, 0);
+        assert_eq!(pp.cut_aborted_delta_limit, 0);
+        assert_eq!(pp.cut_aborted_pass_budget, 0);
         drop(manager);
         drop(store);
-        runtime.checkpoint().expect("final checkpoint");
-        runtime.graceful_shutdown(true).expect("graceful shutdown");
+        runtime.checkpoint().expect("");
+        runtime.graceful_shutdown(true).expect("");
         drop(runtime);
 
-        let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub paged");
-        assert!(
-            scrub.trees.findings.is_empty(),
-            "scrub findings: {:?}",
-            scrub.trees.findings
-        );
+        let scrub = crate::storage::compact::scrub_paged(&path).expect("");
+        assert!(scrub.trees.findings.is_empty());
         assert!(scrub.assets_verified);
         assert_eq!(scrub.unclassified_pages, 0);
 
-        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        let reopened = RedDBRuntime::with_options(options).expect("");
         let cnt = reopened.exec("SELECT COUNT(*) AS c FROM orders");
         assert_eq!(
             cnt.result.records[0].get("c"),
@@ -3457,7 +3341,7 @@ mod tests {
             tenant0.result.records[0].get("c"),
             Some(&Value::Integer(56_000 / 32))
         );
-        reopened.graceful_shutdown(true).expect("shutdown reopened");
+        reopened.graceful_shutdown(true).expect("");
     }
 
     #[test]
@@ -3479,7 +3363,7 @@ mod tests {
             out
         }
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("tight_table_8k.rdb");
         let budget = 64 * 1024 * 1024u64;
         let mut options = RedDBOptions::persistent(&path)
@@ -3487,14 +3371,11 @@ mod tests {
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
             .with_auto_checkpoint(0);
         options.group_commit.window_us_override = Some(0);
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
         runtime.exec("CREATE TABLE big_rows (id INTEGER PRIMARY KEY, grp INTEGER, body TEXT)");
 
         let store = runtime.db().store();
-        let resident_max = store
-            .config()
-            .resident_memory_bytes_max
-            .expect("automatic disk residency active");
+        let resident_max = store.config().resident_memory_bytes_max.expect("");
         let peak_live_seg = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let workers = 4usize;
         let batches_per_worker = 30usize;
@@ -3531,14 +3412,14 @@ mod tests {
                             );
                         }
                     })
-                    .expect("spawn worker"),
+                    .expect(""),
             );
         }
         for h in handles {
-            h.join().expect("join worker");
+            h.join().expect("");
         }
 
-        let mgr = store.get_collection("big_rows").expect("big_rows");
+        let mgr = store.get_collection("big_rows").expect("");
         let peak_seg = peak_live_seg.load(std::sync::atomic::Ordering::Relaxed);
         eprintln!(
             "b46b tight_table_8k backed={} peak_live_seg_mib={:.2} resident_max_mib={:.2}",
@@ -3546,31 +3427,21 @@ mod tests {
             peak_seg as f64 / (1024.0 * 1024.0),
             resident_max as f64 / (1024.0 * 1024.0),
         );
-        assert!(
-            mgr.has_backing(),
-            "big_rows must page to disk under 64 MiB cap"
-        );
+        assert!(mgr.has_backing());
         let allowed_peak = resident_max + (workers as u64) * 2 * 1024 * 1024;
-        assert!(
-            peak_seg <= allowed_peak,
-            "concurrent 8 KiB table load exceeded bounded SegmentArena peak: peak={peak_seg}, allowed={allowed_peak}, resident_max={resident_max}"
-        );
+        assert!(peak_seg <= allowed_peak);
         drop(mgr);
         drop(store);
-        runtime.checkpoint().expect("final checkpoint");
-        runtime.graceful_shutdown(true).expect("shutdown");
+        runtime.checkpoint().expect("");
+        runtime.graceful_shutdown(true).expect("");
         drop(runtime);
 
-        let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub paged");
-        assert!(
-            scrub.trees.findings.is_empty(),
-            "scrub findings: {:?}",
-            scrub.trees.findings
-        );
+        let scrub = crate::storage::compact::scrub_paged(&path).expect("");
+        assert!(scrub.trees.findings.is_empty());
         assert!(scrub.assets_verified);
         assert_eq!(scrub.unclassified_pages, 0);
 
-        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        let reopened = RedDBRuntime::with_options(options).expect("");
         let cnt = reopened.exec("SELECT COUNT(*) AS c FROM big_rows");
         assert_eq!(
             cnt.result.records[0].get("c"),
@@ -3578,12 +3449,12 @@ mod tests {
                 (workers * batches_per_worker * rows_per_batch) as i64
             ))
         );
-        reopened.graceful_shutdown(true).expect("shutdown reopened");
+        reopened.graceful_shutdown(true).expect("");
     }
 
     #[test]
     fn m14_c3_56k_8k_20k_crossover_bounded_lock_hold_and_zero_republish() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("m14_c3_crossover.rdb");
         let mut options = RedDBOptions::persistent(&path)
             .with_memory_budget(4 * 1024 * 1024 * 1024)
@@ -3591,7 +3462,7 @@ mod tests {
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
             .with_auto_checkpoint(0);
         options.group_commit.window_us_override = Some(0);
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
 
         runtime
             .exec(
@@ -3624,15 +3495,12 @@ mod tests {
             lats
         };
         let _ = insert_range(1, 56_000);
-        runtime.checkpoint().expect("initial 56k checkpoint");
+        runtime.checkpoint().expect("");
         let _ = crate::storage::unified::store::take_republished_collections();
 
         let store = runtime.db().store();
-        let mgr = store.get_collection("m14_orders").expect("m14_orders");
-        assert!(
-            mgr.has_backing(),
-            "m14_orders must be published before crossover"
-        );
+        let mgr = store.get_collection("m14_orders").expect("");
+        assert!(mgr.has_backing());
         let vd_before = store.volume_delta_telemetry();
         let _ = insert_range(56_001, 64_000);
         let mut crossover_lats = insert_range(64_001, 84_000);
@@ -3653,48 +3521,30 @@ mod tests {
             max_us as f64 / 1000.0,
         );
 
-        assert!(
-            !republished.iter().any(|entry| entry.starts_with("m14_orders:")),
-            "published m14_orders crossover must never trigger a whole-collection republish: {republished:?}"
-        );
+        assert!(!republished
+            .iter()
+            .any(|entry| entry.starts_with("m14_orders:")));
         assert!(
             vd_after.off_lock_prepared > vd_before.off_lock_prepared
-                && vd_after.off_lock_consumed > vd_before.off_lock_consumed,
-            "crossover must execute off-lock sparse delta prep and consume it: before={vd_before:?} after={vd_after:?}"
+                && vd_after.off_lock_consumed > vd_before.off_lock_consumed
         );
-        assert_eq!(
-            vd_after.off_lock_aborted, vd_before.off_lock_aborted,
-            "crossover must not abort off-lock sparse delta: {vd_after:?}"
-        );
-        assert!(
-            vd_after.sparse_deltas_applied > vd_before.sparse_deltas_applied,
-            "sparse delta phase telemetry must always record applied deltas: {vd_after:?}"
-        );
-        assert!(
-            vd_after.sparse_posting_bulk_trees > vd_before.sparse_posting_bulk_trees,
-            "monotonic PK and red.count posting trees must use bulk_insert_sorted tail fast path: {vd_after:?}"
-        );
-        assert!(
-            vd_after.checkpoints_total > vd_before.checkpoints_total,
-            "checkpoint phase telemetry must record every checkpoint regardless of 200ms log threshold: {vd_after:?}"
-        );
+        assert_eq!(vd_after.off_lock_aborted, vd_before.off_lock_aborted);
+        assert!(vd_after.sparse_deltas_applied > vd_before.sparse_deltas_applied);
+        assert!(vd_after.sparse_posting_bulk_trees > vd_before.sparse_posting_bulk_trees);
+        assert!(vd_after.checkpoints_total > vd_before.checkpoints_total);
 
         drop(mgr);
         drop(store);
-        runtime.checkpoint().expect("final crossover checkpoint");
-        runtime.graceful_shutdown(true).expect("shutdown crossover");
+        runtime.checkpoint().expect("");
+        runtime.graceful_shutdown(true).expect("");
         drop(runtime);
 
-        let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub crossover");
-        assert!(
-            scrub.trees.findings.is_empty(),
-            "scrub findings: {:?}",
-            scrub.trees.findings
-        );
+        let scrub = crate::storage::compact::scrub_paged(&path).expect("");
+        assert!(scrub.trees.findings.is_empty());
         assert!(scrub.assets_verified);
         assert_eq!(scrub.unclassified_pages, 0);
 
-        let reopened = RedDBRuntime::with_options(options).expect("reopen crossover");
+        let reopened = RedDBRuntime::with_options(options).expect("");
         let summary = reopened.exec("SELECT COUNT(*) AS c, SUM(amount) AS s FROM m14_orders");
         assert_eq!(
             summary.result.records[0].get("c"),
@@ -3704,28 +3554,26 @@ mod tests {
             summary.result.records[0].get("s"),
             Some(&Value::Integer(expected_sum))
         );
-        reopened.graceful_shutdown(true).expect("shutdown reopened");
+        reopened.graceful_shutdown(true).expect("");
     }
 
     #[test]
     fn b78d_volume_delta_releases_handoff_inside_finish_cut_before_post_cut_work() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b78d_handoff.rdb");
         let options = RedDBOptions::persistent(&path)
             .with_memory_budget(2 * 1024 * 1024 * 1024)
             .with_bounded_disk_residency(true);
-        let runtime = std::sync::Arc::new(
-            RedDBRuntime::with_options(options).expect("open b78d handoff runtime"),
-        );
+        let runtime = std::sync::Arc::new(RedDBRuntime::with_options(options).expect(""));
         runtime.exec("CREATE TABLE b78d_t (id INT PRIMARY KEY, v INT)");
         runtime.exec("INSERT INTO b78d_t (id, v) VALUES (1, 10), (2, 20)");
-        runtime.checkpoint().expect("initial publish");
+        runtime.checkpoint().expect("");
         runtime.exec("INSERT INTO b78d_t (id, v) VALUES (3, 30), (4, 40)");
 
         let store = runtime.db().store();
         let handoff = store
             .claim_volume_delta_handoff_for_test("b78d_t")
-            .expect("claim volume delta handoff");
+            .expect("");
         assert!(store.is_volume_delta_in_flight("b78d_t"));
         let completed_before = store.volume_delta_telemetry().completed;
 
@@ -3742,39 +3590,33 @@ mod tests {
         });
         cut_ready_rx
             .recv_timeout(std::time::Duration::from_secs(15))
-            .expect("worker reached after_data_cut");
-        assert!(
-            !store.is_volume_delta_in_flight("b78d_t"),
-            "VolumeDeltaHandoff must release inside finish_cut before post-cut work"
-        );
+            .expect("");
+        assert!(!store.is_volume_delta_in_flight("b78d_t"));
         assert_eq!(
             store.volume_delta_telemetry().completed,
             completed_before + 1
         );
         let wait_started = std::time::Instant::now();
         store.wait_for_in_flight_volume_delta("b78d_t", std::time::Duration::from_secs(5));
-        assert!(
-            wait_started.elapsed() < std::time::Duration::from_millis(200),
-            "writer wait must return immediately once finish_cut completes"
-        );
+        assert!(wait_started.elapsed() < std::time::Duration::from_millis(200));
 
-        cut_resume_tx.send(()).expect("resume worker");
-        worker.join().expect("join volume delta worker");
+        cut_resume_tx.send(()).expect("");
+        worker.join().expect("");
 
         let check = runtime.exec("SELECT COUNT(*) AS c, SUM(v) AS s FROM b78d_t");
         assert_eq!(check.result.records[0].get("c"), Some(&Value::Integer(4)));
         assert_eq!(check.result.records[0].get("s"), Some(&Value::Integer(100)));
-        runtime.graceful_shutdown(true).expect("shutdown");
+        runtime.graceful_shutdown(true).expect("");
     }
 
     #[test]
     fn b78d_volume_delta_skips_hypertable_revalidation_and_preserves_sql_exactness() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b78d_hypertable.rdb");
         let options = RedDBOptions::persistent(&path)
             .with_memory_budget(2 * 1024 * 1024 * 1024)
             .with_bounded_disk_residency(true);
-        let runtime = RedDBRuntime::with_options(options).expect("open b78d hypertable runtime");
+        let runtime = RedDBRuntime::with_options(options).expect("");
 
         runtime.exec("CREATE HYPERTABLE b78d_metrics TIME_COLUMN ts CHUNK_INTERVAL '1m'");
 
@@ -3798,20 +3640,12 @@ mod tests {
         }
         let reval_before_explicit =
             crate::runtime::impl_timeseries::revalidate_sealed_projections_calls_for_test();
-        runtime
-            .checkpoint()
-            .expect("explicit checkpoint seals chunks");
+        runtime.checkpoint().expect("");
         let reval_after_explicit =
             crate::runtime::impl_timeseries::revalidate_sealed_projections_calls_for_test();
-        assert!(
-            reval_after_explicit > reval_before_explicit,
-            "explicit checkpoint must still run revalidate_sealed_projections"
-        );
+        assert!(reval_after_explicit > reval_before_explicit);
         let sealed_before = runtime.columnar_chunk_count("b78d_metrics");
-        assert!(
-            sealed_before >= 2,
-            "explicit checkpoint should seal closed chunks, got {sealed_before}"
-        );
+        assert!(sealed_before >= 2);
         for chunk_idx in 3..5i64 {
             let mut vals = Vec::new();
             for j in 0..20i64 {
@@ -3830,7 +3664,7 @@ mod tests {
         let store = runtime.db().store();
         let handoff = store
             .claim_volume_delta_handoff_for_test("b78d_metrics")
-            .expect("claim hypertable volume delta");
+            .expect("");
         let reval_before_vd =
             crate::runtime::impl_timeseries::revalidate_sealed_projections_calls_for_test();
         let scans_before_vd =
@@ -3842,19 +3676,9 @@ mod tests {
         let scans_after_vd =
             crate::runtime::impl_timeseries::verified_projection_full_scans_for_test();
 
-        assert_eq!(
-            reval_after_vd, reval_before_vd,
-            "volume delta must skip revalidate_sealed_projections"
-        );
-        assert_eq!(
-            scans_after_vd, scans_before_vd,
-            "volume delta must perform zero verified_projection full scans"
-        );
-        assert_eq!(
-            runtime.columnar_chunk_count("b78d_metrics"),
-            sealed_before,
-            "volume delta must skip seal_hypertable_chunks_for_checkpoint"
-        );
+        assert_eq!(reval_after_vd, reval_before_vd);
+        assert_eq!(scans_after_vd, scans_before_vd);
+        assert_eq!(runtime.columnar_chunk_count("b78d_metrics"), sealed_before);
         let agg = runtime.exec("SELECT COUNT(*) AS c, SUM(value) AS s FROM b78d_metrics");
         assert_eq!(
             agg.result.records[0].get("c"),
@@ -3880,13 +3704,8 @@ mod tests {
             agg_late.result.records[0].get("s"),
             Some(&Value::Integer(expected_sum))
         );
-        runtime
-            .checkpoint()
-            .expect("explicit checkpoint after stream");
-        assert!(
-            runtime.columnar_chunk_count("b78d_metrics") > sealed_before,
-            "explicit checkpoint must resume sealing newly closed chunks"
-        );
+        runtime.checkpoint().expect("");
+        assert!(runtime.columnar_chunk_count("b78d_metrics") > sealed_before);
         let agg_final = runtime.exec("SELECT COUNT(*) AS c, SUM(value) AS s FROM b78d_metrics");
         assert_eq!(
             agg_final.result.records[0].get("c"),
@@ -3897,19 +3716,19 @@ mod tests {
             Some(&Value::Integer(expected_sum))
         );
 
-        runtime.graceful_shutdown(true).expect("shutdown");
+        runtime.graceful_shutdown(true).expect("");
     }
 
     #[test]
     fn b78d_heavy_sorted_delta_cooldown_and_tight_ram_safety() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path_srv = dir.path().join("b78d_srv.rdb");
         let rt_srv = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path_srv)
                 .with_memory_budget(2 * 1024 * 1024 * 1024)
                 .with_bounded_disk_residency(true),
         )
-        .expect("open server runtime");
+        .expect("");
 
         rt_srv.exec("CREATE TABLE b78d_pace (id INT PRIMARY KEY, v INT)");
         let mut next_id = 1i64;
@@ -3924,13 +3743,10 @@ mod tests {
                 .join(",");
             rt_srv.exec(&format!("INSERT INTO b78d_pace (id, v) VALUES {values}"));
         }
-        rt_srv.checkpoint().expect("publish base");
+        rt_srv.checkpoint().expect("");
         let store_srv = rt_srv.db().store();
         store_srv.record_sparse_delta_phases_for_test(5, 10, 250, 2, 0);
-        assert!(
-            !store_srv.heavy_sorted_cooldown_active_for_test(),
-            "pure bulk_trees delta must never activate heavy sorted cooldown"
-        );
+        assert!(!store_srv.heavy_sorted_cooldown_active_for_test());
         store_srv.record_recent_first_publication_for_test("b78d_pace");
 
         for _ in 0..65 {
@@ -3945,24 +3761,18 @@ mod tests {
             rt_srv.exec(&format!("INSERT INTO b78d_pace (id, v) VALUES {values}"));
         }
         store_srv.reset_delta_sample_clock_for_test();
-        assert!(
-            store_srv.collection_outgrowing_its_delta().is_none(),
-            "recent first publication on <= SHORT_COPY_ROWS must suppress redundant volume delta under ample headroom"
-        );
+        assert!(store_srv.collection_outgrowing_its_delta().is_none());
         store_srv.record_sparse_delta_phases_for_test(10, 40, 940, 0, 1);
         assert!(store_srv.heavy_sorted_cooldown_active_for_test());
         store_srv.reset_delta_sample_clock_for_test();
-        assert!(
-            store_srv.collection_outgrowing_its_delta().is_none(),
-            "heavy sorted delta cooldown must suppress redundant volume-only triggers under ample headroom"
-        );
+        assert!(store_srv.collection_outgrowing_its_delta().is_none());
         let path_tight = dir.path().join("b78d_tight.rdb");
         let rt_tight = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path_tight)
                 .with_memory_budget(256 * 1024 * 1024)
                 .with_bounded_disk_residency(true),
         )
-        .expect("open tight runtime");
+        .expect("");
         rt_tight.exec("CREATE TABLE b78d_tight_t (id INT PRIMARY KEY, v INT)");
         let mut tid = 1i64;
         for _ in 0..175 {
@@ -3976,7 +3786,7 @@ mod tests {
                 .join(",");
             rt_tight.exec(&format!("INSERT INTO b78d_tight_t (id, v) VALUES {values}"));
         }
-        rt_tight.checkpoint().expect("publish tight base");
+        rt_tight.checkpoint().expect("");
         let store_tight = rt_tight.db().store();
         store_tight.record_sparse_delta_phases_for_test(10, 40, 940, 0, 1);
         store_tight.record_recent_first_publication_for_test("b78d_tight_t");
@@ -3995,13 +3805,10 @@ mod tests {
         store_tight.reset_delta_sample_clock_for_test();
         let tight_due_or_flushed = store_tight.collection_outgrowing_its_delta().is_some()
             || store_tight.volume_delta_telemetry().checkpoints_total > 1;
-        assert!(
-            tight_due_or_flushed,
-            "tight <= 512 MiB budget must never defer volume checkpoints behind heavy-sorted cooldown"
-        );
+        assert!(tight_due_or_flushed);
 
-        rt_srv.graceful_shutdown(true).expect("shutdown srv");
-        rt_tight.graceful_shutdown(true).expect("shutdown tight");
+        rt_srv.graceful_shutdown(true).expect("");
+        rt_tight.graceful_shutdown(true).expect("");
     }
 
     fn insert_pacing_rows(rt: &RedDBRuntime, table: &str, first: usize, count: usize) {
@@ -4020,7 +3827,7 @@ mod tests {
                 .with_memory_budget(2 * 1024 * 1024 * 1024)
                 .with_bounded_disk_residency(true),
         )
-        .expect("open pacing database")
+        .expect("")
     }
 
     fn verify_pacing_reopen(
@@ -4029,50 +3836,43 @@ mod tests {
         tables: &[(&str, i64)],
         check_kv: bool,
     ) {
-        rt.checkpoint().expect("final checkpoint");
-        rt.graceful_shutdown(true).expect("shutdown");
+        rt.checkpoint().expect("");
+        rt.graceful_shutdown(true).expect("");
         drop(rt);
         let reopened = pacing_runtime(path);
         for (table, expected) in tables {
             let count = reopened.exec(&format!("SELECT COUNT(*) AS c FROM {table}"));
             assert_eq!(
                 count.result.records[0].get("c"),
-                Some(&Value::Integer(*expected)),
-                "{table}"
+                Some(&Value::Integer(*expected))
             );
         }
         if check_kv {
             let kv = reopened.exec("KV GET side_kv.k1");
             assert!(!kv.result.records.is_empty());
         }
-        reopened
-            .graceful_shutdown(true)
-            .expect("shutdown after reopen");
+        reopened.graceful_shutdown(true).expect("");
         drop(reopened);
-        let report = crate::storage::compact::scrub_paged(path).expect("scrub after reopen");
-        assert!(
-            report.trees.findings.is_empty(),
-            "{:?}",
-            report.trees.findings
-        );
+        let report = crate::storage::compact::scrub_paged(path).expect("");
+        assert!(report.trees.findings.is_empty());
         assert_eq!(report.unclassified_pages, 0);
         assert!(report.assets_verified);
     }
 
     #[test]
     fn b114c_per_collection_pacing_does_not_block_unrelated_collections() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b114c_pacing.rdb");
         let rt = pacing_runtime(&path);
         for name in ["hot_tbl", "side_tbl"] {
             rt.exec(&format!("CREATE TABLE {name} (id INT PRIMARY KEY, v INT)"));
         }
         insert_pacing_rows(&rt, "hot_tbl", 1, 33_000);
-        rt.checkpoint().expect("publish hot_tbl");
+        rt.checkpoint().expect("");
         let store = rt.db().store();
         let hold = store
             .claim_volume_delta_handoff_for_test("hot_tbl")
-            .expect("hold");
+            .expect("");
         insert_pacing_rows(&rt, "hot_tbl", 33_001, 13_000);
         drop(hold);
         store.record_recent_first_publication_for_test("hot_tbl");
@@ -4081,16 +3881,14 @@ mod tests {
 
         let hold = store
             .claim_volume_delta_handoff_for_test("hot_tbl")
-            .expect("hold");
+            .expect("");
         insert_pacing_rows(&rt, "hot_tbl", 46_001, 1_000);
         drop(hold);
         store.record_recent_first_publication_for_test("hot_tbl");
         store.record_sparse_delta_phases_for_test(5, 10, 940, 0, 1);
         store.reset_delta_sample_clock_for_test();
         let before = store.volume_delta_telemetry();
-        let trigger = store
-            .collection_outgrowing_its_delta()
-            .expect("early reference handoff");
+        let trigger = store.collection_outgrowing_its_delta().expect("");
         assert_eq!(trigger.collection, "hot_tbl");
         assert_eq!(trigger.pending_rows, 14_000);
         assert!(!trigger.first_publication && !trigger.headroom_critical);
@@ -4101,7 +3899,7 @@ mod tests {
         let handoff = trigger
             .try_into_volume_delta_handoff(store.clone())
             .ok()
-            .expect("claim worker");
+            .expect("");
         insert_pacing_rows(&rt, "hot_tbl", 47_001, 400);
         let before = store.volume_delta_telemetry();
         assert_eq!(before.handoff_headroom_waits, 0);
@@ -4116,9 +3914,7 @@ mod tests {
         assert!(after.pace_skipped_unrelated >= before.pace_skipped_unrelated + 3);
         insert_pacing_rows(&rt, "side_tbl", 3, 2_000);
         store.reset_delta_sample_clock_for_test();
-        let trigger = store
-            .collection_outgrowing_its_delta()
-            .expect("critical references");
+        let trigger = store.collection_outgrowing_its_delta().expect("");
         assert!(trigger.headroom_critical);
         assert!(store.volume_delta_telemetry().trigger_refs_critical > after.trigger_refs_critical);
         drop(trigger);
@@ -4137,11 +3933,8 @@ mod tests {
             let waited = store.volume_delta_telemetry().handoff_headroom_waits > 0;
             let blocked = !writer.is_finished();
             drop(handoff);
-            writer.join().expect("writer join");
-            assert!(
-                waited && blocked,
-                "same-table writer must wait for the handoff"
-            );
+            writer.join().expect("");
+            assert!(waited && blocked);
         });
         drop(store);
         verify_pacing_reopen(rt, &path, &[("hot_tbl", 47_401), ("side_tbl", 2_002)], true);
@@ -4153,12 +3946,12 @@ mod tests {
     ) -> crate::storage::unified::store::VolumeDeltaHandoff {
         rt.exec("CREATE TABLE loaded (id INT PRIMARY KEY, v INT)");
         insert_pacing_rows(rt, "loaded", 1, 40_000);
-        rt.checkpoint().expect("first save");
+        rt.checkpoint().expect("");
         let claim = rt
             .db()
             .store()
             .claim_volume_delta_handoff_for_test("loaded")
-            .expect("claim");
+            .expect("");
         insert_pacing_rows(rt, "loaded", 40_001, changed);
         claim
     }
@@ -4177,14 +3970,14 @@ mod tests {
     fn wait_until(what: &str, done: impl Fn() -> bool) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !done() {
-            assert!(std::time::Instant::now() < deadline, "{what}");
+            assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
 
     #[test]
     fn inserts_at_the_same_time_leave_room_for_a_checkpoint_of_their_rows() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("announced.rdb");
         let rt = pacing_runtime(&path);
         let store = rt.db().store();
@@ -4211,7 +4004,7 @@ mod tests {
             assert!(store.next_checkpoint_is_a_delta_for_test("loaded"));
             drop(claim);
             for writer in writers {
-                writer.join().expect("writer").expect("insert");
+                writer.join().expect("").expect("");
             }
         });
         assert!(store.next_checkpoint_is_a_delta_for_test("loaded"));
@@ -4224,7 +4017,7 @@ mod tests {
     fn statements_wait_for_the_rows_others_have_announced() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         for (clients, rows) in [(16, 1_000), (8, 5_000), (48, 500)] {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let path = dir.path().join("announced-only.rdb");
             let rt = pacing_runtime(&path);
             let store = rt.db().store();
@@ -4249,7 +4042,7 @@ mod tests {
                         if !store.next_checkpoint_is_a_delta_for_test("loaded") {
                             store.note_room_event("loaded", "the changes do not fit");
                             if lost.fetch_add(1, Ordering::AcqRel) == 0 {
-                                *first_loss.lock().expect("events") = store.room_events_for_test();
+                                *first_loss.lock().expect("") = store.room_events_for_test();
                             }
                         }
                         std::thread::sleep(std::time::Duration::from_micros(200));
@@ -4259,15 +4052,15 @@ mod tests {
                 let done: Vec<_> = writers.into_iter().map(|writer| writer.join()).collect();
                 ended.store(true, Ordering::Release);
                 for insert in done {
-                    insert.expect("writer").expect("insert");
+                    insert.expect("").expect("");
                 }
-                watch.join().expect("watch");
+                watch.join().expect("");
             });
             assert_eq!(
                 lost.load(Ordering::Acquire),
                 0,
-                "{clients} clients with {rows} rows: times the changes did not fit; until the first:\n{}",
-                first_loss.lock().expect("events").join("\n")
+                "{clients} {rows} {}",
+                first_loss.lock().expect("").join("\n")
             );
             assert_eq!(store.announced_rows_for_test("loaded"), 0);
             drop(store);
@@ -4278,7 +4071,7 @@ mod tests {
 
     #[test]
     fn statements_larger_than_half_of_the_room_do_not_wait_for_each_other() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("large-together.rdb");
         let rt = pacing_runtime(&path);
         let store = rt.db().store();
@@ -4291,19 +4084,19 @@ mod tests {
                     start.wait();
                     for _ in 0..20 {
                         let _write = rt.begin_active_write("loaded", 10_000);
-                        rt.checkpoint_before_statement().expect("room");
+                        rt.checkpoint_before_statement().expect("");
                         assert_eq!(store.announced_rows_for_test("loaded"), 7_680);
                     }
                 });
             }
         });
         let took = started.elapsed();
-        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+        assert!(took < std::time::Duration::from_secs(1));
         let outer = rt.begin_active_write("loaded", 10_000);
-        rt.checkpoint_before_statement().expect("room");
+        rt.checkpoint_before_statement().expect("");
         let started = std::time::Instant::now();
         let inner = rt.begin_active_write("loaded", 10_000);
-        rt.checkpoint_before_statement().expect("no wait");
+        rt.checkpoint_before_statement().expect("");
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         assert_eq!(store.announced_rows_for_test("loaded"), 7_680);
         drop(inner);
@@ -4315,7 +4108,7 @@ mod tests {
 
     #[test]
     fn a_statement_that_goes_on_without_room_is_counted() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("without-room.rdb");
         let rt = pacing_runtime(&path);
         let store = rt.db().store();
@@ -4324,7 +4117,7 @@ mod tests {
         {
             let _write = rt.begin_active_write("loaded", 2_000);
             let started = std::time::Instant::now();
-            rt.checkpoint_before_statement().expect("goes on");
+            rt.checkpoint_before_statement().expect("");
             assert!(started.elapsed() >= std::time::Duration::from_secs(9));
             assert_eq!(store.announced_rows_for_test("loaded"), 2_000);
         }
@@ -4337,7 +4130,7 @@ mod tests {
     #[test]
     fn a_load_by_eight_clients_copies_its_table_only_for_the_first_save() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("load.rdb");
         let rt = pacing_runtime(&path);
         let store = rt.db().store();
@@ -4364,46 +4157,42 @@ mod tests {
                         if n >= 240 {
                             break;
                         }
-                        insert_at_once(&rt, 40_201 + n * 500, 500).expect("insert");
+                        insert_at_once(&rt, 40_201 + n * 500, 500).expect("");
                     })
                 })
                 .collect();
             for writer in writers {
-                writer.join().expect("writer");
+                writer.join().expect("");
             }
             ended.store(true, Ordering::Release);
-            watch.join().expect("watch");
+            watch.join().expect("");
         });
-        assert_eq!(
-            lost.load(Ordering::Acquire),
-            0,
-            "times the changes did not fit"
-        );
+        assert_eq!(lost.load(Ordering::Acquire), 0);
         assert_eq!(store.announced_rows_for_test("loaded"), 0);
-        assert!(store.saved_point("loaded") != saved, "no save");
+        assert!(store.saved_point("loaded") != saved);
         drop(store);
         verify_pacing_reopen(rt, &path, &[("loaded", 160_200)], false);
     }
 
     #[test]
     fn an_insert_larger_than_the_list_of_changes_does_not_wait_for_itself() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("large.rdb");
         let rt = pacing_runtime(&path);
         let store = rt.db().store();
         drop(table_with_changes(&rt, 200));
         let waits = store.volume_delta_telemetry().handoff_headroom_waits;
-        insert_at_once(&rt, 40_201, 20_000).expect("large insert");
+        insert_at_once(&rt, 40_201, 20_000).expect("");
         assert_eq!(store.volume_delta_telemetry().handoff_headroom_waits, waits);
         assert_eq!(store.announced_rows_for_test("loaded"), 0);
-        insert_at_once(&rt, 60_201, 500).expect("next insert");
+        insert_at_once(&rt, 60_201, 500).expect("");
         drop(store);
         verify_pacing_reopen(rt, &path, &[("loaded", 60_700)], false);
     }
 
     #[test]
     fn a_statement_that_fails_or_panics_takes_back_the_rows_it_announced() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("failed.rdb");
         let rt = pacing_runtime(&path);
         let store = rt.db().store();
@@ -4412,15 +4201,15 @@ mod tests {
         assert_eq!(store.announced_rows_for_test("loaded"), 0);
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _write = rt.begin_active_write("loaded", 500);
-            rt.checkpoint_before_statement().expect("room");
+            rt.checkpoint_before_statement().expect("");
             assert_eq!(store.announced_rows_for_test("loaded"), 500);
-            panic!("a fault in the statement");
+            panic!();
         }));
         assert!(panicked.is_err());
         assert_eq!(store.announced_rows_for_test("loaded"), 0);
         {
             let _outer = rt.begin_active_write("loaded", 500);
-            rt.checkpoint_before_statement().expect("room");
+            rt.checkpoint_before_statement().expect("");
             drop(rt.begin_active_write("other", 100));
             assert_eq!(store.announced_rows_for_test("loaded"), 500);
         }
@@ -4432,21 +4221,21 @@ mod tests {
 
     #[test]
     fn an_insert_in_a_transaction_or_of_one_row_announces_nothing() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("transaction.rdb");
         let rt = pacing_runtime(&path);
         let store = rt.db().store();
         let claim = table_with_changes(&rt, 14_200);
         let waits = store.volume_delta_telemetry().handoff_headroom_waits;
         rt.exec("BEGIN");
-        insert_at_once(&rt, 54_201, 2_000).expect("insert in a transaction");
+        insert_at_once(&rt, 54_201, 2_000).expect("");
         assert_eq!(store.announced_rows_for_test("loaded"), 0);
         assert_eq!(store.volume_delta_telemetry().handoff_headroom_waits, waits);
         rt.exec("ROLLBACK");
         drop(claim);
-        rt.checkpoint().expect("checkpoint");
+        rt.checkpoint().expect("");
         let write = rt.begin_active_write("loaded", 1);
-        rt.checkpoint_before_statement().expect("room");
+        rt.checkpoint_before_statement().expect("");
         assert_eq!(store.announced_rows_for_test("loaded"), 0);
         drop(write);
         drop(store);
@@ -4455,16 +4244,16 @@ mod tests {
 
     #[test]
     fn b114c_early_handoff_uses_rows_and_payload_after_light_sorted_work() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b114c_triggers.rdb");
         let rt = pacing_runtime(&path);
         rt.exec("CREATE TABLE light_pk (id INT PRIMARY KEY, v INT)");
         insert_pacing_rows(&rt, "light_pk", 1, 66_000);
-        rt.checkpoint().expect("publish light_pk");
+        rt.checkpoint().expect("");
         let store = rt.db().store();
         let hold = store
             .claim_volume_delta_handoff_for_test("light_pk")
-            .expect("hold");
+            .expect("");
         insert_pacing_rows(&rt, "light_pk", 66_001, 8_400);
         drop(hold);
         store.expire_heavy_sorted_cooldown_for_test();
@@ -4472,9 +4261,7 @@ mod tests {
         assert!(!store.heavy_sorted_cooldown_active_for_test());
         let before = store.volume_delta_telemetry();
         store.reset_delta_sample_clock_for_test();
-        let trigger = store
-            .collection_outgrowing_its_delta()
-            .expect("8,192-row trigger");
+        let trigger = store.collection_outgrowing_its_delta().expect("");
         assert_eq!(trigger.collection, "light_pk");
         assert!(!trigger.headroom_critical);
         assert_eq!(
@@ -4482,7 +4269,7 @@ mod tests {
             before.trigger_rows_early + 1
         );
         drop(trigger);
-        rt.checkpoint().expect("checkpoint after light_pk");
+        rt.checkpoint().expect("");
 
         rt.exec("CREATE TABLE wide_tbl (id INT PRIMARY KEY, body TEXT)");
         for start in (1..=33_000).step_by(200) {
@@ -4492,10 +4279,10 @@ mod tests {
                 .join(",");
             rt.exec(&format!("INSERT INTO wide_tbl (id, body) VALUES {values}"));
         }
-        rt.checkpoint().expect("publish wide_tbl");
+        rt.checkpoint().expect("");
         let hold = store
             .claim_volume_delta_handoff_for_test("wide_tbl")
-            .expect("hold");
+            .expect("");
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
         let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
         let payload: String = (0..24 * 1024)
@@ -4519,9 +4306,7 @@ mod tests {
         store.record_recent_first_publication_for_test("wide_tbl");
         let before = store.volume_delta_telemetry();
         store.reset_delta_sample_clock_for_test();
-        let trigger = store
-            .collection_outgrowing_its_delta()
-            .expect("32 MiB trigger");
+        let trigger = store.collection_outgrowing_its_delta().expect("");
         assert_eq!(trigger.collection, "wide_tbl");
         assert!(!trigger.headroom_critical);
         assert_eq!(

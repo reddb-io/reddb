@@ -25,7 +25,7 @@ struct Harness {
 fn isolated_runtime(tag: &str) -> (support::TempDataDir, RedDBRuntime) {
     let dir = support::temp_data_dir(&format!("iam-ops-http-{tag}"));
     let opts = RedDBOptions::in_memory().with_data_path(dir.join("data.rdb"));
-    let rt = RedDBRuntime::with_options(opts).expect("runtime");
+    let rt = RedDBRuntime::with_options(opts).expect("");
     (dir, rt)
 }
 
@@ -41,7 +41,7 @@ fn spawn(tag: &str) -> Harness {
     let key = store.create_api_key("alice", "ci", Role::Admin).unwrap();
 
     let server = RedDBServer::new(rt).with_auth(store.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
         let _ = server.serve_on(listener);
@@ -62,7 +62,7 @@ fn http(
     bearer: Option<&str>,
     body: Option<&str>,
 ) -> (u16, String) {
-    let mut tcp = TcpStream::connect(addr).expect("connect");
+    let mut tcp = TcpStream::connect(addr).expect("");
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
@@ -108,11 +108,11 @@ fn install_ops_policy(
     let json = format!(
         r#"{{"id":"{id}","version":1,"statements":[{{"effect":"{effect}","actions":[{actions_json}],"resources":["ops:{resource_name}"]}}]}}"#
     );
-    let policy = Policy::from_json_str(&json).expect("parse policy");
-    store.put_policy(policy).expect("put_policy");
+    let policy = Policy::from_json_str(&json).expect("");
+    store.put_policy(policy).expect("");
     store
         .attach_policy(PrincipalRef::User(UserId::from_parts(None, "alice")), id)
-        .expect("attach_policy");
+        .expect("");
 }
 
 #[test]
@@ -124,14 +124,8 @@ fn action_catalog_includes_scoped_ops_verbs_and_wildcard() {
         "ops:admin",
         "ops:*",
     ] {
-        assert!(
-            action_catalog::is_valid_action(name),
-            "action catalog must accept `{name}`",
-        );
-        assert!(
-            action_catalog::lookup(name).is_some(),
-            "lookup must find `{name}`",
-        );
+        assert!(action_catalog::is_valid_action(name));
+        assert!(action_catalog::lookup(name).is_some());
     }
 }
 
@@ -139,7 +133,7 @@ fn action_catalog_includes_scoped_ops_verbs_and_wildcard() {
 fn no_policy_installed_admin_status_passes_legacy_gate() {
     let h = spawn("legacy_ops");
     let (status, body) = http(&h.addr, "GET", "/admin/status", Some(&h.token), None);
-    assert_eq!(status, 200, "admin status (legacy mode); body={body}");
+    assert_eq!(status, 200);
 }
 
 #[test]
@@ -154,7 +148,7 @@ fn allow_policy_grants_admin_status() {
     );
 
     let (status, body) = http(&h.addr, "GET", "/admin/status", Some(&h.token), None);
-    assert_eq!(status, 200, "admin status allowed; body={body}");
+    assert_eq!(status, 200);
 }
 
 #[test]
@@ -165,14 +159,14 @@ fn allow_policy_grants_cluster_status_and_replication() {
         "version":1,
         "statements":[{"effect":"allow","actions":["ops:*"],"resources":["ops:*"]}]
     }"#;
-    let policy = Policy::from_json_str(json).expect("parse");
-    h.store.put_policy(policy).expect("put");
+    let policy = Policy::from_json_str(json).expect("");
+    h.store.put_policy(policy).expect("");
     h.store
         .attach_policy(
             PrincipalRef::User(UserId::from_parts(None, "alice")),
             "p_cluster_wildcard",
         )
-        .expect("attach");
+        .expect("");
 
     for path in [
         "/cluster/status",
@@ -182,10 +176,7 @@ fn allow_policy_grants_cluster_status_and_replication() {
         "/ec/status",
     ] {
         let (status, body) = http(&h.addr, "GET", path, Some(&h.token), None);
-        assert!(
-            status == 200 || status == 503,
-            "{path}: status={status} body={body}",
-        );
+        assert!(status == 200 || status == 503);
     }
 }
 
@@ -201,17 +192,14 @@ fn explicit_deny_blocks_admin_status_with_structured_body() {
     );
 
     let (status, body) = http(&h.addr, "GET", "/admin/status", Some(&h.token), None);
-    assert_eq!(status, 403, "admin status denied; body={body}");
-    assert!(
-        body.contains("\"action\":\"ops:read:cluster\""),
-        "body={body}"
-    );
-    assert!(body.contains("\"kind\":\"ops\""), "body={body}");
-    assert!(body.contains("\"name\":\"admin-status\""), "body={body}");
-    assert!(body.contains("\"reason\""), "body={body}");
-    assert!(body.contains("\"ok\":false"), "body={body}");
-    assert!(!body.contains("cluster-status"), "leak: body={body}");
-    assert!(!body.contains("replication-status"), "leak: body={body}");
+    assert_eq!(status, 403);
+    assert!(body.contains("\"action\":\"ops:read:cluster\""));
+    assert!(body.contains("\"kind\":\"ops\""));
+    assert!(body.contains("\"name\":\"admin-status\""));
+    assert!(body.contains("\"reason\""));
+    assert!(body.contains("\"ok\":false"));
+    assert!(!body.contains("cluster-status"));
+    assert!(!body.contains("replication-status"));
 }
 
 #[test]
@@ -226,12 +214,9 @@ fn explicit_deny_blocks_metrics_with_structured_body() {
     );
 
     let (status, body) = http(&h.addr, "GET", "/metrics", Some(&h.token), None);
-    assert_eq!(status, 403, "metrics denied; body={body}");
-    assert!(
-        body.contains("\"action\":\"ops:read:cluster\""),
-        "body={body}"
-    );
-    assert!(body.contains("\"name\":\"metrics\""), "body={body}");
+    assert_eq!(status, 403);
+    assert!(body.contains("\"action\":\"ops:read:cluster\""));
+    assert!(body.contains("\"name\":\"metrics\""));
 }
 
 #[test]
@@ -247,10 +232,10 @@ fn admin_audit_denied_under_ops_read_cluster_only() {
 
     let (status, body) = http(&h.addr, "GET", "/admin/audit", Some(&h.token), None);
     if status == 403 {
-        assert!(body.contains("\"action\":\"ops:admin\""), "body={body}");
-        assert!(body.contains("\"name\":\"audit\""), "body={body}");
+        assert!(body.contains("\"action\":\"ops:admin\""));
+        assert!(body.contains("\"name\":\"audit\""));
     } else {
-        assert_eq!(status, 200, "audit fallback; body={body}");
+        assert_eq!(status, 200);
     }
 }
 
@@ -260,7 +245,7 @@ fn admin_audit_allowed_with_ops_admin_grant() {
     install_ops_policy(&h.store, "p_ops_admin", "allow", &["ops:admin"], "audit");
 
     let (status, body) = http(&h.addr, "GET", "/admin/audit", Some(&h.token), None);
-    assert_eq!(status, 200, "audit allowed; body={body}");
+    assert_eq!(status, 200);
 }
 
 #[test]

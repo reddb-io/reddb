@@ -340,8 +340,8 @@ mod tests {
         let p = m.predict_proba(&vec![1.0, 0.0, 1.0]);
         assert_eq!(p.len(), 2);
         let sum: f32 = p.iter().sum();
-        assert!((sum - 1.0).abs() < 1e-4, "{p:?}");
-        assert!(p[0] > p[1], "cat-heavy doc should prefer class 0: {p:?}");
+        assert!((sum - 1.0).abs() < 1e-4);
+        assert!(p[0] > p[1]);
     }
 
     #[test]

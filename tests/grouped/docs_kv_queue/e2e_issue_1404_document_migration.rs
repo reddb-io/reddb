@@ -22,12 +22,12 @@ fn fresh_store_dir(tag: &str) -> PathBuf {
         n
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create store dir");
+    std::fs::create_dir_all(&dir).expect("");
     dir
 }
 
 fn open(store_dir: &Path) -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::persistent(store_dir.join(DATA_FILE))).expect("open")
+    RedDBRuntime::with_options(RedDBOptions::persistent(store_dir.join(DATA_FILE))).expect("")
 }
 
 fn json_field_to_storage(value: &reddb::json::Value) -> Value {
@@ -42,13 +42,13 @@ fn json_field_to_storage(value: &reddb::json::Value) -> Value {
             }
         }
         reddb::json::Value::Bool(value) => Value::Boolean(*value),
-        other => Value::Json(reddb::json::to_vec(other).expect("encode JSON field")),
+        other => Value::Json(reddb::json::to_vec(other).expect("")),
     }
 }
 
 fn insert_legacy_document(rt: &RedDBRuntime, collection: &str, body_json: &str) {
-    let body: reddb::json::Value = reddb::json::from_str(body_json).expect("valid fixture JSON");
-    let object = body.as_object().expect("fixture document object");
+    let body: reddb::json::Value = reddb::json::from_str(body_json).expect("");
+    let object = body.as_object().expect("");
     let mut names = vec!["body".to_string()];
     let mut values = vec![Value::Json(body_json.as_bytes().to_vec())];
     for (key, value) in object {
@@ -67,13 +67,11 @@ fn insert_legacy_document(rt: &RedDBRuntime, collection: &str, body_json: &str) 
     rt.db()
         .store()
         .insert(collection, entity)
-        .unwrap_or_else(|err| panic!("insert legacy {collection}: {err:?}"));
+        .unwrap_or_else(|err| panic!("{collection} {err:?}"));
 }
 
 fn stored_columns(rt: &RedDBRuntime, collection: &str) -> BTreeSet<String> {
-    let page = rt
-        .scan_collection(collection, None, 10_000)
-        .expect("scan_collection");
+    let page = rt.scan_collection(collection, None, 10_000).expect("");
     let mut cols = BTreeSet::new();
     for entity in &page.items {
         if let EntityData::Row(row) = &entity.data {
@@ -88,15 +86,15 @@ fn stored_columns(rt: &RedDBRuntime, collection: &str) -> BTreeSet<String> {
 fn as_text(value: Option<&Value>) -> String {
     match value {
         Some(Value::Text(text)) => text.to_string(),
-        other => panic!("expected text, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
 fn as_int(value: Option<&Value>) -> i64 {
     match value {
         Some(Value::Integer(v)) => *v,
-        Some(Value::UnsignedInteger(v)) => i64::try_from(*v).expect("u64 fits i64"),
-        other => panic!("expected int, got {other:?}"),
+        Some(Value::UnsignedInteger(v)) => i64::try_from(*v).expect(""),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -129,8 +127,8 @@ fn build_fixture(store_dir: &Path) {
     insert_legacy_document(&rt, "orders", r#"{"name":"o1","score":5,"city":"SP"}"#);
     insert_legacy_document(&rt, "orders", r#"{"name":"o2","score":7,"city":"RJ"}"#);
 
-    rt.flush().expect("flush");
-    rt.checkpoint().expect("checkpoint");
+    rt.flush().expect("");
+    rt.checkpoint().expect("");
     drop(rt);
 }
 
@@ -145,10 +143,7 @@ fn migrates_fixture_store_reversibly_with_indexes_and_count_verification() {
         let rt = open(&store_dir);
         let cols = stored_columns(&rt, "users");
         for promoted in ["name", "score", "city"] {
-            assert!(
-                cols.contains(promoted),
-                "fixture must materialise promoted column `{promoted}`: {cols:?}"
-            );
+            assert!(cols.contains(promoted));
         }
         pre_users = read_fingerprint(&rt, "users");
         pre_orders = read_fingerprint(&rt, "orders");
@@ -162,39 +157,32 @@ fn migrates_fixture_store_reversibly_with_indexes_and_count_verification() {
         drop(rt);
     }
     assert_eq!(pre_filtered, vec!["alice".to_string(), "carol".to_string()]);
-    let report = migrate_store_to_binary_body(&store_dir).expect("migration");
+    let report = migrate_store_to_binary_body(&store_dir).expect("");
     assert_eq!(report.total_documents, 6);
     let users_mig = report
         .collections
         .iter()
         .find(|c| c.name == "users")
-        .expect("users report");
+        .expect("");
     assert_eq!(users_mig.source_documents, 4);
     assert_eq!(users_mig.migrated_documents, 4);
     assert_eq!(
         users_mig.auto_indexed_fields,
         vec!["city".to_string(), "name".to_string(), "score".to_string()]
     );
-    assert!(
-        report.backup_dir.is_dir(),
-        "backup dir must exist: {}",
-        report.backup_dir.display()
-    );
+    assert!(report.backup_dir.is_dir());
     assert!(report.backup_dir.join(DATA_FILE).is_file());
     let rt = open(&store_dir);
     let cols = stored_columns(&rt, "users");
-    assert!(cols.contains("body"), "body is always stored: {cols:?}");
+    assert!(cols.contains("body"));
     for promoted in ["name", "score", "city"] {
-        assert!(
-            !cols.contains(promoted),
-            "promoted column `{promoted}` must be gone post-migration: {cols:?}"
-        );
+        assert!(!cols.contains(promoted));
     }
     let index_store = rt.index_store_ref();
     for field in ["name", "score", "city"] {
         let index = index_store
             .find_index_for_column("users", field)
-            .unwrap_or_else(|| panic!("missing index for previously-promoted field {field}"));
+            .unwrap_or_else(|| panic!("{field}"));
         assert_eq!(index.name, format!("mig_users_{field}"));
         assert!(
             index_store.entries_indexed(&index).is_none()
@@ -215,10 +203,7 @@ fn migrates_fixture_store_reversibly_with_indexes_and_count_verification() {
     let backup_rt = open(&report.backup_dir);
     let backup_cols = stored_columns(&backup_rt, "users");
     for promoted in ["name", "score", "city"] {
-        assert!(
-            backup_cols.contains(promoted),
-            "rollback point must still carry promoted column `{promoted}`: {backup_cols:?}"
-        );
+        assert!(backup_cols.contains(promoted));
     }
     assert_eq!(read_fingerprint(&backup_rt, "users"), pre_users);
     drop(backup_rt);
@@ -237,18 +222,15 @@ fn aborts_when_a_sibling_migration_dir_already_exists() {
         store_dir
             .file_name()
             .and_then(|name| name.to_str())
-            .expect("store dir has a name")
+            .expect("")
     ));
-    std::fs::create_dir_all(&stale).expect("stale sibling");
+    std::fs::create_dir_all(&stale).expect("");
 
     let err = migrate_store_to_binary_body(&store_dir);
-    assert!(err.is_err(), "must refuse when sibling dir exists");
+    assert!(err.is_err());
     let rt = open(&store_dir);
     let cols = stored_columns(&rt, "users");
-    assert!(
-        cols.contains("name") && cols.contains("body"),
-        "source store must be untouched after a refused migration: {cols:?}"
-    );
+    assert!(cols.contains("name") && cols.contains("body"));
     drop(rt);
 
     let _ = std::fs::remove_dir_all(&store_dir);

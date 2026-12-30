@@ -8,12 +8,12 @@ fn execute(rt: &RedDBRuntime, query: &str) {
 
 fn duplicate(rt: &RedDBRuntime, query: &str) {
     let error = rt.exec_err(query).to_string();
-    assert!(error.to_ascii_lowercase().contains("unique"), "{error}");
+    assert!(error.to_ascii_lowercase().contains("unique"));
 }
 
 #[test]
 fn table_unique_constraints_enforce_tuples_nulls_updates_and_savepoints() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     execute(&rt, "CREATE TABLE pairs (id INT PRIMARY KEY, left_key INT, right_key TEXT, CONSTRAINT pair_key UNIQUE (left_key, right_key))");
     execute(&rt, "INSERT INTO pairs (id,left_key,right_key) VALUES (1,1,'a'),(2,1,'b'),(3,2,'a'),(4,NULL,'a'),(5,NULL,'a'),(6,1,NULL),(7,1,NULL)");
     duplicate(
@@ -49,7 +49,7 @@ fn table_unique_constraints_enforce_tuples_nulls_updates_and_savepoints() {
 
 #[test]
 fn table_unique_constraints_reject_invalid_definitions_before_creation() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     for clause in [
         "UNIQUE (missing)",
         "UNIQUE (left_key, LEFT_KEY)",
@@ -59,7 +59,7 @@ fn table_unique_constraints_reject_invalid_definitions_before_creation() {
         let error = rt.exec_err(&format!(
             "CREATE TABLE invalid_pair (left_key INT UNIQUE, right_key TEXT, {clause})"
         ));
-        assert!(error.to_string().contains("UNIQUE"), "{error}");
+        assert!(error.to_string().contains("UNIQUE"));
         execute(&rt, "CREATE TABLE invalid_pair (id INT)");
         execute(&rt, "DROP TABLE invalid_pair");
     }
@@ -67,11 +67,11 @@ fn table_unique_constraints_reject_invalid_definitions_before_creation() {
 
 #[test]
 fn table_unique_constraints_survive_reopen_and_show_create_roundtrip() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("unique.rdb"));
     let ddl;
     {
-        let rt = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        let rt = RedDBRuntime::with_options(options.clone()).expect("");
         execute(&rt, "CREATE TABLE pairs (id INT PRIMARY KEY, left_key INT, right_key TEXT, UNIQUE (left_key, right_key), CONSTRAINT uniq_left_key_right_key UNIQUE (right_key, left_key))");
         execute(
             &rt,
@@ -79,24 +79,18 @@ fn table_unique_constraints_survive_reopen_and_show_create_roundtrip() {
         );
         let result = rt.exec("SHOW CREATE TABLE pairs");
         let Some(Value::Text(value)) = result.result.records[0].get("ddl") else {
-            panic!("DDL text")
+            panic!()
         };
         ddl = value.to_string();
-        assert!(
-            ddl.contains("CONSTRAINT uniq_left_key_right_key_2 UNIQUE (left_key, right_key)"),
-            "{ddl}"
-        );
-        assert!(
-            ddl.contains("CONSTRAINT uniq_left_key_right_key UNIQUE (right_key, left_key)"),
-            "{ddl}"
-        );
+        assert!(ddl.contains("CONSTRAINT uniq_left_key_right_key_2 UNIQUE (left_key, right_key)"));
+        assert!(ddl.contains("CONSTRAINT uniq_left_key_right_key UNIQUE (right_key, left_key)"));
     }
-    let reopened = RedDBRuntime::with_options(options).expect("reopen");
+    let reopened = RedDBRuntime::with_options(options).expect("");
     duplicate(
         &reopened,
         "INSERT INTO pairs (id,left_key,right_key) VALUES (2,1,'a')",
     );
-    let fresh = RedDBRuntime::in_memory().expect("fresh");
+    let fresh = RedDBRuntime::in_memory().expect("");
     for statement in ddl
         .split(';')
         .map(str::trim)
@@ -116,7 +110,7 @@ fn table_unique_constraints_survive_reopen_and_show_create_roundtrip() {
 
 #[test]
 fn table_unique_constraints_explain_alter_never_omits_constraint_changes() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     execute(
         &rt,
         "CREATE TABLE pairs (left_key INT, right_key TEXT, UNIQUE (left_key, right_key))",
@@ -127,6 +121,6 @@ fn table_unique_constraints_explain_alter_never_omits_constraint_changes() {
         "EXPLAIN ALTER FOR CREATE TABLE fresh (left_key INT, right_key TEXT, UNIQUE (left_key, right_key))",
     ] {
         let error = rt.exec_err(query);
-        assert!(error.to_string().contains("table-level UNIQUE"), "{error}");
+        assert!(error.to_string().contains("table-level UNIQUE"));
     }
 }

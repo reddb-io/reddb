@@ -39,11 +39,11 @@ fn open(path: &Path, server: Server) -> RedDBRuntime {
         Server::Primary => {
             options = options
                 .with_storage_profile(StorageDeployPreset::PrimaryReplicaSmall.selection())
-                .expect("profile")
+                .expect("")
                 .with_replication(ReplicationConfig::primary());
         }
     }
-    let runtime = RedDBRuntime::with_options(options).expect("runtime");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     if server != Server::Primary {
         assert_eq!(runtime.db().store().is_paged(), server == Server::Paged);
     }
@@ -66,14 +66,14 @@ fn run(rt: &RedDBRuntime, connection: u64, sql: &str) -> crate::runtime::Runtime
 }
 
 fn copy(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).expect("directory");
-    for entry in std::fs::read_dir(from).expect("directory") {
-        let entry = entry.expect("entry");
+    std::fs::create_dir_all(to).expect("");
+    for entry in std::fs::read_dir(from).expect("") {
+        let entry = entry.expect("");
         let target = to.join(entry.file_name());
-        if entry.file_type().expect("type").is_dir() {
+        if entry.file_type().expect("").is_dir() {
             copy(&entry.path(), &target);
         } else {
-            std::fs::copy(entry.path(), target).expect("copy");
+            std::fs::copy(entry.path(), target).expect("");
         }
     }
 }
@@ -82,11 +82,11 @@ fn is_tree(rt: &RedDBRuntime, graph: &str, tree: &str) -> bool {
     match on(rt, 9, &format!("TREE VALIDATE {graph}.{tree}")) {
         Ok(answer) => {
             let row = &answer.result.records[0];
-            assert_eq!(row.get("ok"), Some(&Value::Boolean(true)), "{row:?}");
+            assert_eq!(row.get("ok"), Some(&Value::Boolean(true)));
             true
         }
         Err(error) => {
-            assert!(error.contains("not found"), "{error}");
+            assert!(error.contains("not found"));
             false
         }
     }
@@ -108,9 +108,9 @@ fn an_open_transaction_on_a_primary_takes_back_no_definition() {
 }
 
 fn open_transactions_beside_definitions(server: Server) {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let files = directory.path().join("server");
-    std::fs::create_dir(&files).expect("directory");
+    std::fs::create_dir(&files).expect("");
     let rt = open(&files.join("order.rdb"), server);
     let mut expected = Vec::new();
     for (number, statements) in OPEN.iter().enumerate() {
@@ -177,19 +177,16 @@ fn open_transactions_beside_definitions(server: Server) {
         let what = format!("{statements:?}, {end}");
         let rt = open(&killed.join("order.rdb"), server);
         for tree in ["theirs", "third"] {
-            assert!(
-                is_tree(&rt, &format!("g_{name}"), tree),
-                "{what}: {tree} is gone"
-            );
+            assert!(is_tree(&rt, &format!("g_{name}"), tree));
         }
         for (table, columns) in [
             (format!("t_{name}"), vec!["id", "extra"]),
             (format!("more_t_{name}"), vec!["id", "name"]),
         ] {
             let contract = rt.db().collection_contract(&table);
-            let contract = contract.unwrap_or_else(|| panic!("{what}: {table} is gone"));
+            let contract = contract.unwrap_or_else(|| panic!("{what} {table}"));
             let found: Vec<_> = contract.declared_columns.iter().map(|c| &c.name).collect();
-            assert_eq!(found, columns, "{what}: {table}");
+            assert_eq!(found, columns);
         }
         run(
             &rt,
@@ -199,22 +196,17 @@ fn open_transactions_beside_definitions(server: Server) {
         let committed = end == "COMMIT";
         let has = |part: &str| statements.iter().any(|sql| sql.contains(part));
         if has("CREATE TREE mine") {
-            assert_eq!(
-                is_tree(&rt, &format!("g_{name}"), "mine"),
-                committed,
-                "{what}"
-            );
+            assert_eq!(is_tree(&rt, &format!("g_{name}"), "mine"), committed);
         }
         let old_ended = has("TREE DELETE") || (has("DROP TREE") && !has("CREATE TREE old"));
         assert_eq!(
             is_tree(&rt, &format!("g_{name}"), "old"),
-            !(committed && old_ended),
-            "{what}"
+            !(committed && old_ended)
         );
         if has("{new}") {
             let new = format!("new_{name}");
             let contract = rt.db().collection_contract(&new);
-            assert!(contract.is_some(), "{what}: {new} has no definition");
+            assert!(contract.is_some());
             let rows = rt.db().store().get_collection(&new).map_or(0, |manager| {
                 let mut rows = 0;
                 manager
@@ -222,10 +214,10 @@ fn open_transactions_beside_definitions(server: Server) {
                         rows += 1;
                         true
                     })
-                    .expect("rows");
+                    .expect("");
                 rows
             });
-            assert_eq!(rows, usize::from(committed), "{what}: rows of {new}");
+            assert_eq!(rows, usize::from(committed));
         }
     }
 }
@@ -238,16 +230,16 @@ fn a_rollback_leaves_the_definition_for_the_rows_of_others() {
 }
 
 fn a_rollback_beside_rows_of_others(server: Server) {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let files = directory.path().join("server");
-    std::fs::create_dir(&files).expect("directory");
+    std::fs::create_dir(&files).expect("");
     let rt = open(&files.join("others.rdb"), server);
     run(&rt, 1, "BEGIN");
     run(&rt, 1, "INSERT INTO fresh DOCUMENT VALUES ({\"id\": 1})");
     run(&rt, 2, "INSERT INTO fresh DOCUMENT VALUES ({\"id\": 2})");
     run(&rt, 1, "ROLLBACK");
     let model = |rt: &RedDBRuntime| {
-        let contract = rt.db().collection_contract("fresh").expect("definition");
+        let contract = rt.db().collection_contract("fresh").expect("");
         contract.declared_model
     };
     let before = model(&rt);
@@ -262,9 +254,9 @@ fn a_rollback_beside_rows_of_others(server: Server) {
 
 #[test]
 fn a_full_log_loses_no_definition_in_a_file_without_pages() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let files = directory.path().join("server");
-    std::fs::create_dir(&files).expect("directory");
+    std::fs::create_dir(&files).expect("");
     let rt = open(&files.join("full.rdb"), Server::OneFile);
     let snapshots = || rt.db().store().embedded_wal_overflow_checkpoint_count();
     let columns = |rt: &RedDBRuntime, table: &str| {
@@ -297,24 +289,24 @@ fn a_full_log_loses_no_definition_in_a_file_without_pages() {
             copy(&files, &killed);
             let again = open(&killed.join("full.rdb"), Server::OneFile);
             let expected = columns(&rt, &table);
-            assert!(expected.is_some(), "{sql}");
-            assert_eq!(columns(&again, &table), expected, "{sql}");
+            assert!(expected.is_some());
+            assert_eq!(columns(&again, &table), expected);
         }
         if found_full.iter().all(|times| *times > 0) {
             return;
         }
     }
-    panic!("the log was full {found_full:?} times");
+    panic!("{found_full:?}");
 }
 
 #[test]
 fn a_new_file_of_a_client_library_has_trees() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let files = directory.path().join("client");
-    std::fs::create_dir(&files).expect("directory");
+    std::fs::create_dir(&files).expect("");
     let open = |files: &Path| {
-        let options = RedDBOptions::embedded_single_file(files.join("trees.rdb")).expect("options");
-        RedDBRuntime::with_options(options).expect("runtime")
+        let options = RedDBOptions::embedded_single_file(files.join("trees.rdb")).expect("");
+        RedDBRuntime::with_options(options).expect("")
     };
     let rt = open(&files);
     assert!(!rt.db().store().is_paged());
@@ -329,16 +321,16 @@ fn a_new_file_of_a_client_library_has_trees() {
     run(&rt, 1, "CREATE TABLE after (id INT, name TEXT NOT NULL)");
     run(&rt, 1, "INSERT INTO after (id, name) VALUES (1, 'a')");
     let check = |rt: &RedDBRuntime, nodes: usize, when: &str| {
-        assert!(is_tree(rt, "g", "org"), "{when}");
+        assert!(is_tree(rt, "g", "org"));
         let subtree = run(rt, 1, "SELECT label FROM g WHERE label = 'b'");
-        assert_eq!(subtree.result.records.len(), nodes, "{when}");
+        assert_eq!(subtree.result.records.len(), nodes);
         for table in ["before", "after"] {
             let sql = format!("INSERT INTO {table} (id) VALUES (2)");
             let error = on(rt, 1, &sql).expect_err(when);
-            assert!(error.contains("name"), "{when}: {error}");
+            assert!(error.contains("name"));
         }
         let rows = run(rt, 1, "SELECT id FROM after").result.records;
-        assert_eq!(rows.len(), 1, "{when}");
+        assert_eq!(rows.len(), 1);
     };
     check(&rt, 1, "new");
     let killed = directory.path().join("killed");
@@ -347,7 +339,7 @@ fn a_new_file_of_a_client_library_has_trees() {
 
     run(&rt, 1, "DROP TABLE before");
     run(&rt, 1, "CREATE TABLE before (id INT, name TEXT NOT NULL)");
-    rt.checkpoint().expect("checkpoint");
+    rt.checkpoint().expect("");
     run(&rt, 1, &insert);
     check(&rt, 2, "after a checkpoint");
     drop(rt);

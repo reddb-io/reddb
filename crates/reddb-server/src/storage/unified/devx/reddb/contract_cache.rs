@@ -10,12 +10,9 @@ mod tests {
     use std::sync::Barrier;
 
     fn fixture() -> CollectionContract {
-        let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+        let runtime = crate::RedDBRuntime::in_memory().expect("");
         runtime.exec("KV PUT catalog.item = 1");
-        runtime
-            .db()
-            .collection_contract("catalog")
-            .expect("contract")
+        runtime.db().collection_contract("catalog").expect("")
     }
 
     fn race_rebuild(update: impl FnOnce(&CollectionContractCache), expected: Option<u32>) {
@@ -43,13 +40,13 @@ mod tests {
             loaded.wait();
             update(&cache);
             release.wait();
-            reader.join().expect("loader")
+            reader.join().expect("")
         });
         assert_eq!(
             result.get("catalog").map(|contract| contract.version),
             expected
         );
-        let cached = cache.get_or_load(|| panic!("successful load must be cached"));
+        let cached = cache.get_or_load(|| panic!());
         assert!(Arc::ptr_eq(&result, &cached));
     }
 
@@ -85,10 +82,10 @@ mod tests {
         let cache = CollectionContractCache::default();
         let mut contract = fixture();
         cache.insert(contract.clone());
-        let original = cache.get_or_load(|| panic!("cached"));
+        let original = cache.get_or_load(|| panic!());
         contract.version = 2;
         cache.replace([(contract.name.clone(), Arc::new(contract))].into());
-        let updated = cache.get_or_load(|| panic!("cached"));
+        let updated = cache.get_or_load(|| panic!());
         assert_eq!(original["catalog"].version, 1);
         assert_eq!(updated["catalog"].version, 2);
     }
@@ -104,7 +101,7 @@ mod tests {
         };
 
         assert!(!asks(&without));
-        assert!(!asks(&with), "the answer is kept while nothing changes");
+        assert!(!asks(&with));
         cache.insert(with.clone());
         assert!(asks(&without));
         cache.insert(without.clone());
@@ -114,7 +111,7 @@ mod tests {
         cache.remove(&with.name);
         assert!(!asks(&with));
         cache.invalidate();
-        assert!(asks(&with), "the definitions are read again");
+        assert!(asks(&with));
     }
 
     #[test]
@@ -142,11 +139,7 @@ mod tests {
         }
 
         let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        assert_eq!(
-            loads.load(Ordering::SeqCst),
-            1,
-            "64 cold-start readers must trigger 1 load"
-        );
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
         for r in &results {
             assert!(Arc::ptr_eq(&results[0], r));
         }
@@ -158,14 +151,14 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b56_abba.rdb");
         let rt = crate::RedDBRuntime::with_options(
             crate::RedDBOptions::persistent(&db_path)
                 .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
-                .expect("cluster preset"),
+                .expect(""),
         )
-        .expect("open persistent runtime");
+        .expect("");
         rt.exec("CREATE TABLE seed_tbl (id INT PRIMARY KEY)");
 
         let db = rt.db();
@@ -190,26 +183,18 @@ mod tests {
 
         let started = Instant::now();
         let found = db.collection_contract("seed_tbl");
-        assert!(
-            found.is_some(),
-            "seed_tbl contract must load under outer lock"
-        );
+        assert!(found.is_some());
         let _ = db.has_foreign_keys(Some("seed_tbl"));
         assert!(
             started.elapsed() < Duration::from_secs(2),
-            "collection_contract under vault_publication_lock stalled: {:?}",
+            "{:?}",
             started.elapsed()
         );
 
         drop(_pub_guard);
-        let reader_ok = reader_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("concurrent reader must unblock after vault_publication_lock drops");
-        assert!(
-            reader_ok,
-            "concurrent reader must observe seed_tbl contract"
-        );
-        reader.join().expect("join reader");
+        let reader_ok = reader_rx.recv_timeout(Duration::from_secs(5)).expect("");
+        assert!(reader_ok);
+        reader.join().expect("");
     }
 
     #[test]
@@ -217,15 +202,15 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b56_ddl_stress.rdb");
         let rt = Arc::new(
             crate::RedDBRuntime::with_options(
                 crate::RedDBOptions::persistent(&db_path)
                     .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
-                    .expect("cluster preset"),
+                    .expect(""),
             )
-            .expect("open persistent runtime"),
+            .expect(""),
         );
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -256,17 +241,15 @@ mod tests {
         });
 
         let started = Instant::now();
-        done_rx
-            .recv_timeout(Duration::from_secs(15))
-            .expect("CREATE TABLE under concurrent contract readers must never deadlock");
+        done_rx.recv_timeout(Duration::from_secs(15)).expect("");
         stop.store(true, Ordering::Release);
-        ddl.join().expect("join ddl");
+        ddl.join().expect("");
         for r in readers {
-            r.join().expect("join reader");
+            r.join().expect("");
         }
         assert!(
             started.elapsed() < Duration::from_secs(15),
-            "DDL stress took too long: {:?}",
+            "{:?}",
             started.elapsed()
         );
     }

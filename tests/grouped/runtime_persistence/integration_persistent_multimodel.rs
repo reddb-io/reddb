@@ -248,7 +248,7 @@ fn text_at(result: &RuntimeQueryResult, row: usize, column: &str) -> String {
         Some(Value::Text(value)) => value.to_string(),
         Some(Value::UnsignedInteger(value)) => value.to_string(),
         Some(Value::Integer(value)) => value.to_string(),
-        other => panic!("expected text-like value for {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -256,6 +256,6 @@ fn uint_at(result: &RuntimeQueryResult, row: usize, column: &str) -> u64 {
     match result.result.records[row].get(column) {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected unsigned integer for {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }

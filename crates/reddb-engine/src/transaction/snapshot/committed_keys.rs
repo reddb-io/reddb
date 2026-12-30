@@ -101,7 +101,7 @@ mod tests {
         let next = begin(&m);
         assert_eq!(since(&m, &next, "b"), None);
         assert_eq!(since(&m, &next, "c"), None);
-        assert_eq!(since(&m, &next, "a"), Some(me.xid), "not committed yet");
+        assert_eq!(since(&m, &next, "a"), Some(me.xid));
     }
 
     #[test]
@@ -127,7 +127,7 @@ mod tests {
             m.note_committed_keys(writer, "keys", [format!("k{number}").as_str()]);
         }
         for number in [0, KEYS_FREE, 3 * KEYS_FREE - 1] {
-            assert!(since(&m, &me, &format!("k{number}")).is_some(), "{number}");
+            assert!(since(&m, &me, &format!("k{number}")).is_some());
         }
         assert_eq!(m.committed_keys.lock().last.len(), 3 * KEYS_FREE);
         m.commit(me.xid);
@@ -136,6 +136,6 @@ mod tests {
             m.note_committed_keys(writer, "keys", [number]);
         }
         let left = m.committed_keys.lock().last.len();
-        assert!(left <= 6 * KEYS_FREE, "{left}");
+        assert!(left <= 6 * KEYS_FREE);
     }
 }

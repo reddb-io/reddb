@@ -284,8 +284,8 @@ mod tests {
     fn page_header_round_trips_overflow_type() {
         let header = PageHeader::new(PageType::Overflow, 0);
         let mut buf = [0u8; PAGE_HEADER_SIZE];
-        header.encode(&mut buf).expect("encode");
-        let decoded = PageHeader::decode(&buf).expect("decode");
+        header.encode(&mut buf).expect("");
+        let decoded = PageHeader::decode(&buf).expect("");
         assert_eq!(decoded, header);
         assert_eq!(decoded.page_type, PageType::Overflow);
         assert_eq!(decoded.version, FORMAT_VERSION_V2);
@@ -398,7 +398,7 @@ mod tests {
             let mut buf = Vec::new();
             encode_leaf_cell_v2(flags, key, payload, &mut buf).unwrap();
             let (cell, consumed) = decode_leaf_cell(FORMAT_VERSION_V2, &buf).unwrap();
-            assert_eq!(consumed, buf.len(), "consumed must equal encoded size");
+            assert_eq!(consumed, buf.len());
             assert_eq!(cell.flags, flags);
             assert_eq!(cell.key, key);
             assert_eq!(cell.payload, payload);
@@ -440,7 +440,7 @@ mod tests {
             assert_eq!(cell.payload, *v);
             cursor += n;
         }
-        assert_eq!(cursor, buf.len(), "stream fully consumed");
+        assert_eq!(cursor, buf.len());
     }
 
     #[test]
@@ -510,9 +510,7 @@ mod tests {
         for trunc in 0..buf.len() {
             assert_eq!(
                 decode_leaf_cell(FORMAT_VERSION_V2, &buf[..trunc]).unwrap_err(),
-                PageFormatError::TruncatedCell,
-                "truncation at {} bytes must be rejected",
-                trunc
+                PageFormatError::TruncatedCell
             );
         }
     }

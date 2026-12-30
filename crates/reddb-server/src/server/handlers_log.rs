@@ -199,25 +199,22 @@ mod tests {
 
     #[test]
     fn append_reports_storage_failure() {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = tempfile::tempdir().expect("");
         let config = UnifiedStoreConfig::default().with_embedded_wal_path(directory.path());
         let store = Arc::new(UnifiedStore::with_config(config));
 
         let response =
             handle_log_append_with_store(store, "logs", br#"{"message":"hello"}"#.to_vec());
 
-        assert_eq!(
-            response.status, 500,
-            "failed storage must not be acknowledged"
-        );
+        assert_eq!(response.status, 500);
         assert!(String::from_utf8_lossy(&response.body).contains("\"ok\":false"));
     }
 
     #[test]
     fn append_success_recovers_after_reopen() {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("logs.rdb");
-        let store = Arc::new(UnifiedStore::open(&path).expect("open store"));
+        let store = Arc::new(UnifiedStore::open(&path).expect(""));
 
         let response = handle_log_append_with_store(
             Arc::clone(&store),
@@ -227,7 +224,7 @@ mod tests {
         assert_eq!(response.status, 200);
         drop(store);
 
-        let reopened = Arc::new(UnifiedStore::open(&path).expect("reopen store"));
+        let reopened = Arc::new(UnifiedStore::open(&path).expect(""));
         let log = LogCollection::new(reopened, LogCollectionConfig::new("logs"));
         let entries = log.recent(10);
         assert_eq!(entries.len(), 1);
@@ -239,35 +236,35 @@ mod tests {
 
     #[test]
     fn objects_and_lists_come_back_as_they_were_sent() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let sent = r#"{"message":"paid","user":{"id":7,"tags":["a","b"]},"steps":[1,{"name":"x"}],"ok":true}"#;
         let answer = handle_log_append(&runtime, "events", sent.as_bytes().to_vec());
         assert_eq!(answer.status, 200);
         let answer = handle_log_query(&runtime, "events", &Default::default());
         assert_eq!(answer.status, 200);
-        let answer: JsonValue = json_from_slice(&answer.body).expect("JSON");
+        let answer: JsonValue = json_from_slice(&answer.body).expect("");
         let entry = &answer
             .get("entries")
             .and_then(JsonValue::as_array)
-            .expect("entries")[0];
-        let sent: JsonValue = json_from_slice(sent.as_bytes()).expect("JSON");
+            .expect("")[0];
+        let sent: JsonValue = json_from_slice(sent.as_bytes()).expect("");
         for name in ["message", "user", "steps", "ok"] {
-            assert_eq!(entry.get(name), sent.get(name), "{name}");
+            assert_eq!(entry.get(name), sent.get(name));
         }
     }
 
     #[test]
     fn b361_log_query_finds_entries_on_disk() {
-        let directory = tempfile::tempdir().expect("fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(directory.path().join("logs.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
-        let open = || RedDBRuntime::with_options(options.clone()).expect("runtime");
+        let open = || RedDBRuntime::with_options(options.clone()).expect("");
         let append = |runtime: &RedDBRuntime, number: i64| -> u64 {
             let body = format!("{{\"number\": {number}}}").into_bytes();
             let answer = handle_log_append(runtime, "events", body);
             assert_eq!(answer.status, 200);
-            number_of(&json_from_slice(&answer.body).expect("JSON"), "id") as u64
+            number_of(&json_from_slice(&answer.body).expect(""), "id") as u64
         };
         let query = |runtime: &RedDBRuntime, parameters: &[(&str, String)]| -> Vec<i64> {
             let parameters = parameters
@@ -276,9 +273,9 @@ mod tests {
                 .collect();
             let answer = handle_log_query(runtime, "events", &parameters);
             assert_eq!(answer.status, 200);
-            let answer: JsonValue = json_from_slice(&answer.body).expect("JSON");
+            let answer: JsonValue = json_from_slice(&answer.body).expect("");
             let entries = answer.get("entries").and_then(JsonValue::as_array);
-            let entries = entries.expect("entries").iter();
+            let entries = entries.expect("").iter();
             entries
                 .map(|entry| number_of(entry, "number") as i64)
                 .collect()
@@ -289,23 +286,23 @@ mod tests {
         let ids: Vec<u64> = (0..20).map(|number| append(&runtime, number)).collect();
         let check = |runtime: &RedDBRuntime, count: i64, stage: &str| {
             let newest_first: Vec<i64> = (0..count).rev().collect();
-            assert_eq!(query(runtime, &[]), newest_first, "{stage}");
-            assert_eq!(query(runtime, &limit(3)), newest_first[..3], "{stage}");
-            assert!(query(runtime, &limit(0)).is_empty(), "{stage}");
+            assert_eq!(query(runtime, &[]), newest_first);
+            assert_eq!(query(runtime, &limit(3)), newest_first[..3]);
+            assert!(query(runtime, &limit(0)).is_empty());
             let since = ("since", ids[5].to_string());
             let after: Vec<i64> = (5..count).collect();
-            assert_eq!(query(runtime, &[since.clone()]), after, "{stage}");
+            assert_eq!(query(runtime, &[since.clone()]), after);
             let page = query(runtime, &[since, ("limit", "4".to_string())]);
-            assert_eq!(page, [5, 6, 7, 8], "{stage}");
+            assert_eq!(page, [5, 6, 7, 8]);
         };
         check(&runtime, 20, "in memory");
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         let in_memory = {
             let store = runtime.db().store();
-            let manager = store.get_collection("events").expect("events");
+            let manager = store.get_collection("events").expect("");
             manager.query_all(|_| true).len()
         };
-        assert_eq!(in_memory, 0, "the checkpoint must move the entries to disk");
+        assert_eq!(in_memory, 0);
         check(&runtime, 20, "on disk");
         drop(runtime);
         let runtime = open();

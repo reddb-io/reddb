@@ -1657,21 +1657,20 @@ mod tests {
 
     #[tokio::test]
     async fn healthy_replica_progress_coalesces_without_blocking_cursor_publication() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime boots");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let writer = ReplicaHealthWriter::start(runtime.clone());
         {
             let _write = writer.write_lock.lock();
             writer.publish();
             writer.publish();
-            let cursor = RedDBRuntime::replica_cursor_config(10, None, 12, Some(2))
-                .expect("prepare durable replay progress");
+            let cursor = RedDBRuntime::replica_cursor_config(10, None, 12, Some(2)).expect("");
             runtime
                 .inner
                 .db
                 .snapshot()
                 .store()
                 .publish_replica_control(None, &cursor)
-                .expect("replay cursor can publish while the health worker is blocked");
+                .expect("");
             assert_eq!(runtime.config_u64("replication.last_applied_lsn", 0), 10);
             assert_eq!(
                 runtime.config_u64("replication.last_seen_primary_lsn", 0),
@@ -1688,7 +1687,7 @@ mod tests {
             }
         })
         .await
-        .expect("the queued healthy state is persisted");
+        .expect("");
         assert_eq!(
             runtime.config_u64("replication.last_seen_primary_lsn", 0),
             12
@@ -1727,9 +1726,9 @@ mod tests {
             let primary = RedDBRuntime::with_options(
                 RedDBOptions::temporary().with_replication(ReplicationConfig::primary()),
             )
-            .expect("primary");
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-            let address = listener.local_addr().expect("address");
+            .expect("");
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+            let address = listener.local_addr().expect("");
             let endpoint = format!("http://{address}");
             let mut config = ReplicationConfig::replica(endpoint.clone());
             config.poll_interval_ms = 20;
@@ -1738,8 +1737,8 @@ mod tests {
                     .with_replication(config)
                     .with_replica_loop_enabled(false),
             )
-            .expect("replica");
-            let log = primary.primary_replication().expect("primary replication");
+            .expect("");
+            let log = primary.primary_replication().expect("");
             let valid = log.register_replica(replica.resolve_replica_id()) + 1;
             let rejected = valid + 1;
             let refresh = |lsn| ChangeRecord::for_refresh(lsn, lsn, "items", vec![]).encode();
@@ -1761,7 +1760,7 @@ mod tests {
                 })),
             );
             let task = tokio::spawn(async move {
-                server.serve_on(listener).await.expect("gRPC server");
+                server.serve_on(listener).await.expect("");
             });
             replica.start_replica_loop(endpoint);
             let metrics = &replica.inner.replica_apply_metrics;
@@ -1777,15 +1776,12 @@ mod tests {
             replica.stop_replica_loop();
             task.abort();
             let error = replica.config_string("replication.last_error", "");
-            assert!(retried.is_ok(), "did not retry rejected record: {error}");
+            assert!(retried.is_ok());
             assert_eq!(
                 replica.config_string("replication.state", ""),
                 "apply_error"
             );
-            assert!(
-                error.contains(&format!("{expected_error}{rejected}")),
-                "unexpected error: {error}"
-            );
+            assert!(error.contains(&format!("{expected_error}{rejected}")));
             assert_eq!(replica.config_u64("replication.last_applied_lsn", 0), valid);
             assert_eq!(
                 replica.config_u64("replication.last_seen_primary_lsn", 0),
@@ -1806,9 +1802,9 @@ mod tests {
         let primary = RedDBRuntime::with_options(
             RedDBOptions::temporary().with_replication(ReplicationConfig::primary()),
         )
-        .expect("primary");
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("address");
+        .expect("");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let address = listener.local_addr().expect("");
         let endpoint = format!("http://{address}");
         let mut config = ReplicationConfig::replica(endpoint.clone());
         config.poll_interval_ms = 20;
@@ -1818,8 +1814,8 @@ mod tests {
                 .with_replication(config)
                 .with_replica_loop_enabled(false),
         )
-        .expect("replica");
-        let log = primary.primary_replication().expect("primary replication");
+        .expect("");
+        let log = primary.primary_replication().expect("");
         let first = log.register_replica(replica.resolve_replica_id()) + 1;
 
         let server = RedDBGrpcServer::with_options(
@@ -1835,7 +1831,7 @@ mod tests {
             })),
         );
         let task = tokio::spawn(async move {
-            server.serve_on(listener).await.expect("gRPC server");
+            server.serve_on(listener).await.expect("");
         });
         let gaps = &replica.inner.replica_apply_metrics.gap_total;
         let applied = || replica.config_u64("replication.last_applied_lsn", 0);
@@ -1853,8 +1849,7 @@ mod tests {
                     (lsn, record.encode())
                 })
                 .collect();
-            log.try_append_logical_records(&mut records)
-                .expect("append");
+            log.try_append_logical_records(&mut records).expect("");
         };
         replica.start_replica_loop(endpoint.clone());
         let mut last = first;
@@ -1866,7 +1861,7 @@ mod tests {
             for _ in 0..4 {
                 let (reached, go_on) = hold_before_joining(&endpoint);
                 append(last + 1, 1);
-                reached.acquire().await.expect("held").forget();
+                reached.acquire().await.expect("").forget();
                 for from in [last + 2, last + 6] {
                     append(from, 4);
                     while sent() < from + 3 {
@@ -1887,8 +1882,8 @@ mod tests {
         let finished = tokio::time::timeout(Duration::from_secs(60), rounds).await;
         replica.stop_replica_loop();
         task.abort();
-        assert_eq!(gaps.load(AtomicOrdering::Relaxed), 0, "a chunk was lost");
-        assert!(finished.is_ok(), "stopped at {} after {last}", applied());
+        assert_eq!(gaps.load(AtomicOrdering::Relaxed), 0);
+        assert!(finished.is_ok(), "{} {last}", applied());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1902,9 +1897,9 @@ mod tests {
         let primary = RedDBRuntime::with_options(
             RedDBOptions::temporary().with_replication(ReplicationConfig::primary()),
         )
-        .expect("primary");
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("address");
+        .expect("");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let address = listener.local_addr().expect("");
         let endpoint = format!("http://{address}");
 
         let server = RedDBGrpcServer::with_options(
@@ -1920,7 +1915,7 @@ mod tests {
             })),
         );
         let task = tokio::spawn(async move {
-            server.serve_on(listener).await.expect("gRPC server");
+            server.serve_on(listener).await.expect("");
         });
 
         primary.exec("CREATE TABLE bidi_t (id INTEGER PRIMARY KEY, v TEXT)");
@@ -1929,10 +1924,10 @@ mod tests {
         assert!(head >= 2);
 
         let channel = tonic::transport::Endpoint::from_shared(endpoint)
-            .expect("endpoint")
+            .expect("")
             .connect()
             .await
-            .expect("connect");
+            .expect("");
         let mut client = RedDbClient::new(channel);
         let (tx, rx) = tokio::sync::mpsc::channel::<crate::grpc::proto::WalStreamBidiRequest>(16);
         tx.send(crate::grpc::proto::WalStreamBidiRequest {
@@ -1951,20 +1946,20 @@ mod tests {
             ack: None,
         })
         .await
-        .expect("send open");
+        .expect("");
 
         let mut inbound = client
             .stream_wal_bidi(tokio_stream::wrappers::ReceiverStream::new(rx))
             .await
-            .expect("open StreamWalBidi")
+            .expect("")
             .into_inner();
         let mut seen_lsn = 0u64;
         while seen_lsn < head {
             let chunk = tokio::time::timeout(Duration::from_secs(5), inbound.message())
                 .await
-                .expect("chunk timeout")
-                .expect("chunk status")
-                .expect("chunk");
+                .expect("")
+                .expect("")
+                .expect("");
             if let Some(last) = chunk.records.last() {
                 seen_lsn = seen_lsn.max(last.lsn);
             }
@@ -1979,7 +1974,7 @@ mod tests {
             }),
         })
         .await
-        .expect("send inline ack");
+        .expect("");
 
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -1994,7 +1989,7 @@ mod tests {
             }
         })
         .await
-        .expect("primary must observe inline bidi ACK");
+        .expect("");
 
         drop(tx);
         task.abort();
@@ -2016,7 +2011,7 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let primary_path = dir.path().join("primary_pvc.rdb");
         let replica_path = dir.path().join("replica_pvc.rdb");
         let dns_endpoint = format!(
@@ -2028,13 +2023,13 @@ mod tests {
             .worker_threads(2)
             .enable_all()
             .build()
-            .expect("primary 1 tokio rt");
+            .expect("");
         let primary1 = RedDBRuntime::with_options(
             RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary()),
         )
-        .expect("primary 1");
-        let listener1 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 1");
-        let addr1 = listener1.local_addr().expect("addr 1");
+        .expect("");
+        let listener1 = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let addr1 = listener1.local_addr().expect("");
         let target1 = format!("http://{addr1}");
         TEST_REPLICA_DNS_OVERRIDES
             .get_or_init(|| parking_lot::RwLock::new(std::collections::HashMap::new()))
@@ -2062,7 +2057,7 @@ mod tests {
                 .with_replication(rep_cfg)
                 .with_replica_loop_enabled(false),
         )
-        .expect("replica");
+        .expect("");
         replica.start_replica_loop(dns_endpoint.clone());
 
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2074,7 +2069,7 @@ mod tests {
             }
         })
         .await
-        .expect("replica connected to primary 1");
+        .expect("");
         let p1_clone = primary1.clone();
         let head1 = tokio::task::spawn_blocking(move || {
             p1_clone.exec("CREATE TABLE b49_items (id INTEGER PRIMARY KEY, phase TEXT)");
@@ -2085,41 +2080,41 @@ mod tests {
                 let lsn = p1_clone.primary_logical_head_lsn();
                 p1_clone
                     .enforce_commit_policy_for_policy(lsn, CommitPolicy::AckN(1))
-                    .expect("ack_n=1 before rotation");
+                    .expect("");
             }
             p1_clone
                 .primary_replication()
-                .expect("primary 1 repl")
+                .expect("")
                 .sync_durable_projections()
-                .expect("sync projections before pod delete");
+                .expect("");
             p1_clone.primary_logical_head_lsn()
         })
         .await
-        .expect("primary 1 writes");
+        .expect("");
 
         let r_wait1 = replica.clone();
         tokio::task::spawn_blocking(move || {
             r_wait1
                 .wait_for_lsn(head1, Duration::from_secs(5))
-                .expect("wait_for_lsn runtime")
-                .expect("replica reached head1");
+                .expect("")
+                .expect("");
         })
         .await
-        .expect("wait1");
+        .expect("");
         drop(primary1);
         tokio::task::spawn_blocking(move || {
             rt1.shutdown_timeout(Duration::from_secs(2));
         })
         .await
-        .expect("shutdown primary 1 runtime");
+        .expect("");
 
         let primary2 = RedDBRuntime::with_options(
             RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary()),
         )
-        .expect("primary 2 reopened from PVC");
-        let listener2 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 2");
-        let addr2 = listener2.local_addr().expect("addr 2");
-        assert_ne!(addr1, addr2, "rotated primary pod must bind a new endpoint");
+        .expect("");
+        let listener2 = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let addr2 = listener2.local_addr().expect("");
+        assert_ne!(addr1, addr2);
         let target2 = format!("http://{addr2}");
         let server2 = RedDBGrpcServer::with_options(
             primary2.clone(),
@@ -2138,7 +2133,7 @@ mod tests {
         });
         TEST_REPLICA_DNS_OVERRIDES
             .get()
-            .expect("dns map")
+            .expect("")
             .write()
             .insert(dns_endpoint.clone(), target2);
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2154,7 +2149,7 @@ mod tests {
             }
         })
         .await
-        .expect("replica must re-resolve rotated primary endpoint and re-ACK without restart");
+        .expect("");
         let p2_clone = primary2.clone();
         let head2 = tokio::task::spawn_blocking(move || {
             for i in 4..=6i64 {
@@ -2164,29 +2159,28 @@ mod tests {
                 let lsn = p2_clone.primary_logical_head_lsn();
                 p2_clone
                     .enforce_commit_policy_for_policy(lsn, CommitPolicy::AckN(1))
-                    .expect("ack_n=1 must succeed after primary Pod IP rotation");
+                    .expect("");
             }
             p2_clone.primary_logical_head_lsn()
         })
         .await
-        .expect("primary 2 writes");
+        .expect("");
         assert!(head2 > head1);
 
         let r_wait2 = replica.clone();
         tokio::task::spawn_blocking(move || {
             r_wait2
                 .wait_for_lsn(head2, Duration::from_secs(5))
-                .expect("wait_for_lsn runtime")
-                .expect("replica reached head2 after rotation");
+                .expect("")
+                .expect("");
         })
         .await
-        .expect("wait2");
+        .expect("");
 
         let count_res = replica.exec("SELECT COUNT(*) AS cnt FROM b49_items");
         assert_eq!(
             count_res.result.records[0].get("cnt"),
-            Some(&Value::Integer(6)),
-            "replica must retain all rows written before and after primary Pod IP rotation"
+            Some(&Value::Integer(6))
         );
 
         replica.stop_replica_loop();
@@ -2218,9 +2212,9 @@ mod tests {
         let primary1 = RedDBRuntime::with_options(
             RedDBOptions::temporary().with_replication(ReplicationConfig::primary()),
         )
-        .expect("primary 1");
-        let listener1 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 1");
-        let addr1 = listener1.local_addr().expect("addr 1");
+        .expect("");
+        let listener1 = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let addr1 = listener1.local_addr().expect("");
         TEST_REPLICA_DNS_OVERRIDES
             .get_or_init(|| parking_lot::RwLock::new(std::collections::HashMap::new()))
             .write()
@@ -2246,12 +2240,10 @@ mod tests {
                 .with_replication(ReplicationConfig::replica(dns_endpoint.clone()))
                 .with_replica_loop_enabled(false),
         )
-        .expect("replica");
-        let client1 = connect_replica_client(&dns_endpoint)
-            .await
-            .expect("connect primary 1");
+        .expect("");
+        let client1 = connect_replica_client(&dns_endpoint).await.expect("");
         let (client_tx, client_rx) = tokio::sync::watch::channel(client1);
-        let auth = crate::replication::request_auth::ReplicaRequestAuth::from_env().expect("auth");
+        let auth = crate::replication::request_auth::ReplicaRequestAuth::from_env().expect("");
         let obs_task = tokio::spawn(replica.clone().observe_volumes(
             client_rx,
             auth,
@@ -2263,17 +2255,17 @@ mod tests {
         let primary2 = RedDBRuntime::with_options(
             RedDBOptions::temporary().with_replication(ReplicationConfig::primary()),
         )
-        .expect("primary 2");
+        .expect("");
         primary2
             .primary_replication()
-            .expect("primary 2 repl")
+            .expect("")
             .register_replica("b49-vol-rep".into());
         let p2_id = primary2.node_id();
-        let listener2 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 2");
-        let addr2 = listener2.local_addr().expect("addr 2");
+        let listener2 = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let addr2 = listener2.local_addr().expect("");
         TEST_REPLICA_DNS_OVERRIDES
             .get()
-            .expect("dns map")
+            .expect("")
             .write()
             .insert(dns_endpoint.clone(), format!("http://{addr2}"));
         let server2 = RedDBGrpcServer::with_options(
@@ -2292,9 +2284,7 @@ mod tests {
             let _ = server2.serve_on(listener2).await;
         });
 
-        let client2 = connect_replica_client(&dns_endpoint)
-            .await
-            .expect("connect primary 2");
+        let client2 = connect_replica_client(&dns_endpoint).await.expect("");
         let _ = client_tx.send(client2);
 
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2308,7 +2298,7 @@ mod tests {
             }
         })
         .await
-        .expect("observe_volumes must switch to rotated primary endpoint");
+        .expect("");
 
         drop(client_tx);
         obs_task.abort();
@@ -2322,7 +2312,7 @@ mod tests {
         use crate::{GrpcServerOptions, RedDBGrpcServer};
         use std::time::Duration;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let primary_path = dir.path().join("primary.rdb");
         let replica_path = dir.path().join("replica.rdb");
 
@@ -2330,10 +2320,10 @@ mod tests {
         let primary = RedDBRuntime::with_options(
             RedDBOptions::persistent(&primary_path).with_replication(primary_cfg),
         )
-        .expect("primary");
+        .expect("");
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("address");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let address = listener.local_addr().expect("");
         let endpoint = format!("http://{address}");
         let server = RedDBGrpcServer::with_options(
             primary.clone(),
@@ -2348,7 +2338,7 @@ mod tests {
             })),
         );
         let task = tokio::spawn(async move {
-            server.serve_on(listener).await.expect("gRPC server");
+            server.serve_on(listener).await.expect("");
         });
 
         let mut rep_cfg = ReplicationConfig::replica(endpoint.clone());
@@ -2358,7 +2348,7 @@ mod tests {
                 .with_replication(rep_cfg)
                 .with_replica_loop_enabled(false),
         )
-        .expect("replica");
+        .expect("");
         let replica_id = replica.resolve_replica_id();
         replica.start_replica_loop(endpoint);
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2370,7 +2360,7 @@ mod tests {
             }
         })
         .await
-        .expect("replica connected to primary");
+        .expect("");
         let p_clone = primary.clone();
         let head = tokio::task::spawn_blocking(move || {
             p_clone.exec("CREATE TABLE wf_items (id INTEGER PRIMARY KEY, val INTEGER)");
@@ -2382,22 +2372,22 @@ mod tests {
                 let lsn = p_clone.primary_logical_head_lsn();
                 p_clone
                     .enforce_commit_policy_for_policy(lsn, CommitPolicy::AckN(1))
-                    .expect("ack_n=1 must wake on WAL-first durable_lsn");
+                    .expect("");
             }
             p_clone.primary_logical_head_lsn()
         })
         .await
-        .expect("primary writes");
+        .expect("");
         assert!(head >= 41);
         let r_wait = replica.clone();
         tokio::task::spawn_blocking(move || {
             r_wait
                 .wait_for_lsn(head, Duration::from_secs(10))
-                .expect("wait_for_lsn runtime")
-                .expect("wait_for_lsn must reach primary head");
+                .expect("")
+                .expect("");
         })
         .await
-        .expect("wait task");
+        .expect("");
 
         let count_res = replica.exec("SELECT COUNT(*) AS cnt, SUM(val) AS total FROM wf_items");
         assert_eq!(
@@ -2410,19 +2400,19 @@ mod tests {
         );
         primary
             .primary_replication()
-            .expect("primary repl")
+            .expect("")
             .sync_durable_projections()
-            .expect("sync primary projections");
+            .expect("");
         assert!(
             primary
                 .primary_replication()
-                .expect("primary repl")
+                .expect("")
                 .durable_projection_lsn()
                 >= head
         );
         let promoted = replica
             .promote_to_primary_in_process(&replica_id, 2, head)
-            .expect("hot promote replica");
+            .expect("");
         assert_eq!(promoted.term, 2);
         let post_promote = replica.exec("SELECT COUNT(*) AS cnt FROM wf_items");
         assert_eq!(
@@ -2442,21 +2432,21 @@ mod tests {
         use crate::{GrpcServerOptions, RedDBGrpcServer};
         use std::time::Duration;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let primary_path = dir.path().join("b48_primary.rdb");
         let replica_path = dir.path().join("b48_replica.rdb");
 
         let primary = RedDBRuntime::with_options(
             RedDBOptions::persistent(&primary_path)
                 .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
-                .expect("primary profile")
+                .expect("")
                 .with_durability_mode(DurabilityMode::WalDurableGrouped)
                 .with_replication(ReplicationConfig::primary()),
         )
-        .expect("primary");
+        .expect("");
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("address");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let address = listener.local_addr().expect("");
         let endpoint = format!("http://{address}");
         let server = RedDBGrpcServer::with_options(
             primary.clone(),
@@ -2479,12 +2469,12 @@ mod tests {
         let replica = RedDBRuntime::with_options(
             RedDBOptions::persistent(&replica_path)
                 .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
-                .expect("replica profile")
+                .expect("")
                 .with_durability_mode(DurabilityMode::WalDurableGrouped)
                 .with_replication(rep_cfg)
                 .with_replica_loop_enabled(false),
         )
-        .expect("replica");
+        .expect("");
         let replica_id = replica.resolve_replica_id();
         replica.start_replica_loop(endpoint);
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2496,7 +2486,7 @@ mod tests {
             }
         })
         .await
-        .expect("replica connected to primary");
+        .expect("");
         let p_clone = primary.clone();
         let head = tokio::task::spawn_blocking(move || {
             p_clone.exec("CREATE KV bench");
@@ -2509,7 +2499,7 @@ mod tests {
                 let lsn = p_clone.primary_logical_head_lsn();
                 p_clone
                     .enforce_commit_policy_for_policy(lsn, CommitPolicy::AckN(1))
-                    .expect("ack_n=1 kv overwrite");
+                    .expect("");
             }
             for _ in 0..40usize {
                 p_clone.exec("KV INCR bench.hits");
@@ -2527,46 +2517,40 @@ mod tests {
                 let lsn = p_clone.primary_logical_head_lsn();
                 p_clone
                     .enforce_commit_policy_for_policy(lsn, CommitPolicy::AckN(1))
-                    .expect("strict ack_n=1");
+                    .expect("");
             }
             p_clone.primary_logical_head_lsn()
         })
         .await
-        .expect("primary kv writes");
-        assert!(head >= 240, "expected >= 240 logical LSNs, got {head}");
+        .expect("");
+        assert!(head >= 240);
 
         let r_wait = replica.clone();
         tokio::task::spawn_blocking(move || {
             r_wait
                 .wait_for_lsn(head, Duration::from_secs(15))
-                .expect("wait_for_lsn runtime")
-                .expect("replica must apply all KV writes");
+                .expect("")
+                .expect("");
         })
         .await
-        .expect("wait task");
-        let plan = replica
-            .primary_replica_file_plan()
-            .expect("replica file plan");
+        .expect("");
+        let plan = replica.primary_replica_file_plan().expect("");
         let manifest_path = plan.relay_manifest_path(&replica_id);
         let segment_count = if manifest_path.exists() {
             reddb_file::ReplicaRelayLogManifest::read_from_path(&manifest_path)
-                .expect("replica relay manifest")
+                .expect("")
                 .segments
                 .len()
         } else {
             0
         };
-        assert!(
-            segment_count <= 8,
-            "B-48 regression: KV overwrites fell off the WAL-first fast path and created {segment_count} relay segments",
-        );
+        assert!(segment_count <= 8);
         for k in 0..20usize {
             let p_val = primary.exec(&format!("KV GET bench.k{k}"));
             let r_val = replica.exec(&format!("KV GET bench.k{k}"));
             assert_eq!(
                 p_val.result.records[0].get("value"),
-                r_val.result.records[0].get("value"),
-                "key bench.k{k} diverged"
+                r_val.result.records[0].get("value")
             );
         }
         assert_eq!(
@@ -2587,7 +2571,7 @@ mod tests {
         assert_eq!(r_list.result.records.len(), 23);
         let promoted = replica
             .promote_to_primary_in_process(&replica_id, 2, head)
-            .expect("hot promote replica");
+            .expect("");
         assert_eq!(promoted.term, 2);
         assert_eq!(
             replica.exec("KV GET bench.hits").result.records[0].get("value"),
@@ -2606,22 +2590,22 @@ mod tests {
         use crate::{GrpcServerOptions, RedDBGrpcServer};
         use std::time::Duration;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let open = |name: &str, replication| {
             RedDBRuntime::with_options(
                 RedDBOptions::persistent(dir.path().join(name))
                     .with_storage_profile(
                         StorageDeployPreset::PrimaryReplicaProductionHa.selection(),
                     )
-                    .expect("profile")
+                    .expect("")
                     .with_replication(replication)
                     .with_replica_loop_enabled(false),
             )
             .expect(name)
         };
         let primary = open("primary.rdb", ReplicationConfig::primary());
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("address");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let address = listener.local_addr().expect("");
         let endpoint = format!("http://{address}");
         let server = RedDBGrpcServer::with_options(
             primary.clone(),
@@ -2667,16 +2651,16 @@ mod tests {
             assert_eq!((rows(&writer), rows(&reader)), (1, 1));
 
             let store = reader.db().store();
-            let items = store.get_collection("items").expect("items");
+            let items = store.get_collection("items").expect("");
             for row in items.query_all(|_| true) {
-                store.delete("items", row.id).expect("lose the row");
+                store.delete("items", row.id).expect("");
             }
             run("DELETE FROM items WHERE id = 1");
             run("INSERT INTO items (id) VALUES (2)");
             assert_eq!((rows(&writer), rows(&reader)), (1, 1));
         })
         .await
-        .expect("statements");
+        .expect("");
 
         replica.stop_replica_loop();
         task.abort();
@@ -2692,9 +2676,9 @@ mod tests {
         let primary = RedDBRuntime::with_options(
             RedDBOptions::temporary().with_replication(ReplicationConfig::primary()),
         )
-        .expect("primary");
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("address");
+        .expect("");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let address = listener.local_addr().expect("");
         let endpoint = format!("http://{address}");
 
         let server = RedDBGrpcServer::with_options(
@@ -2710,7 +2694,7 @@ mod tests {
             })),
         );
         let task = tokio::spawn(async move {
-            server.serve_on(listener).await.expect("gRPC server");
+            server.serve_on(listener).await.expect("");
         });
 
         let mut cfg = ReplicationConfig::replica(endpoint.clone());
@@ -2720,7 +2704,7 @@ mod tests {
                 .with_replication(cfg)
                 .with_replica_loop_enabled(false),
         )
-        .expect("replica");
+        .expect("");
         replica.start_replica_loop(endpoint);
         primary
             .exec("CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant TEXT, balance INTEGER)");
@@ -2741,7 +2725,7 @@ mod tests {
             }
         })
         .await
-        .expect("empty table, PK index, and secondary index must replicate to replica");
+        .expect("");
         for i in 1..=25i64 {
             primary.exec(&format!(
                 "INSERT INTO accounts (id, tenant, balance) VALUES ({i}, 't-{}', {})",
@@ -2764,7 +2748,7 @@ mod tests {
             }
         })
         .await
-        .expect("all 25 rows must replicate to replica");
+        .expect("");
         let pk_res = replica.exec("SELECT id, balance FROM accounts WHERE id = 17");
         assert_eq!(pk_res.result.records.len(), 1);
         assert_eq!(
@@ -2792,10 +2776,7 @@ mod tests {
             tonic::Status::resource_exhausted("record too large"),
             tonic::Status::data_loss("invalid chunk"),
         ] {
-            assert!(
-                !should_fallback_to_legacy_wal(&status),
-                "must not downgrade after {status}"
-            );
+            assert!(!should_fallback_to_legacy_wal(&status));
         }
     }
 
@@ -2827,7 +2808,7 @@ mod tests {
 
     #[test]
     fn replication_health_persists_catchup_mode_for_operator_state() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime boots");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.persist_replication_health_with_catchup_mode(
             "reclone_required",
             "no usable basebackup is available",
@@ -2852,7 +2833,7 @@ mod tests {
 
     #[test]
     fn repeated_replication_health_does_not_persist_a_new_timestamp() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime boots");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.persist_replication_health("connecting", "primary unavailable", None, None);
         runtime
             .inner
@@ -2863,22 +2844,14 @@ mod tests {
 
         runtime.persist_replication_health("connecting", "primary unavailable", None, None);
 
-        assert_eq!(
-            runtime.config_u64("replication.updated_at_unix_ms", 0),
-            7,
-            "an unchanged retry must not create durable storage churn"
-        );
+        assert_eq!(runtime.config_u64("replication.updated_at_unix_ms", 0), 7);
         runtime.persist_replication_health("healthy", "", Some(3), Some(1));
-        assert_ne!(
-            runtime.config_u64("replication.updated_at_unix_ms", 0),
-            7,
-            "a real health transition must still be persisted"
-        );
+        assert_ne!(runtime.config_u64("replication.updated_at_unix_ms", 0), 7);
     }
 
     #[test]
     fn reconnecting_replica_retains_the_last_observed_primary_frontier() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime boots");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.persist_replication_health("healthy", "", Some(42), Some(7));
 
         runtime.persist_replication_health("connecting", "primary unavailable", None, None);
@@ -2905,7 +2878,7 @@ mod tests {
         let mut copies = UnusableCopies::default();
         let lost = NewCopyError::Interrupted("connection reset".into());
         let last = (0..40).map(|_| copies.note(&lost, 100)).last();
-        let (state, _, wait) = last.expect("last failure");
+        let (state, _, wait) = last.expect("");
         assert_eq!((state, seconds(wait)), ("rebootstrap_error", 60.0));
     }
 
@@ -2923,7 +2896,7 @@ mod tests {
 
     #[test]
     fn rejoin_startup_consumes_follow_wal_plan() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime boots");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.inner.db.snapshot().store().set_config_tree(
             "replication",
             &crate::json!({
@@ -2945,7 +2918,7 @@ mod tests {
 
     #[test]
     fn rejoin_startup_blocks_until_rewind_or_reclone_is_executed() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime boots");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.inner.db.snapshot().store().set_config_tree(
             "replication",
             &crate::json!({
@@ -2968,7 +2941,7 @@ mod tests {
 
     #[test]
     fn rejoin_startup_does_not_trust_last_applied_lsn_without_rewind_confirmation() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime boots");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.inner.db.snapshot().store().set_config_tree(
             "replication",
             &crate::json!({
@@ -2996,7 +2969,7 @@ mod tests {
 
     #[test]
     fn rejoin_startup_consumes_rewind_plan_after_confirmed_physical_rewind() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime boots");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.inner.db.snapshot().store().set_config_tree(
             "replication",
             &crate::json!({
@@ -3021,7 +2994,7 @@ mod tests {
 
     #[test]
     fn rejoin_startup_schedules_reclone_without_wal_apply() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime boots");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.inner.db.snapshot().store().set_config_tree(
             "replication",
             &crate::json!({
@@ -3046,19 +3019,19 @@ mod tests {
 
     #[test]
     fn causal_replay_condvar_wakes_immediately_on_watermark_publish() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("causal_condvar.rdb");
         drop(
             RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
             )
-            .expect("seed db"),
+            .expect(""),
         );
         let mut options = RedDBOptions::persistent(&path).with_replication(
             crate::replication::ReplicationConfig::replica("http://127.0.0.1:1"),
         );
         options.replica_loop_enabled = false;
-        let runtime = RedDBRuntime::with_options(options).expect("replica runtime");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         let notifier = runtime.clone();
         let bookmark = crate::replication::CausalBookmark::new(
             crate::replication::DEFAULT_REPLICATION_TERM,
@@ -3078,9 +3051,7 @@ mod tests {
             if timed {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             } else {
-                ready
-                    .recv_timeout(timeout)
-                    .expect("reader reached the causal wait");
+                ready.recv_timeout(timeout).expect("");
             }
             notifier.publish_replica_watermark(Some(ReplicaReplayWatermark {
                 term: crate::replication::DEFAULT_REPLICATION_TERM,
@@ -3091,18 +3062,12 @@ mod tests {
 
         let outcome = runtime
             .wait_for_causal_replay(&bookmark, timeout)
-            .expect("wait_for_causal_replay must not error");
+            .expect("");
         let elapsed = started.elapsed();
-        handle.join().expect("notifier thread");
-        assert!(
-            outcome.is_ok(),
-            "expected causal watermark reached, got {outcome:?}"
-        );
+        handle.join().expect("");
+        assert!(outcome.is_ok());
         if timed {
-            assert!(
-                elapsed < std::time::Duration::from_millis(250),
-                "causal replay including publisher startup took {elapsed:?}"
-            );
+            assert!(elapsed < std::time::Duration::from_millis(250));
         }
 
         let next = crate::replication::CausalBookmark::new(
@@ -3122,28 +3087,25 @@ mod tests {
 
     #[test]
     fn replica_runtime_drop_terminates_background_replica_loop_and_releases_lock() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("replica_clean_drop.rdb");
         drop(
             RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
             )
-            .expect("seed db"),
+            .expect(""),
         );
         let options = RedDBOptions::persistent(&path).with_replication(
             crate::replication::ReplicationConfig::replica("http://127.0.0.1:1"),
         );
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("replica runtime");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
         std::thread::sleep(std::time::Duration::from_millis(30));
 
         let drop_start = std::time::Instant::now();
         drop(runtime);
         let drop_elapsed = drop_start.elapsed();
-        assert!(
-            drop_elapsed < std::time::Duration::from_secs(2),
-            "dropping a replica runtime must stop the background loop promptly, took {drop_elapsed:?}"
-        );
-        let reopened = RedDBRuntime::with_options(options).expect("reopen replica after drop");
+        assert!(drop_elapsed < std::time::Duration::from_secs(2));
+        let reopened = RedDBRuntime::with_options(options).expect("");
         drop(reopened);
     }
 
@@ -3153,11 +3115,11 @@ mod tests {
             crate::replication::ReplicationConfig::primary()
                 .with_quorum(crate::replication::QuorumConfig::sync(1)),
         );
-        let runtime = RedDBRuntime::with_options(options).expect("primary runtime");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         runtime.write_gate().flow_control().configure_soft_target(2);
         runtime
             .primary_replication()
-            .expect("primary replication")
+            .expect("")
             .register_replica("stalled-sync-replica".to_string());
 
         runtime.exec("CREATE TABLE fc_items (id INT)");
@@ -3168,8 +3130,7 @@ mod tests {
         assert!(
             err.to_string().to_ascii_lowercase().contains("throttl")
                 || err.to_string().to_ascii_lowercase().contains("lag")
-                || matches!(err, RedDBError::ReadOnly(_)),
-            "expected flow-control rejection, got {err}"
+                || matches!(err, RedDBError::ReadOnly(_))
         );
     }
 
@@ -3223,8 +3184,7 @@ mod tests {
 
         for rec in &samples {
             let compact = rec.encode_compact();
-            let peeked = peek_compact_change_header(&compact)
-                .expect("valid RCB1 frame must peek without allocations");
+            let peeked = peek_compact_change_header(&compact).expect("");
             assert_eq!(
                 peeked,
                 CompactChangeHeader {
@@ -3287,7 +3247,7 @@ mod tests {
             None,
             3,
         )
-        .expect("overflow chunk must be deferred");
+        .expect("");
         assert_eq!(deferred.0.records[0].lsn, 4);
         let mut target2 = mk_chunk(&[1], 1, false);
         let deferred_rb = merge_wal_chunk_into(
@@ -3297,7 +3257,7 @@ mod tests {
             None,
             10,
         )
-        .expect("rebootstrap notice must be deferred");
+        .expect("");
         assert!(deferred_rb.0.needs_rebootstrap);
     }
 
@@ -3314,19 +3274,19 @@ mod tests {
             let profile = crate::StorageDeployPreset::PrimaryReplicaSmall.selection();
             let options = RedDBOptions::persistent(path)
                 .with_storage_profile(profile)
-                .expect("profile")
+                .expect("")
                 .with_replication(replication);
-            RedDBRuntime::with_options(options).expect("runtime")
+            RedDBRuntime::with_options(options).expect("")
         }
         fn copy_tree(from: &Path, to: &Path) {
-            std::fs::create_dir(to).expect("folder");
-            for entry in std::fs::read_dir(from).expect("read") {
-                let entry = entry.expect("entry");
+            std::fs::create_dir(to).expect("");
+            for entry in std::fs::read_dir(from).expect("") {
+                let entry = entry.expect("");
                 let target = to.join(entry.file_name());
-                if entry.file_type().expect("type").is_dir() {
+                if entry.file_type().expect("").is_dir() {
                     copy_tree(&entry.path(), &target);
                 } else {
-                    std::fs::copy(entry.path(), target).expect("copy");
+                    std::fs::copy(entry.path(), target).expect("");
                 }
             }
         }
@@ -3345,9 +3305,9 @@ mod tests {
         };
         const ALL: &str = "SELECT id, n FROM notes";
 
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let folder = directory.path().join("replica");
-        std::fs::create_dir(&folder).expect("folder");
+        std::fs::create_dir(&folder).expect("");
         let primary = open(
             &directory.path().join("primary.rdb"),
             ReplicationConfig::primary(),
@@ -3357,12 +3317,12 @@ mod tests {
         let follow = |replica: &RedDBRuntime, sql: &str| {
             primary.execute_query(sql).expect(sql);
             let applier = LogicalChangeApplier::new(position.get());
-            let log = primary.primary_replication().expect("primary");
+            let log = primary.primary_replication().expect("");
             for (_, bytes) in log.wal_buffer.read_since(position.get(), usize::MAX) {
-                let change = ChangeRecord::decode(&bytes).expect("record");
+                let change = ChangeRecord::decode(&bytes).expect("");
                 applier
                     .apply(&replica.db(), &change, ApplyMode::Replica)
-                    .expect("apply");
+                    .expect("");
                 sync_replicated_change_aux_state(replica, &change);
             }
             position.set(applier.last_applied_lsn());
@@ -3375,11 +3335,7 @@ mod tests {
                     .map(|n| format!("SELECT id, n FROM notes WHERE n = {n}")),
             );
             for sql in questions {
-                assert_eq!(
-                    numbers(replica, &sql),
-                    numbers(&primary, &sql),
-                    "{when}: {sql}"
-                );
+                assert_eq!(numbers(replica, &sql), numbers(&primary, &sql));
             }
         };
         for sql in [
@@ -3396,27 +3352,27 @@ mod tests {
         }
         same(&replica, "before");
         let store = replica.db().store();
-        let manager = store.get_collection("notes").expect("notes");
+        let manager = store.get_collection("notes").expect("");
         let number = |version: &crate::storage::UnifiedEntity| {
-            let row = version.data.as_row().expect("row");
+            let row = version.data.as_row().expect("");
             row.get_field("n").cloned()
         };
         for n in [10, 21] {
             let mut version = manager
                 .query_all(|version| number(version) == Some(reddb_types::Value::Integer(n)))
                 .pop()
-                .expect("old version");
+                .expect("");
             assert_ne!(version.xmax, 0);
             version.set_xmax(0);
-            manager.update(version.clone()).expect("open again");
+            manager.update(version.clone()).expect("");
             store
                 .persist_entities_to_pager("notes", &[version])
-                .expect("persist");
+                .expect("");
         }
         drop((manager, store));
         drop(replica);
         let replica = open(&folder.join("data.rdb"), ReplicationConfig::standalone());
-        assert_eq!(numbers(&replica, ALL).len(), 7, "two rows are doubled");
+        assert_eq!(numbers(&replica, ALL).len(), 7);
         let reader = |sql: &str| {
             set_current_connection_id(77);
             let answer = numbers(&replica, sql);
@@ -3442,8 +3398,8 @@ mod tests {
                 .db()
                 .store()
                 .try_superseded_open_versions("notes", |_| false)
-                .expect("read");
-            assert!(left.is_empty(), "{when}: {left:?}");
+                .expect("");
+            assert!(left.is_empty());
             if when == "after a stop" {
                 same(&replica, when);
                 ROW_VERSION_WALKS.with(|walks| walks.set(0));
@@ -3469,7 +3425,7 @@ mod tests {
             promoted.exec(&update);
         }
         let count = numbers(&promoted, "SELECT COUNT(*) AS n FROM notes WHERE n > 100");
-        assert!(format!("{count:?}").contains("Integer(5)"), "{count:?}");
+        assert!(format!("{count:?}").contains("Integer(5)"));
         assert_eq!(numbers(&promoted, ALL).len(), 5);
     }
 }

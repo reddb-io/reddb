@@ -68,7 +68,7 @@ fn setup((_, create, insert): (&str, &str, &str), policy: Option<&str>) -> RedDB
     let (runtime, auth) = setup_auth_runtime();
     for name in ["trusted", "narrow", "stranger"] {
         auth.create_user(name, &format!("{name}-pw"), Role::Write)
-            .expect("create user");
+            .expect("");
     }
     ok(&runtime, "admin", create);
     if create.starts_with("SET") {
@@ -104,10 +104,10 @@ fn setup((_, create, insert): (&str, &str, &str), policy: Option<&str>) -> RedDB
                 {{"effect":"allow","actions":["*"],"resources":["*"]}},
                 {{"effect":"deny","actions":["select"],"resources":[{denied}]}}]}}"#
         );
-        auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-            .expect("store policy");
+        auth.put_policy(Policy::from_json_str(&policy).expect(""))
+            .expect("");
         auth.attach_policy(PrincipalRef::User(UserId::platform(user)), user)
-            .expect("attach policy");
+            .expect("");
     }
     for user in ["trusted", "writer"] {
         for table in ["side", "guess"] {
@@ -135,23 +135,11 @@ fn the_users_have_different_rights() {
         let runtime = setup(create, None);
         let email = |user: &str| run(&runtime, user, "SELECT x.email FROM t x WHERE x.n = 1");
         let name = |user: &str| run(&runtime, user, "SELECT x.name FROM t x WHERE x.n = 1");
-        assert!(
-            email("trusted").expect("trusted").contains(BOSS),
-            "{}",
-            create.0
-        );
-        assert!(
-            !email("writer").expect("writer").contains(BOSS),
-            "{}",
-            create.0
-        );
+        assert!(email("trusted").expect("").contains(BOSS));
+        assert!(!email("writer").expect("").contains(BOSS));
         email("narrow").expect_err("narrow");
         for user in ["trusted", "writer", "narrow"] {
-            assert!(
-                name(user).expect(user).contains("Boss"),
-                "{}: {user}",
-                create.0
-            );
+            assert!(name(user).expect(user).contains("Boss"));
         }
         name("stranger").expect_err("stranger");
     }
@@ -178,12 +166,7 @@ fn for_each(check: impl Fn(&RedDBRuntime, &str, &str, &str, &mut Vec<String>)) {
         }
     }
     println!("{} refused\n{}", refused.len(), refused.join("\n"));
-    assert!(
-        wrong.is_empty(),
-        "{} wrong\n{}",
-        wrong.len(),
-        wrong.join("\n")
-    );
+    assert!(wrong.is_empty());
 }
 
 const CONDITIONS: [&str; 3] = [
@@ -338,9 +321,9 @@ fn delete_people(
     ok(runtime, "admin", "ALTER TABLE t DISABLE ROW LEVEL SECURITY");
     let people = left();
     ok(runtime, "admin", "DELETE FROM t WHERE n > 0");
-    assert_eq!(left(), [false, false], "{delete}");
+    assert_eq!(left(), [false, false]);
     add_people(runtime, insert);
-    assert_eq!(left(), [true, true], "{delete}");
+    assert_eq!(left(), [true, true]);
     if policy.is_some() {
         ok(runtime, "admin", "ALTER TABLE t ENABLE ROW LEVEL SECURITY");
     }
@@ -361,10 +344,7 @@ fn a_delete_with_exists_removes_the_rows_that_its_select_shows_the_caller() {
                         cases += 1;
                         ok(&runtime, "admin", "DELETE FROM side WHERE n > 0");
                         ok(&runtime, "admin", SIDE);
-                        assert!(
-                            has_tag(&ok(&runtime, user, "SELECT tag FROM side"), "two"),
-                            "{user}"
-                        );
+                        assert!(has_tag(&ok(&runtime, user, "SELECT tag FROM side"), "two"));
                         let alone = partners(&runtime, user, "1", source, "");
                         let sql = format!(
                             "DELETE FROM side WHERE {not}EXISTS \
@@ -427,10 +407,5 @@ fn a_delete_with_exists_removes_the_rows_that_its_select_shows_the_caller() {
     }
     assert_eq!(cases, 192);
     println!("{} refused\n{}", refused.len(), refused.join("\n"));
-    assert!(
-        wrong.is_empty(),
-        "{} wrong\n{}",
-        wrong.len(),
-        wrong.join("\n")
-    );
+    assert!(wrong.is_empty());
 }

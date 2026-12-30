@@ -1170,7 +1170,7 @@ mod tests {
         ]);
         let Dispatch::Message(response) = server.dispatch(&request(2, "session/new", params))
         else {
-            panic!("new session response");
+            panic!();
         };
         let response: JsonValue = json_from_str(&response).unwrap();
         let session_id = response
@@ -1196,7 +1196,7 @@ mod tests {
         )]);
         let Dispatch::Message(response) = server.dispatch(&request(2, "session/new", params))
         else {
-            panic!("new session response");
+            panic!();
         };
         let response: JsonValue = json_from_str(&response).unwrap();
         let session_id = response
@@ -1223,7 +1223,7 @@ mod tests {
             "initialize",
             object(vec![("protocolVersion", JsonValue::Integer(1))]),
         )) else {
-            panic!("initialize response");
+            panic!();
         };
         let response: JsonValue = json_from_str(&response).unwrap();
         let result = response.get("result").unwrap();
@@ -1257,7 +1257,7 @@ mod tests {
             "initialize",
             object(vec![("protocolVersion", JsonValue::Integer(2))]),
         )) else {
-            panic!("initialize response");
+            panic!();
         };
         assert!(missing_info.contains("requires info.name and info.version"));
 
@@ -1275,7 +1275,7 @@ mod tests {
                 ("protocolVersion", JsonValue::Integer(9)),
             ]),
         )) else {
-            panic!("initialize response");
+            panic!();
         };
         let response: JsonValue = json_from_str(&response).unwrap();
         let result = response.get("result").unwrap();
@@ -1297,7 +1297,7 @@ mod tests {
             "initialize",
             object(vec![("protocolVersion", JsonValue::Integer(0))]),
         )) else {
-            panic!("initialize response");
+            panic!();
         };
         assert!(response.contains("-32022"));
 
@@ -1321,7 +1321,7 @@ mod tests {
             ),
         ]);
         let Dispatch::Message(response) = null_id.dispatch(&message) else {
-            panic!("initialize response");
+            panic!();
         };
         assert!(response.contains("must not be null"));
     }
@@ -1334,7 +1334,7 @@ mod tests {
         let Dispatch::Message(response) =
             server.dispatch(&request(3, "session/list", object(Vec::new())))
         else {
-            panic!("list response");
+            panic!();
         };
         let response: JsonValue = json_from_str(&response).unwrap();
         let sessions = response
@@ -1354,7 +1354,7 @@ mod tests {
         ]);
         let Dispatch::Messages(messages) = server.dispatch(&request(4, "session/resume", params))
         else {
-            panic!("resume response");
+            panic!();
         };
         assert_eq!(messages.len(), 2);
         assert!(messages[0].contains("state_update"));
@@ -1375,7 +1375,7 @@ mod tests {
         ]);
         let Dispatch::Message(response) = server.dispatch(&request(1, "session/new", params))
         else {
-            panic!("new session response");
+            panic!();
         };
         assert!(response.contains("initialize must be called first"));
 
@@ -1389,7 +1389,7 @@ mod tests {
         ]);
         let Dispatch::Message(response) = server.dispatch(&request(2, "session/new", params))
         else {
-            panic!("new session response");
+            panic!();
         };
         assert!(response.contains("external MCP servers are not supported"));
     }
@@ -1566,7 +1566,7 @@ mod tests {
         let Dispatch::Prompt { job, accepted } =
             server.dispatch(&request(3, "session/prompt", prompt))
         else {
-            panic!("prompt job");
+            panic!();
         };
         let accepted: JsonValue = json_from_str(&accepted.unwrap()).unwrap();
         assert_eq!(

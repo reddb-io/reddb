@@ -2385,7 +2385,7 @@ mod tests {
     use reddb_types::catalog::{AnalyticsOutput, CollectionModel, SubscriptionOperation};
 
     fn parser(input: &str) -> Parser<'_> {
-        Parser::new(input).unwrap_or_else(|err| panic!("failed to lex {input:?}: {err:?}"))
+        Parser::new(input).unwrap_or_else(|err| panic!("{input:?} {err:?}"))
     }
 
     #[test]
@@ -2395,8 +2395,8 @@ mod tests {
             parser(body).parse_create_table_body(),
             parser(&format!("CREATE TABLE {body}")).parse_create_table_query(),
         ] {
-            let QueryExpr::CreateTable(table) = parsed.expect("table constraints") else {
-                panic!("expected table");
+            let QueryExpr::CreateTable(table) = parsed.expect("") else {
+                panic!();
             };
             assert_eq!(table.columns.len(), 2);
             assert_eq!(table.unique_constraints.len(), 2);
@@ -2415,7 +2415,7 @@ mod tests {
             "pairs (left_key INT, CONSTRAINT named_pair (left_key))",
             "pairs (left_key INT, UNIQUE (left_key,))",
         ] {
-            assert!(parser(body).parse_create_table_body().is_err(), "{body}");
+            assert!(parser(body).parse_create_table_body().is_err());
         }
     }
 
@@ -2427,8 +2427,8 @@ mod tests {
              PARTITION BY HASH (id) TENANT BY (tenant_meta.tenant)",
         )
         .parse_create_table_body()
-        .expect("create table body") else {
-            panic!("Expected CreateTableQuery");
+        .expect("") else {
+            panic!();
         };
 
         assert_eq!(table.name, "events");
@@ -2447,11 +2447,9 @@ mod tests {
         let err = parser("bad (id INT) WITH (tenant_by = 42)")
             .parse_create_table_body()
             .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("WITH tenant_by expects a text literal"),
-            "{err}"
-        );
+        assert!(err
+            .to_string()
+            .contains("WITH tenant_by expects a text literal"));
     }
 
     #[test]
@@ -2459,27 +2457,27 @@ mod tests {
         let QueryExpr::CreateTable(quoted) =
             parser("metrics_fast (id INT, v FLOAT) WITH (durability = 'async_window(250)')")
                 .parse_create_table_body()
-                .expect("quoted durability")
+                .expect("")
         else {
-            panic!("Expected CreateTableQuery");
+            panic!();
         };
         assert_eq!(quoted.durability.as_deref(), Some("async_window(250)"));
 
         let QueryExpr::CreateTable(unquoted) =
             parser("metrics_ring (id INT, v FLOAT) WITH (DURABILITY = ASYNC_WINDOW(500))")
                 .parse_create_table_body()
-                .expect("unquoted async_window")
+                .expect("")
         else {
-            panic!("Expected CreateTableQuery");
+            panic!();
         };
         assert_eq!(unquoted.durability.as_deref(), Some("ASYNC_WINDOW(500)"));
 
         let QueryExpr::CreateTable(everysec) =
             parser("cache_events (id INT) WITH (DURABILITY = EVERYSEC)")
                 .parse_create_table_body()
-                .expect("everysec durability")
+                .expect("")
         else {
-            panic!("Expected CreateTableQuery");
+            panic!();
         };
         assert_eq!(everysec.durability.as_deref(), Some("EVERYSEC"));
     }
@@ -2495,25 +2493,25 @@ mod tests {
              )",
         )
         .parse_create_table_body()
-        .expect("create table body with ai policy") else {
-            panic!("Expected CreateTableQuery");
+        .expect("") else {
+            panic!();
         };
 
-        let policy = table.ai_policy.expect("ai policy present");
+        let policy = table.ai_policy.expect("");
 
-        let embed = policy.embed.expect("embed block");
+        let embed = policy.embed.expect("");
         assert_eq!(embed.fields, vec!["title".to_string(), "body".to_string()]);
         assert_eq!(embed.provider, "openai");
         assert_eq!(embed.model, "text-embedding-3-small");
 
-        let moderate = policy.moderate.expect("moderate block");
+        let moderate = policy.moderate.expect("");
         assert_eq!(moderate.fields, vec!["body".to_string()]);
         assert!(moderate.sync_gate);
         assert_eq!(moderate.degraded_mode, ModerateDegradedMode::Closed);
         assert_eq!(moderate.reject_action, ModerateRejectAction::Flag);
         assert!(moderate.hard_delete_on_reject);
 
-        let vision = policy.vision.expect("vision block");
+        let vision = policy.vision.expect("");
         assert_eq!(vision.image_field, "photo");
         assert_eq!(
             vision.output_kinds,
@@ -2533,14 +2531,10 @@ mod tests {
              )",
         )
         .parse_create_table_body()
-        .expect("alias spellings parse") else {
-            panic!("Expected CreateTableQuery");
+        .expect("") else {
+            panic!();
         };
-        let moderate = table
-            .ai_policy
-            .expect("policy")
-            .moderate
-            .expect("moderate block");
+        let moderate = table.ai_policy.expect("").moderate.expect("");
         assert!(moderate.sync_gate);
         assert_eq!(moderate.degraded_mode, ModerateDegradedMode::Open);
         assert_eq!(moderate.reject_action, ModerateRejectAction::Redact);
@@ -2566,7 +2560,7 @@ mod tests {
             let err = parser(sql)
                 .parse_create_table_body()
                 .expect_err("moderate policy error");
-            assert!(format!("{err}").contains(needle), "got: {err}");
+            assert!(format!("{err}").contains(needle));
         }
     }
 
@@ -2601,21 +2595,17 @@ mod tests {
             let err = parser(sql)
                 .parse_create_table_body()
                 .expect_err("ai policy error");
-            assert!(format!("{err}").contains(needle), "got: {err}");
+            assert!(format!("{err}").contains(needle));
         }
         let QueryExpr::CreateTable(table) = parser(
             "t (id INT, photo TEXT) WITH (VISION (image_field = 'photo', \
                output_kinds = ('caption'), provider = 'o', model = 'm'))",
         )
         .parse_create_table_body()
-        .expect("vision output_kinds alias") else {
-            panic!("Expected CreateTableQuery");
+        .expect("") else {
+            panic!();
         };
-        let vision = table
-            .ai_policy
-            .expect("policy")
-            .vision
-            .expect("vision block");
+        let vision = table.ai_policy.expect("").vision.expect("");
         assert_eq!(vision.output_kinds, vec!["caption".to_string()]);
     }
 
@@ -2628,23 +2618,19 @@ mod tests {
              )",
         )
         .parse_create_table_body()
-        .expect("create table body") else {
-            panic!("Expected CreateTableQuery");
+        .expect("") else {
+            panic!();
         };
-        let moderate = table
-            .ai_policy
-            .expect("policy")
-            .moderate
-            .expect("moderate block");
+        let moderate = table.ai_policy.expect("").moderate.expect("");
         assert!(!moderate.sync_gate);
         assert_eq!(moderate.degraded_mode, ModerateDegradedMode::Open);
         assert_eq!(moderate.reject_action, ModerateRejectAction::Reject);
         assert!(!moderate.hard_delete_on_reject);
         let QueryExpr::CreateTable(plain) = parser("plain (id INT)")
             .parse_create_table_body()
-            .expect("create table body")
+            .expect("")
         else {
-            panic!("Expected CreateTableQuery");
+            panic!();
         };
         assert!(plain.ai_policy.is_none());
     }
@@ -2654,35 +2640,27 @@ mod tests {
         let err = parser("t (id INT) WITH (EMBED (fields = ('body'), model = 'm'))")
             .parse_create_table_body()
             .unwrap_err();
-        assert!(
-            err.to_string().contains("EMBED policy requires provider"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("EMBED policy requires provider"));
         let err = parser(
             "t (id INT) WITH (VISION (image_field = 'p', outputs = ('caption'), provider = 'openai', model = 'm', bogus = 1))",
         )
         .parse_create_table_body()
         .unwrap_err();
-        assert!(
-            err.to_string().contains("unsupported VISION policy option"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("unsupported VISION policy option"));
         let err = parser(
             "t (id INT) WITH (MODERATE (fields = ('body'), provider = 'openai', model = 'm', degraded = maybe))",
         )
         .parse_create_table_body()
         .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("unsupported MODERATE degraded mode"),
-            "{err}"
-        );
+        assert!(err
+            .to_string()
+            .contains("unsupported MODERATE degraded mode"));
         let err = parser(
             "t (id INT) WITH (EMBED (fields = ('a'), provider = 'openai', model = 'm'), EMBED (fields = ('b'), provider = 'openai', model = 'm'))",
         )
         .parse_create_table_body()
         .unwrap_err();
-        assert!(err.to_string().contains("duplicate EMBED clause"), "{err}");
+        assert!(err.to_string().contains("duplicate EMBED clause"));
     }
 
     #[test]
@@ -2690,9 +2668,9 @@ mod tests {
         let QueryExpr::CreateTable(vault) =
             parser("IF NOT EXISTS tenant.secrets WITH OWN MASTER KEY")
                 .parse_create_keyed_body(CollectionModel::VAULT)
-                .expect("create vault")
+                .expect("")
         else {
-            panic!("Expected CreateTableQuery");
+            panic!();
         };
         assert_eq!(vault.collection_model, CollectionModel::VAULT);
         assert_eq!(vault.name, "tenant.secrets");
@@ -2703,9 +2681,9 @@ mod tests {
             "g WITH ANALYTICS (centrality (using = pagerank, max_iterations = 12, tolerance = 0.001))",
         )
         .parse_create_keyed_body(CollectionModel::GRAPH)
-        .expect("create graph")
+        .expect("")
         else {
-            panic!("Expected CreateTableQuery");
+            panic!();
         };
         assert_eq!(graph.analytics_config.len(), 1);
         let view = &graph.analytics_config[0];
@@ -2717,7 +2695,7 @@ mod tests {
         let err = parser("g WITH OTHER")
             .parse_create_keyed_body(CollectionModel::GRAPH)
             .unwrap_err();
-        assert!(err.to_string().contains("expected: ANALYTICS"), "{err}");
+        assert!(err.to_string().contains("expected: ANALYTICS"));
 
         assert!(parser("CREATE KV cache WITH ANALYTICS (components)")
             .parse()
@@ -2727,9 +2705,9 @@ mod tests {
 
         let QueryExpr::DropKv(drop) = parser("IF EXISTS tenant.cache.*")
             .parse_drop_keyed_body(CollectionModel::KV)
-            .expect("drop kv")
+            .expect("")
         else {
-            panic!("Expected DropKvQuery");
+            panic!();
         };
         assert_eq!(drop.name, "tenant.cache.*");
         assert!(drop.if_exists);
@@ -2743,25 +2721,23 @@ mod tests {
         let QueryExpr::CreateCollection(collection) =
             parser(&format!("signed KIND graph SIGNED_BY ('{pk_a}', '{pk_b}')"))
                 .parse_create_collection_body()
-                .expect("create collection")
+                .expect("")
         else {
-            panic!("Expected CreateCollectionQuery");
+            panic!();
         };
         assert_eq!(collection.allowed_signers, vec![[0xaau8; 32], [0xBBu8; 32]]);
 
         let err = parser("signed KIND graph SIGNED_BY (42)")
             .parse_create_collection_body()
             .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("string literal (ed25519 pubkey hex)"),
-            "{err}"
-        );
+        assert!(err
+            .to_string()
+            .contains("string literal (ed25519 pubkey hex)"));
 
         let err = parser("signed KIND graph SIGNED_BY ('deadbeef')")
             .parse_create_collection_body()
             .unwrap_err();
-        assert!(err.to_string().contains("expected 64 hex chars"), "{err}");
+        assert!(err.to_string().contains("expected 64 hex chars"));
     }
 
     #[test]
@@ -2785,9 +2761,9 @@ mod tests {
              UNSET RETENTION"
         ))
         .parse_alter_table_query()
-        .expect("alter collection")
+        .expect("")
         else {
-            panic!("Expected AlterTableQuery");
+            panic!();
         };
 
         assert_eq!(alter.name, "audit");
@@ -2799,7 +2775,7 @@ mod tests {
                 assert_eq!(descriptor.redact_fields, vec!["payload.ssn", "*.secret"]);
                 assert_eq!(descriptor.where_filter.as_deref(), Some("level = 'warn'"));
             }
-            other => panic!("expected AddSubscription, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         assert!(matches!(
             &alter.operations[1],
@@ -2831,7 +2807,7 @@ mod tests {
                 assert_eq!(descriptor.target_queue, "table_events");
                 assert!(descriptor.all_tenants);
             }
-            other => panic!("expected EnableEvents, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         assert!(matches!(
             &alter.operations[7],
@@ -2868,12 +2844,12 @@ mod tests {
         let err = parser("ALTER GRAPH g ADD centrality")
             .parse_alter_graph_query()
             .unwrap_err();
-        assert!(err.to_string().contains("expected: ANALYTICS"), "{err}");
+        assert!(err.to_string().contains("expected: ANALYTICS"));
 
         let err = parser("ALTER GRAPH g DROP centrality")
             .parse_alter_graph_query()
             .unwrap_err();
-        assert!(err.to_string().contains("expected: ANALYTICS"), "{err}");
+        assert!(err.to_string().contains("expected: ANALYTICS"));
     }
 
     #[test]
@@ -2892,7 +2868,7 @@ mod tests {
     fn descriptions_parse_for_collections_and_columns() {
         let QueryExpr::CreateTable(table) = reddb_rql_parse(
             "CREATE TABLE weather (sensor EMAIL DESCRIPTION 'Sensor address', amount MONEY) WITH (DESCRIPTION = 'Weather readings')",
-        ) else { panic!("table") };
+        ) else { panic!() };
         assert_eq!(table.description.as_deref(), Some("Weather readings"));
         assert_eq!(
             table.columns[0].description.as_deref(),
@@ -2902,18 +2878,18 @@ mod tests {
         let QueryExpr::CreateTable(graph) =
             reddb_rql_parse("CREATE GRAPH routes DESCRIPTION 'Routes graph'")
         else {
-            panic!("graph")
+            panic!()
         };
         assert_eq!(graph.description.as_deref(), Some("Routes graph"));
 
         let QueryExpr::CreateCollection(document) =
             reddb_rql_parse("CREATE COLLECTION articles KIND document DESCRIPTION 'Articles'")
         else {
-            panic!("document")
+            panic!()
         };
         assert_eq!(document.description.as_deref(), Some("Articles"));
 
-        let QueryExpr::AlterTable(alter) = reddb_rql_parse("ALTER COLLECTION weather SET DESCRIPTION 'Updated', ALTER COLUMN sensor SET DESCRIPTION 'Contact email'") else { panic!("alter") };
+        let QueryExpr::AlterTable(alter) = reddb_rql_parse("ALTER COLLECTION weather SET DESCRIPTION 'Updated', ALTER COLUMN sensor SET DESCRIPTION 'Contact email'") else { panic!() };
         assert!(
             matches!(&alter.operations[0], AlterOperation::SetDescription { column: None, description } if description == "Updated")
         );
@@ -2923,7 +2899,7 @@ mod tests {
     }
 
     fn reddb_rql_parse(sql: &str) -> QueryExpr {
-        crate::parser::parse(sql).expect("parse DDL").query
+        crate::parser::parse(sql).expect("").query
     }
 
     #[test]
@@ -2943,7 +2919,7 @@ mod tests {
                 "updated_at" timestamp(0) without time zone default current_timestamp(0)
             )"#,
         ) else {
-            panic!("expected CreateTable");
+            panic!();
         };
         assert_eq!(table.columns.len(), 11);
         assert_eq!(table.columns[0].name, "id");
@@ -2970,7 +2946,7 @@ mod tests {
         let QueryExpr::CreateIndex(idx) = reddb_rql_parse(
             "CREATE INDEX posts_created_idx ON laravel_posts USING btree (created_at DESC NULLS LAST, id ASC)",
         ) else {
-            panic!("expected CreateIndex");
+            panic!();
         };
         assert_eq!(idx.method, crate::ast::IndexMethod::BTree);
         assert_eq!(idx.columns, vec!["created_at", "id"]);
@@ -2981,7 +2957,7 @@ mod tests {
         let QueryExpr::AlterTable(alter) = reddb_rql_parse(
             "ALTER TABLE laravel_posts ALTER COLUMN subtitle SET NOT NULL, ALTER bio DROP NOT NULL, ALTER COLUMN score SET DEFAULT -2.5, ALTER score DROP DEFAULT",
         ) else {
-            panic!("expected AlterTable");
+            panic!();
         };
         assert!(matches!(
             &alter.operations[0],
@@ -3012,7 +2988,7 @@ mod tests {
 
         let parse_create = |sql: &str| match crate::parser::parse(sql).expect(sql).query {
             QueryExpr::CreateTable(t) => t,
-            other => panic!("expected CreateTable for {sql}, got {other:?}"),
+            other => panic!("{sql} {other:?}"),
         };
 
         assert_eq!(parse_create("CREATE TABLE t (id INT)").schema_mode, None);
@@ -3074,10 +3050,10 @@ mod tests {
         let QueryExpr::AlterTable(alter) = crate::parser::parse(
             "ALTER TABLE t SET FLEXIBLE = true, SET STRICT = true, SET FLEXIBLE = false, SET SCHEMA_MODE = 'dynamic', SET SCHEMA_MODE = semi_structured",
         )
-        .expect("alter schema_mode")
+        .expect("")
         .query
         else {
-            panic!("expected AlterTable");
+            panic!();
         };
         assert_eq!(alter.operations.len(), 5);
         assert!(matches!(
@@ -3120,10 +3096,10 @@ mod tests {
                 code TEXT MASKED WITH PARTIAL(2, '***', 2)\
             )",
         )
-        .expect("parse create table with masking")
+        .expect("")
         .query
         else {
-            panic!("expected CreateTable");
+            panic!();
         };
 
         assert_eq!(create.columns[0].masking, None);
@@ -3179,10 +3155,10 @@ mod tests {
              ALTER COLUMN ssn DROP MASKED, \
              ADD COLUMN backup_email TEXT MASKED WITH EMAIL",
         )
-        .expect("parse alter table masking")
+        .expect("")
         .query
         else {
-            panic!("expected AlterTable");
+            panic!();
         };
         assert_eq!(alter.operations.len(), 4);
         assert!(matches!(
@@ -3214,7 +3190,7 @@ mod tests {
         let parse_vector = |sql: &str| -> CreateVectorQuery {
             match crate::parser::parse(sql).expect(sql).query {
                 QueryExpr::CreateVector(q) => q,
-                other => panic!("expected CreateVector for {sql}, got {other:?}"),
+                other => panic!("{sql} {other:?}"),
             }
         };
         let plain = parse_vector("CREATE VECTOR embeddings DIM 4 METRIC cosine");
@@ -3243,10 +3219,7 @@ mod tests {
             "CREATE VECTOR v DIM 4 METRIC cosine PARTITION BY (org_id, org_id)",
             "CREATE VECTOR v DIM 4 METRIC cosine PARTITION BY (org_id, ORG_ID)",
         ] {
-            assert!(
-                crate::parser::parse(invalid).is_err(),
-                "expected parse error for: {invalid}"
-            );
+            assert!(crate::parser::parse(invalid).is_err());
         }
     }
 }

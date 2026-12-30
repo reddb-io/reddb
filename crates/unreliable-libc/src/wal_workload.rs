@@ -184,7 +184,7 @@ mod tests {
         run_wal_workload(dir_b.path(), 777).unwrap();
         let wal_a = std::fs::read(dir_a.path().join(WAL_FILE_NAME)).unwrap();
         let wal_b = std::fs::read(dir_b.path().join(WAL_FILE_NAME)).unwrap();
-        assert_eq!(wal_a, wal_b, "same seed must yield byte-identical WAL");
+        assert_eq!(wal_a, wal_b);
     }
 
     #[test]
@@ -202,7 +202,7 @@ mod tests {
             .cloned()
             .unwrap();
 
-        assert_eq!(std_wal, sim_wal, "Vfs routing must not change WAL bytes");
+        assert_eq!(std_wal, sim_wal);
     }
 
     #[test]

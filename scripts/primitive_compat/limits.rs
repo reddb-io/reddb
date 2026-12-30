@@ -21,13 +21,9 @@ fn every_unicode_scalar_survives_utf16_escapes_and_utf8_json() {
         }
         escaped.push('"');
         let decoded = json::from_str::<String>(&escaped).unwrap();
-        assert_eq!(decoded, plain, "UTF-16 page {page:x}");
+        assert_eq!(decoded, plain);
         let utf8 = json::to_vec(&decoded).unwrap();
-        assert_eq!(
-            json::from_slice::<String>(&utf8).unwrap(),
-            plain,
-            "UTF-8 page {page:x}"
-        );
+        assert_eq!(json::from_slice::<String>(&utf8).unwrap(), plain);
     }
 }
 
@@ -106,12 +102,7 @@ fn nesting_limit_counts_containers_not_utf8_bytes() {
 #[test]
 fn integer_neighbours_of_all_binary_and_decimal_boundaries() {
     fn check<T: json::JsonDecode + TryFrom<i128> + Eq + std::fmt::Debug>(input: &str, n: i128) {
-        assert_eq!(
-            json::from_str::<T>(input).ok(),
-            T::try_from(n).ok(),
-            "{} {input}",
-            std::any::type_name::<T>()
-        );
+        assert_eq!(json::from_str::<T>(input).ok(), T::try_from(n).ok());
     }
 
     let powers = (0..=64)
@@ -166,8 +157,5 @@ fn long_mixed_script_runs_cross_escaped_and_raw_boundaries() {
     let decoded = json::from_str::<String>(&encoded).unwrap();
     let elapsed = start.elapsed();
     assert_eq!(decoded, format!("{raw}\0{raw}A𠀀{raw}"));
-    assert!(
-        elapsed.as_secs() < 5,
-        "possible quadratic UTF-8 scan: {elapsed:?}"
-    );
+    assert!(elapsed.as_secs() < 5);
 }

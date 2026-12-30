@@ -24,7 +24,7 @@ const JOINED: &str = "emp e JOIN ev v ON e.id = v.eid";
 const ALL: &[&str] = &["ana 2011", "ana 2016", "bia 2017", "caio 2011"];
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in SETUP {
         rows(&runtime, sql);
     }
@@ -154,12 +154,7 @@ fn a_condition_with_a_subquery_selects_the_same_rows_in_a_join() {
             }
         }
     }
-    assert!(
-        wrong.is_empty(),
-        "{} wrong\n{}",
-        wrong.len(),
-        wrong.join("\n")
-    );
+    assert!(wrong.is_empty());
 }
 
 #[test]
@@ -204,7 +199,7 @@ fn a_null_in_a_condition_with_a_subquery_rejects_the_same_rows_in_a_join() {
             "emp e JOIN dep d ON d.did = e.dept JOIN score s ON s.sid = e.id",
         ] {
             let sql = format!("SELECT s.sid FROM {from} WHERE {condition}");
-            assert_eq!(sorted(rows(&runtime, &sql)), expected, "{sql}");
+            assert_eq!(sorted(rows(&runtime, &sql)), expected);
         }
     }
 
@@ -249,11 +244,11 @@ fn every_kind_of_join_tests_the_condition() {
         ),
     ] {
         let found = sorted(rows(&runtime, &format!("{COLUMNS} FROM {sql}")));
-        assert_eq!(found, expected, "{sql}");
+        assert_eq!(found, expected);
     }
     let with = "WITH p AS (SELECT pid FROM pick)";
     let sql = format!("{with} {COLUMNS} FROM {JOINED} WHERE e.id NOT IN (SELECT pid FROM p)");
-    assert_eq!(rows(&runtime, &sql), ["bia 2017"], "{sql}");
+    assert_eq!(rows(&runtime, &sql), ["bia 2017"]);
 }
 
 #[test]
@@ -275,7 +270,7 @@ fn a_join_with_a_graph_tests_the_condition() {
         let records = runtime.execute_query(&sql)?.result.records;
         let texts = records.iter().map(|record| {
             let mut fields = record.iter_fields().map(|(_, value)| text(Some(value)));
-            fields.find(|text| text.starts_with('n')).expect("a label")
+            fields.find(|text| text.starts_with('n')).expect("")
         });
         Ok::<_, RedDBError>(sorted(texts.collect()))
     };
@@ -284,7 +279,7 @@ fn a_join_with_a_graph_tests_the_condition() {
     assert_eq!(labels(condition).unwrap(), ["n2"]);
     let condition = "WHERE h.pid IN (SELECT pid FROM pick WHERE pid = n.weight)";
     let error = labels(condition).expect_err("reads the row of the graph");
-    assert!(error.to_string().contains("correlated"), "{error}");
+    assert!(error.to_string().contains("correlated"));
 }
 
 #[test]
@@ -310,12 +305,12 @@ fn a_selected_or_sorted_subquery_gives_its_value() {
         ),
     ] {
         let sql = format!("SELECT {item} AS x FROM {JOINED} ORDER BY v.bonus");
-        assert_eq!(rows(&runtime, &sql), expected, "{sql}");
+        assert_eq!(rows(&runtime, &sql), expected);
     }
     let last = "v.bonus = (SELECT MAX(amt) FROM pick) DESC, v.bonus";
     let sql = format!("{COLUMNS} FROM {JOINED} ORDER BY {last}");
     let expected = ["caio 2011", "ana 2011", "ana 2016", "bia 2017"];
-    assert_eq!(rows(&runtime, &sql), expected, "{sql}");
+    assert_eq!(rows(&runtime, &sql), expected);
 }
 
 #[test]
@@ -329,12 +324,12 @@ fn a_repeated_join_uses_its_own_values() {
     let condition = "e.id NOT IN (SELECT pid FROM pick WHERE amt >";
     for limit in [1, 100, 1000, 1, 1000, 100] {
         let sql = format!("{COLUMNS} FROM {JOINED} WHERE {condition} {limit})");
-        assert_eq!(sorted(rows(&runtime, &sql)), left_out(limit), "{sql}");
+        assert_eq!(sorted(rows(&runtime, &sql)), left_out(limit));
         let sql = format!("{COLUMNS} FROM {JOINED} WHERE v.yr > $1 AND {condition} $2)");
         let params = [Value::Integer(2000), Value::Integer(limit)];
         let found =
             answer(&runtime, &sql, &params).unwrap_or_else(|error| panic!("{sql}: {error}"));
-        assert_eq!(sorted(found), left_out(limit), "{sql} with {limit}");
+        assert_eq!(sorted(found), left_out(limit));
     }
     let sql = format!("{COLUMNS} FROM {JOINED} WHERE e.id NOT IN (SELECT pid FROM pick)");
     assert_eq!(rows(&runtime, &sql), ["bia 2017"]);
@@ -365,7 +360,7 @@ fn a_subquery_that_cannot_run_is_an_error() {
     let runtime = runtime();
     let refused = |sql: &str, reason: &str| {
         let error = answer(&runtime, sql, &[]).expect_err(sql);
-        assert!(error.contains(reason), "{sql}: {error}");
+        assert!(error.contains(reason));
     };
     for (condition, reason) in [
         ("e.id = (SELECT pid FROM pick)", "more than one row"),
@@ -423,7 +418,7 @@ fn a_column_of_the_outer_row_is_refused_at_every_depth() {
             joined,
         ] {
             let error = answer(&runtime, &sql, &[]).expect_err(&sql);
-            assert!(error.contains("correlated"), "{sql}: {error}");
+            assert!(error.contains("correlated"));
         }
     }
     let kept = "SELECT id FROM emp ORDER BY id";
@@ -440,7 +435,7 @@ fn a_column_of_the_outer_row_is_refused_at_every_depth() {
     ] {
         for from in ["emp e", JOINED] {
             let sql = format!("SELECT e.id FROM {from} WHERE e.id IN ({select})");
-            assert_eq!(rows(&runtime, &sql), ["3"], "{sql}");
+            assert_eq!(rows(&runtime, &sql), ["3"]);
         }
     }
 }
@@ -468,7 +463,7 @@ fn a_view_and_a_prepared_statement_with_such_a_join_run_the_subquery() {
     };
     let select = format!("{left_out} WHERE amt > $1)");
     for (value, found) in [(0, 1), (100, 3), (1000, 4), (0, 1)] {
-        assert_eq!(run(&select, value), found, "{value}");
+        assert_eq!(run(&select, value), found);
     }
     run(&format!("DELETE FROM emp WHERE id IN ({select})"), 0);
     let kept = "SELECT id FROM emp ORDER BY id";
@@ -525,7 +520,7 @@ fn a_joined_view_or_cte_runs_its_own_subqueries() {
         ),
     ];
     for (sql, expected) in cases {
-        assert_eq!(sorted(rows(&runtime, sql)), expected, "{sql}");
+        assert_eq!(sorted(rows(&runtime, sql)), expected);
     }
 }
 
@@ -548,11 +543,11 @@ fn exists_in_a_nested_select_picks_its_rows() {
         "SELECT e.id FROM emp e JOIN v_exists y ON e.id = y.pid".to_string(),
         "SELECT e.id FROM v_exists y JOIN emp e ON y.pid = e.id".to_string(),
     ] {
-        assert_eq!(sorted(rows(&runtime, &sql)), ["1", "3"], "{sql}");
+        assert_eq!(sorted(rows(&runtime, &sql)), ["1", "3"]);
     }
     for keep in [nested, own_row, no_match, "SELECT pid FROM v_exists"] {
         let sql = format!("{joined} ({keep})");
-        assert_eq!(rows(&runtime, &sql), ["2"], "{sql}");
+        assert_eq!(rows(&runtime, &sql), ["2"]);
         for (write, read, left) in [
             (
                 format!("DELETE FROM emp WHERE id NOT IN ({keep})"),
@@ -577,7 +572,7 @@ fn exists_in_a_nested_select_picks_its_rows() {
         ] {
             let runtime = runtime_with_view();
             rows(&runtime, &write);
-            assert_eq!(sorted(rows(&runtime, read)), left, "{write}");
+            assert_eq!(sorted(rows(&runtime, read)), left);
         }
     }
     let outer = "SELECT id FROM emp WHERE EXISTS (SELECT 1 FROM ev WHERE ev.eid = emp.id)";
@@ -604,7 +599,7 @@ fn an_update_does_not_store_a_value_without_its_subquery() {
         "INSERT INTO seen (id, name) VALUES (1, 'bia') ON CONFLICT (id) DO UPDATE SET name = CASE WHEN id IN (SELECT pid FROM pick) THEN 'yes' ELSE 'no' END",
     ] {
         let error = answer(&runtime, sql, &[]).expect_err(sql);
-        assert!(error.contains("SET name uses a subquery"), "{sql}: {error}");
-        assert_eq!(rows(&runtime, "SELECT id, name FROM seen"), ["1 ana"], "{sql}");
+        assert!(error.contains("SET name uses a subquery"));
+        assert_eq!(rows(&runtime, "SELECT id, name FROM seen"), ["1 ana"]);
     }
 }

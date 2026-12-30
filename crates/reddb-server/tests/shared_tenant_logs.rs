@@ -34,13 +34,12 @@ fn sealed_logs_preserve_full_text_tenant_filters_and_replica_replay() {
         RedDBOptions::persistent(path)
             .with_auto_checkpoint(0)
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-            .expect("paged primary")
+            .expect("")
             .with_replication(ReplicationConfig::primary())
     };
     let (auth, [acme, globex]) = log_auth();
     if let Some(path) = std::env::var_os(WRITER_PATH) {
-        let primary =
-            RedDBRuntime::with_options(primary_options(Path::new(&path))).expect("open writer");
+        let primary = RedDBRuntime::with_options(primary_options(Path::new(&path))).expect("");
         primary.exec(SCHEMA.trim_end().trim_end_matches(';'));
         let server = RedDBServer::new(primary.clone()).with_auth(auth);
         write_log_events(&server, &acme, "acme", &[1, 2, 3]);
@@ -65,27 +64,26 @@ fn sealed_logs_preserve_full_text_tenant_filters_and_replica_replay() {
         ));
         primary
             .compact_append_only_history("machine_events")
-            .expect("compact hypertable");
+            .expect("");
         assert_packed_blocks(&primary, "machine_events", 6, 2);
         assert_packed_blocks(&primary, "shared_logs", 6, 2);
         return;
     }
 
-    let dir = tempfile::tempdir().expect("temporary log database");
+    let dir = tempfile::tempdir().expect("");
     let primary_path = dir.path().join("primary.rdb");
     let replica_path = dir.path().join("replica.rdb");
-    let writer = Command::new(std::env::current_exe().expect("test executable"))
+    let writer = Command::new(std::env::current_exe().expect(""))
         .args([
             "--exact",
             "sealed_logs_preserve_full_text_tenant_filters_and_replica_replay",
         ])
         .env(WRITER_PATH, &primary_path)
         .status()
-        .expect("run shared log writer");
-    assert!(writer.success(), "shared log writer failed: {writer}");
+        .expect("");
+    assert!(writer.success());
 
-    let primary =
-        RedDBRuntime::with_options(primary_options(&primary_path)).expect("reopen primary");
+    let primary = RedDBRuntime::with_options(primary_options(&primary_path)).expect("");
     assert_packed_blocks(&primary, "shared_logs", 6, 2);
     assert_packed_blocks(&primary, "machine_events", 6, 2);
     let result = primary.exec(
@@ -98,7 +96,7 @@ fn sealed_logs_preserve_full_text_tenant_filters_and_replica_replay() {
         .map(|row| {
             row.get("details")
                 .and_then(reddb_types::Value::as_text)
-                .expect("full event text")
+                .expect("")
         })
         .collect();
     assert_eq!(
@@ -111,39 +109,37 @@ fn sealed_logs_preserve_full_text_tenant_filters_and_replica_replay() {
     assert_packed_log_queries(&server, &globex, "globex", &[1, 2, 3]);
     let manifest = primary
         .create_primary_replica_basebackup(64 * 1024)
-        .expect("write base backup")
-        .expect("primary manifest");
-    let plan = primary
-        .primary_replica_file_plan()
-        .expect("primary file plan");
+        .expect("")
+        .expect("");
+    let plan = primary.primary_replica_file_plan().expect("");
     let lsn = primary
         .materialize_primary_replica_basebackup_snapshot(
             &manifest,
             plan.basebackup_dir(),
             &replica_path,
         )
-        .expect("restore replica");
+        .expect("");
     let replica = RedDBRuntime::with_options(
         RedDBOptions::persistent(&replica_path)
             .with_replication(ReplicationConfig::replica("http://127.0.0.1:55055")),
     )
-    .expect("open replica");
+    .expect("");
     let replica_http = RedDBServer::new(replica.clone()).with_auth(auth);
     assert_packed_log_queries(&replica_http, &acme, "acme", &[1, 2, 3]);
     assert_packed_log_queries(&replica_http, &globex, "globex", &[1, 2, 3]);
 
     write_log_events(&server, &acme, "acme", &[4]);
-    let sent = primary.primary_replication().expect("primary");
-    sent.sync_durable_projections().expect("write the file");
-    let spool = LogicalWalSpool::open(&primary_path).expect("primary WAL");
-    let records = spool.read_since(lsn, 8).expect("read post-backup writes");
+    let sent = primary.primary_replication().expect("");
+    sent.sync_durable_projections().expect("");
+    let spool = LogicalWalSpool::open(&primary_path).expect("");
+    let records = spool.read_since(lsn, 8).expect("");
     assert!(!records.is_empty());
     let applier = LogicalChangeApplier::new(lsn);
     for (_, record) in records {
-        let record = ChangeRecord::decode(&record).expect("logical record");
+        let record = ChangeRecord::decode(&record).expect("");
         applier
             .apply(&replica.db(), &record, ApplyMode::Replica)
-            .expect("replay log event");
+            .expect("");
     }
     assert_packed_log_queries(&replica_http, &acme, "acme", &[1, 2, 3, 4]);
     assert_packed_log_queries(&replica_http, &globex, "globex", &[1, 2, 3]);
@@ -192,9 +188,9 @@ fn assert_packed_log_queries(server: &RedDBServer, token: &str, tenant: &str, ex
         );
         let found: Vec<_> = body["result"]["records"]
             .as_array()
-            .expect("SQL records")
+            .expect("")
             .iter()
-            .map(|row| row["values"]["message"].as_str().expect("full log text"))
+            .map(|row| row["values"]["message"].as_str().expect(""))
             .collect();
         let expected: Vec<_> = timestamps
             .into_iter()
@@ -208,46 +204,40 @@ fn assert_packed_blocks(runtime: &RedDBRuntime, collection: &str, rows: usize, b
     use reddb_file::btree_value_layout::SEALED_SERIES_MAGIC;
 
     let store = runtime.db().store();
-    let pager = store.pager().expect("pager");
-    let catalog = pager.read_manifest_page().expect("paged catalog");
+    let pager = store.pager().expect("");
+    let catalog = pager.read_manifest_page().expect("");
     let content = catalog.content();
     let header = reddb_file::decode_native_paged_metadata_header(content)
-        .expect("decode paged catalog")
-        .expect("native catalog header");
+        .expect("")
+        .expect("");
     let mut offset = reddb_file::METADATA_HEADER_BYTES;
     let root = (0..header.collection_count)
-        .map(|_| {
-            reddb_file::decode_native_paged_collection_root(content, &mut offset)
-                .expect("decode collection root")
-        })
+        .map(|_| reddb_file::decode_native_paged_collection_root(content, &mut offset).expect(""))
         .find(|entry| entry.collection == collection)
-        .expect("published collection tree")
+        .expect("")
         .root_page;
     let tree = BTree::with_root(pager.clone(), root);
-    let mut cursor = tree.cursor_first().expect("read packed tree");
+    let mut cursor = tree.cursor_first().expect("");
     let mut groups = std::collections::HashSet::new();
     let mut count = 0;
-    while let Some((_, bytes)) = cursor.next().expect("physical record") {
+    while let Some((_, bytes)) = cursor.next().expect("") {
         let frame = reddb_file::decode_native_entity_record_frame(&bytes)
-            .expect("decode packed frame")
-            .expect("framed record");
-        assert!(
-            frame.reference_names.starts_with(SEALED_SERIES_MAGIC),
-            "expected a packed record in {collection}"
-        );
-        assert_eq!(frame.entity.len(), 1, "record value contains its selector");
+            .expect("")
+            .expect("");
+        assert!(frame.reference_names.starts_with(SEALED_SERIES_MAGIC));
+        assert_eq!(frame.entity.len(), 1);
         groups.insert(frame.reference_names.to_vec());
         count += 1;
     }
     assert_eq!(count, rows);
     assert_eq!(groups.len(), blocks);
-    let leaf = pager.read_page(root).expect("physical leaf");
+    let leaf = pager.read_page(root).expect("");
     let stored = leaf
         .as_bytes()
         .windows(SEALED_SERIES_MAGIC.len())
         .filter(|bytes| *bytes == SEALED_SERIES_MAGIC)
         .count();
-    assert_eq!(stored, blocks, "selectors share physical blocks");
+    assert_eq!(stored, blocks);
 }
 
 fn verify_shared_logs(schema_in_backup: bool) {
@@ -267,7 +257,7 @@ fn verify_shared_logs(schema_in_backup: bool) {
     let manifest = primary
         .create_primary_replica_basebackup(64 * 1024)
         .unwrap()
-        .expect("base backup manifest");
+        .expect("");
     let plan = primary.primary_replica_file_plan().unwrap();
     let checkpoint_lsn = primary
         .materialize_primary_replica_basebackup_snapshot(
@@ -275,12 +265,12 @@ fn verify_shared_logs(schema_in_backup: bool) {
             plan.basebackup_dir(),
             &replica_path,
         )
-        .expect("restore replica base backup");
+        .expect("");
     let replica_options = |path: &std::path::Path| {
         RedDBOptions::persistent(path)
             .with_replication(ReplicationConfig::replica("http://127.0.0.1:55055"))
     };
-    let replica = RedDBRuntime::with_options(replica_options(&replica_path)).expect("open replica");
+    let replica = RedDBRuntime::with_options(replica_options(&replica_path)).expect("");
     if !schema_in_backup {
         assert!(replica.db().store().get_collection("shared_logs").is_none());
         install_schema();
@@ -308,10 +298,10 @@ fn verify_shared_logs(schema_in_backup: bool) {
         "INSERT INTO shared_logs (organization_id, database_id, ts_ns, message) \
          VALUES ('globex', 'common', 5, 'misattributed')",
     );
-    assert!((400..500).contains(&status), "{status}: {body}");
+    assert!((400..500).contains(&status));
     assert_isolated(&primary_http, &acme, &globex);
 
-    primary.flush().expect("flush primary");
+    primary.flush().expect("");
     let applier = LogicalChangeApplier::new(checkpoint_lsn);
     for (_, data) in LogicalWalSpool::open(&primary_path)
         .unwrap()
@@ -335,10 +325,9 @@ fn verify_shared_logs(schema_in_backup: bool) {
     assert_isolated(&replica_http, &acme, &globex);
     if !schema_in_backup {
         let restored_path = dir.path().join("restored-replica.rdb");
-        replica.flush().expect("checkpoint replica");
-        std::fs::copy(&replica_path, &restored_path).expect("copy replica checkpoint");
-        let restored = RedDBRuntime::with_options(replica_options(&restored_path))
-            .expect("open replica checkpoint");
+        replica.flush().expect("");
+        std::fs::copy(&replica_path, &restored_path).expect("");
+        let restored = RedDBRuntime::with_options(replica_options(&restored_path)).expect("");
         assert_isolated(&RedDBServer::new(restored).with_auth(auth), &acme, &globex);
     }
 }
@@ -351,9 +340,9 @@ fn log_auth() -> (Arc<AuthStore>, [String; 2]) {
     }));
     let keys = ["acme", "globex"].map(|tenant| {
         auth.create_user_in_tenant(Some(tenant), "writer", "fixture-password", Role::Write)
-            .expect("create tenant writer");
+            .expect("");
         auth.create_api_key_in_tenant(Some(tenant), "writer", "logs", Role::Write)
-            .expect("create tenant token")
+            .expect("")
             .key
     });
     (auth, keys)
@@ -385,14 +374,14 @@ fn assert_isolated(server: &RedDBServer, acme: &str, globex: &str) {
                 .iter()
                 .map(|row| row["values"]["message"].as_str().unwrap())
                 .collect();
-            assert_eq!(messages, expected, "{sql}");
+            assert_eq!(messages, expected);
         }
     }
 }
 
 fn assert_query_status(server: &RedDBServer, token: &str, sql: &str, expected: u16) -> Value {
     let (status, body) = query(server, token, sql);
-    assert_eq!(status, expected, "{sql}: {body}");
+    assert_eq!(status, expected);
     body
 }
 
@@ -416,6 +405,6 @@ fn query(server: &RedDBServer, token: &str, sql: &str) -> (u16, Value) {
         let status = response.status().as_u16();
         let body = response.body_mut().read_to_string().unwrap();
         edge.join().unwrap().unwrap();
-        (status, serde_json::from_str(&body).expect("JSON response"))
+        (status, serde_json::from_str(&body).expect(""))
     })
 }

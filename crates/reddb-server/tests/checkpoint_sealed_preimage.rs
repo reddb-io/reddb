@@ -40,11 +40,11 @@ fn identity(runtime: &RedDBRuntime, logical_id: u64) -> (EntityId, u64) {
         .db()
         .store()
         .get_collection("checkpoint_payload")
-        .expect("collection");
+        .expect("");
     let mut result = None;
     let expected = logical_id.to_string();
     manager.for_each_entity(|entity| {
-        let row = entity.data.as_row().expect("row");
+        let row = entity.data.as_row().expect("");
         if row
             .get_field("id")
             .or_else(|| row.columns.first())
@@ -55,63 +55,53 @@ fn identity(runtime: &RedDBRuntime, logical_id: u64) -> (EntityId, u64) {
         }
         true
     });
-    result.expect("row identity")
+    result.expect("")
 }
 
 fn qualify_preimage(seal_before_update: bool) {
     clear_current_connection_id();
-    let directory = tempfile::tempdir().expect("temporary native store");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("preimage.rdb");
     let options = || {
         RedDBOptions::persistent(&path)
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
-            .expect("paged profile")
+            .expect("")
     };
-    let runtime = RedDBRuntime::with_options(options()).expect("runtime");
+    let runtime = RedDBRuntime::with_options(options()).expect("");
     seed(&runtime);
-    runtime.checkpoint().expect("baseline checkpoint");
+    runtime.checkpoint().expect("");
     drop(runtime);
-    let runtime = RedDBRuntime::with_options(options()).expect("cold reopen");
+    let runtime = RedDBRuntime::with_options(options()).expect("");
     let manager = runtime
         .db()
         .store()
         .get_collection("checkpoint_payload")
-        .expect("collection");
-    runtime
-        .checkpoint()
-        .expect("checkpoint that frees the baseline's trees");
+        .expect("");
+    runtime.checkpoint().expect("");
     let (preimage_id, sequence_before) = identity(&runtime, 999);
     assert!(sequence_before > 0);
     if seal_before_update {
-        manager.force_seal().expect("seal preimage");
+        manager.force_seal().expect("");
     }
     set_current_connection_id(101);
     runtime.exec("BEGIN");
     runtime.exec("UPDATE checkpoint_payload SET n=9999 WHERE id=999");
     set_current_connection_id(202);
     runtime.exec("UPDATE checkpoint_payload SET n=77 WHERE id=998");
-    let sequence_during_pending = manager
-        .get(preimage_id)
-        .expect("pending preimage")
-        .sequence_id;
-    let pager = runtime.db().store().pager().expect("pager").clone();
+    let sequence_during_pending = manager.get(preimage_id).expect("").sequence_id;
+    let pager = runtime.db().store().pager().expect("").clone();
     let before = pager.cache_stats();
-    runtime
-        .checkpoint()
-        .expect("checkpoint with pending preimage");
+    runtime.checkpoint().expect("");
     let after = pager.cache_stats();
     let pending_reads = after.hits + after.misses - before.hits - before.misses;
     set_current_connection_id(101);
     runtime.exec("ROLLBACK");
     set_current_connection_id(202);
     let before = pager.cache_stats();
-    runtime.checkpoint().expect("checkpoint after rollback");
+    runtime.checkpoint().expect("");
     let after = pager.cache_stats();
     let rollback_reads = after.hits + after.misses - before.hits - before.misses;
-    let sequence_after_rollback = manager
-        .get(preimage_id)
-        .expect("restored preimage")
-        .sequence_id;
+    let sequence_after_rollback = manager.get(preimage_id).expect("").sequence_id;
     runtime.exec("INSERT INTO checkpoint_payload (id,n,payload) VALUES (1001,1,'next')");
     let next_sequence = identity(&runtime, 1001).1;
     eprintln!("sealed={seal_before_update}, sequence={sequence_before}/{sequence_during_pending}/{sequence_after_rollback}, next={next_sequence}, checkpoint reads={pending_reads}/{rollback_reads}");
@@ -119,11 +109,11 @@ fn qualify_preimage(seal_before_update: bool) {
     drop(manager);
     drop(runtime);
     clear_current_connection_id();
-    let recovered = RedDBRuntime::with_options(options()).expect("reopen committed projection");
+    let recovered = RedDBRuntime::with_options(options()).expect("");
     for (id, n) in [(999, 0), (998, 77), (1001, 1)] {
         let read = recovered.exec(&format!("SELECT n FROM checkpoint_payload WHERE id={id}"));
         assert_eq!(
-            read.result.records[0].get("n").expect("n").to_string(),
+            read.result.records[0].get("n").expect("").to_string(),
             n.to_string()
         );
     }
@@ -133,12 +123,6 @@ fn qualify_preimage(seal_before_update: bool) {
         .is_some_and(|value| value == &reddb_types::Value::text("index_seek"))));
     assert_eq!(sequence_during_pending, sequence_before);
     assert_eq!(sequence_after_rollback, sequence_before);
-    assert!(
-        next_sequence > sequence_before,
-        "allocator reused an adopted sequence"
-    );
-    assert!(
-        pending_reads < 128 && rollback_reads < 128,
-        "preimage relocation scanned history: pending={pending_reads}, rollback={rollback_reads}"
-    );
+    assert!(next_sequence > sequence_before);
+    assert!(pending_reads < 128 && rollback_reads < 128);
 }

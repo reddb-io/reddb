@@ -40,7 +40,7 @@ fn open(directory: &tempfile::TempDir, server: &str) -> RedDBRuntime {
         "primary" => options.with_replication(ReplicationConfig::primary()),
         _ => options,
     };
-    RedDBRuntime::with_options(options).expect("runtime")
+    RedDBRuntime::with_options(options).expect("")
 }
 
 fn both(
@@ -52,17 +52,17 @@ fn both(
 ) -> [Result<usize, String>; 2] {
     let save_now = |moment| {
         if save == moment {
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
         }
     };
-    on(runtime, SECOND, "BEGIN").expect("BEGIN");
+    on(runtime, SECOND, "BEGIN").expect("");
     on(runtime, SECOND, look).expect(look);
     if transaction {
-        on(runtime, FIRST, "BEGIN").expect("BEGIN");
+        on(runtime, FIRST, "BEGIN").expect("");
     }
-    on(runtime, FIRST, &write("first")).expect("first write");
+    on(runtime, FIRST, &write("first")).expect("");
     if transaction {
-        on(runtime, FIRST, "COMMIT").expect("COMMIT");
+        on(runtime, FIRST, "COMMIT").expect("");
     }
     save_now(Save::Before);
     let written = on(runtime, SECOND, &write("second"));
@@ -83,11 +83,11 @@ fn both(
 fn a_kv_key_is_stored_once() {
     let mut wrong = Vec::new();
     for (server, transaction, save) in cases() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let runtime = open(&directory, server);
-        on(&runtime, FIRST, "CREATE KV cache").expect("KV");
-        on(&runtime, FIRST, "KV PUT cache.other = 'kept'").expect("other key");
-        runtime.checkpoint().expect("checkpoint");
+        on(&runtime, FIRST, "CREATE KV cache").expect("");
+        on(&runtime, FIRST, "KV PUT cache.other = 'kept'").expect("");
+        runtime.checkpoint().expect("");
         let answers = both(
             &runtime,
             |text| format!("KV PUT cache.session_1 = '{text}'"),
@@ -109,5 +109,5 @@ fn a_kv_key_is_stored_once() {
             wrong.push(case);
         }
     }
-    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(wrong.is_empty());
 }

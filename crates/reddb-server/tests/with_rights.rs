@@ -50,7 +50,7 @@ struct Server {
 
 impl Server {
     async fn start() -> Self {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         for sql in SETUP {
             runtime.execute_query(sql).expect(sql);
         }
@@ -59,22 +59,22 @@ impl Server {
             require_auth: true,
             ..AuthConfig::default()
         }));
-        users.create_user("alice", "p", Role::Write).expect("user");
+        users.create_user("alice", "p", Role::Write).expect("");
         users
-            .put_policy(Policy::from_json_str(RIGHTS).expect("policy"))
-            .expect("store the policy");
+            .put_policy(Policy::from_json_str(RIGHTS).expect(""))
+            .expect("");
         users
             .attach_policy(PrincipalRef::User(UserId::platform("alice")), "alice")
-            .expect("attach the policy");
+            .expect("");
         users.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
         runtime.set_auth_store(Arc::clone(&users));
-        let token = users.authenticate("alice", "p").expect("login").token;
+        let token = users.authenticate("alice", "p").expect("").token;
 
-        let listener = || TcpListener::bind("127.0.0.1:0").expect("listener");
+        let listener = || TcpListener::bind("127.0.0.1:0").expect("");
         let (http, grpc, postgres) = (listener(), listener(), listener());
-        let http_address = http.local_addr().expect("address");
-        let grpc_address = grpc.local_addr().expect("address");
-        let postgres_address = postgres.local_addr().expect("address");
+        let http_address = http.local_addr().expect("");
+        let grpc_address = grpc.local_addr().expect("");
+        let postgres_address = postgres.local_addr().expect("");
         RedDBServer::new(runtime.clone())
             .with_auth(Arc::clone(&users))
             .serve_in_background_on(http);
@@ -86,8 +86,8 @@ impl Server {
         tokio::spawn(async move {
             let _ = served.serve_on(grpc).await;
         });
-        postgres.set_nonblocking(true).expect("nonblocking");
-        let postgres = tokio::net::TcpListener::from_std(postgres).expect("listener");
+        postgres.set_nonblocking(true).expect("");
+        let postgres = tokio::net::TcpListener::from_std(postgres).expect("");
         let served = runtime.clone();
         tokio::spawn(async move {
             let config = PgWireConfig::default();
@@ -113,21 +113,21 @@ impl Server {
             self.token,
             body.len()
         )
-        .expect("send");
+        .expect("");
         let mut answer = String::new();
-        stream.read_to_string(&mut answer).expect("answer");
-        let (head, body) = answer.split_once("\r\n\r\n").expect("head");
+        stream.read_to_string(&mut answer).expect("");
+        let (head, body) = answer.split_once("\r\n\r\n").expect("");
         if !head.starts_with("HTTP/1.1 200") {
             return Err(body.to_string());
         }
-        let body: serde_json::Value = serde_json::from_str(body).expect("JSON");
+        let body: serde_json::Value = serde_json::from_str(body).expect("");
         Ok(rows(&body["result"]))
     }
 
     async fn over_grpc(&self, sql: &str) -> Answer {
         let mut client = RedDbClient::connect(format!("http://{}", self.grpc))
             .await
-            .expect("connect");
+            .expect("");
         let mut request = tonic::Request::new(QueryRequest {
             query: sql.to_string(),
             entity_types: vec![],
@@ -136,19 +136,19 @@ impl Server {
         });
         request.metadata_mut().insert(
             "authorization",
-            format!("Bearer {}", self.token).parse().expect("header"),
+            format!("Bearer {}", self.token).parse().expect(""),
         );
         let reply = client
             .query(request)
             .await
             .map_err(|status| status.message().to_string())?;
         let result: serde_json::Value =
-            serde_json::from_str(&reply.into_inner().result_json).expect("JSON");
+            serde_json::from_str(&reply.into_inner().result_json).expect("");
         Ok(rows(&result))
     }
 
     fn over_postgres(&self, sql: &str) -> Answer {
-        let mut stream = self.postgres.lock().expect("connection");
+        let mut stream = self.postgres.lock().expect("");
         send_frame(&mut stream, b'Q', format!("{sql}\0").as_bytes());
         let mut answer = Ok(Vec::new());
         loop {
@@ -179,16 +179,16 @@ impl Server {
 
     fn ids(&self, table: &str) -> Vec<String> {
         let sql = format!("SELECT id FROM {table}");
-        let result = self.runtime.execute_query(&sql).expect("read").result;
+        let result = self.runtime.execute_query(&sql).expect("").result;
         let ids = result.records.iter();
         ids.map(|row| format!("{:?}", row.get("id"))).collect()
     }
 }
 
 fn connect(address: SocketAddr) -> TcpStream {
-    let stream = TcpStream::connect(address).expect("connect");
+    let stream = TcpStream::connect(address).expect("");
     let limit = Some(Duration::from_secs(20));
-    stream.set_read_timeout(limit).expect("timeout");
+    stream.set_read_timeout(limit).expect("");
     stream
 }
 
@@ -198,8 +198,8 @@ fn postgres_login(address: SocketAddr) -> TcpStream {
     startup.extend_from_slice(b"user\0alice\0database\0reddb\0\0");
     stream
         .write_all(&(startup.len() as u32 + 4).to_be_bytes())
-        .expect("startup");
-    stream.write_all(&startup).expect("startup");
+        .expect("");
+    stream.write_all(&startup).expect("");
     loop {
         match read_frame(&mut stream) {
             (b'R', body) if body == 3u32.to_be_bytes() => send_frame(&mut stream, b'p', b"p\0"),
@@ -214,15 +214,15 @@ fn send_frame(stream: &mut TcpStream, tag: u8, body: &[u8]) {
     let mut frame = vec![tag];
     frame.extend_from_slice(&(body.len() as u32 + 4).to_be_bytes());
     frame.extend_from_slice(body);
-    stream.write_all(&frame).expect("send");
+    stream.write_all(&frame).expect("");
 }
 
 fn read_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
     let mut head = [0u8; 5];
-    stream.read_exact(&mut head).expect("answer");
+    stream.read_exact(&mut head).expect("");
     let length = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
     let mut body = vec![0; length - 4];
-    stream.read_exact(&mut body).expect("answer");
+    stream.read_exact(&mut body).expect("");
     (head[0], body)
 }
 
@@ -277,15 +277,15 @@ async fn compare(server: &Server, with: &str, from: &str, shown: Option<&str>) {
         let context = format!("{over}: {with}\n{seen:?}\n{expected:?}");
         match shown {
             Some(shown) => {
-                assert_eq!(seen, expected, "{context}");
+                assert_eq!(seen, expected);
                 let seen = seen.as_ref().expect(&context);
-                assert_eq!(seen.len(), 1, "{context}");
-                assert!(seen[0].contains(shown), "{context}");
+                assert_eq!(seen.len(), 1);
+                assert!(seen[0].contains(shown));
                 for hidden in ["raise", "4711", "9000", "77"] {
-                    assert!(!seen[0].contains(hidden), "{context}");
+                    assert!(!seen[0].contains(hidden));
                 }
             }
-            None => assert!(refused(seen) && refused(expected), "{context}"),
+            None => assert!(refused(seen) && refused(expected)),
         }
     }
 }
@@ -351,8 +351,8 @@ async fn a_column_list_gives_what_aliases_in_from_give() {
             Some("hello"),
         ),
     ] {
-        let (name, columns) = list.split_once(" (").expect("a column list");
-        let id = columns.split([',', ')']).next().expect("the first name");
+        let (name, columns) = list.split_once(" (").expect("");
+        let id = columns.split([',', ')']).next().expect("");
         for tail in [String::new(), format!(" WHERE {id} > 0"), " LIMIT 5".into()] {
             let with = format!("WITH {list} AS ({inner}) SELECT {outer} FROM {name}{tail}");
             let from = format!("SELECT {outer} FROM ({aliased}) {name}{tail}");
@@ -372,12 +372,12 @@ async fn with_before_a_write_needs_the_rights_of_the_write_and_of_the_query() {
         "WITH q (a) AS (SELECT id FROM letters) INSERT INTO target (id) SELECT a FROM q".into(),
     ] {
         for (over, answer) in server.everywhere(&sql).await {
-            assert!(answer.is_ok(), "{over}: {sql}: {answer:?}");
+            assert!(answer.is_ok());
         }
     }
     let stored = server.ids("target");
-    assert_eq!(stored.len(), 6, "{stored:?}");
-    assert!(stored.iter().all(|id| id.contains('2')), "{stored:?}");
+    assert_eq!(stored.len(), 6);
+    assert!(stored.iter().all(|id| id.contains('2')));
 
     let secrets = server.ids("secrets");
     for sql in [
@@ -391,9 +391,9 @@ async fn with_before_a_write_needs_the_rights_of_the_write_and_of_the_query() {
         format!("{own} DELETE FROM secrets"),
     ] {
         for (over, answer) in server.everywhere(&sql).await {
-            assert!(answer.is_err(), "{over}: {sql}: {answer:?}");
+            assert!(answer.is_err());
         }
-        assert_eq!(server.ids("target"), stored, "{sql}");
-        assert_eq!(server.ids("secrets"), secrets, "{sql}");
+        assert_eq!(server.ids("target"), stored);
+        assert_eq!(server.ids("secrets"), secrets);
     }
 }

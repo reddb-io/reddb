@@ -1,8 +1,8 @@
 use crate::runtime_ext::RuntimeTestExt;
 fn set_unique_columns(runtime: &RedDBRuntime, name: &str, columns: &[&str]) {
     let db = runtime.db();
-    let mut contract = db.collection_contract(name).expect("contract");
-    let table = contract.table_def.as_mut().expect("table definition");
+    let mut contract = db.collection_contract(name).expect("");
+    let table = contract.table_def.as_mut().expect("");
     table
         .constraints
         .retain(|constraint| constraint.name != "extra_unique");
@@ -12,8 +12,7 @@ fn set_unique_columns(runtime: &RedDBRuntime, name: &str, columns: &[&str]) {
                 .on_columns(columns.iter().map(|column| column.to_string()).collect()),
         );
     }
-    db.save_collection_contract(contract)
-        .expect("save catalog constraint");
+    db.save_collection_contract(contract).expect("");
 }
 
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -21,7 +20,7 @@ use reddb::{RedDBOptions, RedDBRuntime};
 
 #[test]
 fn unique_lookup_tracks_multiple_constraints_nulls_and_schema_changes() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     runtime
         .exec("CREATE TABLE accounts (id INT PRIMARY KEY, email TEXT UNIQUE, org INT, code TEXT)");
     set_unique_columns(&runtime, "accounts", &["org", "code"]);
@@ -32,7 +31,7 @@ fn unique_lookup_tracks_multiple_constraints_nulls_and_schema_changes() {
         "INSERT INTO accounts (id,email,org,code) VALUES (1,'five',3,'a')",
         "INSERT INTO accounts (id,email,org,code) VALUES (5,'five',3,'a'),(6,'six',3,'a')",
     ] {
-        assert!(runtime.execute_query(sql).is_err(), "reject {sql}");
+        assert!(runtime.execute_query(sql).is_err());
     }
     runtime.exec("UPDATE accounts SET email='changed',org=3,code='b' WHERE id=1");
     runtime.exec("INSERT INTO accounts (id,email,org,code) VALUES (5,'one',1,'a')");
@@ -50,10 +49,10 @@ fn unique_lookup_tracks_multiple_constraints_nulls_and_schema_changes() {
 #[test]
 fn unique_composite_keys_preserve_savepoints_and_reopen() {
     set_current_connection_id(227901);
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("keys.rdb");
     {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         runtime.exec(
             "CREATE TABLE accounts (id INT PRIMARY KEY, email TEXT UNIQUE, org INT, code TEXT)",
         );
@@ -70,7 +69,7 @@ fn unique_composite_keys_preserve_savepoints_and_reopen() {
         runtime.exec("INSERT INTO accounts (id,email,org,code) VALUES (2,'two',2,'a')");
         runtime.exec("COMMIT");
     }
-    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
+    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     assert!(runtime
         .execute_query("INSERT INTO accounts (id,email,org,code) VALUES (3,'three',1,'a')")
         .is_err());

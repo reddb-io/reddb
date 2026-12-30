@@ -26,7 +26,7 @@ fn listeners(log: &str) -> BTreeMap<String, String> {
 
 #[test]
 fn the_log_names_the_port_that_each_listener_got() {
-    let folder = tempfile::tempdir().expect("folder");
+    let folder = tempfile::tempdir().expect("");
     let log = folder.path().join("server.log");
     let any = "127.0.0.1:0";
     let _server = Server(
@@ -38,24 +38,24 @@ fn the_log_names_the_port_that_each_listener_got() {
             .arg(folder.path().join("data.rdb"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(File::create(&log).expect("log"))
+            .stderr(File::create(&log).expect(""))
             .spawn()
-            .expect("start the server"),
+            .expect(""),
     );
 
     let deadline = Instant::now() + Duration::from_secs(60);
     let found = loop {
-        let text = std::fs::read_to_string(&log).expect("log");
+        let text = std::fs::read_to_string(&log).expect("");
         let found = listeners(&text);
         if found.len() == 4 {
             break found;
         }
-        assert!(Instant::now() < deadline, "{found:?}\n{text}");
+        assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(50));
     };
     for (transport, address) in found {
-        let address: SocketAddr = address.parse().expect("address");
-        assert_ne!(address.port(), 0, "{transport}");
+        let address: SocketAddr = address.parse().expect("");
+        assert_ne!(address.port(), 0);
         TcpStream::connect(address).unwrap_or_else(|error| panic!("{transport}: {error}"));
     }
 }

@@ -4131,15 +4131,10 @@ mod expression_equi_join_tests {
 
     #[test]
     fn expression_equi_join_json_extract_text_2000x2000_hash_join_and_nulls() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory())
-            .expect("in-memory runtime for expression equi-join test");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("");
 
-        runtime
-            .execute_query("CREATE TABLE messages (id TEXT, grp INT)")
-            .expect("create messages table");
-        runtime
-            .execute_query("CREATE TABLE events (bid INT, payload_json TEXT, kind TEXT)")
-            .expect("create events table");
+        runtime.exec("CREATE TABLE messages (id TEXT, grp INT)");
+        runtime.exec("CREATE TABLE events (bid INT, payload_json TEXT, kind TEXT)");
         for batch_start in (0..2_000_usize).step_by(500) {
             let mut rows = Vec::with_capacity(500);
             for i in batch_start..(batch_start + 500) {
@@ -4150,7 +4145,7 @@ mod expression_equi_join_tests {
                 }
             }
             let sql = format!("INSERT INTO messages (id, grp) VALUES {}", rows.join(", "));
-            runtime.execute_query(&sql).expect("seed messages batch");
+            runtime.exec(&sql);
         }
         for batch_start in (0..2_000_usize).step_by(500) {
             let mut rows = Vec::with_capacity(500);
@@ -4169,64 +4164,38 @@ mod expression_equi_join_tests {
                 "INSERT INTO events (bid, payload_json, kind) VALUES {}",
                 rows.join(", ")
             );
-            runtime.execute_query(&sql).expect("seed events batch");
+            runtime.exec(&sql);
         }
 
         reset_expr_equi_join_hash_hits();
         let started = Instant::now();
-        let res = runtime
-            .execute_query(
-                "SELECT a.id AS aid, b.bid AS bid \
+        let res = runtime.exec(
+            "SELECT a.id AS aid, b.bid AS bid \
                  FROM messages a \
                  JOIN events b ON a.id = JSON_EXTRACT_TEXT(b.payload_json, '$.refId') \
                  ORDER BY b.bid ASC",
-            )
-            .expect("expression equi-join query");
+        );
         let elapsed_ms = started.elapsed().as_millis();
 
-        assert_eq!(
-            expr_equi_join_hash_hits(),
-            1,
-            "expression equi-join must execute via hash join"
-        );
-        assert_eq!(
-            res.result.records.len(),
-            1_500,
-            "exact 1,500 matches; NULL keys on both sides must never match"
-        );
+        assert_eq!(expr_equi_join_hash_hits(), 1);
+        assert_eq!(res.result.records.len(), 1_500);
         for (i, rec) in res.result.records.iter().enumerate() {
-            assert_eq!(
-                rec.get("aid"),
-                Some(&Value::text(format!("msg-{i}"))),
-                "row {i} aid mismatch"
-            );
-            assert_eq!(
-                rec.get("bid"),
-                Some(&Value::Integer(i as i64)),
-                "row {i} bid mismatch"
-            );
+            assert_eq!(rec.get("aid"), Some(&Value::text(format!("msg-{i}"))));
+            assert_eq!(rec.get("bid"), Some(&Value::Integer(i as i64)));
         }
         #[cfg(not(debug_assertions))]
-        assert!(
-            elapsed_ms < 500,
-            "2,000 x 2,000 expression hash join must finish in milliseconds (took {elapsed_ms} ms)"
-        );
+        assert!(elapsed_ms < 500);
         #[cfg(debug_assertions)]
-        assert!(
-            elapsed_ms < 5_000,
-            "2,000 x 2,000 expression hash join must not stall O(N*M) (took {elapsed_ms} ms)"
-        );
+        assert!(elapsed_ms < 5_000);
         reset_expr_equi_join_hash_hits();
-        let filtered = runtime
-            .execute_query(
-                "SELECT a.id AS aid, b.bid AS bid \
+        let filtered = runtime.exec(
+            "SELECT a.id AS aid, b.bid AS bid \
                  FROM messages a \
                  JOIN events b \
                    ON JSON_EXTRACT_TEXT(b.payload_json, '$.refId') = a.id \
                   AND b.kind = 'keep' \
                  ORDER BY b.bid ASC",
-            )
-            .expect("reversed expression equi-join with residual predicate");
+        );
         assert_eq!(expr_equi_join_hash_hits(), 1);
         assert_eq!(filtered.result.records.len(), 750);
         assert_eq!(

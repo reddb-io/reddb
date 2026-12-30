@@ -122,7 +122,7 @@ mod tests {
     use super::*;
 
     fn parse(json: &str) -> Arc<Policy> {
-        Arc::new(Policy::from_json_str(json).expect("policy parses"))
+        Arc::new(Policy::from_json_str(json).expect(""))
     }
 
     #[test]
@@ -166,7 +166,7 @@ mod tests {
                 assert_eq!(policy_id, "p-self-lock");
                 assert_eq!(sid.as_deref(), Some("lock"));
             }
-            other => panic!("expected Blocked, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -212,7 +212,7 @@ mod tests {
             sid: Some("s-y".into()),
             reason: "deny at p-x.statement[0] (sid=s-y)".into(),
         };
-        let msg = format_block_error(&outcome).expect("blocked carries a message");
+        let msg = format_block_error(&outcome).expect("");
         assert!(msg.contains("p-x"));
         assert!(msg.contains("s-y"));
         assert!(msg.contains("__platform_owner__"));
@@ -302,11 +302,7 @@ mod tests {
                 ))
                 .unwrap();
                 let outcome = check_self_lock_invariant(&[std::sync::Arc::new(deny)]);
-                assert_eq!(
-                    matches!(outcome, InvariantOutcome::Blocked { .. }),
-                    locked,
-                    "{blocks}"
-                );
+                assert_eq!(matches!(outcome, InvariantOutcome::Blocked { .. }), locked);
             }
         }
 
@@ -339,9 +335,9 @@ mod tests {
             )
             .expect_err("self-lock attach must be refused");
             let msg = err.to_string();
-            assert!(msg.contains("self-lock invariant"), "msg={msg}");
-            assert!(msg.contains("p-self-lock"), "msg={msg}");
-            assert!(msg.contains("brick"), "msg={msg}");
+            assert!(msg.contains("self-lock invariant"));
+            assert!(msg.contains("p-self-lock"));
+            assert!(msg.contains("brick"));
         }
 
         #[test]
@@ -371,57 +367,46 @@ mod tests {
                 "p-narrow",
                 &alice,
             )
-            .expect("narrower deny attaches normally");
+            .expect("");
         }
 
         #[test]
         fn break_glass_installs_rebinds_and_hides_synthetic() {
             let store = fresh_store();
-            store
-                .apply_policy_break_glass(123_000)
-                .expect("break-glass");
+            store.apply_policy_break_glass(123_000).expect("");
 
             assert!(store.get_policy(PLATFORM_OWNER_UNLOCK_POLICY_ID).is_some());
 
             let users = store.list_users();
-            assert!(
-                !users.iter().any(|u| u.username == PLATFORM_OWNER_USERNAME),
-                "synthetic principal must not appear in list_users"
-            );
+            assert!(!users.iter().any(|u| u.username == PLATFORM_OWNER_USERNAME));
 
             let scoped = store.list_users_scoped(Some(None));
-            assert!(
-                !scoped.iter().any(|u| u.username == PLATFORM_OWNER_USERNAME),
-                "synthetic principal must not appear in list_users_scoped"
-            );
+            assert!(!scoped.iter().any(|u| u.username == PLATFORM_OWNER_USERNAME));
 
             let err = store
                 .authenticate_in_tenant(None, PLATFORM_OWNER_USERNAME, "")
                 .expect_err("synthetic principal must not authenticate");
             assert!(matches!(err, AuthError::InvalidCredentials));
-            store.apply_policy_break_glass(124_000).expect("idempotent");
+            store.apply_policy_break_glass(124_000).expect("");
             assert!(store.get_policy(PLATFORM_OWNER_UNLOCK_POLICY_ID).is_some());
         }
 
         #[test]
         fn break_glass_recovers_from_tampered_attachment() {
             let store = fresh_store();
-            store.apply_policy_break_glass(100).expect("install");
+            store.apply_policy_break_glass(100).expect("");
             let owner = UserId::platform(PLATFORM_OWNER_USERNAME);
             store
                 .detach_policy(
                     PrincipalRef::User(owner.clone()),
                     PLATFORM_OWNER_UNLOCK_POLICY_ID,
                 )
-                .expect("detach");
-            store.apply_policy_break_glass(200).expect("rebind");
+                .expect("");
+            store.apply_policy_break_glass(200).expect("");
             let effective = store.effective_policies(&owner);
-            assert!(
-                effective
-                    .iter()
-                    .any(|p| p.id == PLATFORM_OWNER_UNLOCK_POLICY_ID),
-                "break-glass must rebind unlock policy to synthetic principal"
-            );
+            assert!(effective
+                .iter()
+                .any(|p| p.id == PLATFORM_OWNER_UNLOCK_POLICY_ID));
         }
 
         #[test]
@@ -447,7 +432,7 @@ mod tests {
             let lint_msg = diags
                 .iter()
                 .find(|d| d.code == DiagnosticCode::SelfLockRisk)
-                .expect("linter must flag SelfLockRisk")
+                .expect("")
                 .message
                 .clone();
             let store = fresh_store();
@@ -465,12 +450,9 @@ mod tests {
             .expect_err("attach must refuse");
             let attach_msg = match err {
                 crate::auth::AuthError::Forbidden(s) => s,
-                other => panic!("expected Forbidden, got {other:?}"),
+                other => panic!("{other:?}"),
             };
-            assert_eq!(
-                lint_msg, attach_msg,
-                "linter and attach must surface identical self-lock explanations",
-            );
+            assert_eq!(lint_msg, attach_msg);
         }
     }
 }

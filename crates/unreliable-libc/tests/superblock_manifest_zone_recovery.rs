@@ -44,36 +44,19 @@ fn crash_at_every_point_of_the_superblock_and_manifest_sequence_recovers() {
         let vfs = SimVfs::new(CAMPAIGN_SEED, power_cut_only(crash_after));
         match run_wal_workload_on(&vfs, Path::new(SIM_DIR), CAMPAIGN_SEED) {
             Ok(_) => {}
-            Err(err) => assert!(
-                err.to_string().contains(POWER_CUT_MESSAGE),
-                "crash_after={crash_after}: unexpected error: {err}"
-            ),
+            Err(err) => assert!(err.to_string().contains(POWER_CUT_MESSAGE)),
         }
 
-        let crash_dir = tempfile::tempdir().expect("tempdir() should succeed");
-        vfs.materialize(crash_dir.path())
-            .expect("materialize() should succeed");
+        let crash_dir = tempfile::tempdir().expect("");
+        vfs.materialize(crash_dir.path()).expect("");
 
-        let report = recover_and_check(crash_dir.path()).unwrap_or_else(|err| {
-            panic!(
-                "recovery invariant violated crashing after {crash_after} durability syscalls: \
-                 {err}\nreproduce: SEED={CAMPAIGN_SEED} crash_after={crash_after}"
-            )
-        });
+        let report = recover_and_check(crash_dir.path())
+            .unwrap_or_else(|err| panic!("{crash_after} {err} {CAMPAIGN_SEED} {crash_after}"));
         let manifest = std::fs::read(crash_dir.path().join(MANIFEST_FILE_NAME)).unwrap_or_default();
         if let Some((generation, committed_lsn)) = decode_manifest(&manifest) {
-            assert!(
-                committed_lsn <= report.last_committed_lsn,
-                "crash_after={crash_after}: manifest claims commit {committed_lsn} \
-                 beyond the WAL frontier {}",
-                report.last_committed_lsn
-            );
+            assert!(committed_lsn <= report.last_committed_lsn);
             if let Some(sb_generation) = report.superblock_generation {
-                assert!(
-                    generation <= sb_generation,
-                    "crash_after={crash_after}: manifest generation {generation} is ahead \
-                     of the superblock that roots it ({sb_generation})"
-                );
+                assert!(generation <= sb_generation);
             }
         }
     }
@@ -85,28 +68,23 @@ fn once_both_slots_exist_no_crash_point_leaves_the_superblock_rootless() {
         let vfs = SimVfs::new(CAMPAIGN_SEED, power_cut_only(crash_after));
         let _ = run_wal_workload_on(&vfs, Path::new(SIM_DIR), CAMPAIGN_SEED);
 
-        let crash_dir = tempfile::tempdir().expect("tempdir() should succeed");
-        vfs.materialize(crash_dir.path())
-            .expect("materialize() should succeed");
+        let crash_dir = tempfile::tempdir().expect("");
+        vfs.materialize(crash_dir.path()).expect("");
 
         let superblock =
             std::fs::read(crash_dir.path().join(SUPERBLOCK_FILE_NAME)).unwrap_or_default();
         if superblock.len() < 2 * 64 {
             continue;
         }
-        recover_and_check(crash_dir.path()).unwrap_or_else(|err| {
-            panic!("crash_after={crash_after}: superblock pair lost its last valid copy: {err}")
-        });
+        recover_and_check(crash_dir.path()).unwrap_or_else(|err| panic!("{crash_after} {err}"));
     }
 }
 
 fn read_at(path: &Path, offset: u64, len: usize) -> Vec<u8> {
-    let mut file = File::open(path).expect("open() should succeed");
+    let mut file = File::open(path).expect("");
     let mut buf = vec![0u8; len];
-    file.seek(SeekFrom::Start(offset))
-        .expect("seek() should succeed");
-    file.read_exact(&mut buf)
-        .expect("read_exact() should succeed");
+    file.seek(SeekFrom::Start(offset)).expect("");
+    file.read_exact(&mut buf).expect("");
     buf
 }
 
@@ -115,18 +93,17 @@ fn write_at(path: &Path, offset: u64, bytes: &[u8]) {
         .read(true)
         .write(true)
         .open(path)
-        .expect("open() should succeed");
-    file.seek(SeekFrom::Start(offset))
-        .expect("seek() should succeed");
-    file.write_all(bytes).expect("write_all() should succeed");
-    file.sync_all().expect("sync_all() should succeed");
+        .expect("");
+    file.seek(SeekFrom::Start(offset)).expect("");
+    file.write_all(bytes).expect("");
+    file.sync_all().expect("");
 }
 
 fn temp_store(label: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::Builder::new()
         .prefix(&format!("reddb-dst-zone-{label}-"))
         .tempdir()
-        .expect("tempdir() should succeed");
+        .expect("");
     let path = dir.path().join("data.rdb");
     (dir, path)
 }
@@ -156,15 +133,13 @@ fn every_fault_class_against_one_superblock_copy_is_detected_and_survived() {
         FaultClass::LostWrite,
     ] {
         let (_dir, path) = temp_store(class.name());
-        EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-v1")
-            .expect("create_with_snapshot() should succeed");
+        EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-v1").expect("");
         let genesis = [
             read_at(&path, EMBEDDED_RDB_SUPERBLOCK_0_OFFSET, SUPERBLOCK_LEN),
             read_at(&path, EMBEDDED_RDB_SUPERBLOCK_1_OFFSET, SUPERBLOCK_LEN),
         ];
 
-        let checkpointed = EmbeddedRdbArtifact::write_snapshot(&path, b"RDST-v2")
-            .expect("write_snapshot() should succeed");
+        let checkpointed = EmbeddedRdbArtifact::write_snapshot(&path, b"RDST-v2").expect("");
         let newest = checkpointed.selected_superblock.copy_index;
         let newest_offset = if newest == 0 {
             EMBEDDED_RDB_SUPERBLOCK_0_OFFSET
@@ -179,37 +154,31 @@ fn every_fault_class_against_one_superblock_copy_is_detected_and_survived() {
             class,
             &genesis[usize::from(newest)],
         );
-        let recovered = EmbeddedRdbArtifact::open(&path)
-            .unwrap_or_else(|err| panic!("{class} on one copy must survive: {err}"));
-        assert_ne!(
-            recovered.selected_superblock.copy_index, newest,
-            "{class}: the damaged copy must not be selected"
-        );
+        let recovered =
+            EmbeddedRdbArtifact::open(&path).unwrap_or_else(|err| panic!("{class} {err}"));
+        assert_ne!(recovered.selected_superblock.copy_index, newest);
         let snapshot = EmbeddedRdbArtifact::read_snapshot(&recovered)
-            .expect("operation should succeed")
-            .expect("operation should succeed");
-        assert_eq!(snapshot, b"RDST-v1".to_vec(), "{class}");
+            .expect("")
+            .expect("");
+        assert_eq!(snapshot, b"RDST-v1".to_vec());
     }
 }
 
 #[test]
 fn a_misdirected_superblock_write_is_detected_not_read_as_an_older_generation() {
     let (_dir, path) = temp_store("misdirected");
-    EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-v1")
-        .expect("create_with_snapshot() should succeed");
-    EmbeddedRdbArtifact::write_snapshot(&path, b"RDST-v2")
-        .expect("write_snapshot() should succeed");
+    EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-v1").expect("");
+    EmbeddedRdbArtifact::write_snapshot(&path, b"RDST-v2").expect("");
     let copy_zero = read_at(&path, EMBEDDED_RDB_SUPERBLOCK_0_OFFSET, SUPERBLOCK_LEN);
     write_at(&path, EMBEDDED_RDB_SUPERBLOCK_1_OFFSET, &copy_zero);
-    let recovered = EmbeddedRdbArtifact::open(&path).expect("copy 0 still roots the store");
+    let recovered = EmbeddedRdbArtifact::open(&path).expect("");
     assert_eq!(recovered.selected_superblock.copy_index, 0);
 }
 
 #[test]
 fn both_superblock_copies_damaged_fails_the_open_by_name() {
     let (_dir, path) = temp_store("both_copies");
-    EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-v1")
-        .expect("create_with_snapshot() should succeed");
+    EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-v1").expect("");
 
     for offset in [
         EMBEDDED_RDB_SUPERBLOCK_0_OFFSET,
@@ -220,15 +189,14 @@ fn both_superblock_copies_damaged_fails_the_open_by_name() {
 
     let err = EmbeddedRdbArtifact::open(&path).expect_err("a rootless store must not open");
     let message = err.to_string();
-    assert!(message.contains("superblock zone"), "{message}");
-    assert!(message.contains("salvage"), "{message}");
+    assert!(message.contains("superblock zone"));
+    assert!(message.contains("salvage"));
 }
 
 #[test]
 fn bit_rot_in_the_manifest_zone_fails_the_open_by_name() {
     let (_dir, path) = temp_store("manifest_rot");
-    EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-v1")
-        .expect("create_with_snapshot() should succeed");
+    EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-v1").expect("");
 
     apply_fault(
         &path,
@@ -240,8 +208,8 @@ fn bit_rot_in_the_manifest_zone_fails_the_open_by_name() {
 
     let err = EmbeddedRdbArtifact::open(&path).expect_err("a rotted manifest must not open");
     let message = err.to_string();
-    assert!(message.contains("manifest zone"), "{message}");
-    assert!(message.contains("salvage"), "{message}");
+    assert!(message.contains("manifest zone"));
+    assert!(message.contains("salvage"));
 }
 
 fn paged_zone(generations: [u64; 2]) -> Vec<u8> {
@@ -249,10 +217,8 @@ fn paged_zone(generations: [u64; 2]) -> Vec<u8> {
     for copy_index in 0..PAGED_SUPERBLOCK_SLOT_COUNT {
         let start = copy_index * PAGED_SUPERBLOCK_SLOT_SIZE;
         let slot = &mut zone[start..start + PAGED_SUPERBLOCK_SLOT_SIZE];
-        reddb_file::init_database_header_page(slot, 3)
-            .expect("init_database_header_page() should succeed");
-        seal_paged_superblock_slot(slot, copy_index, generations[copy_index])
-            .expect("seal_paged_superblock_slot() should succeed");
+        reddb_file::init_database_header_page(slot, 3).expect("");
+        seal_paged_superblock_slot(slot, copy_index, generations[copy_index]).expect("");
     }
     zone
 }
@@ -260,27 +226,22 @@ fn paged_zone(generations: [u64; 2]) -> Vec<u8> {
 #[test]
 fn paged_zone_fault_classes_leave_exactly_one_trustworthy_copy() {
     let pristine = paged_zone([4, 5]);
-    assert_eq!(
-        select_paged_superblock(&pristine)
-            .expect("select_paged_superblock() should succeed")
-            .generation,
-        5
-    );
+    assert_eq!(select_paged_superblock(&pristine).expect("").generation, 5);
     let mut torn = pristine.clone();
     torn[PAGED_SUPERBLOCK_SLOT_SIZE + PAGED_SUPERBLOCK_SLOT_SIZE / 2..].fill(0);
-    let selected = select_paged_superblock(&torn).expect("the stale copy survives a torn write");
+    let selected = select_paged_superblock(&torn).expect("");
     assert_eq!((selected.copy_index, selected.generation), (0, 4));
     let mut rotted = pristine.clone();
     rotted[PAGED_SUPERBLOCK_SLOT_SIZE + 40] ^= 0x01;
-    let selected = select_paged_superblock(&rotted).expect("the stale copy survives bit rot");
+    let selected = select_paged_superblock(&rotted).expect("");
     assert_eq!((selected.copy_index, selected.generation), (0, 4));
     let mut misdirected = pristine.clone();
     let (copy_zero, copy_one) = misdirected.split_at_mut(PAGED_SUPERBLOCK_SLOT_SIZE);
     copy_one.copy_from_slice(copy_zero);
-    let selected = select_paged_superblock(&misdirected).expect("copy 0 still roots the store");
+    let selected = select_paged_superblock(&misdirected).expect("");
     assert_eq!((selected.copy_index, selected.generation), (0, 4));
     let lost = paged_zone([4, 3]);
-    let selected = select_paged_superblock(&lost).expect("a lost write is not corruption");
+    let selected = select_paged_superblock(&lost).expect("");
     assert_eq!((selected.copy_index, selected.generation), (0, 4));
     let mut both = pristine;
     both[40] ^= 0x01;

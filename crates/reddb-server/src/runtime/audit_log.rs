@@ -1180,7 +1180,7 @@ mod tests {
                 .get("prev_hash")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            assert_eq!(stored_prev, prev, "line {idx} prev_hash mismatch");
+            assert_eq!(stored_prev, prev);
             prev = Some(crate::utils::to_hex(&sha256::sha256(line.as_bytes())));
         }
     }
@@ -1238,15 +1238,12 @@ mod tests {
                     .unwrap_or(false)
             })
             .collect();
-        assert!(
-            !rotated.is_empty(),
-            "expected at least one rotated .zst file"
-        );
+        assert!(!rotated.is_empty());
     }
 
     #[test]
     fn retention_prunes_old_archives_and_records_the_anchor() {
-        let directory = tempfile::tempdir().expect("log directory");
+        let directory = tempfile::tempdir().expect("");
         let logger = AuditLogger::with_max_bytes(directory.path().join("audit.log"), 256);
         for i in 0..200 {
             logger.record_event(
@@ -1266,23 +1263,19 @@ mod tests {
                 archives.push(path);
             }
         }
-        assert!(
-            archives.len() <= DEFAULT_AUDIT_MAX_ARCHIVES,
-            "{} archives kept",
-            archives.len()
-        );
+        assert!(archives.len() <= DEFAULT_AUDIT_MAX_ARCHIVES);
         let pruned = text
             .lines()
             .filter_map(|line| crate::serde_json::from_str::<crate::serde_json::Value>(line).ok())
             .find(|event| {
                 event.get("action").and_then(|v| v.as_str()) == Some("audit.archive_pruned")
             })
-            .expect("pruning recorded in the kept log");
+            .expect("");
         let anchor = pruned
             .get("detail")
             .and_then(|detail| detail.get("last_removed_hash"))
             .and_then(|hash| hash.as_str())
-            .expect("anchor hash");
+            .expect("");
         assert_eq!(anchor.len(), 64);
     }
 
@@ -1295,7 +1288,7 @@ mod tests {
             .outcome(Outcome::Success)
             .build();
         let line = ev.to_json_line(None);
-        let parsed = AuditEvent::parse_line(&line).expect("round-trip parse");
+        let parsed = AuditEvent::parse_line(&line).expect("");
         assert_eq!(parsed.action, "auth/login.ok");
         assert_eq!(parsed.principal.as_deref(), Some("alice"));
         assert_eq!(parsed.tenant.as_deref(), Some("acme"));
@@ -1308,7 +1301,7 @@ mod tests {
         let a = new_event_id();
         std::thread::sleep(Duration::from_millis(2));
         let b = new_event_id();
-        assert!(a < b, "event_id ordering broken: {a} >= {b}");
+        assert!(a < b);
     }
 
     #[test]
@@ -1317,7 +1310,7 @@ mod tests {
         assert_eq!(f.name(), "collection");
         match f.value() {
             AuditValue::String(s) => assert_eq!(s, "users"),
-            other => panic!("expected String, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
 
@@ -1327,10 +1320,7 @@ mod tests {
         let f = AuditFieldEscaper::field("blob", bytes);
         let ev = AuditEvent::builder("test/bytes").field(f).build();
         let line = ev.to_json_line(None);
-        assert!(
-            line.contains("\"blob\":\"3q2+7w==\""),
-            "expected base64 emission: {line}"
-        );
+        assert!(line.contains("\"blob\":\"3q2+7w==\""));
     }
 
     #[test]
@@ -1367,26 +1357,15 @@ mod tests {
                 .field(f)
                 .build();
             let line = ev.to_json_line(None);
-            assert!(
-                !line.contains('\n'),
-                "{label}: embedded newline in JSONL row: {line:?}"
-            );
-            let parsed: JsonValue = crate::json::from_str(&line)
-                .unwrap_or_else(|err| panic!("{label}: line did not parse: {err} :: {line:?}"));
-            let detail = parsed.get("detail").expect("detail present");
+            assert!(!line.contains('\n'));
+            let parsed: JsonValue =
+                crate::json::from_str(&line).unwrap_or_else(|err| panic!("{label} {err} {line:?}"));
+            let detail = parsed.get("detail").expect("");
             let recovered = detail.get("user_input").and_then(|v| v.as_str()).unwrap();
-            assert_eq!(
-                recovered, *payload,
-                "{label}: round-trip mismatch: {recovered:?} != {payload:?}"
-            );
+            assert_eq!(recovered, *payload);
             survivors += 1;
         }
-        assert_eq!(
-            survivors,
-            cases.len(),
-            "adversarial corpus survival rate: {survivors}/{}",
-            cases.len()
-        );
+        assert_eq!(survivors, cases.len());
     }
 
     #[test]
@@ -1403,7 +1382,7 @@ mod tests {
         drain(&logger);
         let body = std::fs::read_to_string(logger.path()).unwrap();
         let lines: Vec<&str> = body.lines().collect();
-        assert_eq!(lines.len(), 1, "guard must emit exactly one JSONL row");
+        assert_eq!(lines.len(), 1);
         let parsed: JsonValue = crate::json::from_str(lines[0]).unwrap();
         let recovered = parsed
             .get("detail")
@@ -1440,7 +1419,7 @@ mod tests {
             let line = ev.to_json_line(None);
             proptest::prop_assert!(!line.contains('\n'));
             let parsed: JsonValue = crate::json::from_str(&line)
-                .expect("emission must always parse");
+                .expect("");
             let recovered = parsed
                 .get("detail")
                 .and_then(|d| d.get("p"))

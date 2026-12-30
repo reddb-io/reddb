@@ -6,11 +6,11 @@ use reddb_types::Value;
 
 fn single_i64(rt: &RedDBRuntime, sql: &str, column: &str) -> i64 {
     let result = rt.exec(sql);
-    assert_eq!(result.result.records.len(), 1, "{sql}");
+    assert_eq!(result.result.records.len(), 1);
     match result.result.records[0].get(column) {
         Some(Value::Integer(value)) => *value,
         Some(Value::UnsignedInteger(value)) => *value as i64,
-        other => panic!("expected integer {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -54,8 +54,7 @@ fn snapshot_update_targets_the_same_indexed_row_version_select_sees() {
     assert_eq!(updated.affected_rows, 1);
     assert_eq!(
         single_i64(&rt, "SELECT v FROM mvcc_dml_update WHERE id = 1", "v"),
-        10,
-        "UPDATE must target the row version visible to the statement snapshot"
+        10
     );
     exec(&rt, "ROLLBACK");
 
@@ -92,8 +91,7 @@ fn snapshot_delete_targets_the_same_indexed_row_version_select_sees() {
     assert_eq!(deleted.affected_rows, 1);
     assert_eq!(
         row_count(&rt, "SELECT v FROM mvcc_dml_delete WHERE id = 1"),
-        0,
-        "DELETE must remove the row version visible to the statement snapshot"
+        0
     );
     exec(&rt, "ROLLBACK");
 

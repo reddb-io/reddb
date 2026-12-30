@@ -105,7 +105,7 @@ use reddb_rql::ast::{ProbabilisticCommand, QueryExpr};
 
 fn parse_query(input: &str) -> QueryExpr {
     parser::parse(input)
-        .unwrap_or_else(|e| panic!("expected ok for {input:?}, got error: {e}"))
+        .unwrap_or_else(|e| panic!("{input:?} {e}"))
         .query
 }
 
@@ -122,7 +122,7 @@ fn happy_create_hll_bare_parses() {
             assert_eq!(precision, 14);
             assert!(!if_not_exists);
         }
-        other => panic!("expected CreateHll, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -133,7 +133,7 @@ fn happy_create_hll_if_not_exists_parses() {
         QueryExpr::ProbabilisticCommand(ProbabilisticCommand::CreateHll {
             if_not_exists, ..
         }) => assert!(if_not_exists),
-        other => panic!("expected CreateHll, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -150,7 +150,7 @@ fn happy_create_hll_precision_parses() {
             assert_eq!(precision, 14);
             assert!(!if_not_exists);
         }
-        other => panic!("expected CreateHll, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -162,7 +162,7 @@ fn happy_hll_add_collects_string_elements() {
             assert_eq!(name, "visitors");
             assert_eq!(elements, vec!["alice", "bob", "carol"]);
         }
-        other => panic!("expected HllAdd, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -173,7 +173,7 @@ fn happy_hll_count_multi_name_parses() {
         QueryExpr::ProbabilisticCommand(ProbabilisticCommand::HllCount { names }) => {
             assert_eq!(names, vec!["visitors_a", "visitors_b", "visitors_c"]);
         }
-        other => panic!("expected HllCount, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -189,10 +189,10 @@ fn happy_create_sketch_with_width_parses() {
         }) => {
             assert_eq!(name, "events");
             assert_eq!(width, 5000);
-            assert_eq!(depth, 5, "default depth pinned at 5");
+            assert_eq!(depth, 5);
             assert!(!if_not_exists);
         }
-        other => panic!("expected CreateSketch, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -209,7 +209,7 @@ fn happy_sketch_add_with_count_parses() {
             assert_eq!(element, "click");
             assert_eq!(count, 7);
         }
-        other => panic!("expected SketchAdd, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -218,9 +218,9 @@ fn happy_sketch_add_default_count_is_one() {
     let q = parse_query("SKETCH ADD events 'click'");
     match q {
         QueryExpr::ProbabilisticCommand(ProbabilisticCommand::SketchAdd { count, .. }) => {
-            assert_eq!(count, 1, "default count pinned at 1");
+            assert_eq!(count, 1);
         }
-        other => panic!("expected SketchAdd, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -237,7 +237,7 @@ fn happy_create_filter_with_capacity_parses() {
             assert_eq!(capacity, 200_000);
             assert!(!if_not_exists);
         }
-        other => panic!("expected CreateFilter, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -248,9 +248,9 @@ fn happy_create_filter_default_capacity_is_100k() {
         QueryExpr::ProbabilisticCommand(ProbabilisticCommand::CreateFilter {
             capacity, ..
         }) => {
-            assert_eq!(capacity, 100_000, "default capacity pinned at 100k");
+            assert_eq!(capacity, 100_000);
         }
-        other => panic!("expected CreateFilter, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -261,21 +261,21 @@ fn happy_filter_add_check_delete_roundtrip() {
             assert_eq!(name, "seen");
             assert_eq!(element, "user-42");
         }
-        other => panic!("expected FilterAdd, got {other:?}"),
+        other => panic!("{other:?}"),
     }
     match parse_query("FILTER CHECK seen 'user-42'") {
         QueryExpr::ProbabilisticCommand(ProbabilisticCommand::FilterCheck { name, element }) => {
             assert_eq!(name, "seen");
             assert_eq!(element, "user-42");
         }
-        other => panic!("expected FilterCheck, got {other:?}"),
+        other => panic!("{other:?}"),
     }
     match parse_query("FILTER DELETE seen 'user-42'") {
         QueryExpr::ProbabilisticCommand(ProbabilisticCommand::FilterDelete { name, element }) => {
             assert_eq!(name, "seen");
             assert_eq!(element, "user-42");
         }
-        other => panic!("expected FilterDelete, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -285,44 +285,43 @@ fn happy_filter_count_and_drop_filter_if_exists() {
         QueryExpr::ProbabilisticCommand(ProbabilisticCommand::FilterCount { name }) => {
             assert_eq!(name, "seen");
         }
-        other => panic!("expected FilterCount, got {other:?}"),
+        other => panic!("{other:?}"),
     }
     match parse_query("DROP FILTER IF EXISTS seen") {
         QueryExpr::ProbabilisticCommand(ProbabilisticCommand::DropFilter { name, if_exists }) => {
             assert_eq!(name, "seen");
             assert!(if_exists);
         }
-        other => panic!("expected DropFilter, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
 #[test]
 fn sketch_depth_clause_parses() {
-    let parsed = parser::parse("CREATE SKETCH events DEPTH 5")
-        .expect("DEPTH should be accepted as a sketch modifier");
+    let parsed = parser::parse("CREATE SKETCH events DEPTH 5").expect("");
     match parsed.query {
         reddb_rql::ast::QueryExpr::ProbabilisticCommand(ProbabilisticCommand::CreateSketch {
             width,
             depth,
             ..
         }) => {
-            assert_eq!(width, 1000, "default WIDTH stays at 1000");
-            assert_eq!(depth, 5, "user-supplied DEPTH lands at 5");
+            assert_eq!(width, 1000);
+            assert_eq!(depth, 5);
         }
-        other => panic!("expected CreateSketch, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
 #[test]
 fn filter_capacity_zero_rejected() {
     let r = parser::parse("CREATE FILTER seen CAPACITY 0");
-    assert!(r.is_err(), "CAPACITY=0 should be rejected as degenerate");
+    assert!(r.is_err());
 }
 
 #[test]
 fn sketch_width_zero_rejected() {
     let r = parser::parse("CREATE SKETCH events WIDTH 0");
-    assert!(r.is_err(), "WIDTH=0 should be rejected as degenerate");
+    assert!(r.is_err());
 }
 
 #[test]
@@ -330,13 +329,10 @@ fn filter_capacity_negative_surfaces_positive_integer_error() {
     let r = parser::parse("CREATE FILTER seen CAPACITY -1");
     match r {
         Err(e) => {
-            assert!(
-                format!("{e}")
-                    .to_lowercase()
-                    .contains("must be a positive integer"),
-                "expected 'must be a positive integer' message, got: {e}"
-            );
+            assert!(format!("{e}")
+                .to_lowercase()
+                .contains("must be a positive integer"));
         }
-        Ok(_) => panic!("CAPACITY -1 should not parse successfully"),
+        Ok(_) => panic!(),
     }
 }

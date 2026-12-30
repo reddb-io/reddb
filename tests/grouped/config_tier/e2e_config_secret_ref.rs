@@ -1,5 +1,4 @@
-use crate::runtime_ext::as_user;
-use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{as_user, RuntimeTestExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -26,17 +25,12 @@ fn unique_ident(prefix: &str) -> String {
 fn open_runtime_with_vault(path: &Path) -> (RedDBRuntime, Arc<AuthStore>) {
     let options = RedDBOptions::persistent(path)
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
-        .expect("serverless storage profile should expose pager");
+        .expect("");
     let rt = crate::config_tier_shared::open_runtime_with_options(options, "runtime should open");
-    let pager = Arc::clone(
-        rt.db()
-            .store()
-            .pager()
-            .expect("persistent runtime should expose pager"),
-    );
+    let pager = Arc::clone(rt.db().store().pager().expect(""));
     let auth = Arc::new(
         AuthStore::with_vault_certificate(AuthConfig::default(), pager, TEST_CERTIFICATE)
-            .expect("vault should open"),
+            .expect(""),
     );
     rt.set_auth_store(Arc::clone(&auth));
     (rt, auth)
@@ -60,8 +54,7 @@ fn attach_user_policy(auth: &AuthStore, user: &str, id: &str, statements: &str) 
 }
 
 fn field<'a>(row: &'a reddb::storage::query::unified::UnifiedRecord, name: &str) -> &'a Value {
-    row.get(name)
-        .unwrap_or_else(|| panic!("missing field {name}: {row:?}"))
+    row.get(name).unwrap_or_else(|| panic!("{name} {row:?}"))
 }
 
 fn secret_ref_test_lock() -> &'static Mutex<()> {
@@ -91,17 +84,14 @@ fn config_secret_ref_get_is_reference_and_resolve_is_explicit_authorized_and_aud
 
     let get = rt.exec(&format!("GET CONFIG {app} api_key"));
     let Value::Json(bytes) = field(&get.result.records[0], "value") else {
-        panic!("GET CONFIG must return a structured SecretRef");
+        panic!();
     };
     let reference: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(reference["type"], "secret_ref");
     assert_eq!(reference["store"], "vault");
     assert_eq!(reference["collection"], secrets.as_str());
     assert_eq!(reference["key"], "api_key");
-    assert!(
-        !format!("{:?}", get.result.records).contains(secret),
-        "GET CONFIG must not resolve referenced plaintext"
-    );
+    assert!(!format!("{:?}", get.result.records).contains(secret));
 
     attach_user_policy(
         &auth,
@@ -118,7 +108,7 @@ fn config_secret_ref_get_is_reference_and_resolve_is_explicit_authorized_and_aud
     })
     .expect_err("resolve without config:read must fail");
     let config_denied = config_denied.to_string();
-    assert!(config_denied.contains("config:read"), "{config_denied}");
+    assert!(config_denied.contains("config:read"));
     assert!(!config_denied.contains(secret));
 
     attach_user_policy(
@@ -136,7 +126,7 @@ fn config_secret_ref_get_is_reference_and_resolve_is_explicit_authorized_and_aud
     })
     .expect_err("resolve without vault:read must fail");
     let denied = denied.to_string();
-    assert!(denied.contains("vault:reveal"), "{denied}");
+    assert!(denied.contains("vault:reveal"));
     assert!(!denied.contains(secret));
 
     attach_user_policy(
@@ -152,7 +142,7 @@ fn config_secret_ref_get_is_reference_and_resolve_is_explicit_authorized_and_aud
     let resolved = as_user(&alice, Role::Write, || {
         rt.execute_query(&format!("RESOLVE CONFIG {app} api_key"))
     })
-    .expect("resolve with config read and vault unseal should pass");
+    .expect("");
     assert_eq!(
         resolved.result.records[0].get("value"),
         Some(&Value::text(secret))
@@ -163,7 +153,7 @@ fn config_secret_ref_get_is_reference_and_resolve_is_explicit_authorized_and_aud
             "PUT CONFIG {app} missing_api_key = SECRET_REF(vault, {secrets}.missing)"
         ))
     })
-    .expect("put missing secret ref");
+    .expect("");
     attach_user_policy(
         &auth,
         &alice,
@@ -180,8 +170,8 @@ fn config_secret_ref_get_is_reference_and_resolve_is_explicit_authorized_and_aud
     })
     .expect_err("missing target should be typed");
     let missing = missing.to_string();
-    assert!(missing.contains("not found"), "{missing}");
-    assert!(!missing.contains(secret), "{missing}");
+    assert!(missing.contains("not found"));
+    assert!(!missing.contains(secret));
 
     assert!(rt.audit_log().wait_idle(std::time::Duration::from_secs(2)));
     let audit_body = std::fs::read_to_string(rt.audit_log().path()).unwrap_or_default();
@@ -212,18 +202,9 @@ fn secret_ref_guard_rejects_depth_two_chain_at_write() {
         "PUT CONFIG {app} api_key = SECRET_REF(vault, {secrets}.chain)"
     ));
     let msg = err.to_string();
-    assert!(
-        msg.contains("secret_ref chain rejected"),
-        "missing rejection marker: {msg}"
-    );
-    assert!(
-        msg.contains(&format!("{app}.api_key")),
-        "missing source key: {msg}"
-    );
-    assert!(
-        msg.contains(&format!("{secrets}.chain")),
-        "missing target key: {msg}"
-    );
+    assert!(msg.contains("secret_ref chain rejected"));
+    assert!(msg.contains(&format!("{app}.api_key")));
+    assert!(msg.contains(&format!("{secrets}.chain")));
 }
 
 #[test]
@@ -244,15 +225,9 @@ fn secret_ref_guard_rejects_cycle_at_write() {
         "PUT CONFIG {app} loop_key = SECRET_REF(vault, {secrets}.loop)"
     ));
     let msg = err.to_string();
-    assert!(msg.contains("secret_ref chain rejected"), "{msg}");
-    assert!(
-        msg.contains(&format!("{app}.loop_key")),
-        "missing source key: {msg}"
-    );
-    assert!(
-        msg.contains(&format!("{secrets}.loop")),
-        "missing target key: {msg}"
-    );
+    assert!(msg.contains("secret_ref chain rejected"));
+    assert!(msg.contains(&format!("{app}.loop_key")));
+    assert!(msg.contains(&format!("{secrets}.loop")));
 }
 
 #[test]
@@ -275,15 +250,9 @@ fn secret_ref_guard_read_backstop_when_store_contains_chain() {
 
     let err = rt.exec_err(&format!("RESOLVE CONFIG {app} api_key"));
     let msg = err.to_string();
-    assert!(msg.contains("secret_ref chain rejected"), "{msg}");
-    assert!(
-        msg.contains(&format!("{app}.api_key")),
-        "missing source key: {msg}"
-    );
-    assert!(
-        msg.contains(&format!("{secrets}.api_key")),
-        "missing target key: {msg}"
-    );
+    assert!(msg.contains("secret_ref chain rejected"));
+    assert!(msg.contains(&format!("{app}.api_key")));
+    assert!(msg.contains(&format!("{secrets}.api_key")));
 }
 
 #[test]

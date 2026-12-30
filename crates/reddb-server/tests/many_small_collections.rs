@@ -26,10 +26,10 @@ fn open(path: &Path) -> RedDBRuntime {
     RedDBRuntime::with_options(
         RedDBOptions::persistent(path)
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
-            .expect("paged profile")
+            .expect("")
             .with_durability_mode(DurabilityMode::Strict),
     )
-    .expect("open")
+    .expect("")
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
@@ -59,31 +59,26 @@ fn verify_vectors(runtime: &RedDBRuntime, name: fn(usize) -> String, count: usiz
             .exec(&format!("VECTOR SEARCH {name} SIMILAR TO [1,0] LIMIT 2"))
             .result
             .records;
-        assert_eq!(found.len(), 2, "{name}");
+        assert_eq!(found.len(), 2);
         assert_eq!(
             found[0].get("content"),
-            Some(&Value::text(format!("near {number}"))),
-            "{name}"
+            Some(&Value::text(format!("near {number}")))
         );
     }
 }
 
 fn verify_healthy(runtime: &RedDBRuntime) {
     let health = runtime.db().health();
-    assert!(health.issues.is_empty(), "{:?}", health.issues);
+    assert!(health.issues.is_empty());
 }
 
 fn close_and_scrub(runtime: RedDBRuntime, path: &Path) {
-    runtime.checkpoint().expect("checkpoint");
-    let report = runtime.graceful_shutdown(false).expect("shutdown");
-    assert!(report.final_checkpoint, "the last checkpoint did not run");
+    runtime.checkpoint().expect("");
+    let report = runtime.graceful_shutdown(false).expect("");
+    assert!(report.final_checkpoint);
     drop(runtime);
-    let scrub = scrub_paged(path).expect("scrub");
-    assert!(
-        scrub.trees.findings.is_empty(),
-        "{:?}",
-        scrub.trees.findings
-    );
+    let scrub = scrub_paged(path).expect("");
+    assert!(scrub.trees.findings.is_empty());
     assert!(scrub.assets_verified);
 }
 
@@ -119,29 +114,26 @@ fn survive_a_kill_and_a_stop(test: &str, name: fn(usize) -> String) {
         for number in 0..VECTOR_COLLECTIONS {
             add_vectors(&runtime, name, number);
         }
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         verify_healthy(&runtime);
         add_vectors(&runtime, name, VECTOR_COLLECTIONS);
-        std::fs::write(path.with_extension("ready"), "").expect("ready");
+        std::fs::write(path.with_extension("ready"), "").expect("");
         std::thread::sleep(Duration::from_secs(600));
         return;
     }
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     let mut child = Killed(
-        Command::new(std::env::current_exe().expect("test executable"))
+        Command::new(std::env::current_exe().expect(""))
             .args(["--exact", test, "--nocapture"])
             .env(CHILD_PATH, &path)
             .spawn()
-            .expect("spawn"),
+            .expect(""),
     );
     let deadline = Instant::now() + Duration::from_secs(300);
     while !path.with_extension("ready").exists() {
-        assert!(
-            child.0.try_wait().expect("child status").is_none(),
-            "the child stopped early"
-        );
-        assert!(Instant::now() < deadline, "the child timed out");
+        assert!(child.0.try_wait().expect("").is_none());
+        assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(20));
     }
     drop(child);
@@ -149,15 +141,15 @@ fn survive_a_kill_and_a_stop(test: &str, name: fn(usize) -> String) {
     let runtime = open(&path);
     verify_vectors(&runtime, name, VECTOR_COLLECTIONS + 1);
     let store = runtime.db().store();
-    let header = store.physical_file_header().expect("header");
+    let header = store.physical_file_header().expect("");
     let listed = store
         .read_native_vector_artifact_store(header.vector_artifact_page)
-        .expect("readable list");
+        .expect("");
     assert!(!listed.is_empty() && listed.len() < 2 * VECTOR_COLLECTIONS);
     let published: std::collections::BTreeSet<_> = runtime
         .db()
         .physical_metadata()
-        .expect("metadata")
+        .expect("")
         .indexes
         .into_iter()
         .filter(|index| index.build_state == "artifact-published")
@@ -181,7 +173,7 @@ fn survive_a_kill_and_a_stop(test: &str, name: fn(usize) -> String) {
 
 #[test]
 fn a_list_cut_by_an_older_version_does_not_stop_the_store() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     let runtime = open(&path);
     for number in 0..3 {
@@ -190,13 +182,10 @@ fn a_list_cut_by_an_older_version_does_not_stop_the_store() {
     close_and_scrub(runtime, &path);
     let old_pages: Vec<u32>;
     {
-        let store = UnifiedStore::open_with_config(&path, UnifiedStoreConfig::default())
-            .expect("open the store alone");
-        let mut header = store.physical_file_header().expect("header");
+        let store = UnifiedStore::open_with_config(&path, UnifiedStoreConfig::default()).expect("");
+        let mut header = store.physical_file_header().expect("");
         let page_id = header.vector_artifact_page;
-        let real = store
-            .read_native_vector_artifact_store(page_id)
-            .expect("list");
+        let real = store.read_native_vector_artifact_store(page_id).expect("");
         assert_eq!(real.len(), 6);
         old_pages = real.iter().map(|entry| entry.root_page).collect();
         let many: Vec<_> = (0..400)
@@ -209,31 +198,31 @@ fn a_list_cut_by_an_older_version_does_not_stop_the_store() {
         page.as_bytes_mut()[HEADER_SIZE..].copy_from_slice(&data[..room]);
         store
             .pager()
-            .expect("pager")
+            .expect("")
             .write_page(page_id, page)
-            .expect("cut list");
+            .expect("");
         header.vector_artifact_checksum = reddb_file::native_store_page_checksum(&data);
-        store.update_physical_file_header(header).expect("header");
-        store.persist().expect("persist");
+        store.update_physical_file_header(header).expect("");
+        store.persist().expect("");
         assert!(store.read_native_vector_artifact_store(page_id).is_err());
     }
 
     let runtime = open(&path);
     verify_vectors(&runtime, vectors, 3);
     add_vectors(&runtime, vectors, 3);
-    runtime.checkpoint().expect("checkpoint");
+    runtime.checkpoint().expect("");
     verify_healthy(&runtime);
     let store = runtime.db().store();
-    let header = store.physical_file_header().expect("header");
+    let header = store.physical_file_header().expect("");
     let listed = store
         .read_native_vector_artifact_store(header.vector_artifact_page)
-        .expect("the list is readable again");
+        .expect("");
     assert_eq!(listed.len(), 8);
     let (pending, released) = store
         .pager()
-        .expect("pager")
+        .expect("")
         .deferred_reclamation_pages()
-        .expect("reclamation");
+        .expect("");
     for page in old_pages {
         assert!(!pending.contains(&page) && !released.contains(&page));
         assert!(listed.iter().all(|entry| entry.root_page != page));
@@ -247,7 +236,7 @@ fn a_list_cut_by_an_older_version_does_not_stop_the_store() {
 
 #[test]
 fn more_tables_than_one_page_has_roots_for_stay_healthy() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     let table = |number: usize| format!("table_{number:03}_{}", "x".repeat(150));
     let runtime = open(&path);
@@ -261,14 +250,14 @@ fn more_tables_than_one_page_has_roots_for_stay_healthy() {
         &runtime,
         &format!("INSERT INTO {} (id) VALUES (7)", table(119)),
     );
-    runtime.checkpoint().expect("checkpoint");
+    runtime.checkpoint().expect("");
     verify_healthy(&runtime);
     close_and_scrub(runtime, &path);
     let runtime = open(&path);
     verify_healthy(&runtime);
     let rows = runtime
         .execute_query(&format!("SELECT id FROM {}", table(119)))
-        .expect("select")
+        .expect("")
         .result
         .records;
     assert_eq!(rows.len(), 1);

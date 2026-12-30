@@ -57,7 +57,7 @@ impl NodeState {
     }
 
     fn set_topology(&self, topo: &Topology) {
-        *self.topology_bytes.lock().expect("topology lock") = encode_topology(topo);
+        *self.topology_bytes.lock().expect("") = encode_topology(topo);
     }
 }
 
@@ -176,11 +176,7 @@ impl RedDb for CausalMockServer {
             Some(Kind::TextValue(s)) => Some(s.clone()),
             _ => None,
         });
-        *self
-            .state
-            .last_causal
-            .lock()
-            .expect("causal observation lock") = Some(ObservedCausalCall {
+        *self.state.last_causal.lock().expect("") = Some(ObservedCausalCall {
             bookmark: req.bookmark.clone(),
             wait_timeout_ms: req.wait_timeout_ms,
             int_param,
@@ -251,12 +247,7 @@ impl RedDb for CausalMockServer {
         &self,
         _request: Request<TopologyRequest>,
     ) -> Result<Response<TopologyReply>, Status> {
-        let bytes = self
-            .state
-            .topology_bytes
-            .lock()
-            .expect("topology lock")
-            .clone();
+        let bytes = self.state.topology_bytes.lock().expect("").clone();
         if bytes.is_empty() {
             return Err(Status::failed_precondition("topology not configured"));
         }
@@ -427,8 +418,8 @@ impl RedDb for CausalMockServer {
 async fn spawn_node(state: Arc<NodeState>) -> (SocketAddr, oneshot::Sender<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind mock gRPC server");
-    let addr = listener.local_addr().expect("mock server address");
+        .expect("");
+    let addr = listener.local_addr().expect("");
     let incoming = TcpListenerStream::new(listener);
     let (tx, rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
@@ -448,7 +439,7 @@ fn col<'a>(row: &'a [(String, ValueOut)], name: &str) -> &'a ValueOut {
     row.iter()
         .find(|(k, _)| k == name)
         .map(|(_, v)| v)
-        .unwrap_or_else(|| panic!("missing column {name} in {row:?}"))
+        .unwrap_or_else(|| panic!("{name} {row:?}"))
 }
 
 #[tokio::test]
@@ -477,7 +468,7 @@ async fn b60_b_stale_topology_while_rebootstrap_starts() {
 
     let db = Reddb::connect(&format!("grpc://{primary_addr}"))
         .await
-        .expect("connect routed gRPC");
+        .expect("");
     replica_state.rebootstrapping.store(true, Ordering::SeqCst);
 
     let bookmark = CausalBookmark::new(7, 200);
@@ -492,12 +483,10 @@ async fn b60_b_stale_topology_while_rebootstrap_starts() {
         )
         .await
         .expect_err("stale topology hitting rebootstrapping replica must fail closed");
-    assert!(
-        err.message
-            .to_ascii_lowercase()
-            .contains("re-bootstrapping"),
-        "unexpected error: {err}"
-    );
+    assert!(err
+        .message
+        .to_ascii_lowercase()
+        .contains("re-bootstrapping"));
     assert_eq!(primary_state.causal_queries.load(Ordering::SeqCst), 0);
     assert_eq!(primary_state.plain_queries.load(Ordering::SeqCst), 0);
     assert_eq!(replica_state.plain_queries.load(Ordering::SeqCst), 0);
@@ -511,7 +500,7 @@ async fn b60_b_stale_topology_while_rebootstrap_starts() {
             ),
         )
         .await
-        .expect("fallback policy must verify bookmark on primary");
+        .expect("");
     assert_eq!(
         col(&res.rows[0], "node"),
         &ValueOut::String("primary".into())
@@ -523,9 +512,9 @@ async fn b60_b_stale_topology_while_rebootstrap_starts() {
         primary_state
             .last_causal
             .lock()
-            .expect("causal observation lock")
+            .expect("")
             .as_ref()
-            .expect("primary observed causal")
+            .expect("")
             .wait_timeout_ms,
         0
     );
@@ -559,7 +548,7 @@ async fn b60_c_fallback_to_promoted_primary_behind_token_or_wrong_term_fails_clo
 
     let db = Reddb::connect(&format!("grpc://{primary_addr}"))
         .await
-        .expect("connect");
+        .expect("");
     replica_state.unavailable.store(true, Ordering::SeqCst);
 
     let bookmark = CausalBookmark::new(7, 100);
@@ -574,15 +563,8 @@ async fn b60_c_fallback_to_promoted_primary_behind_token_or_wrong_term_fails_clo
         )
         .await
         .expect_err("fallback to primary behind bookmark must fail closed");
-    assert_eq!(
-        err.code,
-        ErrorCode::Network,
-        "expected deadline error: {err}"
-    );
-    assert!(
-        err.message.contains("timed out") || err.message.contains("DeadlineExceeded"),
-        "{err}"
-    );
+    assert_eq!(err.code, ErrorCode::Network);
+    assert!(err.message.contains("timed out") || err.message.contains("DeadlineExceeded"));
     assert_eq!(primary_state.causal_queries.load(Ordering::SeqCst), 1);
     assert_eq!(primary_state.plain_queries.load(Ordering::SeqCst), 0);
     assert_eq!(replica_state.plain_queries.load(Ordering::SeqCst), 0);
@@ -601,8 +583,7 @@ async fn b60_c_fallback_to_promoted_primary_behind_token_or_wrong_term_fails_clo
     assert_eq!(err2.code, ErrorCode::Network);
     assert_eq!(
         primary_state.causal_queries.load(Ordering::SeqCst) - before,
-        1,
-        "must not blindly retry the exact same lagging primary"
+        1
     );
     assert_eq!(primary_state.plain_queries.load(Ordering::SeqCst), 0);
     primary_state.term.store(8, Ordering::SeqCst);
@@ -619,10 +600,7 @@ async fn b60_c_fallback_to_promoted_primary_behind_token_or_wrong_term_fails_clo
         .await
         .expect_err("promoted primary on newer term must fence old-term bookmark");
     assert_eq!(err_term.code, ErrorCode::QueryError);
-    assert!(
-        err_term.message.contains("term mismatch"),
-        "expected term mismatch error, got {err_term}"
-    );
+    assert!(err_term.message.contains("term mismatch"));
     assert_eq!(primary_state.plain_queries.load(Ordering::SeqCst), 0);
 
     let _ = primary_stop.send(());
@@ -656,7 +634,7 @@ async fn b60_d_deadline_expiry_fail_closed_vs_explicit_fallback_policy() {
     let bookmark = CausalBookmark::new(7, 100);
     let db = Reddb::connect(&format!("grpc://{primary_addr}"))
         .await
-        .expect("connect routed gRPC");
+        .expect("");
 
     let err = db
         .query_with_options(
@@ -670,11 +648,7 @@ async fn b60_d_deadline_expiry_fail_closed_vs_explicit_fallback_policy() {
         .await
         .expect_err("FailClosed policy must not hop to primary on deadline expiry");
     assert_eq!(err.code, ErrorCode::Network);
-    assert_eq!(
-        primary_state.causal_queries.load(Ordering::SeqCst),
-        0,
-        "FailClosed must never contact primary"
-    );
+    assert_eq!(primary_state.causal_queries.load(Ordering::SeqCst), 0);
     assert_eq!(primary_state.plain_queries.load(Ordering::SeqCst), 0);
     assert_eq!(replica_state.plain_queries.load(Ordering::SeqCst), 0);
 
@@ -688,7 +662,7 @@ async fn b60_d_deadline_expiry_fail_closed_vs_explicit_fallback_policy() {
             ),
         )
         .await
-        .expect("explicit Primary fallback must succeed against caught-up primary");
+        .expect("");
     assert_eq!(
         col(&ok.rows[0], "node"),
         &ValueOut::String("primary".into())
@@ -700,7 +674,7 @@ async fn b60_d_deadline_expiry_fail_closed_vs_explicit_fallback_policy() {
     let direct =
         GrpcClient::connect_cluster(primary_http.clone(), vec![replica_http.clone()], false)
             .await
-            .expect("connect direct GrpcClient");
+            .expect("");
     direct.update_membership(ClusterMembership {
         primary: Endpoint {
             addr: primary_http,
@@ -732,8 +706,7 @@ async fn b60_d_deadline_expiry_fail_closed_vs_explicit_fallback_policy() {
     assert_eq!(direct_err.code, ErrorCode::Network);
     assert_eq!(
         primary_state.causal_queries.load(Ordering::SeqCst),
-        before_primary,
-        "GrpcClient FailClosed must not touch primary"
+        before_primary
     );
 
     let direct_ok = direct
@@ -746,7 +719,7 @@ async fn b60_d_deadline_expiry_fail_closed_vs_explicit_fallback_policy() {
             ),
         )
         .await
-        .expect("GrpcClient explicit Primary fallback must succeed");
+        .expect("");
     assert_eq!(
         col(&direct_ok.rows[0], "node"),
         &ValueOut::String("primary".into())
@@ -786,7 +759,7 @@ async fn b60_e_query_routed_parameterized_causal_parity_with_query_json() {
 
     let db = Reddb::connect(&format!("grpc://{primary_addr}"))
         .await
-        .expect("connect routed gRPC");
+        .expect("");
 
     let bookmark = CausalBookmark::new(7, 250);
     let encoded_token = bookmark.encode();
@@ -800,7 +773,7 @@ async fn b60_e_query_routed_parameterized_causal_parity_with_query_json() {
     let routed = db
         .query_with_params_and_options(sql, params.to_vec(), opts.clone())
         .await
-        .expect("query_with_params_and_options causal");
+        .expect("");
     assert_eq!(
         col(&routed.rows[0], "node"),
         &ValueOut::String("replica".into())
@@ -817,7 +790,7 @@ async fn b60_e_query_routed_parameterized_causal_parity_with_query_json() {
     let json = db
         .query_json(sql, &params, Some(opts.clone()))
         .await
-        .expect("query_json causal");
+        .expect("");
     let json_row = &json["rows"][0];
     assert_eq!(json_row["node"], "replica");
     assert_eq!(json_row["bookmark"], encoded_token);
@@ -827,7 +800,7 @@ async fn b60_e_query_routed_parameterized_causal_parity_with_query_json() {
     let routed_fb = db
         .query_with_params_and_options(sql, params.to_vec(), opts.clone())
         .await
-        .expect("routed causal fallback preserves params");
+        .expect("");
     assert_eq!(
         col(&routed_fb.rows[0], "node"),
         &ValueOut::String("primary".into())
@@ -838,21 +811,15 @@ async fn b60_e_query_routed_parameterized_causal_parity_with_query_json() {
         &ValueOut::String("causal-ok".into())
     );
 
-    let json_fb = db
-        .query_json(sql, &params, Some(opts))
-        .await
-        .expect("query_json causal fallback preserves params");
+    let json_fb = db.query_json(sql, &params, Some(opts)).await.expect("");
     assert_eq!(json_fb["rows"][0]["node"], "primary");
     assert_eq!(json_fb["rows"][0]["p1"], 42);
     assert_eq!(json_fb["rows"][0]["p2"], "causal-ok");
 
     assert_eq!(primary_state.plain_queries.load(Ordering::SeqCst), 0);
     assert_eq!(replica_state.plain_queries.load(Ordering::SeqCst), 0);
-    let observed = primary_state
-        .last_causal
-        .lock()
-        .expect("causal observation lock");
-    let observed = observed.as_ref().expect("primary observed causal params");
+    let observed = primary_state.last_causal.lock().expect("");
+    let observed = observed.as_ref().expect("");
     assert_eq!(observed.bookmark, encoded_token);
     assert_eq!(observed.wait_timeout_ms, 0);
     assert_eq!(observed.int_param, Some(42));
@@ -910,7 +877,7 @@ async fn b61_grpc_causal_preferred_region_two_of_three_and_fail_closed() {
 
     let db = Reddb::connect(&format!("grpc://{primary_addr}"))
         .await
-        .expect("connect routed gRPC");
+        .expect("");
 
     let bookmark = CausalBookmark::new(7, 300);
     let opts = QueryOptions::causal(
@@ -925,15 +892,12 @@ async fn b61_grpc_causal_preferred_region_two_of_three_and_fail_closed() {
         let res = db
             .query_with_options("SELECT node FROM items", opts.clone())
             .await
-            .expect("causal read in preferred region");
+            .expect("");
         let node = match col(&res.rows[0], "node") {
             ValueOut::String(s) => s.clone(),
-            other => panic!("unexpected node: {other:?}"),
+            other => panic!("{other:?}"),
         };
-        assert!(
-            node == "r1_east" || node == "r2_east",
-            "only us-east replicas should serve preferred_region causal reads: {node}"
-        );
+        assert!(node == "r1_east" || node == "r2_east");
         seq.push(node);
     }
 
@@ -947,16 +911,13 @@ async fn b61_grpc_causal_preferred_region_two_of_three_and_fail_closed() {
     let c1 = r1_state.causal_queries.load(Ordering::SeqCst);
     let c2 = r2_state.causal_queries.load(Ordering::SeqCst);
     assert_eq!(c1 + c2, 60);
-    assert!(
-        c1 > 0 && c2 > 0,
-        "starved preferred replica (r1={c1}, r2={c2})"
-    );
+    assert!(c1 > 0 && c2 > 0);
     assert_eq!(
-        usize::try_from(c1).expect("at most 60 reads"),
+        usize::try_from(c1).expect(""),
         seq.iter().filter(|node| *node == "r1_east").count()
     );
     assert_eq!(
-        usize::try_from(c2).expect("at most 60 reads"),
+        usize::try_from(c2).expect(""),
         seq.iter().filter(|node| *node == "r2_east").count()
     );
     let mut last = String::new();
@@ -967,10 +928,7 @@ async fn b61_grpc_causal_preferred_region_two_of_three_and_fail_closed() {
         last = node.clone();
         max_run = max_run.max(run);
     }
-    assert!(
-        max_run <= 16,
-        "smooth causal routing must avoid burst runs (got max_run={max_run}, r1={c1}, r2={c2})"
-    );
+    assert!(max_run <= 16);
     r1_state.rebootstrapping.store(true, Ordering::SeqCst);
     r2_state.rebootstrapping.store(true, Ordering::SeqCst);
     let err = db
@@ -989,7 +947,7 @@ async fn b61_grpc_causal_preferred_region_two_of_three_and_fail_closed() {
             || r2_state.causal_queries.load(Ordering::SeqCst) > c2
     );
 
-    db.close().await.expect("close");
+    db.close().await.expect("");
     let _ = primary_stop.send(());
     let _ = r1_stop.send(());
     let _ = r2_stop.send(());

@@ -158,7 +158,7 @@ mod tests {
             VerifyReport::Inconsistent { block_height, .. } => {
                 assert_eq!(block_height, 2);
             }
-            VerifyReport::Ok => panic!("tampered chain reported Ok"),
+            VerifyReport::Ok => panic!(),
         }
     }
 
@@ -181,7 +181,7 @@ mod tests {
                 assert_eq!(block_height, 1);
                 assert!(reason.contains("prev_hash"));
             }
-            VerifyReport::Ok => panic!("broken linkage reported Ok"),
+            VerifyReport::Ok => panic!(),
         }
     }
 

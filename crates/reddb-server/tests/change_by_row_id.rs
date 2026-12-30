@@ -18,7 +18,7 @@ use std::sync::Arc;
 const CERTIFICATE: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
 fn runtime(statements: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in statements {
         runtime.exec(sql);
     }
@@ -27,10 +27,10 @@ fn runtime(statements: &[&str]) -> RedDBRuntime {
 
 fn only(runtime: &RedDBRuntime, table: &str, field: &str) -> String {
     let answer = runtime.exec(&format!("SELECT * FROM {table}"));
-    assert_eq!(answer.result.records.len(), 1, "{table}");
+    assert_eq!(answer.result.records.len(), 1);
     answer.result.records[0]
         .get(field)
-        .unwrap_or_else(|| panic!("{table} has no {field}"))
+        .unwrap_or_else(|| panic!("{table} {field}"))
         .plain_text()
 }
 
@@ -38,14 +38,14 @@ fn id(runtime: &RedDBRuntime, table: &str) -> EntityId {
     let store = runtime.db().store();
     let rows = store
         .get_collection(table)
-        .expect("table")
+        .expect("")
         .query_all(|row| row.xmax == 0);
-    assert_eq!(rows.len(), 1, "{table}");
+    assert_eq!(rows.len(), 1);
     rows[0].logical_id()
 }
 
 fn patch(runtime: &RedDBRuntime, table: &str, payload: &str, path: &str) -> Result<(), String> {
-    let json = |text: &str| reddb_server::json::from_str::<JsonValue>(text).expect("json");
+    let json = |text: &str| reddb_server::json::from_str::<JsonValue>(text).expect("");
     let operations = match path {
         "" => Vec::new(),
         _ => vec![PatchEntityOperation {
@@ -74,9 +74,7 @@ fn a_column_the_caller_may_not_update_stays() {
         r#"INSERT INTO people DOCUMENT VALUES ({"salary": 10, "note": "a", "home": {"city": "x"}})"#,
     ]);
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
-    store
-        .create_user("clerk", "p", Role::Write)
-        .expect("create user");
+    store.create_user("clerk", "p", Role::Write).expect("");
     store
         .put_policy(
             Policy::from_json_str(
@@ -87,12 +85,12 @@ fn a_column_the_caller_may_not_update_stays() {
                      "resources":["column:pay.salary","column:people.salary",
                                   "column:people.home.city"]}]}"#,
             )
-            .expect("policy"),
+            .expect(""),
         )
-        .expect("store policy");
+        .expect("");
     store
         .attach_policy(PrincipalRef::User(UserId::platform("clerk")), "clerk")
-        .expect("attach policy");
+        .expect("");
     store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     rt.set_auth_store(store);
 
@@ -119,7 +117,7 @@ fn a_column_the_caller_may_not_update_stays() {
     let unknown = rt.patch_entity(PatchEntityInput {
         collection: "pay".to_string(),
         id: EntityId::new(987_654),
-        payload: reddb_server::json::from_str(r#"{"fields":{"salary":99}}"#).expect("json"),
+        payload: reddb_server::json::from_str(r#"{"fields":{"salary":99}}"#).expect(""),
         operations: Vec::new(),
     });
     let free = [
@@ -130,18 +128,18 @@ fn a_column_the_caller_may_not_update_stays() {
 
     for (what, answer) in refused {
         let error = answer.expect_err(&what);
-        assert!(error.contains("denied by IAM"), "{what}: {error}");
+        assert!(error.contains("denied by IAM"));
     }
     let unknown = unknown.expect_err("a denied column").to_string();
-    assert!(unknown.contains("denied by IAM"), "{unknown}");
+    assert!(unknown.contains("denied by IAM"));
     for answer in free {
-        answer.expect("a free column");
+        answer.expect("");
     }
     for table in ["pay", "people"] {
         assert_eq!(only(&rt, table, "salary"), "10");
         assert_eq!(only(&rt, table, "note"), "b");
     }
-    patch(&rt, "pay", r#"{"fields":{"salary":11}}"#, "").expect("no policy");
+    patch(&rt, "pay", r#"{"fields":{"salary":11}}"#, "").expect("");
     assert_eq!(only(&rt, "pay", "salary"), "11");
 }
 
@@ -157,36 +155,32 @@ fn an_identity_column_and_a_key_stay() {
     ]);
     for (payload, path) in [(r#"{"fields":{"id":7}}"#, ""), ("7", "fields/id")] {
         let error = patch(&rt, "made", payload, path).expect_err("identity");
-        assert!(
-            error.contains("cannot update identity column 'id'"),
-            "{error}"
-        );
+        assert!(error.contains("cannot update identity column 'id'"));
     }
-    patch(&rt, "made", r#"{"fields":{"note":"b"}}"#, "").expect("another column");
+    patch(&rt, "made", r#"{"fields":{"note":"b"}}"#, "").expect("");
     assert_eq!(only(&rt, "made", "id"), "1");
     assert_eq!(only(&rt, "made", "note"), "b");
-    patch(&rt, "free", r#"{"fields":{"id":7}}"#, "").expect("by default");
+    patch(&rt, "free", r#"{"fields":{"id":7}}"#, "").expect("");
     assert_eq!(only(&rt, "free", "id"), "7");
 
     let error = patch(&rt, "names", r#"{"fields":{"key":"b"}}"#, "").expect_err("key");
-    assert!(error.contains("KV key cannot be updated"), "{error}");
-    patch(&rt, "names", r#"{"fields":{"value":"two"}}"#, "").expect("value");
+    assert!(error.contains("KV key cannot be updated"));
+    patch(&rt, "names", r#"{"fields":{"value":"two"}}"#, "").expect("");
     assert_eq!(only(&rt, "names", "key"), "a");
     assert_eq!(only(&rt, "names", "value"), "two");
 }
 
 fn with_vault(statements: &[&str]) -> (tempfile::TempDir, RedDBRuntime) {
-    let dir = tempfile::tempdir().expect("folder");
+    let dir = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(dir.path().join("rows.rdb"))
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
-        .expect("profile");
-    let runtime = RedDBRuntime::with_options(options).expect("runtime");
-    let pager = runtime.db().store().pager().cloned().expect("pager");
-    let auth = AuthStore::with_vault_certificate(AuthConfig::default(), pager, CERTIFICATE)
-        .expect("vault");
+        .expect("");
+    let runtime = RedDBRuntime::with_options(options).expect("");
+    let pager = runtime.db().store().pager().cloned().expect("");
+    let auth =
+        AuthStore::with_vault_certificate(AuthConfig::default(), pager, CERTIFICATE).expect("");
     auth.ensure_vault_secret_key();
-    auth.create_user("clerk", "p", Role::Write)
-        .expect("create user");
+    auth.create_user("clerk", "p", Role::Write).expect("");
     runtime.set_auth_store(Arc::new(auth));
     for sql in statements {
         runtime.exec(sql);
@@ -214,7 +208,7 @@ fn config_and_vault_entries_change_only_by_their_commands() {
     ]);
     for (table, kind) in [("app", "CONFIG"), ("safe", "VAULT")] {
         let row = id(&rt, table);
-        let before = rt.db().store().get(table, row).expect("entry");
+        let before = rt.db().store().get(table, row).expect("");
         set_current_auth_identity("clerk".to_string(), Role::Write);
         let changed = [
             patch(&rt, table, r#"{"fields":{"value":99}}"#, ""),
@@ -224,11 +218,11 @@ fn config_and_vault_entries_change_only_by_their_commands() {
         clear_current_auth_identity();
         for answer in changed {
             let error = answer.expect_err(kind);
-            assert!(error.contains(&format!("{kind} collection")), "{error}");
+            assert!(error.contains(&format!("{kind} collection")));
         }
-        let after = rt.db().store().get(table, row).expect("entry stays");
-        assert_eq!(after.data, before.data, "{table}");
-        assert_eq!(after.xmax, 0, "{table}");
+        let after = rt.db().store().get(table, row).expect("");
+        assert_eq!(after.data, before.data);
+        assert_eq!(after.xmax, 0);
     }
 }
 
@@ -270,14 +264,14 @@ fn a_user_with_write_rights_changes_and_deletes_rows_by_id() {
             let answer = patch(&rt, table, payload, path);
             clear_current_auth_identity();
             answer.unwrap_or_else(|error| panic!("{table} {payload} {path}: {error}"));
-            assert_eq!(only(&rt, table, field), expected, "{table}");
+            assert_eq!(only(&rt, table, field), expected);
         }
         let row = id(&rt, table);
         set_current_auth_identity("clerk".to_string(), Role::Write);
         let answer = remove(&rt, table, row);
         clear_current_auth_identity();
-        assert_eq!(answer, Ok(true), "{table}");
+        assert_eq!(answer, Ok(true));
         let left = rt.exec(&format!("SELECT * FROM {table}"));
-        assert!(left.result.records.is_empty(), "{table}");
+        assert!(left.result.records.is_empty());
     }
 }

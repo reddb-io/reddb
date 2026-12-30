@@ -375,7 +375,7 @@ mod tests {
             {"effect":"allow","actions":["definitely-not-an-action"],"resources":["table:foo"]}
         ]}"#;
         let diags = lint(p);
-        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].code, DiagnosticCode::UnknownAction);
         assert_eq!(diags[0].severity, Severity::Error);
         assert_eq!(
@@ -393,7 +393,7 @@ mod tests {
         let d = diags
             .iter()
             .find(|d| d.code == DiagnosticCode::DeprecatedAction)
-            .expect("deprecated diagnostic");
+            .expect("");
         assert_eq!(d.severity, Severity::Warning);
         assert_eq!(d.suggested_fix.as_deref(), Some("vault:reveal_history"));
         assert!(d.message.contains("vault:reveal_history"));
@@ -406,7 +406,7 @@ mod tests {
             {"effect":"allow","actions":["select"],"resources":["*"]}
         ]}"#;
         let diags = lint(p);
-        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].code, DiagnosticCode::SuspectResource);
         assert_eq!(diags[0].severity, Severity::Warning);
     }
@@ -417,7 +417,7 @@ mod tests {
             {"effect":"allow","actions":["select"],"resources":["public.orders"]}
         ]}"#;
         let diags = lint(p);
-        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].code, DiagnosticCode::SuspectResource);
         assert!(diags[0].message.contains("public.orders"));
         assert_eq!(
@@ -444,7 +444,7 @@ mod tests {
         let d = diags
             .iter()
             .find(|d| d.code == DiagnosticCode::NoEffectStatements)
-            .expect("no-effect diagnostic");
+            .expect("");
         assert_eq!(d.severity, Severity::Warning);
         assert_eq!(d.location.as_deref(), Some("statements[0]"));
     }
@@ -457,12 +457,9 @@ mod tests {
              "condition":{"mfa":true}}
         ]}"#;
         let diags = lint(p);
-        assert!(
-            !diags
-                .iter()
-                .any(|d| d.code == DiagnosticCode::NoEffectStatements),
-            "{diags:?}"
-        );
+        assert!(!diags
+            .iter()
+            .any(|d| d.code == DiagnosticCode::NoEffectStatements));
     }
 
     #[test]
@@ -472,12 +469,9 @@ mod tests {
             {"effect":"deny","actions":["insert"],"resources":["table:foo"]}
         ]}"#;
         let diags = lint(p);
-        assert!(
-            !diags
-                .iter()
-                .any(|d| d.code == DiagnosticCode::NoEffectStatements),
-            "{diags:?}"
-        );
+        assert!(!diags
+            .iter()
+            .any(|d| d.code == DiagnosticCode::NoEffectStatements));
     }
 
     #[test]
@@ -488,7 +482,7 @@ mod tests {
              "resources":["table:foo","*"]}
         ]}"#;
         let diags = lint(p);
-        assert!(diags.len() >= 3, "{diags:?}");
+        assert!(diags.len() >= 3);
         assert_eq!(diags[0].severity, Severity::Error);
         for d in &diags[1..] {
             assert_eq!(d.severity, Severity::Warning);
@@ -518,11 +512,11 @@ mod tests {
         let d = diags
             .iter()
             .find(|d| d.code == DiagnosticCode::SelfLockRisk)
-            .expect("self-lock diagnostic");
+            .expect("");
         assert_eq!(d.severity, Severity::Error);
-        assert!(d.message.contains("self-lock invariant"), "{}", d.message);
-        assert!(d.message.contains("p-brick"), "{}", d.message);
-        assert!(d.message.contains("lock"), "{}", d.message);
+        assert!(d.message.contains("self-lock invariant"));
+        assert!(d.message.contains("p-brick"));
+        assert!(d.message.contains("lock"));
         assert_eq!(d.location.as_deref(), Some("statements[0]"));
     }
 
@@ -546,12 +540,12 @@ mod tests {
         let d = diags
             .iter()
             .find(|d| d.code == DiagnosticCode::SelfLockRisk)
-            .expect("self-lock diagnostic");
-        let policy = Arc::new(Policy::from_json_str(raw).expect("parses"));
+            .expect("");
+        let policy = Arc::new(Policy::from_json_str(raw).expect(""));
         let outcome = check_self_lock_invariant(&[policy]);
-        let attach_msg = format_block_error(&outcome).expect("blocked carries a message");
+        let attach_msg = format_block_error(&outcome).expect("");
 
-        assert_eq!(d.message, attach_msg, "linter must mirror attach error");
+        assert_eq!(d.message, attach_msg);
     }
 
     #[test]
@@ -567,10 +561,7 @@ mod tests {
             }]
         }"#;
         let diags = lint(p);
-        assert!(
-            !diags.iter().any(|d| d.code == DiagnosticCode::SelfLockRisk),
-            "{diags:?}"
-        );
+        assert!(!diags.iter().any(|d| d.code == DiagnosticCode::SelfLockRisk));
     }
 
     #[test]
@@ -590,12 +581,9 @@ mod tests {
             location: Some("statements[0].actions[0]".into()),
         };
         let s = d.to_json_value().to_string_compact();
-        assert!(s.contains("\"severity\":\"warning\""), "{s}");
-        assert!(s.contains("\"code\":\"deprecated_action\""), "{s}");
-        assert!(s.contains("\"suggested_fix\":\"vault:read\""), "{s}");
-        assert!(
-            s.contains("\"location\":\"statements[0].actions[0]\""),
-            "{s}"
-        );
+        assert!(s.contains("\"severity\":\"warning\""));
+        assert!(s.contains("\"code\":\"deprecated_action\""));
+        assert!(s.contains("\"suggested_fix\":\"vault:read\""));
+        assert!(s.contains("\"location\":\"statements[0].actions[0]\""));
     }
 }

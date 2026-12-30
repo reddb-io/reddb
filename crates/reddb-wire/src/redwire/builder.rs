@@ -329,7 +329,7 @@ mod tests {
             .kind(MessageKind::Result)
             .payload(b"ok".to_vec())
             .build()
-            .expect("build");
+            .expect("");
         assert_eq!(frame.correlation_id, 0xABCD);
         assert_eq!(frame.kind, MessageKind::Result);
         assert_eq!(frame.payload, b"ok");
@@ -337,16 +337,16 @@ mod tests {
 
     #[test]
     fn request_builders_choose_client_message_kinds() {
-        let query = build_query_frame(1, "select 1").expect("query");
+        let query = build_query_frame(1, "select 1").expect("");
         assert_eq!(query.kind, MessageKind::Query);
         assert_eq!(query.correlation_id, 1);
         assert_eq!(query.payload, b"select 1");
 
-        let ping = build_ping_frame(2).expect("ping");
+        let ping = build_ping_frame(2).expect("");
         assert_eq!(ping.kind, MessageKind::Ping);
         assert!(ping.payload.is_empty());
 
-        let bye = build_bye_frame(3).expect("bye");
+        let bye = build_bye_frame(3).expect("");
         assert_eq!(bye.kind, MessageKind::Bye);
         assert!(bye.payload.is_empty());
     }
@@ -357,7 +357,7 @@ mod tests {
             .kind(MessageKind::Notice)
             .payload(b"server-side notice".to_vec())
             .build()
-            .expect("build");
+            .expect("");
         assert_eq!(frame.correlation_id, 0);
     }
 
@@ -374,22 +374,16 @@ mod tests {
             .payload(vec![0; 8])
             .more_frames(true)
             .build()
-            .expect("build middle");
-        assert!(
-            middle.flags.contains(Flags::MORE_FRAMES),
-            "middle frame must carry MORE_FRAMES"
-        );
+            .expect("");
+        assert!(middle.flags.contains(Flags::MORE_FRAMES));
 
         let last = FrameBuilder::reply_to(7)
             .kind(MessageKind::Result)
             .payload(vec![0; 8])
             .more_frames(false)
             .build()
-            .expect("build last");
-        assert!(
-            !last.flags.contains(Flags::MORE_FRAMES),
-            "last frame must clear MORE_FRAMES"
-        );
+            .expect("");
+        assert!(!last.flags.contains(Flags::MORE_FRAMES));
     }
 
     #[test]
@@ -397,7 +391,7 @@ mod tests {
         let frame = FrameBuilder::reply_to(1)
             .kind(MessageKind::Pong)
             .build()
-            .expect("build");
+            .expect("");
         assert!(!frame.flags.contains(Flags::MORE_FRAMES));
     }
 
@@ -408,7 +402,7 @@ mod tests {
             .kind(MessageKind::Result)
             .payload(payload)
             .build()
-            .expect("build at limit");
+            .expect("");
         assert_eq!(frame.encoded_len(), MAX_FRAME_SIZE);
     }
 
@@ -426,7 +420,7 @@ mod tests {
                 assert_eq!(max, MAX_FRAME_SIZE);
                 assert_eq!(encoded_len, MAX_FRAME_SIZE as usize + 1);
             }
-            other => panic!("expected PayloadTooLarge, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -437,11 +431,8 @@ mod tests {
             .payload(b"tiny".to_vec())
             .compress(true)
             .build()
-            .expect("build");
-        assert!(
-            !frame.flags.contains(Flags::COMPRESSED),
-            "incompressible payload must not carry COMPRESSED"
-        );
+            .expect("");
+        assert!(!frame.flags.contains(Flags::COMPRESSED));
     }
 
     #[test]
@@ -452,7 +443,7 @@ mod tests {
             .payload(payload)
             .compress(true)
             .build()
-            .expect("build");
+            .expect("");
         assert!(frame.flags.contains(Flags::COMPRESSED));
     }
 
@@ -468,7 +459,7 @@ mod tests {
                 assert_eq!(kind, MessageKind::Hello);
                 assert_eq!(flags, Flags::COMPRESSED.bits());
             }
-            other => panic!("expected FlagsNotAllowedForKind, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -478,18 +469,18 @@ mod tests {
             .kind(MessageKind::Result)
             .stream_id(0xBEEF)
             .build()
-            .expect("build");
+            .expect("");
         assert_eq!(frame.stream_id, 0xBEEF);
     }
 
     #[test]
     fn generic_reply_builders_pin_server_frame_contracts() {
-        let reply = build_reply_frame(7, MessageKind::Pong, b"ok".to_vec()).expect("reply frame");
+        let reply = build_reply_frame(7, MessageKind::Pong, b"ok".to_vec()).expect("");
         assert_eq!(reply.correlation_id, 7);
         assert_eq!(reply.kind, MessageKind::Pong);
         assert_eq!(reply.payload, b"ok");
 
-        let err = build_error_frame(8, "bad request").expect("error frame");
+        let err = build_error_frame(8, "bad request").expect("");
         assert_eq!(err.kind, MessageKind::Error);
         assert_eq!(err.correlation_id, 8);
         assert_eq!(err.payload, b"bad request");

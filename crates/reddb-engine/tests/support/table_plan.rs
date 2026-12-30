@@ -49,7 +49,7 @@ fn ids(records: &[UnifiedRecord]) -> Vec<i64> {
         .iter()
         .map(|record| match record.get("rid") {
             Some(Value::Integer(id)) => *id,
-            other => panic!("invalid fixture identity {other:?}"),
+            other => panic!("{other:?}"),
         })
         .collect()
 }
@@ -151,7 +151,7 @@ fn callback_order_and_aliases() {
         query.limit = Some(1);
         let host = Host::default();
         assert_eq!(
-            ids(&execute_table_plan_with_host(&host, &plan, &query).expect("plan")),
+            ids(&execute_table_plan_with_host(&host, &plan, &query).expect("")),
             [2]
         );
         let mut expected = vec![];
@@ -178,12 +178,11 @@ fn callback_order_and_aliases() {
         &chain(&["index_seek", "limit", "projection"]),
         &query
     )
-    .expect("zero limit")
+    .expect("")
     .is_empty());
     assert_eq!(
         *host.events.borrow(),
-        ["scan:index_seek", "project:projection"],
-        "empty results still run the host projection/window boundary"
+        ["scan:index_seek", "project:projection"]
     );
 }
 
@@ -193,10 +192,7 @@ fn fast_lookup_and_errors() {
         ..Default::default()
     };
     assert_eq!(
-        ids(
-            &execute_table_plan_with_host(&host, &node("filter", vec![]), &query())
-                .expect("lookup bypasses child")
-        ),
+        ids(&execute_table_plan_with_host(&host, &node("filter", vec![]), &query()).expect("")),
         [1, 2, 3]
     );
     assert_eq!(*host.events.borrow(), ["lookup"]);
@@ -255,7 +251,7 @@ fn wide_bounds_and_topk() {
         query.offset = Some(offset);
         assert!(
             execute_table_plan_with_host(&host, &chain(&["table_scan", "offset"]), &query)
-                .expect("wide offset")
+                .expect("")
                 .is_empty()
         );
     }
@@ -264,7 +260,7 @@ fn wide_bounds_and_topk() {
     assert_eq!(
         ids(
             &execute_table_plan_with_host(&host, &chain(&["table_scan", "limit"]), &query)
-                .expect("wide limit")
+                .expect("")
         ),
         [1, 2, 3]
     );
@@ -272,13 +268,12 @@ fn wide_bounds_and_topk() {
     let mut topk = chain(&["entity_scan", "entity_search", "entity_topk"]);
     topk.details.insert("k".into(), "4294967296".into());
     assert_eq!(
-        ids(&execute_table_plan_with_host(&host, &topk, &query).expect("wide k")),
-        [3, 2, 1],
-        "wide k must not fall back to the smaller query limit on wasm32"
+        ids(&execute_table_plan_with_host(&host, &topk, &query).expect("")),
+        [3, 2, 1]
     );
     topk.details.insert("k".into(), "invalid".into());
     assert_eq!(
-        ids(&execute_table_plan_with_host(&host, &topk, &query).expect("fallback k")),
+        ids(&execute_table_plan_with_host(&host, &topk, &query).expect("")),
         [3]
     );
     query.offset = Some(u64::MAX);
@@ -300,7 +295,7 @@ fn depth_and_first_child() {
     let host = Host::default();
     assert_eq!(
         execute_table_plan_with_host(&host, &plan, &query())
-            .expect("depth boundary")
+            .expect("")
             .len(),
         3
     );
@@ -318,7 +313,7 @@ fn depth_and_first_child() {
     );
     assert_eq!(
         execute_table_plan_with_host(&host, &plan, &query())
-            .expect("first child")
+            .expect("")
             .len(),
         3
     );

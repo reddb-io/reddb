@@ -5,8 +5,7 @@ use super::*;
 use crate::auth::policies::{ActionPattern, Effect, Policy, ResourcePattern, Statement};
 use crate::catalog::{CollectionModel, SchemaMode};
 use crate::runtime::mvcc::current_connection_id;
-use crate::storage::unified::EntityData;
-use crate::storage::unified::UnifiedStore;
+use crate::storage::unified::{EntityData, UnifiedStore};
 use reddb_rql::ast::{CompareOp, Expr, FieldRef, Filter, PolicyAction, TableSource, UnaryOp};
 use reddb_rql::sql_lowering::{effective_table_filter, effective_table_projections};
 use reddb_types::DataType;
@@ -1690,7 +1689,7 @@ mod tests {
             "UPDATE t SET n = 'red.x'",
             "TRUNCATE TABLE shared",
         ] {
-            assert!(!is_system_schema_write(write), "{write}");
+            assert!(!is_system_schema_write(write));
         }
         for write in [
             "UPDATE red.config SET n = 1",
@@ -1704,7 +1703,7 @@ mod tests {
             "UPDATE shared SET n = $1red.x",
             "INSERT INTO x.red.y (n) VALUES (1)",
         ] {
-            assert!(is_system_schema_write(write), "{write}");
+            assert!(is_system_schema_write(write));
         }
     }
 
@@ -1748,7 +1747,7 @@ mod tests {
                 let sql = format!("{}{marker}collections", " ".repeat(offset));
                 let full = rewrite_virtual_names_full(&sql);
                 assert!(full.is_some());
-                assert_eq!(rewrite_virtual_names(&sql), full, "{sql:?}");
+                assert_eq!(rewrite_virtual_names(&sql), full);
             }
             for template in [
                 "@",
@@ -1765,8 +1764,7 @@ mod tests {
                 let sql = template.replace('@', marker);
                 assert_eq!(
                     rewrite_virtual_names(&sql),
-                    rewrite_virtual_names_full(&sql),
-                    "{sql:?}"
+                    rewrite_virtual_names_full(&sql)
                 );
             }
         }
@@ -1780,11 +1778,7 @@ mod tests {
             "SELECT t.id FROM t",
             "INSERT INTO t VALUES (1.25) ON CONFLICT DO NOTHING",
         ] {
-            assert_eq!(
-                rewrite_virtual_names(sql),
-                rewrite_virtual_names_full(sql),
-                "{sql:?}"
-            );
+            assert_eq!(rewrite_virtual_names(sql), rewrite_virtual_names_full(sql));
         }
     }
 
@@ -1799,14 +1793,14 @@ mod tests {
                 "(SELECT 1)",
                 "",
             ] {
-                assert!(may_start_with_keyword(sql, keyword), "{sql:?}");
+                assert!(may_start_with_keyword(sql, keyword));
             }
             for sql in [
                 "SELECT * FROM t",
                 "\nINSERT INTO t VALUES (1) ON CONFLICT DO NOTHING",
                 "UPDATE t SET a=1",
             ] {
-                assert!(!may_start_with_keyword(sql, keyword), "{sql:?}");
+                assert!(!may_start_with_keyword(sql, keyword));
             }
         }
     }
@@ -1835,19 +1829,19 @@ mod tests {
 
     #[test]
     fn rewrite_handles_typed_model_relations() {
-        let tables = rewrite_virtual_names("SELECT * FROM red.tables").expect("tables");
+        let tables = rewrite_virtual_names("SELECT * FROM red.tables").expect("");
         assert_eq!(tables, "SELECT * FROM __red_schema_tables");
-        let documents = rewrite_virtual_names("SELECT * FROM red.documents").expect("documents");
+        let documents = rewrite_virtual_names("SELECT * FROM red.documents").expect("");
         assert_eq!(documents, "SELECT * FROM __red_schema_documents");
-        let kv = rewrite_virtual_names("SELECT * FROM red.kv").expect("kv");
+        let kv = rewrite_virtual_names("SELECT * FROM red.kv").expect("");
         assert_eq!(kv, "SELECT * FROM __red_schema_kv");
     }
 
     #[test]
     fn rewrite_handles_typed_vector_and_graph_relations() {
-        let vectors = rewrite_virtual_names("SELECT * FROM red.vectors").expect("vectors");
+        let vectors = rewrite_virtual_names("SELECT * FROM red.vectors").expect("");
         assert_eq!(vectors, "SELECT * FROM __red_schema_vectors");
-        let graphs = rewrite_virtual_names("SELECT * FROM red.graphs").expect("graphs");
+        let graphs = rewrite_virtual_names("SELECT * FROM red.graphs").expect("");
         assert_eq!(graphs, "SELECT * FROM __red_schema_graphs");
     }
 
@@ -1880,10 +1874,9 @@ mod tests {
 
     #[test]
     fn rewrite_handles_red_policy_actions_and_red_policies_independently() {
-        let actions =
-            rewrite_virtual_names("SELECT * FROM red.policy.actions").expect("policy.actions");
+        let actions = rewrite_virtual_names("SELECT * FROM red.policy.actions").expect("");
         assert_eq!(actions, "SELECT * FROM __red_schema_policy_actions");
-        let policies = rewrite_virtual_names("SELECT * FROM red.policies").expect("policies");
+        let policies = rewrite_virtual_names("SELECT * FROM red.policies").expect("");
         assert_eq!(policies, "SELECT * FROM __red_schema_policies");
     }
 
@@ -1896,7 +1889,7 @@ mod tests {
         let active = rows
             .iter()
             .find(|row| row.get("name") == Some(&Value::text("policy:put")))
-            .expect("policy:put row");
+            .expect("");
         assert_eq!(active.get("category"), Some(&Value::text("policy")));
         assert_eq!(active.get("lifecycle_state"), Some(&Value::text("active")));
         assert_eq!(active.get("replacement"), Some(&Value::Null));
@@ -1909,7 +1902,7 @@ mod tests {
         let deprecated = rows
             .iter()
             .find(|row| row.get("name") == Some(&Value::text("vault:unseal_history")))
-            .expect("vault:unseal_history row");
+            .expect("");
         assert_eq!(
             deprecated.get("lifecycle_state"),
             Some(&Value::text("deprecated"))

@@ -2480,16 +2480,16 @@ mod tests {
     const VERIFIED_INGEST: &[u8] = b"{\"open\":{\"target\":\"cold_ingest\",\"columns\":[\"value\"],\"verify\":\"sha256\"}}\n{\"row\":{\"value\":1}}\n{\"end\":{\"sha256\":\"incorrect\"}}\n";
 
     fn cold_integrity_ingest_runtime(read_bytes_max: usize) -> (tempfile::TempDir, RedDBRuntime) {
-        let directory = tempfile::tempdir().expect("cold integrity fixture");
+        let directory = tempfile::tempdir().expect("");
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(directory.path().join("ingest.rdb"))
                 .with_memory_budget(128 * 1024 * 1024)
                 .with_storage_profile(
                     crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection(),
                 )
-                .expect("profile"),
+                .expect(""),
         )
-        .expect("runtime");
+        .expect("");
         runtime.exec("CREATE TABLE cold_ingest (value INT)");
         let store = runtime.db().store();
         store
@@ -2497,16 +2497,16 @@ mod tests {
                 crate::runtime::integrity_tombstone::TOMBSTONE_KEY,
                 &crate::serde_json::Value::String("[]".into()),
             )
-            .expect("tombstones");
+            .expect("");
         store
             .try_set_config_tree(
                 "stream.integrity.default_verify",
                 &crate::serde_json::Value::String("sha256".into()),
             )
-            .expect("persisted verification default");
-        store.persist().expect("publish tombstones");
-        let manager = store.get_collection("red.config").expect("config");
-        let pager = Arc::clone(store.pager().expect("pager"));
+            .expect("");
+        store.persist().expect("");
+        let manager = store.get_collection("red.config").expect("");
+        let pager = Arc::clone(store.pager().expect(""));
         let data = Arc::new(crate::storage::engine::BTree::new(pager));
         manager
             .try_for_each_entity(usize::MAX, |entity| {
@@ -2516,10 +2516,10 @@ mod tests {
                     store.format_version(),
                 );
                 data.insert(&entity.id.raw().to_be_bytes(), &bytes)
-                    .expect("private native config");
+                    .expect("");
                 true
             })
-            .expect("copy native config");
+            .expect("");
         let root = data.root_page_id();
         manager.install_backing(
             Arc::new(reddb_engine::storage::collection_read::PagedCollection::new(data)),
@@ -2547,18 +2547,11 @@ mod tests {
                 None,
                 &mut response,
             )
-            .expect("HTTP response");
-        let response = String::from_utf8(response).expect("HTTP text");
-        assert!(response.contains("stream_config_unavailable"), "{response}");
-        assert!(
-            !response.starts_with("HTTP/1.1 200"),
-            "unavailable integrity state must reject ingress"
-        );
-        assert_eq!(
-            store.get_collection("cold_ingest").expect("table").count(),
-            0,
-            "no rows can commit after failed pre-ingest integrity read"
-        );
+            .expect("");
+        let response = String::from_utf8(response).expect("");
+        assert!(response.contains("stream_config_unavailable"));
+        assert!(!response.starts_with("HTTP/1.1 200"));
+        assert_eq!(store.get_collection("cold_ingest").expect("").count(), 0);
     }
 
     #[test]
@@ -2577,26 +2570,18 @@ mod tests {
                 None,
                 &mut response,
             )
-            .expect("HTTP response");
-        let response = String::from_utf8(response).expect("HTTP text");
-        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert!(response.contains("integrity_failed"), "{response}");
-        assert!(
-            !response.contains("integrity_tombstone_persistence_failed"),
-            "{response}"
-        );
-        assert_eq!(
-            store.get_collection("cold_ingest").expect("table").count(),
-            1,
-            "quarantine must preserve the physical row"
-        );
+            .expect("");
+        let response = String::from_utf8(response).expect("");
+        assert!(response.starts_with("HTTP/1.1 200"));
+        assert!(response.contains("integrity_failed"));
+        assert!(!response.contains("integrity_tombstone_persistence_failed"));
+        assert_eq!(store.get_collection("cold_ingest").expect("").count(), 1);
         assert!(runtime
             .exec("SELECT * FROM cold_ingest")
             .result
             .records
             .is_empty());
-        let persisted =
-            crate::runtime::integrity_tombstone::load_ranges(&store).expect("durable ranges");
+        let persisted = crate::runtime::integrity_tombstone::load_ranges(&store).expect("");
         assert_eq!(persisted.len(), 1);
         assert_eq!(persisted[0].table, "cold_ingest");
         assert_eq!(persisted[0].lo, persisted[0].hi);
@@ -2640,16 +2625,12 @@ mod tests {
                 None,
                 &mut writer,
             )
-            .expect("HTTP response");
-        let response = String::from_utf8(writer.response).expect("HTTP text");
-        assert!(response.contains("integrity_failed"), "{response}");
+            .expect("");
+        let response = String::from_utf8(writer.response).expect("");
+        assert!(response.contains("integrity_failed"));
         runtime.invalidate_result_cache();
         let visible = runtime.exec("SELECT * FROM cold_ingest");
-        assert_eq!(
-            visible.result.records.len(),
-            1,
-            "quarantine must exclude the other writer's committed row"
-        );
+        assert_eq!(visible.result.records.len(), 1);
         assert_eq!(
             visible.result.records[0].get("value"),
             Some(&reddb_types::Value::Integer(99))
@@ -2674,22 +2655,14 @@ mod tests {
                 None,
                 &mut response,
             )
-            .expect("HTTP response");
-        let ranges =
-            crate::runtime::integrity_tombstone::load_ranges(&store).expect("durable exact range");
+            .expect("");
+        let ranges = crate::runtime::integrity_tombstone::load_ranges(&store).expect("");
         assert_eq!(ranges.len(), 1);
         let range = &ranges[0];
-        assert!(
-            range.lo > high_water && range.lo < high_water + 128,
-            "insert identity near seeded high water: {}",
-            range.lo
-        );
-        let response = String::from_utf8(response).expect("HTTP text");
+        assert!(range.lo > high_water && range.lo < high_water + 128);
+        let response = String::from_utf8(response).expect("");
         let expected = format!("\"tombstoned_rid_range\":[{},{}]", range.lo, range.hi);
-        assert!(
-            response.contains(&expected),
-            "large quarantine IDs must not round through f64: {response}"
-        );
+        assert!(response.contains(&expected));
     }
 
     #[test]
@@ -2697,7 +2670,7 @@ mod tests {
         let (_directory, runtime) = cold_integrity_ingest_runtime(128 * 1024);
         let server = RedDBServer::new(runtime.clone());
         let body = String::from_utf8(VERIFIED_INGEST.to_vec())
-            .expect("fixture text")
+            .expect("")
             .replace(",\"verify\":\"sha256\"", "");
         let mut response = Vec::new();
         server
@@ -2710,21 +2683,17 @@ mod tests {
                 None,
                 &mut response,
             )
-            .expect("HTTP response");
-        let response = String::from_utf8(response).expect("HTTP text");
-        assert!(
-            response.contains("integrity_failed"),
-            "cold persisted default must enable digest verification: {response}"
-        );
+            .expect("");
+        let response = String::from_utf8(response).expect("");
+        assert!(response.contains("integrity_failed"));
         assert_eq!(
             runtime
                 .db()
                 .store()
                 .get_collection("cold_ingest")
-                .expect("table")
+                .expect("")
                 .count(),
-            1,
-            "quarantine preserves the committed physical row"
+            1
         );
         assert!(runtime
             .exec("SELECT * FROM cold_ingest")
@@ -2734,7 +2703,7 @@ mod tests {
     }
 
     fn make_server() -> RedDBServer {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         RedDBServer::new(rt)
     }
 
@@ -2770,11 +2739,7 @@ mod tests {
                     .exec("SELECT id, payload FROM unique_http")
                     .result
                     .records;
-                assert_eq!(
-                    rows.len(),
-                    1,
-                    "a rejected batch must not install its prefix"
-                );
+                assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].get("id"), Some(&Value::Integer(1)));
                 assert_eq!(rows[0].get("payload"), Some(&Value::text("original")));
             }
@@ -2811,8 +2776,8 @@ mod tests {
                 suppress_events: false,
             })
             .err()
-            .expect("prevalidated input must still enforce standalone UNIQUE indexes");
-        assert!(matches!(error, crate::RedDBError::Query(_)), "{error}");
+            .expect("");
+        assert!(matches!(error, crate::RedDBError::Query(_)));
         assert_eq!(map_runtime_error(&error).0, 400);
     }
 
@@ -2829,7 +2794,7 @@ mod tests {
     fn assert_http_query_buffer_ownership(budget: u64, check_writes: bool) {
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(budget))
-                .expect("runtime");
+                .expect("");
         runtime.exec("CREATE TABLE response_buffers (payload TEXT)");
         let payload = "x".repeat(64 * 1024);
         runtime.exec_params(
@@ -2854,14 +2819,8 @@ mod tests {
             }
             responses.push(response);
         }
-        assert!(
-            refused,
-            "retained responses must compete for the shared runtime budget"
-        );
-        assert!(
-            !responses.is_empty(),
-            "a fitting response must succeed first"
-        );
+        assert!(refused);
+        assert!(!responses.is_empty());
         runtime.refresh_memory_accounting();
         assert!(runtime.memory_accounting().total_used_bytes() <= budget);
 
@@ -2870,11 +2829,7 @@ mod tests {
             .map(|response| response.body.clone())
             .collect();
         for (response, copy) in responses.iter().zip(&copies) {
-            assert_eq!(
-                response.body.as_ptr(),
-                copy.as_ptr(),
-                "transport clones share their allocation"
-            );
+            assert_eq!(response.body.as_ptr(), copy.as_ptr());
         }
         let outgoing: Vec<_> = responses
             .into_iter()
@@ -2887,17 +2842,10 @@ mod tests {
             let refused_write = runtime
                 .execute_query_with_params(insert, std::slice::from_ref(&competing_payload))
                 .expect_err("retained responses and writes compete for the same budget");
-            assert!(
-                refused_write.to_string().contains("over budget"),
-                "{refused_write}"
-            );
+            assert!(refused_write.to_string().contains("over budget"));
         }
         drop(copies);
-        assert_eq!(
-            servers[0].handle_query(request.to_vec()).status,
-            507,
-            "queued transport still owns responses"
-        );
+        assert_eq!(servers[0].handle_query(request.to_vec()).status, 507);
         assert_eq!(
             servers[1]
                 .handle_query(br#"{"query":"SELECT 1 AS healthy"}"#.to_vec())
@@ -2907,11 +2855,8 @@ mod tests {
         drop(outgoing);
 
         let retried = servers[0].handle_query(request.to_vec());
-        assert_eq!(retried.status, 200, "last owner returns headroom");
-        assert!(
-            body_str(&retried).contains(&payload),
-            "response retains the complete value"
-        );
+        assert_eq!(retried.status, 200);
+        assert!(body_str(&retried).contains(&payload));
         assert_eq!(
             runtime
                 .exec("SELECT COUNT(*) AS n FROM response_buffers")
@@ -2953,14 +2898,8 @@ mod tests {
         let r = server.handle_query(sel.to_vec());
         assert_eq!(r.status, 200, "select: {}", body_str(&r));
         let text = body_str(&r);
-        assert!(
-            text.contains("\"Alice\""),
-            "expected Alice in response: {text}"
-        );
-        assert!(
-            !text.contains("\"Bob\""),
-            "Bob should be filtered out: {text}"
-        );
+        assert!(text.contains("\"Alice\""));
+        assert!(!text.contains("\"Bob\""));
     }
 
     #[test]
@@ -2977,15 +2916,12 @@ mod tests {
         let r = server.handle_query(br#"{"query": "SELECT * FROM value_params"}"#.to_vec());
         assert_eq!(r.status, 200, "select: {}", body_str(&r));
         let text = body_str(&r);
-        assert!(text.contains("true"), "bool missing: {text}");
-        assert!(text.contains("1.5"), "float missing: {text}");
-        assert!(text.contains("deadbeef"), "blob missing: {text}");
-        assert!(text.contains("\"a\":null"), "json missing: {text}");
-        assert!(text.contains("1700000000"), "timestamp missing: {text}");
-        assert!(
-            text.contains("00112233445566778899aabbccddeeff"),
-            "uuid missing: {text}"
-        );
+        assert!(text.contains("true"));
+        assert!(text.contains("1.5"));
+        assert!(text.contains("deadbeef"));
+        assert!(text.contains("\"a\":null"));
+        assert!(text.contains("1700000000"));
+        assert!(text.contains("00112233445566778899aabbccddeeff"));
     }
 
     #[test]
@@ -2998,11 +2934,8 @@ mod tests {
         let r = server.handle_query(body.to_vec());
         assert_eq!(r.status, 400, "body: {}", body_str(&r));
         let text = body_str(&r).to_lowercase();
-        assert!(text.contains(r#""code":"invalid_params""#), "got: {text}");
-        assert!(
-            text.contains("param") || text.contains("arity"),
-            "got: {text}"
-        );
+        assert!(text.contains(r#""code":"invalid_params""#));
+        assert!(text.contains("param") || text.contains("arity"));
     }
 
     #[test]
@@ -3012,8 +2945,8 @@ mod tests {
         let r = server.handle_query(body.to_vec());
         assert_eq!(r.status, 400);
         let text = body_str(&r);
-        assert!(text.contains(r#""code":"INVALID_PARAMS""#), "got: {text}");
-        assert!(text.contains("params"), "got: {text}");
+        assert!(text.contains(r#""code":"INVALID_PARAMS""#));
+        assert!(text.contains("params"));
     }
 
     #[test]
@@ -3023,11 +2956,8 @@ mod tests {
 
         assert_eq!(r.status, 400, "{}", body_str(&r));
         let text = body_str(&r);
-        assert!(text.contains("invalid JSON body"), "got: {text}");
-        assert!(
-            !text.to_lowercase().contains("unexpected token"),
-            "malformed JSON should not fall through to SQL parsing: {text}"
-        );
+        assert!(text.contains("invalid JSON body"));
+        assert!(!text.to_lowercase().contains("unexpected token"));
     }
 
     #[test]
@@ -3054,12 +2984,12 @@ mod tests {
         );
 
         assert_eq!(r.status, 200, "{}", body_str(&r));
-        let json: crate::json::Value = crate::json::from_str(&body_str(&r)).expect("query json");
+        let json: crate::json::Value = crate::json::from_str(&body_str(&r)).expect("");
         let columns = json
             .get("result")
             .and_then(|value| value.get("columns"))
             .and_then(crate::json::Value::as_array)
-            .expect("columns");
+            .expect("");
         assert_eq!(columns, &vec![crate::json!("name"), crate::json!("price")]);
         let values = json
             .get("result")
@@ -3068,14 +2998,13 @@ mod tests {
             .and_then(|records| records.first())
             .and_then(|record| record.get("values"))
             .and_then(crate::json::Value::as_object)
-            .expect("record values");
+            .expect("");
         let keys: Vec<&str> = values.keys().map(String::as_str).collect();
-        assert_eq!(keys, vec!["name", "price"], "values: {values:?}");
+        assert_eq!(keys, vec!["name", "price"]);
         assert!(
             !values.contains_key("rid")
                 && !values.contains_key("collection")
-                && !values.contains_key("kind"),
-            "internal metadata leaked into values: {values:?}"
+                && !values.contains_key("kind")
         );
     }
 
@@ -3097,15 +3026,12 @@ mod tests {
 
         assert_eq!(r.status, 413, "{}", body_str(&r));
         let text = body_str(&r);
-        assert!(
-            text.contains("max_prompt_tokens"),
-            "missing limit name: {text}"
-        );
+        assert!(text.contains("max_prompt_tokens"));
     }
 
     #[test]
     fn http_query_ask_provider_timeout_guard_returns_504_with_limit_name() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let stub = SlowOpenAiStub::start(Duration::from_millis(25));
         let _api_base =
             EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
@@ -3122,12 +3048,12 @@ mod tests {
 
         assert_eq!(r.status, 504, "{}", body_str(&r));
         let text = body_str(&r);
-        assert!(text.contains("timeout_ms"), "missing limit name: {text}");
+        assert!(text.contains("timeout_ms"));
     }
 
     #[test]
     fn http_query_ask_completion_token_guard_returns_413_with_limit_name() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let stub = SlowOpenAiStub::start_with_completion(Duration::ZERO, 3);
         let _api_base =
             EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
@@ -3146,10 +3072,7 @@ mod tests {
 
         assert_eq!(r.status, 413, "{}", body_str(&r));
         let text = body_str(&r);
-        assert!(
-            text.contains("max_completion_tokens"),
-            "missing limit name: {text}"
-        );
+        assert!(text.contains("max_completion_tokens"));
     }
 
     #[test]
@@ -3161,10 +3084,7 @@ mod tests {
 
         assert_eq!(r.status, 413, "{}", body_str(&r));
         let text = body_str(&r);
-        assert!(
-            text.contains("daily_cost_cap_usd"),
-            "missing limit name: {text}"
-        );
+        assert!(text.contains("daily_cost_cap_usd"));
     }
 
     #[test]
@@ -3175,7 +3095,7 @@ mod tests {
             set_current_tenant,
         };
 
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let stub = SequenceOpenAiStub::start(vec![
             r#"{"intent":"factual","query":"SELECT username, tenant_id FROM red.users"}"#,
             "Alice pertence ao tenant acme [^1]",
@@ -3187,7 +3107,7 @@ mod tests {
         let auth = std::sync::Arc::new(AuthStore::new(AuthConfig::default()));
         for (tenant, user) in [("acme", "alice"), ("other", "hidden_user")] {
             auth.create_user_in_tenant(Some(tenant), user, "test-password", Role::Read)
-                .expect("tenant user");
+                .expect("");
         }
         server.runtime.set_auth_store(auth);
         set_current_tenant("acme".to_string());
@@ -3199,25 +3119,23 @@ mod tests {
         clear_current_tenant();
 
         let body = body_str(&response);
-        assert_eq!(response.status, 200, "{body}");
-        let row: crate::json::Value = crate::json::from_str(&body).expect("ASK response");
+        assert_eq!(response.status, 200);
+        let row: crate::json::Value = crate::json::from_str(&body).expect("");
         assert_eq!(
             row["final_query"].as_str(),
             Some("SELECT username, tenant_id FROM red.users")
         );
         assert!(row["sources"].as_object().is_some());
-        let rows = row["sources_flat"].as_array().expect("grounding rows");
+        let rows = row["sources_flat"].as_array().expect("");
         assert_eq!(rows.len(), 1);
-        let content = rows[0]["content"].as_str().expect("text for RedUI");
-        let evidence: crate::json::Value = crate::json::from_str(content).expect("cited row");
+        let content = rows[0]["content"].as_str().expect("");
+        let evidence: crate::json::Value = crate::json::from_str(content).expect("");
         assert_eq!(evidence["username"].as_str(), Some("alice"));
-        let citations = row["citations"].as_array().expect("citations");
+        let citations = row["citations"].as_array().expect("");
         assert_eq!(rows[0]["urn"], citations[0]["urn"]);
         assert!(rows[0].get("payload").is_none());
         assert!(!body.contains("hidden_user"));
-        let token = row["continuation"]
-            .as_str()
-            .expect("server-issued continuation");
+        let token = row["continuation"].as_str().expect("");
         for (tenant, user) in [("acme", "bob"), ("other", "alice")] {
             set_current_tenant(tenant.into());
             set_current_auth_principal(UserId::scoped(tenant, user), Role::Read);
@@ -3232,7 +3150,7 @@ mod tests {
 
     #[test]
     fn http_query_ask_writes_five_audit_rows_with_fields() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let stub = SequenceOpenAiStub::start(vec![
             "answer one",
             "answer two",
@@ -3285,12 +3203,9 @@ mod tests {
             "retry_count",
             "errors",
         ] {
-            assert!(row.contains_key(key), "audit row missing `{key}`: {row:?}");
+            assert!(row.contains_key(key));
         }
-        assert!(
-            !row.contains_key("answer"),
-            "answer should be redacted by default"
-        );
+        assert!(!row.contains_key("answer"));
         assert_eq!(row["question"], crate::json!("why did login fail?"));
         assert_eq!(row["provider"], crate::json!("openai"));
         assert_eq!(row["model"], crate::json!("gpt-4.1-mini"));
@@ -3304,7 +3219,7 @@ mod tests {
 
     #[test]
     fn http_query_ask_audit_include_answer_toggle_changes_shape() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let stub = SequenceOpenAiStub::start(vec!["redacted answer", "visible answer"]);
         let _api_base =
             EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
@@ -3317,8 +3232,8 @@ mod tests {
         assert_eq!(response.status, 200, "{}", body_str(&response));
         let rows = ask_audit_rows(&server);
         assert_eq!(rows.len(), 1);
-        assert!(!rows[0].contains_key("answer"), "{:?}", rows[0]);
-        assert!(rows[0].contains_key("answer_hash"), "{:?}", rows[0]);
+        assert!(!rows[0].contains_key("answer"));
+        assert!(rows[0].contains_key("answer_hash"));
 
         server
             .runtime
@@ -3330,7 +3245,7 @@ mod tests {
         let row = rows
             .iter()
             .find(|row| row.get("answer") == Some(&crate::json!("visible answer")))
-            .expect("visible answer audit row");
+            .expect("");
         assert_eq!(
             row["answer_hash"],
             crate::json!(crate::runtime::ai::audit_record_builder::answer_hash(
@@ -3341,7 +3256,7 @@ mod tests {
 
     #[test]
     fn http_query_ask_cache_ttl_hits_and_writes_cache_hit_audit() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let stub = SequenceOpenAiStub::start(vec!["cached answer"]);
         let _api_base =
             EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
@@ -3359,10 +3274,10 @@ mod tests {
 
         assert_eq!(stub.request_count(), 1);
         let text = body_str(&second);
-        assert!(text.contains(r#""cache_hit":true"#), "{text}");
-        assert!(text.contains(r#""prompt_tokens":0"#), "{text}");
-        assert!(text.contains(r#""completion_tokens":0"#), "{text}");
-        assert!(text.contains(r#""cost_usd":0"#), "{text}");
+        assert!(text.contains(r#""cache_hit":true"#));
+        assert!(text.contains(r#""prompt_tokens":0"#));
+        assert!(text.contains(r#""completion_tokens":0"#));
+        assert!(text.contains(r#""cost_usd":0"#));
 
         let rows = ask_audit_rows(&server);
         assert_eq!(rows.len(), 2);
@@ -3375,7 +3290,7 @@ mod tests {
 
     #[test]
     fn http_query_ask_cache_default_enabled_and_nocache_bypasses() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let stub = SequenceOpenAiStub::start(vec!["default cached", "nocache fresh"]);
         let _api_base =
             EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
@@ -3400,13 +3315,13 @@ mod tests {
         assert_eq!(bypass.status, 200, "{}", body_str(&bypass));
         assert_eq!(stub.request_count(), 2);
         let text = body_str(&bypass);
-        assert!(text.contains("nocache fresh"), "{text}");
-        assert!(text.contains(r#""cache_hit":false"#), "{text}");
+        assert!(text.contains("nocache fresh"));
+        assert!(text.contains(r#""cache_hit":false"#));
     }
 
     #[test]
     fn http_query_ask_cache_invalidates_on_source_mutation() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let stub = SequenceOpenAiStub::start(vec!["before mutation", "after mutation"]);
         let _api_base =
             EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
@@ -3437,13 +3352,13 @@ mod tests {
         assert_eq!(third.status, 200, "{}", body_str(&third));
         assert_eq!(stub.request_count(), 2);
         let text = body_str(&third);
-        assert!(text.contains("after mutation"), "{text}");
-        assert!(text.contains(r#""cache_hit":false"#), "{text}");
+        assert!(text.contains("after mutation"));
+        assert!(text.contains(r#""cache_hit":false"#));
     }
 
     #[test]
     fn http_query_ask_retries_once_when_strict_citation_is_invalid() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let stub = SequenceOpenAiStub::start(vec!["first invalid [^1]", "retry ok"]);
         let _api_base =
             EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
@@ -3457,12 +3372,12 @@ mod tests {
         assert_eq!(r.status, 200, "{}", body_str(&r));
         assert_eq!(stub.request_count(), 2);
         let text = body_str(&r);
-        assert!(text.contains("retry ok"), "{text}");
+        assert!(text.contains("retry ok"));
     }
 
     #[test]
     fn http_query_ask_retry_exhaustion_returns_422_validation_errors() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let stub = SequenceOpenAiStub::start(vec!["first invalid [^1]", "still invalid [^1]"]);
         let _api_base =
             EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
@@ -3476,15 +3391,15 @@ mod tests {
         assert_eq!(r.status, 422, "{}", body_str(&r));
         assert_eq!(stub.request_count(), 2);
         let text = body_str(&r);
-        assert!(text.contains(r#""validation""#), "{text}");
-        assert!(text.contains(r#""ok":false"#), "{text}");
-        assert!(text.contains(r#""errors""#), "{text}");
-        assert!(text.contains("out_of_range"), "{text}");
+        assert!(text.contains(r#""validation""#));
+        assert!(text.contains(r#""ok":false"#));
+        assert!(text.contains(r#""errors""#));
+        assert!(text.contains("out_of_range"));
     }
 
     #[test]
     fn http_query_ask_strict_off_surfaces_warning_without_retry() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let stub = SequenceOpenAiStub::start(vec!["lenient invalid [^1]"]);
         let _api_base =
             EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
@@ -3499,14 +3414,14 @@ mod tests {
         assert_eq!(r.status, 200, "{}", body_str(&r));
         assert_eq!(stub.request_count(), 1);
         let text = body_str(&r);
-        assert!(text.contains("lenient invalid"), "{text}");
-        assert!(text.contains(r#""warnings""#), "{text}");
-        assert!(text.contains("out_of_range"), "{text}");
+        assert!(text.contains("lenient invalid"));
+        assert!(text.contains(r#""warnings""#));
+        assert!(text.contains("out_of_range"));
     }
 
     #[test]
     fn http_query_ask_strict_falls_back_for_non_citing_provider() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let stub = SequenceOpenAiStub::start(vec!["ollama invalid [^1]"]);
         let _api_base =
             EnvVarGuard::set("REDDB_OLLAMA_API_BASE", &format!("http://{}", stub.addr()));
@@ -3523,15 +3438,15 @@ mod tests {
         assert_eq!(r.status, 200, "{}", body_str(&r));
         assert_eq!(stub.request_count(), 1);
         let text = body_str(&r);
-        assert!(text.contains("ollama invalid"), "{text}");
-        assert!(text.contains(r#""mode":"lenient""#), "{text}");
-        assert!(text.contains("mode_fallback"), "{text}");
-        assert!(text.contains("out_of_range"), "{text}");
+        assert!(text.contains("ollama invalid"));
+        assert!(text.contains(r#""mode":"lenient""#));
+        assert!(text.contains("mode_fallback"));
+        assert!(text.contains("out_of_range"));
     }
 
     #[test]
     fn http_query_ask_capability_setting_can_downgrade_provider() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let stub = SequenceOpenAiStub::start(vec!["override invalid [^1]"]);
         let _api_base =
             EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
@@ -3548,14 +3463,14 @@ mod tests {
         assert_eq!(r.status, 200, "{}", body_str(&r));
         assert_eq!(stub.request_count(), 1);
         let text = body_str(&r);
-        assert!(text.contains("override invalid"), "{text}");
-        assert!(text.contains(r#""mode":"lenient""#), "{text}");
-        assert!(text.contains("mode_fallback"), "{text}");
+        assert!(text.contains("override invalid"));
+        assert!(text.contains(r#""mode":"lenient""#));
+        assert!(text.contains("mode_fallback"));
     }
 
     #[test]
     fn http_query_ask_using_provider_list_fails_over_to_second_provider() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let groq = StatusOpenAiStub::start(502, "groq unavailable", None);
         let openai = StatusOpenAiStub::start(200, "", Some("openai answered"));
         let _groq_api_base =
@@ -3579,33 +3494,32 @@ mod tests {
         assert_eq!(groq.request_count(), 1);
         assert_eq!(openai.request_count(), 1);
         for body in [groq.request_body(0), openai.request_body(0)] {
-            let payload = body.split("\r\n\r\n").nth(1).expect("request payload");
-            let parsed: crate::json::Value =
-                crate::json::from_str(payload).expect("request payload json");
+            let payload = body.split("\r\n\r\n").nth(1).expect("");
+            let parsed: crate::json::Value = crate::json::from_str(payload).expect("");
             let temperature = parsed
                 .get("temperature")
                 .and_then(crate::json::Value::as_f64)
-                .expect("temperature");
-            assert!((temperature - 0.7).abs() < 0.000_001, "{body}");
+                .expect("");
+            assert!((temperature - 0.7).abs() < 0.000_001);
             assert_eq!(
                 parsed.get("seed").and_then(crate::json::Value::as_u64),
                 Some(42)
             );
         }
         let text = body_str(&r);
-        assert!(text.contains("openai answered"), "{text}");
-        assert!(text.contains(r#""provider":"openai""#), "{text}");
+        assert!(text.contains("openai answered"));
+        assert!(text.contains(r#""provider":"openai""#));
         let rows = ask_audit_rows(&server);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["provider"], crate::json!("openai"));
-        let audit_temperature = rows[0]["temperature"].as_f64().expect("audit temperature");
+        let audit_temperature = rows[0]["temperature"].as_f64().expect("");
         assert!((audit_temperature - 0.7).abs() < 0.000_001);
         assert_eq!(rows[0]["seed"], crate::json::Value::Integer(42));
     }
 
     #[test]
     fn http_query_ask_global_provider_fallback_is_used_when_query_has_no_using() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let groq = StatusOpenAiStub::start(502, "groq unavailable", None);
         let openai = StatusOpenAiStub::start(200, "", Some("global fallback answered"));
         let _groq_api_base =
@@ -3630,13 +3544,13 @@ mod tests {
         assert_eq!(groq.request_count(), 1);
         assert_eq!(openai.request_count(), 1);
         let text = body_str(&r);
-        assert!(text.contains("global fallback answered"), "{text}");
-        assert!(text.contains(r#""provider":"openai""#), "{text}");
+        assert!(text.contains("global fallback answered"));
+        assert!(text.contains(r#""provider":"openai""#));
     }
 
     #[test]
     fn http_query_ask_all_retryable_providers_failed_returns_503_with_attempts() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let groq = StatusOpenAiStub::start(502, "groq unavailable", None);
         let openai = StatusOpenAiStub::start(503, "openai unavailable", None);
         let _groq_api_base =
@@ -3660,11 +3574,11 @@ mod tests {
         assert_eq!(groq.request_count(), 1);
         assert_eq!(openai.request_count(), 1);
         let text = body_str(&r);
-        assert!(text.contains("ask_provider_failover_exhausted"), "{text}");
-        assert!(text.contains("groq"), "{text}");
-        assert!(text.contains("openai"), "{text}");
-        assert!(text.contains("502"), "{text}");
-        assert!(text.contains("503"), "{text}");
+        assert!(text.contains("ask_provider_failover_exhausted"));
+        assert!(text.contains("groq"));
+        assert!(text.contains("openai"));
+        assert!(text.contains("502"));
+        assert!(text.contains("503"));
     }
 
     #[test]
@@ -3704,7 +3618,7 @@ mod tests {
                 let mut events = String::new();
                 if pause {
                     while !events.contains("data: reddb_catalog") {
-                        assert_ne!(reader.read_line(&mut events).unwrap(), 0, "{events}");
+                        assert_ne!(reader.read_line(&mut events).unwrap(), 0);
                     }
                     assert!(!events.contains("event: result"));
                     thread::sleep(Duration::from_millis(250));
@@ -3720,15 +3634,9 @@ mod tests {
             r#"{"question":"Which collections hold the most rows?","thread":"new","provider":"openai","effort":"xxhigh","budget_usd":"1.000001"}"#,
             true,
         );
-        assert!(events.contains("event: stage\ndata: planning"), "{events}");
-        assert!(
-            events.contains("event: tool\ndata: reddb_catalog"),
-            "{events}"
-        );
-        let answer = events
-            .split_once("event: result\ndata: ")
-            .expect("final answer")
-            .1;
+        assert!(events.contains("event: stage\ndata: planning"));
+        assert!(events.contains("event: tool\ndata: reddb_catalog"));
+        let answer = events.split_once("event: result\ndata: ").expect("").1;
         let result = crate::json::from_str::<crate::json::Value>(answer.trim()).unwrap();
         assert!(result
             .get("continuation")
@@ -3751,7 +3659,7 @@ mod tests {
             r#"{"question":"another","thread":"new","provider":"openai","budget_usd":"0"}"#,
             false,
         );
-        assert!(events.contains("event: error"), "{events}");
+        assert!(events.contains("event: error"));
         assert!(!events.contains("event: result"));
         assert_eq!(stub.request_count(), before);
         let mut metrics = String::new();
@@ -3760,13 +3668,13 @@ mod tests {
             .render(&mut metrics, server.http_limiter());
         assert!(metrics.contains(r#"reddb_http_ask_stream_errors_total{transport="http"} 1"#));
         let requests = server.http_request_metrics().snapshot();
-        assert_eq!(requests.len(), 1, "{requests:?}");
-        assert_eq!(requests[0].1, 2, "{requests:?}");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].1, 2);
     }
 
     #[test]
     fn http_query_ask_how_to_returns_statements_and_runs_none() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let stub = SequenceOpenAiStub::start(vec![
             r#"{"intent":"how_to","answer":"Create a queue.","suggestion":[{"rql":"CREATE QUEUE jobs;","rationale":"the queue"},{"rql":"not a statement","rationale":"dropped"}],"rationale":"guide"}"#,
             r#"{"intent":"how_to","answer":"","suggestion":[],"rationale":"guide"}"#,
@@ -3780,24 +3688,21 @@ mod tests {
 
         let r = server.handle_query(br#"{"query": "ASK 'how do I make a queue?'"}"#.to_vec());
         let text = body_str(&r);
-        assert_eq!(r.status, 200, "{text}");
-        assert!(
-            text.contains(r#""answer":"Create a queue.\n\nCREATE QUEUE jobs;""#),
-            "{text}"
-        );
-        assert!(text.contains(r#""rql":"CREATE QUEUE jobs""#), "{text}");
-        assert!(!text.contains("not a statement"), "{text}");
+        assert_eq!(r.status, 200);
+        assert!(text.contains(r#""answer":"Create a queue.\n\nCREATE QUEUE jobs;""#));
+        assert!(text.contains(r#""rql":"CREATE QUEUE jobs""#));
+        assert!(!text.contains("not a statement"));
         assert!(server.runtime.db().store().get_collection("jobs").is_none());
 
         let r = server.handle_query(br#"{"query": "ASK 'how do I make a table?'"}"#.to_vec());
         let text = body_str(&r);
-        assert_eq!(r.status, 200, "{text}");
-        assert!(text.contains("could not confirm a statement"), "{text}");
+        assert_eq!(r.status, 200);
+        assert!(text.contains("could not confirm a statement"));
     }
 
     #[test]
     fn http_query_ask_stream_returns_ordered_sse_frames() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let stub = StreamingOpenAiStub::start(vec!["streamed ", "answer"]);
         let _api_base =
             EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
@@ -3812,27 +3717,25 @@ mod tests {
         assert_eq!(r.content_type, "text/event-stream");
         assert_eq!(stub.request_count(), 1);
         let text = body_str(&r);
-        let sources_pos = text.find("event: sources\n").expect("sources frame");
-        let token_pos = text
-            .find("event: answer_token\n")
-            .expect("answer_token frame");
-        let validation_pos = text.find("event: validation\n").expect("validation frame");
-        assert!(sources_pos < token_pos, "{text}");
-        assert!(token_pos < validation_pos, "{text}");
-        assert!(text.contains(r#"data: {"sources_flat":[]}"#), "{text}");
-        assert!(text.contains(r#"data: {"text":"streamed "}"#), "{text}");
-        assert!(text.contains(r#"data: {"text":"answer"}"#), "{text}");
-        assert_eq!(text.matches("event: answer_token\n").count(), 2, "{text}");
-        assert_eq!(text.matches("event: validation\n").count(), 1, "{text}");
-        assert!(text.contains(r#""audit":{"cache_hit":false"#), "{text}");
-        assert!(text.contains(r#""ok":true"#), "{text}");
-        assert!(!text.contains("event: error\n"), "{text}");
+        let sources_pos = text.find("event: sources\n").expect("");
+        let token_pos = text.find("event: answer_token\n").expect("");
+        let validation_pos = text.find("event: validation\n").expect("");
+        assert!(sources_pos < token_pos);
+        assert!(token_pos < validation_pos);
+        assert!(text.contains(r#"data: {"sources_flat":[]}"#));
+        assert!(text.contains(r#"data: {"text":"streamed "}"#));
+        assert!(text.contains(r#"data: {"text":"answer"}"#));
+        assert_eq!(text.matches("event: answer_token\n").count(), 2);
+        assert_eq!(text.matches("event: validation\n").count(), 1);
+        assert!(text.contains(r#""audit":{"cache_hit":false"#));
+        assert!(text.contains(r#""ok":true"#));
+        assert!(!text.contains("event: error\n"));
         assert_eq!(ask_audit_rows(&server).len(), 1);
     }
 
     #[test]
     fn http_query_ask_stream_socket_uses_sse_without_content_length() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let stub = StreamingOpenAiStub::start(vec!["streamed ", "answer"]);
         let _api_base =
             EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
@@ -3840,49 +3743,43 @@ mod tests {
 
         let server = make_server();
         configure_ask_stub_runtime(&server);
-        let listener = TcpListener::bind("127.0.0.1:0").expect("server bind");
-        let addr = listener.local_addr().expect("server addr");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("");
+        let addr = listener.local_addr().expect("");
         let handle = thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept request");
-            server.handle_connection(stream).expect("handle request");
+            let (stream, _) = listener.accept().expect("");
+            server.handle_connection(stream).expect("");
         });
 
         let body = br#"{"query": "ASK 'why did login fail?' STREAM"}"#;
         let request = format!(
             "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
-            std::str::from_utf8(body).expect("utf8 body")
+            std::str::from_utf8(body).expect("")
         );
-        let mut client = TcpStream::connect(addr).expect("connect server");
-        client.write_all(request.as_bytes()).expect("write request");
-        client.shutdown(Shutdown::Write).expect("shutdown request");
+        let mut client = TcpStream::connect(addr).expect("");
+        client.write_all(request.as_bytes()).expect("");
+        client.shutdown(Shutdown::Write).expect("");
 
         let mut response = String::new();
-        client.read_to_string(&mut response).expect("read response");
-        handle.join().expect("server thread");
+        client.read_to_string(&mut response).expect("");
+        handle.join().expect("");
 
         assert_eq!(stub.request_count(), 1);
-        let (headers, body) = response.split_once("\r\n\r\n").expect("http response");
+        let (headers, body) = response.split_once("\r\n\r\n").expect("");
         let lower_headers = headers.to_ascii_lowercase();
-        assert!(headers.starts_with("HTTP/1.1 200 OK"), "{headers}");
-        assert!(
-            lower_headers.contains("content-type: text/event-stream"),
-            "{headers}"
-        );
-        assert!(
-            lower_headers.contains("cache-control: no-cache"),
-            "{headers}"
-        );
-        assert!(!lower_headers.contains("content-length:"), "{headers}");
-        assert!(body.contains(r#"data: {"text":"streamed "}"#), "{body}");
-        assert!(body.contains(r#"data: {"text":"answer"}"#), "{body}");
-        assert_eq!(body.matches("event: answer_token\n").count(), 2, "{body}");
-        assert_eq!(body.matches("event: validation\n").count(), 1, "{body}");
+        assert!(headers.starts_with("HTTP/1.1 200 OK"));
+        assert!(lower_headers.contains("content-type: text/event-stream"));
+        assert!(lower_headers.contains("cache-control: no-cache"));
+        assert!(!lower_headers.contains("content-length:"));
+        assert!(body.contains(r#"data: {"text":"streamed "}"#));
+        assert!(body.contains(r#"data: {"text":"answer"}"#));
+        assert_eq!(body.matches("event: answer_token\n").count(), 2);
+        assert_eq!(body.matches("event: validation\n").count(), 1);
     }
 
     #[test]
     fn http_query_ask_stream_socket_flushes_provider_tokens_before_completion() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let (resume, paused) = std::sync::mpsc::channel();
         let stub = StreamingOpenAiStub::start_with_gate(vec!["streamed ", "answer"], Some(paused));
         let _api_base =
@@ -3892,64 +3789,47 @@ mod tests {
         let server = make_server();
         configure_ask_stub_runtime(&server);
         let audit_server = server.clone();
-        let listener = TcpListener::bind("127.0.0.1:0").expect("server bind");
-        let addr = listener.local_addr().expect("server addr");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("");
+        let addr = listener.local_addr().expect("");
         let handle = thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept request");
-            server.handle_connection(stream).expect("handle request");
+            let (stream, _) = listener.accept().expect("");
+            server.handle_connection(stream).expect("");
         });
 
         let body = br#"{"query": "ASK 'why did login fail?' STREAM STRICT OFF"}"#;
         let request = format!(
             "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
-            std::str::from_utf8(body).expect("utf8 body")
+            std::str::from_utf8(body).expect("")
         );
-        let mut client = TcpStream::connect(addr).expect("connect server");
-        client.write_all(request.as_bytes()).expect("write request");
-        client.shutdown(Shutdown::Write).expect("shutdown request");
+        let mut client = TcpStream::connect(addr).expect("");
+        client.write_all(request.as_bytes()).expect("");
+        client.shutdown(Shutdown::Write).expect("");
         client
             .set_read_timeout(Some(Duration::from_secs(15)))
-            .expect("set read timeout");
+            .expect("");
 
         let mut response = String::new();
         read_until_contains(&mut client, &mut response, r#"data: {"text":"streamed "}"#);
-        assert!(response.contains("event: sources\n"), "{response}");
-        assert!(
-            response.contains(r#"data: {"text":"streamed "}"#),
-            "{response}"
-        );
-        assert!(
-            !response.contains(r#"data: {"text":"answer"}"#),
-            "{response}"
-        );
-        assert!(!response.contains("event: validation\n"), "{response}");
+        assert!(response.contains("event: sources\n"));
+        assert!(response.contains(r#"data: {"text":"streamed "}"#));
+        assert!(!response.contains(r#"data: {"text":"answer"}"#));
+        assert!(!response.contains("event: validation\n"));
 
-        resume.send(()).expect("release second provider token");
-        client.read_to_string(&mut response).expect("read response");
-        handle.join().expect("server thread");
+        resume.send(()).expect("");
+        client.read_to_string(&mut response).expect("");
+        handle.join().expect("");
 
         assert_eq!(stub.request_count(), 1);
-        assert!(
-            response.contains(r#"data: {"text":"answer"}"#),
-            "{response}"
-        );
-        assert_eq!(
-            response.matches("event: answer_token\n").count(),
-            2,
-            "{response}"
-        );
-        assert_eq!(
-            response.matches("event: validation\n").count(),
-            1,
-            "{response}"
-        );
+        assert!(response.contains(r#"data: {"text":"answer"}"#));
+        assert_eq!(response.matches("event: answer_token\n").count(), 2);
+        assert_eq!(response.matches("event: validation\n").count(), 1);
         assert_eq!(ask_audit_rows(&audit_server).len(), 1);
     }
 
     #[test]
     fn http_query_ask_stream_midstream_cost_guard_emits_error_after_partial_token() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let stub = StreamingOpenAiStub::start(vec!["abcd", "efgh"]);
         let _api_base =
             EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
@@ -3960,35 +3840,35 @@ mod tests {
         server
             .runtime
             .exec("SET CONFIG ask.max_completion_tokens = 1");
-        let listener = TcpListener::bind("127.0.0.1:0").expect("server bind");
-        let addr = listener.local_addr().expect("server addr");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("");
+        let addr = listener.local_addr().expect("");
         let handle = thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept request");
-            server.handle_connection(stream).expect("handle request");
+            let (stream, _) = listener.accept().expect("");
+            server.handle_connection(stream).expect("");
         });
 
         let body = br#"{"query": "ASK 'why did login fail?' STREAM STRICT OFF"}"#;
         let request = format!(
             "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
-            std::str::from_utf8(body).expect("utf8 body")
+            std::str::from_utf8(body).expect("")
         );
-        let mut client = TcpStream::connect(addr).expect("connect server");
-        client.write_all(request.as_bytes()).expect("write request");
-        client.shutdown(Shutdown::Write).expect("shutdown request");
+        let mut client = TcpStream::connect(addr).expect("");
+        client.write_all(request.as_bytes()).expect("");
+        client.shutdown(Shutdown::Write).expect("");
 
         let mut response = String::new();
-        client.read_to_string(&mut response).expect("read response");
-        handle.join().expect("server thread");
+        client.read_to_string(&mut response).expect("");
+        handle.join().expect("");
 
         assert_eq!(stub.request_count(), 1);
-        assert!(response.contains("event: sources\n"), "{response}");
-        assert!(response.contains(r#"data: {"text":"abcd"}"#), "{response}");
-        assert!(!response.contains(r#"data: {"text":"efgh"}"#), "{response}");
-        assert!(response.contains("event: error\n"), "{response}");
-        assert!(response.contains(r#""code":413"#), "{response}");
-        assert!(response.contains("max_completion_tokens"), "{response}");
-        assert!(!response.contains("event: validation\n"), "{response}");
+        assert!(response.contains("event: sources\n"));
+        assert!(response.contains(r#"data: {"text":"abcd"}"#));
+        assert!(!response.contains(r#"data: {"text":"efgh"}"#));
+        assert!(response.contains("event: error\n"));
+        assert!(response.contains(r#""code":413"#));
+        assert!(response.contains("max_completion_tokens"));
+        assert!(!response.contains("event: validation\n"));
     }
 
     #[test]
@@ -4001,15 +3881,15 @@ mod tests {
         assert_eq!(r.status, 200, "{}", body_str(&r));
         assert_eq!(r.content_type, "text/event-stream");
         let text = body_str(&r);
-        assert!(text.starts_with("event: error\n"), "{text}");
-        assert!(text.contains(r#""code":413"#), "{text}");
-        assert!(text.contains("max_prompt_tokens"), "{text}");
-        assert!(!text.contains("event: validation\n"), "{text}");
+        assert!(text.starts_with("event: error\n"));
+        assert!(text.contains(r#""code":413"#));
+        assert!(text.contains("max_prompt_tokens"));
+        assert!(!text.contains("event: validation\n"));
     }
 
     #[test]
     fn http_query_explain_ask_returns_plan_without_llm_call() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let stub = SequenceOpenAiStub::start(vec!["should not be called"]);
         let _api_base =
             EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
@@ -4039,18 +3919,18 @@ mod tests {
         assert_eq!(r.status, 200, "{}", body_str(&r));
         assert_eq!(stub.request_count(), 0);
         let text = body_str(&r);
-        assert!(text.contains(r#""statement":"explain_ask""#), "{text}");
-        assert!(text.contains(r#""retrieval""#), "{text}");
-        assert!(text.contains(r#""bucket":"bm25""#), "{text}");
-        assert!(text.contains(r#""bucket":"vector""#), "{text}");
-        assert!(text.contains(r#""bucket":"graph""#), "{text}");
-        assert!(text.contains(r#""limit":3"#), "{text}");
-        assert!(text.contains(r#""depth":2"#), "{text}");
-        assert!(text.contains(r#""provider":{"model":"#), "{text}");
-        assert!(text.contains(r#""name":"openai""#), "{text}");
-        assert!(text.contains(r#""prompt_tokens""#), "{text}");
-        assert!(text.contains("reddb:incidents/"), "{text}");
-        assert!(!text.contains("should not be called"), "{text}");
+        assert!(text.contains(r#""statement":"explain_ask""#));
+        assert!(text.contains(r#""retrieval""#));
+        assert!(text.contains(r#""bucket":"bm25""#));
+        assert!(text.contains(r#""bucket":"vector""#));
+        assert!(text.contains(r#""bucket":"graph""#));
+        assert!(text.contains(r#""limit":3"#));
+        assert!(text.contains(r#""depth":2"#));
+        assert!(text.contains(r#""provider":{"model":"#));
+        assert!(text.contains(r#""name":"openai""#));
+        assert!(text.contains(r#""prompt_tokens""#));
+        assert!(text.contains("reddb:incidents/"));
+        assert!(!text.contains("should not be called"));
     }
 
     fn configure_ask_stub_runtime(server: &RedDBServer) {
@@ -4067,12 +3947,12 @@ mod tests {
             .db()
             .store()
             .get_collection("red.ask.audit")
-            .expect("red.ask.audit collection");
+            .expect("");
         manager
             .query_all(|entity| entity.data.as_row().is_some())
             .into_iter()
             .map(|entity| {
-                let row = entity.data.as_row().expect("audit row");
+                let row = entity.data.as_row().expect("");
                 row.iter_fields()
                     .map(|(key, value)| {
                         (
@@ -4126,11 +4006,9 @@ mod tests {
         }
 
         fn start_with_completion(delay: Duration, completion_tokens: u64) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
-            listener
-                .set_nonblocking(true)
-                .expect("nonblocking listener");
-            let addr = listener.local_addr().expect("local addr");
+            let listener = TcpListener::bind("127.0.0.1:0").expect("");
+            listener.set_nonblocking(true).expect("");
+            let addr = listener.local_addr().expect("");
             let shutdown = Arc::new(AtomicBool::new(false));
             let server_shutdown = Arc::clone(&shutdown);
             let handle = thread::spawn(move || {
@@ -4176,9 +4054,7 @@ mod tests {
     }
 
     fn read_stub_request_text(stream: &mut TcpStream) -> String {
-        stream
-            .set_nonblocking(false)
-            .expect("blocking mock request");
+        stream.set_nonblocking(false).expect("");
         let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
         let mut out = Vec::new();
         let mut buffer = [0_u8; 4096];
@@ -4212,17 +4088,15 @@ mod tests {
             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write stub response");
+        stream.write_all(response.as_bytes()).expect("");
     }
 
     fn read_until_contains(stream: &mut TcpStream, out: &mut String, needle: &str) {
         let mut buffer = [0_u8; 256];
         while !out.contains(needle) {
-            let read = stream.read(&mut buffer).expect("read response chunk");
-            assert!(read > 0, "connection closed before {needle}: {out}");
-            out.push_str(std::str::from_utf8(&buffer[..read]).expect("utf8 response"));
+            let read = stream.read(&mut buffer).expect("");
+            assert!(read > 0);
+            out.push_str(std::str::from_utf8(&buffer[..read]).expect(""));
         }
     }
 
@@ -4242,11 +4116,9 @@ mod tests {
             outputs: Vec<&'static str>,
             gate: Option<std::sync::mpsc::Receiver<()>>,
         ) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
-            listener
-                .set_nonblocking(true)
-                .expect("nonblocking listener");
-            let addr = listener.local_addr().expect("local addr");
+            let listener = TcpListener::bind("127.0.0.1:0").expect("");
+            listener.set_nonblocking(true).expect("");
+            let addr = listener.local_addr().expect("");
             let shutdown = Arc::new(AtomicBool::new(false));
             let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let server_shutdown = Arc::clone(&shutdown);
@@ -4259,8 +4131,7 @@ mod tests {
                             let index = server_requests.fetch_add(1, Ordering::Relaxed);
                             if index == 1 {
                                 if let Some(gate) = &gate {
-                                    gate.recv_timeout(Duration::from_secs(10))
-                                        .expect("client saw tool event");
+                                    gate.recv_timeout(Duration::from_secs(10)).expect("");
                                 }
                             }
                             let output = outputs
@@ -4321,11 +4192,9 @@ mod tests {
             chunks: Vec<&'static str>,
             gate: Option<std::sync::mpsc::Receiver<()>>,
         ) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
-            listener
-                .set_nonblocking(true)
-                .expect("nonblocking listener");
-            let addr = listener.local_addr().expect("local addr");
+            let listener = TcpListener::bind("127.0.0.1:0").expect("");
+            listener.set_nonblocking(true).expect("");
+            let addr = listener.local_addr().expect("");
             let shutdown = Arc::new(AtomicBool::new(false));
             let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let server_shutdown = Arc::clone(&shutdown);
@@ -4382,9 +4251,7 @@ mod tests {
             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write stub response");
+        stream.write_all(response.as_bytes()).expect("");
         let _ = stream.shutdown(std::net::Shutdown::Write);
         let _ = stream.read(&mut [0u8; 1]);
     }
@@ -4399,7 +4266,7 @@ mod tests {
                 .write_all(
                     b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
                 )
-                .expect("write stub streaming headers");
+                .expect("");
             for (index, chunk) in chunks.iter().enumerate() {
                 let escaped = chunk.replace('\\', "\\\\").replace('"', "\\\"");
                 let frame = format!(
@@ -4409,10 +4276,9 @@ mod tests {
                     .write_all(frame.as_bytes())
                     .and_then(|_| stream.write_all(b"\n\n"))
                     .and_then(|_| stream.flush())
-                    .expect("write delayed provider chunk");
+                    .expect("");
                 if index == 0 {
-                    gate.recv_timeout(Duration::from_secs(15))
-                        .expect("client received first token");
+                    gate.recv_timeout(Duration::from_secs(15)).expect("");
                 }
             }
             let usage = format!(
@@ -4424,7 +4290,7 @@ mod tests {
                 .write_all(usage.as_bytes())
                 .and_then(|_| stream.write_all(b"\n\ndata: [DONE]\n\n"))
                 .and_then(|_| stream.flush())
-                .expect("write delayed provider terminal chunk");
+                .expect("");
             return;
         }
 
@@ -4446,9 +4312,7 @@ mod tests {
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write stub streaming response");
+        stream.write_all(response.as_bytes()).expect("");
     }
 
     struct StatusOpenAiStub {
@@ -4461,11 +4325,9 @@ mod tests {
 
     impl StatusOpenAiStub {
         fn start(status: u16, body: &'static str, output: Option<&'static str>) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
-            listener
-                .set_nonblocking(true)
-                .expect("nonblocking listener");
-            let addr = listener.local_addr().expect("local addr");
+            let listener = TcpListener::bind("127.0.0.1:0").expect("");
+            listener.set_nonblocking(true).expect("");
+            let addr = listener.local_addr().expect("");
             let shutdown = Arc::new(AtomicBool::new(false));
             let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let request_bodies = Arc::new(Mutex::new(Vec::new()));
@@ -4478,10 +4340,7 @@ mod tests {
                         Ok((mut stream, _)) => {
                             let request_body = read_stub_request_text(&mut stream);
                             server_requests.fetch_add(1, Ordering::Relaxed);
-                            server_request_bodies
-                                .lock()
-                                .expect("request bodies lock")
-                                .push(request_body);
+                            server_request_bodies.lock().expect("").push(request_body);
                             if let Some(output) = output {
                                 write_openai_text_response(&mut stream, output);
                             } else {
@@ -4516,7 +4375,7 @@ mod tests {
         fn request_body(&self, index: usize) -> String {
             self.request_bodies
                 .lock()
-                .expect("request bodies lock")
+                .expect("")
                 .get(index)
                 .cloned()
                 .unwrap_or_default()
@@ -4538,9 +4397,7 @@ mod tests {
             "HTTP/1.1 {status} Test\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write stub response");
+        stream.write_all(response.as_bytes()).expect("");
     }
 
     #[test]
@@ -4591,12 +4448,12 @@ mod tests {
 
     #[test]
     fn http_prepared_plan_cache_is_strictly_bounded() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let cache = HttpPreparedPlanCache::with_capacity(4);
         for i in 0..10 {
             let sql = format!("SELECT * FROM t_{i} WHERE a = $1 AND b = $2");
             assert!(cache.lookup_or_prepare(&runtime, &sql).is_some());
-            assert!(cache.len() <= 4, "cache exceeded capacity: {}", cache.len());
+            assert!(cache.len() <= 4);
         }
         assert_eq!(cache.len(), 4);
     }

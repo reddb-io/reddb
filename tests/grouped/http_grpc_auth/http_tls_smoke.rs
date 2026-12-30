@@ -47,9 +47,9 @@ fn spawn_https_server(
         key_path,
         client_ca_path: None,
     };
-    let server_config = build_server_config(&cfg).expect("server config builds");
+    let server_config = build_server_config(&cfg).expect("");
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().unwrap();
 
     let server = RedDBServer::new(rt);
@@ -80,7 +80,7 @@ fn rustls_client_get(
     let server_name: ServerName<'static> = ServerName::try_from("localhost").unwrap();
     let mut conn = rustls::ClientConnection::new(Arc::new(client_config), server_name).unwrap();
 
-    let mut tcp = std::net::TcpStream::connect(addr).expect("tcp connect");
+    let mut tcp = std::net::TcpStream::connect(addr).expect("");
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
@@ -103,11 +103,7 @@ fn https_handshake_and_health_probe() {
     let (_db, rt) = support::persistent_runtime("http-tls-health");
     let (_dir, addr, server_cert_der) = spawn_https_server(rt, vec![]);
     let resp = rustls_client_get(&addr, &server_cert_der, "/health/live", None);
-    assert!(
-        resp.starts_with("HTTP/1.1 200"),
-        "expected 200 /health/live response, got:\n{}",
-        resp
-    );
+    assert!(resp.starts_with("HTTP/1.1 200"));
     assert!(resp.contains("application/json"));
 }
 
@@ -120,17 +116,9 @@ fn https_admin_token_over_tls() {
         std::env::set_var("RED_ADMIN_TOKEN", token);
     }
     let resp_no = rustls_client_get(&addr, &server_cert_der, "/admin/status", None);
-    assert!(
-        resp_no.starts_with("HTTP/1.1 401"),
-        "missing token must 401, got:\n{}",
-        resp_no
-    );
+    assert!(resp_no.starts_with("HTTP/1.1 401"));
     let resp_ok = rustls_client_get(&addr, &server_cert_der, "/admin/status", Some(token));
-    assert!(
-        resp_ok.starts_with("HTTP/1.1 200"),
-        "valid admin token must 200, got:\n{}",
-        resp_ok
-    );
+    assert!(resp_ok.starts_with("HTTP/1.1 200"));
     unsafe {
         std::env::remove_var("RED_ADMIN_TOKEN");
     }
@@ -154,23 +142,13 @@ fn https_alpn_prefers_http2_and_retains_http11_compatibility() {
 
         let server_name: ServerName<'static> = ServerName::try_from("localhost").unwrap();
         let mut conn = rustls::ClientConnection::new(Arc::new(client_config), server_name).unwrap();
-        let mut tcp = std::net::TcpStream::connect(&addr).expect("tcp connect");
-        conn.complete_io(&mut tcp).expect("tls handshake");
-        conn.alpn_protocol()
-            .expect("server must select an offered ALPN protocol")
-            .to_vec()
+        let mut tcp = std::net::TcpStream::connect(&addr).expect("");
+        conn.complete_io(&mut tcp).expect("");
+        conn.alpn_protocol().expect("").to_vec()
     };
 
-    assert_eq!(
-        negotiate(vec![b"h2".to_vec(), b"http/1.1".to_vec()]),
-        b"h2",
-        "ALPN must prefer HTTP/2 when the client offers it"
-    );
-    assert_eq!(
-        negotiate(vec![b"http/1.1".to_vec()]),
-        b"http/1.1",
-        "ALPN must retain HTTP/1.1 compatibility"
-    );
+    assert_eq!(negotiate(vec![b"h2".to_vec(), b"http/1.1".to_vec()]), b"h2");
+    assert_eq!(negotiate(vec![b"http/1.1".to_vec()]), b"http/1.1");
 }
 
 #[test]
@@ -189,7 +167,7 @@ fn https_refuses_with_unknown_root() {
         .with_no_client_auth();
     let server_name: ServerName<'static> = ServerName::try_from("localhost").unwrap();
     let mut conn = rustls::ClientConnection::new(Arc::new(client_config), server_name).unwrap();
-    let mut tcp = std::net::TcpStream::connect(&addr).expect("tcp connect");
+    let mut tcp = std::net::TcpStream::connect(&addr).expect("");
     let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
 
     let req = b"GET /health/live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
@@ -197,9 +175,5 @@ fn https_refuses_with_unknown_root() {
     let mut buf = Vec::new();
     let read_result = stream.read_to_end(&mut buf);
     let body = String::from_utf8_lossy(&buf).to_string();
-    assert!(
-        result.is_err() || read_result.is_err() || !body.starts_with("HTTP/1.1 200"),
-        "rogue-root client must NOT receive a 200; got body:\n{}",
-        body
-    );
+    assert!(result.is_err() || read_result.is_err() || !body.starts_with("HTTP/1.1 200"));
 }

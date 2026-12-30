@@ -176,10 +176,7 @@ mod tests {
     #[test]
     fn validate_candidate_rejects_invalid() {
         let err = validate_candidate("this is not valid rql").unwrap_err();
-        assert!(
-            err.to_string().contains("invalid RQL candidate"),
-            "got: {err}"
-        );
+        assert!(err.to_string().contains("invalid RQL candidate"));
     }
 
     #[test]

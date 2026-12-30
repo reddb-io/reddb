@@ -277,7 +277,7 @@ mod tests {
             assert!(source.exists() && !backup.exists());
             drop(held.take());
         })
-        .expect("move after the handle closes");
+        .expect("");
         assert!(held.is_none());
         assert!(!source.exists());
         assert_eq!(std::fs::read(backup.join(DATA_FILE)).unwrap(), b"original");
@@ -303,7 +303,7 @@ mod tests {
         assert!(matches!(err, RedDBError::Io(e) if matches!(e.raw_os_error(), Some(5 | 32))));
         assert_eq!(std::fs::read(source.join(DATA_FILE)).unwrap(), b"original");
         assert!(staged.is_dir());
-        sibling_dir(&source, BACKUP_SUFFIX).expect("backup was restored");
+        sibling_dir(&source, BACKUP_SUFFIX).expect("");
     }
 
     #[test]

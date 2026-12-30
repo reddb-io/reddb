@@ -287,7 +287,7 @@ mod tests {
                 let key = "a/\"ação\\\n東京";
                 let expected = cache_hit_json_at(key, &hit, now).to_string_compact();
                 let body = cache_hit_body(key, &hit, now);
-                assert!(body == expected, "cache response differs at {len} bytes");
+                assert!(body == expected);
             }
         }
     }
@@ -315,7 +315,7 @@ mod tests {
         ] {
             let expected_miss = cache_miss_json(key).to_string_compact();
             let direct_miss = cache_miss_body(key);
-            assert_eq!(direct_miss, expected_miss, "miss mismatch for key={key:?}");
+            assert_eq!(direct_miss, expected_miss);
         }
 
         let (miss_body, miss_allocs) = measure_allocations(|| cache_miss_body("missing-key"));

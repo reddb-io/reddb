@@ -312,7 +312,7 @@ mod tests {
     use super::*;
 
     fn fixture_json(text: &str) -> Json {
-        reddb::json::from_str(text).expect("valid fixture JSON")
+        reddb::json::from_str(text).expect("")
     }
 
     fn input() -> Json {
@@ -326,9 +326,8 @@ mod tests {
     #[test]
     fn preserves_large_integer_values_without_float_conversion() {
         let input = input();
-        validate(&input).expect("valid fixture");
-        let fields =
-            decode_fields(&rows(&input, "config").expect("config")[0]).expect("typed fields");
+        validate(&input).expect("");
+        let fields = decode_fields(&rows(&input, "config").expect("")[0]).expect("");
         assert_eq!(
             fields.get("value"),
             Some(&reddb_types::Value::Integer(1699999999999999999))
@@ -368,10 +367,7 @@ mod tests {
         let target = directory.path().join("new");
         import(&input, &target, &certificate)?;
         let before = fs::read(target.join("data.rdb"))?;
-        assert!(
-            import(&input, &target, &certificate).is_err(),
-            "existing destination must be refused"
-        );
+        assert!(import(&input, &target, &certificate).is_err());
         assert_eq!(fs::read(target.join("data.rdb"))?, before);
         let reopened = paged_runtime(&target.join("data.rdb"))?;
         let pager = Arc::clone(reopened.db().store().pager().ok_or("target pager")?);
@@ -379,10 +375,7 @@ mod tests {
             .load(&pager)?
             .ok_or("restored Vault")?;
         assert_eq!(canonical_vault(&state)?, canonical_vault(&restored)?);
-        assert!(
-            reopened.db().store().get_collection("red_config").is_none(),
-            "an import must not recreate the retired config collection"
-        );
+        assert!(reopened.db().store().get_collection("red_config").is_none());
         assert_eq!(
             reopened.db().store().get_config("fixture.integer"),
             Some(reddb_types::Value::Integer(1699999999999999999))

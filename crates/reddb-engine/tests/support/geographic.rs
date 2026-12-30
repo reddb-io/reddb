@@ -63,10 +63,7 @@ fn spherical_and_ellipsoidal_math() {
     assert!((vincenty_km(0.0, 0.0, 0.0, 1.0) - 111.3194907932264).abs() < 1e-6);
     assert_eq!(haversine_km(0.0, 0.0, 0.0, 0.0), 0.0);
     assert_eq!(vincenty_m(0.0, 0.0, 0.0, 0.0), 0.0);
-    assert!(
-        (vincenty_km(0.0, 0.0, 0.0, 180.0) - 20015.086796020572).abs() < 0.01,
-        "bounded Vincenty iteration retains antipodal fallback"
-    );
+    assert!((vincenty_km(0.0, 0.0, 0.0, 180.0) - 20015.086796020572).abs() < 0.01);
     assert!((bearing(0.0, 0.0, 0.0, 1.0) - 90.0).abs() < 1e-9);
     assert!((final_bearing(0.0, 0.0, 0.0, 1.0) - 90.0).abs() < 1e-9);
     let (lat, lon) = midpoint(0.0, 0.0, 0.0, 10.0);

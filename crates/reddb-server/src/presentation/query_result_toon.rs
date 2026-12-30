@@ -840,11 +840,6 @@ mod tests {
         write_runtime_query_json(&res, &None, &None, &mut json_out).unwrap();
         let mut toon_out = String::new();
         write_runtime_query_toon(&res, &None, &None, &mut toon_out).unwrap();
-        assert!(
-            toon_out.len() * 3 < json_out.len(),
-            "expected TOON ({}) to be <1/3 the size of JSON envelope ({})",
-            toon_out.len(),
-            json_out.len()
-        );
+        assert!(toon_out.len() * 3 < json_out.len());
     }
 }

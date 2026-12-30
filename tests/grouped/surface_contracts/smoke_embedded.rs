@@ -20,7 +20,7 @@ fn rt() -> PersistentRuntime {
 fn embedded_options(path: &std::path::Path) -> RedDBOptions {
     RedDBOptions::persistent(path)
         .with_storage_profile(StorageDeployPreset::Embedded.selection())
-        .expect("embedded profile should validate")
+        .expect("")
 }
 
 #[test]
@@ -28,11 +28,7 @@ fn smoke_health_report() {
     let rt = rt();
     let native = NativeUseCases::new(rt.runtime());
     let report = native.health();
-    assert!(
-        report.is_healthy() || matches!(report.state, reddb::HealthState::Degraded),
-        "fresh runtime should be healthy or degraded, got {:?}",
-        report.state
-    );
+    assert!(report.is_healthy() || matches!(report.state, reddb::HealthState::Degraded));
 }
 
 #[test]
@@ -41,47 +37,32 @@ fn embedded_phase3_census_has_no_dwb_sidecars_and_no_shm() {
     let path = db.path();
 
     {
-        let rt = RedDBRuntime::with_options(embedded_options(path)).expect("runtime opens");
+        let rt = RedDBRuntime::with_options(embedded_options(path)).expect("");
         rt.exec("CREATE TABLE phase3_rows (id INT, label TEXT)");
         for i in 0..96 {
             rt.exec(&format!(
                 "INSERT INTO phase3_rows (id, label) VALUES ({i}, 'row-{i}')"
             ));
         }
-        rt.checkpoint().expect("checkpoint");
+        rt.checkpoint().expect("");
     }
     {
-        let rt = RedDBRuntime::with_options(embedded_options(path)).expect("runtime reopens");
+        let rt = RedDBRuntime::with_options(embedded_options(path)).expect("");
         let rows = rt.exec("SELECT id FROM phase3_rows");
         assert_eq!(rows.result.records.len(), 96);
-        rt.checkpoint().expect("second checkpoint");
+        rt.checkpoint().expect("");
     }
 
-    let parent = path.parent().expect("db has parent");
+    let parent = path.parent().expect("");
     let names: Vec<_> = fs::read_dir(parent)
-        .expect("read temp dir")
-        .map(|entry| {
-            entry
-                .expect("dir entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
+        .expect("")
+        .map(|entry| entry.expect("").file_name().to_string_lossy().into_owned())
         .collect();
-    assert!(
-        names
-            .iter()
-            .all(|name| !name.ends_with("-dwb") && !name.ends_with(".rdb-dwb")),
-        "fresh embedded lifecycle must not create retired DWB sidecars: {names:?}"
-    );
-    assert!(
-        !shm_path_for(path).exists(),
-        "ADR 0038 phase 3 verdict: embedded keeps shm retired/absent"
-    );
-    assert!(
-        names.iter().any(|name| name == "data.rdb"),
-        "data file should be present: {names:?}"
-    );
+    assert!(names
+        .iter()
+        .all(|name| !name.ends_with("-dwb") && !name.ends_with(".rdb-dwb")));
+    assert!(!shm_path_for(path).exists());
+    assert!(names.iter().any(|name| name == "data.rdb"));
 }
 
 #[test]
@@ -97,7 +78,7 @@ fn smoke_row_crud() {
         ],
         ..Default::default()
     });
-    assert!(out.is_ok(), "create_row should succeed: {:?}", out.err());
+    assert!(out.is_ok());
     let _id = out.unwrap().id;
 }
 
@@ -128,11 +109,7 @@ fn smoke_vector_insert_and_search() {
         text: None,
         provider: None,
     });
-    assert!(
-        results.is_ok(),
-        "search_similar should succeed: {:?}",
-        results.err()
-    );
+    assert!(results.is_ok());
 }
 
 #[test]
@@ -169,7 +146,7 @@ fn smoke_graph_crud() {
         properties: vec![],
         metadata: vec![],
     });
-    assert!(edge.is_ok(), "create_edge should succeed: {:?}", edge.err());
+    assert!(edge.is_ok());
 }
 
 #[test]
@@ -190,7 +167,7 @@ fn smoke_query_select() {
         .unwrap();
 
     let result = query.execute_query("SELECT * FROM hosts");
-    assert!(result.is_ok(), "SELECT should succeed: {:?}", result.err());
+    assert!(result.is_ok());
 }
 
 #[test]
@@ -201,13 +178,9 @@ fn smoke_query_explain_universal() {
     let explain = query.explain(ExplainQueryInput {
         query: "SELECT * FROM any".into(),
     });
-    assert!(
-        explain.is_ok(),
-        "explain should succeed: {:?}",
-        explain.err()
-    );
+    assert!(explain.is_ok());
     let explain = explain.unwrap();
-    assert!(explain.is_universal, "FROM any should be universal");
+    assert!(explain.is_universal);
 }
 
 #[test]
@@ -254,25 +227,18 @@ fn smoke_kv_crud() {
         value: Value::text("RedDB"),
         metadata: vec![],
     });
-    assert!(out.is_ok(), "create_kv should succeed: {:?}", out.err());
+    assert!(out.is_ok());
     let val = uc.get_kv("config", "app.name");
-    assert!(val.is_ok(), "get_kv should succeed: {:?}", val.err());
+    assert!(val.is_ok());
     let val = val.unwrap();
-    assert!(val.is_some(), "key should exist");
+    assert!(val.is_some());
     let (value, _id) = val.unwrap();
-    assert!(
-        matches!(value, Value::Text(ref s) if &**s == "RedDB"),
-        "value should be RedDB"
-    );
+    assert!(matches!(value, Value::Text(ref s) if &**s == "RedDB"));
     let deleted = uc.delete_kv("config", "app.name");
-    assert!(
-        deleted.is_ok(),
-        "delete_kv should succeed: {:?}",
-        deleted.err()
-    );
-    assert!(deleted.unwrap(), "should have deleted something");
+    assert!(deleted.is_ok());
+    assert!(deleted.unwrap());
     let val = uc.get_kv("config", "app.name").unwrap();
-    assert!(val.is_none(), "key should be gone after delete");
+    assert!(val.is_none());
 }
 
 #[test]
@@ -290,17 +256,9 @@ fn smoke_document_crud() {
         body: JsonValue::Object(body),
         ..Default::default()
     });
-    assert!(
-        out.is_ok(),
-        "create_document should succeed: {:?}",
-        out.err()
-    );
+    assert!(out.is_ok());
     let result = rt.runtime().execute_query("SELECT * FROM profiles");
-    assert!(
-        result.is_ok(),
-        "query documents should succeed: {:?}",
-        result.err()
-    );
+    assert!(result.is_ok());
 }
 
 #[test]
@@ -327,11 +285,7 @@ fn smoke_vector_hnsw_search() {
         text: None,
         provider: None,
     });
-    assert!(
-        results.is_ok(),
-        "HNSW search should succeed: {:?}",
-        results.err()
-    );
+    assert!(results.is_ok());
     let results = results.unwrap();
-    assert!(!results.is_empty(), "should find similar vectors via HNSW");
+    assert!(!results.is_empty());
 }

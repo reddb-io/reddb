@@ -3303,7 +3303,7 @@ mod prom_timestamp_tests {
             ("0.9999999995", 1_000_000_000),
             ("18446744073.709551615", u64::MAX),
         ] {
-            assert_eq!(parse_prom_timestamp_ns(input), Ok(expected), "{input}");
+            assert_eq!(parse_prom_timestamp_ns(input), Ok(expected));
         }
     }
 
@@ -3334,7 +3334,7 @@ mod tenant_scope_tests {
     use std::sync::Arc;
 
     fn server_with_key(tenant: Option<&str>, username: &str, role: Role) -> (RedDBServer, String) {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let store = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
@@ -3342,10 +3342,10 @@ mod tenant_scope_tests {
         }));
         store
             .create_user_in_tenant(tenant, username, "pw", role)
-            .expect("user");
+            .expect("");
         let key = store
             .create_api_key_in_tenant(tenant, username, "metrics", role)
-            .expect("key")
+            .expect("")
             .key;
         (RedDBServer::new(runtime).with_auth(store), key)
     }
@@ -3355,9 +3355,7 @@ mod tenant_scope_tests {
         let (server, key) = server_with_key(Some("acme"), "collector", Role::Admin);
         let mut headers = BTreeMap::from([("authorization".to_string(), format!("Bearer {key}"))]);
 
-        let (scope, _) = server
-            .metrics_request_scope(&headers, "default")
-            .expect("credential tenant");
+        let (scope, _) = server.metrics_request_scope(&headers, "default").expect("");
         assert_eq!(scope.tenant, "acme");
 
         headers.insert("x-reddb-tenant".to_string(), "globex".to_string());
@@ -3367,7 +3365,7 @@ mod tenant_scope_tests {
         assert_eq!(
             server
                 .metrics_request_scope(&headers, "default")
-                .expect("matching header")
+                .expect("")
                 .0
                 .tenant,
             "acme"
@@ -3384,7 +3382,7 @@ mod tenant_scope_tests {
         assert_eq!(
             server
                 .metrics_request_scope(&headers, "default")
-                .expect("legacy admin selector")
+                .expect("")
                 .0
                 .tenant,
             "acme"
@@ -3412,9 +3410,7 @@ mod tenant_scope_tests {
             }],
         };
         let encoded = req.encode_to_vec();
-        snap::raw::Encoder::new()
-            .compress_vec(&encoded)
-            .expect("snappy compress")
+        snap::raw::Encoder::new().compress_vec(&encoded).expect("")
     }
 
     fn remote_write_request(
@@ -3474,7 +3470,7 @@ mod tenant_scope_tests {
     fn server_with_metrics_and_auth(
         enforcement_mode: crate::auth::enforcement_mode::PolicyEnforcementMode,
     ) -> (RedDBServer, Arc<AuthStore>, String) {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.exec("CREATE METRICS m RETENTION 7 d");
         let store = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
@@ -3484,25 +3480,25 @@ mod tenant_scope_tests {
         store.set_enforcement_mode(enforcement_mode);
         store
             .create_user_in_tenant(None, "admin", "pw", Role::Admin)
-            .expect("admin user");
+            .expect("");
         let admin_key = store
             .create_api_key_in_tenant(None, "admin", "admin-key", Role::Admin)
-            .expect("admin key")
+            .expect("")
             .key;
         store
             .put_policy(
                 crate::auth::policies::Policy::from_json_str(
                     r#"{"id":"admin-all","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
                 )
-                .expect("admin policy"),
+                .expect(""),
             )
-            .expect("put admin policy");
+            .expect("");
         store
             .attach_policy(
                 crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform("admin")),
                 "admin-all",
             )
-            .expect("attach admin policy");
+            .expect("");
         runtime.set_auth_store(Arc::clone(&store));
         (
             RedDBServer::new(runtime).with_auth(store.clone()),
@@ -3525,14 +3521,14 @@ mod tenant_scope_tests {
                 val,
                 1_700_000_060_000,
             ));
-            assert_eq!(res.status, 204, "admin seed write failed: {:?}", res.body);
+            assert_eq!(res.status, 204);
         }
         store
             .create_user_in_tenant(None, "w", "pw", Role::Write)
-            .expect("writer user");
+            .expect("");
         let w_key = store
             .create_api_key_in_tenant(None, "w", "ingest", Role::Write)
-            .expect("writer key")
+            .expect("")
             .key;
         store
             .put_policy(
@@ -3554,15 +3550,15 @@ mod tenant_scope_tests {
                         ]
                     }"#,
                 )
-                .expect("policy"),
+                .expect(""),
             )
-            .expect("put policy");
+            .expect("");
         store
             .attach_policy(
                 crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform("w")),
                 "write-only-ingestor",
             )
-            .expect("attach policy");
+            .expect("");
         let write_a = server.route(remote_write_request(
             "m",
             &w_key,
@@ -3571,10 +3567,7 @@ mod tenant_scope_tests {
             12.0,
             1_700_000_120_000,
         ));
-        assert_eq!(
-            write_a.status, 204,
-            "write-only key must still write to tenant A"
-        );
+        assert_eq!(write_a.status, 204);
         let write_default = server.route(remote_write_request(
             "m",
             &w_key,
@@ -3583,10 +3576,7 @@ mod tenant_scope_tests {
             34.0,
             1_700_000_120_000,
         ));
-        assert_eq!(
-            write_default.status, 204,
-            "write-only key must still write to default"
-        );
+        assert_eq!(write_default.status, 204);
         let sql_res = server.route(HttpRequest {
             method: "POST".to_string(),
             path: "/query".to_string(),
@@ -3598,7 +3588,7 @@ mod tenant_scope_tests {
             ]),
             body: br#"{"query":"SELECT metric FROM m LIMIT 1"}"#.to_vec(),
         });
-        assert_eq!(sql_res.status, 403, "SQL SELECT must be denied");
+        assert_eq!(sql_res.status, 403);
         let instant_query = BTreeMap::from([("query".to_string(), "up".to_string())]);
         let range_query = BTreeMap::from([
             ("query".to_string(), "up".to_string()),
@@ -3616,16 +3606,8 @@ mod tenant_scope_tests {
                     instant_query.clone(),
                     Vec::new(),
                 ));
-                assert_eq!(
-                    get_res.status,
-                    403,
-                    "GET {path} tenant={tenant:?} must be denied: {}",
-                    String::from_utf8_lossy(&get_res.body)
-                );
-                assert!(
-                    String::from_utf8_lossy(&get_res.body).contains("\"forbidden\""),
-                    "expected forbidden errorType on GET {path}"
-                );
+                assert_eq!(get_res.status, 403);
+                assert!(String::from_utf8_lossy(&get_res.body).contains("\"forbidden\""));
 
                 let post_res = server.route(promql_request(
                     "POST",
@@ -3635,10 +3617,7 @@ mod tenant_scope_tests {
                     BTreeMap::new(),
                     b"query=up".to_vec(),
                 ));
-                assert_eq!(
-                    post_res.status, 403,
-                    "POST {path} tenant={tenant:?} must be denied"
-                );
+                assert_eq!(post_res.status, 403);
             }
             for path in ["/api/v1/query_range", "/prometheus/api/v1/query_range"] {
                 let get_res = server.route(promql_request(
@@ -3649,10 +3628,7 @@ mod tenant_scope_tests {
                     range_query.clone(),
                     Vec::new(),
                 ));
-                assert_eq!(
-                    get_res.status, 403,
-                    "GET {path} tenant={tenant:?} must be denied"
-                );
+                assert_eq!(get_res.status, 403);
                 let post_res = server.route(promql_request(
                     "POST",
                     path,
@@ -3661,10 +3637,7 @@ mod tenant_scope_tests {
                     BTreeMap::new(),
                     b"query=up&start=1700000000&end=1700000180&step=60".to_vec(),
                 ));
-                assert_eq!(
-                    post_res.status, 403,
-                    "POST {path} tenant={tenant:?} must be denied"
-                );
+                assert_eq!(post_res.status, 403);
             }
             let scalar_res = server.route(promql_request(
                 "GET",
@@ -3674,7 +3647,7 @@ mod tenant_scope_tests {
                 BTreeMap::from([("query".to_string(), "1".to_string())]),
                 Vec::new(),
             ));
-            assert_eq!(scalar_res.status, 403, "scalar PromQL query must be denied");
+            assert_eq!(scalar_res.status, 403);
         }
     }
 
@@ -3694,10 +3667,10 @@ mod tenant_scope_tests {
         assert_eq!(seed.status, 204);
         store
             .create_user_in_tenant(None, "ingestor", "pw", Role::Write)
-            .expect("ingestor");
+            .expect("");
         let key = store
             .create_api_key_in_tenant(None, "ingestor", "k", Role::Write)
-            .expect("key")
+            .expect("")
             .key;
         store
             .put_policy(
@@ -3714,15 +3687,15 @@ mod tenant_scope_tests {
                         ]
                     }"#,
                 )
-                .expect("policy"),
+                .expect(""),
             )
-            .expect("put policy");
+            .expect("");
         store
             .attach_policy(
                 crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform("ingestor")),
                 "insert-only",
             )
-            .expect("attach");
+            .expect("");
 
         assert_eq!(
             server
@@ -3746,10 +3719,7 @@ mod tenant_scope_tests {
                 BTreeMap::from([("query".to_string(), "up".to_string())]),
                 Vec::new(),
             ));
-            assert_eq!(
-                q.status, 403,
-                "PolicyOnly must default-deny PromQL select (tenant={tenant:?})"
-            );
+            assert_eq!(q.status, 403);
             let qr = server.route(promql_request(
                 "GET",
                 "/api/v1/query_range",
@@ -3763,10 +3733,7 @@ mod tenant_scope_tests {
                 ]),
                 Vec::new(),
             ));
-            assert_eq!(
-                qr.status, 403,
-                "PolicyOnly must default-deny PromQL query_range (tenant={tenant:?})"
-            );
+            assert_eq!(qr.status, 403);
         }
     }
 
@@ -3805,10 +3772,10 @@ mod tenant_scope_tests {
         );
         store
             .create_user_in_tenant(None, "deny_tables", "pw", Role::Write)
-            .expect("user");
+            .expect("");
         let deny_key = store
             .create_api_key_in_tenant(None, "deny_tables", "k", Role::Write)
-            .expect("key")
+            .expect("")
             .key;
         store
             .put_policy(
@@ -3822,9 +3789,9 @@ mod tenant_scope_tests {
                         ]
                     }"#,
                 )
-                .expect("policy"),
+                .expect(""),
             )
-            .expect("put policy");
+            .expect("");
         store
             .attach_policy(
                 crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform(
@@ -3832,7 +3799,7 @@ mod tenant_scope_tests {
                 )),
                 "deny-table-select",
             )
-            .expect("attach");
+            .expect("");
         let res = server.route(promql_request(
             "GET",
             "/api/v1/query",
@@ -3841,16 +3808,13 @@ mod tenant_scope_tests {
             BTreeMap::from([("query".to_string(), "pub_metric".to_string())]),
             Vec::new(),
         ));
-        assert_eq!(
-            res.status, 403,
-            "deny select on table:* must block PromQL even when metrics:* is allowed"
-        );
+        assert_eq!(res.status, 403);
         store
             .create_user_in_tenant(None, "partial_reader", "pw", Role::Read)
-            .expect("partial");
+            .expect("");
         let partial_key = store
             .create_api_key_in_tenant(None, "partial_reader", "k", Role::Read)
-            .expect("key")
+            .expect("")
             .key;
         store
             .put_policy(
@@ -3864,9 +3828,9 @@ mod tenant_scope_tests {
                         ]
                     }"#,
                 )
-                .expect("policy"),
+                .expect(""),
             )
-            .expect("put policy");
+            .expect("");
         store
             .attach_policy(
                 crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform(
@@ -3874,7 +3838,7 @@ mod tenant_scope_tests {
                 )),
                 "partial-metrics-read",
             )
-            .expect("attach");
+            .expect("");
 
         let pub_res = server.route(promql_request(
             "GET",
@@ -3886,10 +3850,7 @@ mod tenant_scope_tests {
         ));
         assert_eq!(pub_res.status, 200);
         let pub_body = String::from_utf8_lossy(&pub_res.body);
-        assert!(
-            pub_body.contains("\"pub_metric\""),
-            "expected pub_metric: {pub_body}"
-        );
+        assert!(pub_body.contains("\"pub_metric\""));
 
         let metric_names = |key| {
             server.route(promql_request(
@@ -3905,10 +3866,7 @@ mod tenant_scope_tests {
         let visible = metric_names(&partial_key);
         assert_eq!(visible.status, 200);
         let body = String::from_utf8_lossy(&visible.body);
-        assert!(
-            body.contains("\"pub_metric\"") && !body.contains("sec_metric"),
-            "{body}"
-        );
+        assert!(body.contains("\"pub_metric\"") && !body.contains("sec_metric"));
 
         let sec_res = server.route(promql_request(
             "GET",
@@ -3920,10 +3878,7 @@ mod tenant_scope_tests {
         ));
         assert_eq!(sec_res.status, 200);
         let sec_body = String::from_utf8_lossy(&sec_res.body);
-        assert!(
-            !sec_body.contains("sec_metric") && !sec_body.contains("99"),
-            "denied collection m_secret must never leak into PromQL results: {sec_body}"
-        );
+        assert!(!sec_body.contains("sec_metric") && !sec_body.contains("99"));
     }
 
     #[test]
@@ -3959,10 +3914,10 @@ mod tenant_scope_tests {
         );
         store
             .create_user_in_tenant(Some("A"), "alice", "pw", Role::Read)
-            .expect("alice");
+            .expect("");
         let alice_key = store
             .create_api_key_in_tenant(Some("A"), "alice", "read", Role::Read)
-            .expect("key")
+            .expect("")
             .key;
 
         let get_a = server.route(promql_request(
@@ -3983,13 +3938,10 @@ mod tenant_scope_tests {
                 BTreeMap::new(),
                 Vec::new(),
             ));
-            assert_eq!(res.status, 403, "{path}");
+            assert_eq!(res.status, 403);
         }
         let body_a = String::from_utf8_lossy(&get_a.body);
-        assert!(
-            body_a.contains("\"101\"") && !body_a.contains("\"202\""),
-            "{body_a}"
-        );
+        assert!(body_a.contains("\"101\"") && !body_a.contains("\"202\""));
         let post_a = server.route(promql_request(
             "POST",
             "/api/v1/query",
@@ -3998,10 +3950,7 @@ mod tenant_scope_tests {
             BTreeMap::new(),
             b"query=up".to_vec(),
         ));
-        assert_eq!(
-            post_a.status, 200,
-            "POST /api/v1/query must work for Role::Read"
-        );
+        assert_eq!(post_a.status, 200);
         let post_range = server.route(promql_request(
             "POST",
             "/api/v1/query_range",
@@ -4010,10 +3959,7 @@ mod tenant_scope_tests {
             BTreeMap::new(),
             b"query=up&start=1700000000&end=1700000120&step=60".to_vec(),
         ));
-        assert_eq!(
-            post_range.status, 200,
-            "POST /api/v1/query_range must work for Role::Read"
-        );
+        assert_eq!(post_range.status, 200);
         let cross_b = server.route(promql_request(
             "GET",
             "/api/v1/query",
@@ -4051,10 +3997,10 @@ mod tenant_scope_tests {
         assert_eq!(direct_write.status, 403);
         store
             .create_user_in_tenant(Some("A"), "blocked_writer", "pw", Role::Write)
-            .expect("blocked_writer");
+            .expect("");
         let blocked_key = store
             .create_api_key_in_tenant(Some("A"), "blocked_writer", "w", Role::Write)
-            .expect("key")
+            .expect("")
             .key;
         store
             .put_policy(
@@ -4067,9 +4013,9 @@ mod tenant_scope_tests {
                         ]
                     }"#,
                 )
-                .expect("policy"),
+                .expect(""),
             )
-            .expect("put policy");
+            .expect("");
         store
             .attach_policy(
                 crate::auth::store::PrincipalRef::User(crate::auth::UserId::scoped(
@@ -4078,7 +4024,7 @@ mod tenant_scope_tests {
                 )),
                 "deny-insert-m",
             )
-            .expect("attach");
+            .expect("");
         let denied_write = server.route(remote_write_request(
             "m",
             &blocked_key,
@@ -4087,16 +4033,13 @@ mod tenant_scope_tests {
             404.0,
             1_700_000_180_000,
         ));
-        assert_eq!(
-            denied_write.status, 403,
-            "IAM deny insert on table:m must block remote_write"
-        );
+        assert_eq!(denied_write.status, 403);
         store
             .create_user_in_tenant(None, "cross_reader", "pw", Role::Read)
-            .expect("cross_reader");
+            .expect("");
         let cross_key = store
             .create_api_key_in_tenant(None, "cross_reader", "r", Role::Read)
-            .expect("key")
+            .expect("")
             .key;
         store
             .put_policy(
@@ -4109,9 +4052,9 @@ mod tenant_scope_tests {
                         ]
                     }"#,
                 )
-                .expect("policy"),
+                .expect(""),
             )
-            .expect("put policy");
+            .expect("");
         store
             .attach_policy(
                 crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform(
@@ -4119,7 +4062,7 @@ mod tenant_scope_tests {
                 )),
                 "allow-cross-metrics-read",
             )
-            .expect("attach");
+            .expect("");
 
         let cross_a = server.route(promql_request(
             "GET",

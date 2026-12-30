@@ -610,7 +610,7 @@ mod tests {
     #[test]
     fn fork_codec_preserves_full_width_lsns_and_rejects_path_injection() {
         let store = UnifiedStore::new();
-        let key = key("candidate").expect("name");
+        let key = key("candidate").expect("");
         let mut record = ForkRecord {
             name: "candidate".into(),
             identity: "0123456789abcdef0123456789abcdef".into(),
@@ -619,14 +619,14 @@ mod tests {
             collections_total: u64::MAX,
             state: ForkState::Ready,
         };
-        write_record(&store, &key, Some(&record)).expect("write");
-        let decoded = read_record(&store, &key).expect("decode").expect("record");
+        write_record(&store, &key, Some(&record)).expect("");
+        let decoded = read_record(&store, &key).expect("").expect("");
         assert_eq!(decoded.fork_lsn, u64::MAX);
         assert_eq!(decoded.collections_total, u64::MAX);
         record.identity = "../../foreign".into();
-        write_record(&store, &key, Some(&record)).expect("corrupt fixture");
+        write_record(&store, &key, Some(&record)).expect("");
         assert!(read_record(&store, &key).is_err());
-        write_record(&store, &key, None).expect("tombstone");
-        assert!(read_record(&store, &key).expect("latest wins").is_none());
+        write_record(&store, &key, None).expect("");
+        assert!(read_record(&store, &key).expect("").is_none());
     }
 }

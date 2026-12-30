@@ -7,8 +7,8 @@ use reddb_rql::Parser;
 use std::sync::Arc;
 
 fn parse(sql: &str) -> QueryExpr {
-    let mut p = Parser::new(sql).expect("parser construct");
-    p.parse().expect("parse")
+    let mut p = Parser::new(sql).expect("");
+    p.parse().expect("")
 }
 
 #[test]
@@ -16,7 +16,7 @@ fn grant_select_parses() {
     let expr = parse("GRANT SELECT ON TABLE orders TO alice");
     let g = match expr {
         QueryExpr::Grant(g) => g,
-        other => panic!("expected Grant, got {:?}", other),
+        other => panic!("{:?}", other),
     };
     assert_eq!(g.actions, vec!["SELECT".to_string()]);
     assert_eq!(g.object_kind, GrantObjectKind::Table);
@@ -30,7 +30,7 @@ fn grant_select_parses() {
             assert!(tenant.is_none());
             assert_eq!(name, "alice");
         }
-        other => panic!("expected user principal, got {:?}", other),
+        other => panic!("{:?}", other),
     }
 }
 
@@ -39,7 +39,7 @@ fn grant_all_privileges_parses() {
     let expr = parse("GRANT ALL PRIVILEGES ON SCHEMA acme TO bob");
     let g = match expr {
         QueryExpr::Grant(g) => g,
-        other => panic!("expected Grant, got {:?}", other),
+        other => panic!("{:?}", other),
     };
     assert!(g.all);
     assert_eq!(g.object_kind, GrantObjectKind::Schema);
@@ -51,7 +51,7 @@ fn grant_with_grant_option_parses() {
     let expr = parse("GRANT INSERT ON TABLE orders TO alice WITH GRANT OPTION");
     let g = match expr {
         QueryExpr::Grant(g) => g,
-        other => panic!("expected Grant, got {:?}", other),
+        other => panic!("{:?}", other),
     };
     assert!(g.with_grant_option);
 }
@@ -61,7 +61,7 @@ fn grant_to_public_parses() {
     let expr = parse("GRANT SELECT ON TABLE welcome TO PUBLIC");
     let g = match expr {
         QueryExpr::Grant(g) => g,
-        other => panic!("expected Grant, got {:?}", other),
+        other => panic!("{:?}", other),
     };
     matches!(g.principals[0], GrantPrincipalRef::Public);
 }
@@ -71,7 +71,7 @@ fn revoke_parses() {
     let expr = parse("REVOKE SELECT, INSERT ON TABLE orders FROM alice");
     let r = match expr {
         QueryExpr::Revoke(r) => r,
-        other => panic!("expected Revoke, got {:?}", other),
+        other => panic!("{:?}", other),
     };
     assert!(!r.grant_option_for);
     assert_eq!(r.actions, vec!["SELECT".to_string(), "INSERT".to_string()]);
@@ -83,14 +83,14 @@ fn revoke_grant_option_for_parses() {
     let expr = parse("REVOKE GRANT OPTION FOR SELECT ON TABLE orders FROM alice");
     let r = match expr {
         QueryExpr::Revoke(r) => r,
-        other => panic!("expected Revoke, got {:?}", other),
+        other => panic!("{:?}", other),
     };
     assert!(r.grant_option_for);
 }
 
 #[test]
 fn create_user_rql_creates_tenant_scoped_user() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     store.create_user("admin", "p", Role::Admin).unwrap();
     rt.set_auth_store(Arc::clone(&store));
@@ -98,10 +98,10 @@ fn create_user_rql_creates_tenant_scoped_user() {
     let result = as_user("admin", Role::Admin, || {
         rt.execute_query("CREATE USER acme.alice WITH PASSWORD 'secret' ROLE write")
     })
-    .expect("create user through RQL");
+    .expect("");
 
     assert_eq!(result.statement, "create_user");
-    let alice = store.get_user(Some("acme"), "alice").expect("alice exists");
+    let alice = store.get_user(Some("acme"), "alice").expect("");
     assert_eq!(alice.tenant_id.as_deref(), Some("acme"));
     assert_eq!(alice.role, Role::Write);
     assert!(alice.enabled);
@@ -126,7 +126,7 @@ fn auth_store_grant_revoke_roundtrip() {
             false,
             None,
         )
-        .expect("grant");
+        .expect("");
 
     let effective = store.effective_grants(&alice_id);
     assert_eq!(effective.len(), 1);
@@ -147,7 +147,7 @@ fn auth_store_grant_revoke_roundtrip() {
             &Resource::table_from_name("orders"),
             &[Action::Select],
         )
-        .expect("revoke");
+        .expect("");
     assert_eq!(removed, 1);
     assert!(store.effective_grants(&alice_id).is_empty());
 }
@@ -169,10 +169,7 @@ fn non_admin_cannot_grant() {
         )
         .unwrap_err();
     let s = format!("{err}");
-    assert!(
-        s.contains("Admin"),
-        "expected Admin-required error, got {s}"
-    );
+    assert!(s.contains("Admin"));
 }
 
 #[test]
@@ -192,8 +189,5 @@ fn cross_tenant_grant_rejected() {
         )
         .unwrap_err();
     let s = format!("{err}");
-    assert!(
-        s.contains("cross-tenant"),
-        "expected cross-tenant error, got {s}"
-    );
+    assert!(s.contains("cross-tenant"));
 }

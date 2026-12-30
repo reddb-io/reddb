@@ -27,7 +27,7 @@ fn write_same_label_series(rt: &RedDBRuntime, tenant: &str, namespace: &str, val
         &request,
         &[("X-RedDB-Tenant", tenant), ("X-RedDB-Namespace", namespace)],
     );
-    assert_eq!(status, 204, "remote_write should ingest: {body}");
+    assert_eq!(status, 204);
 }
 
 fn query(rt: &RedDBRuntime, tenant: &str, namespace: &str, promql: &str) -> JsonValue {
@@ -37,8 +37,8 @@ fn query(rt: &RedDBRuntime, tenant: &str, namespace: &str, promql: &str) -> Json
         &path,
         &[("X-RedDB-Tenant", tenant), ("X-RedDB-Namespace", namespace)],
     );
-    assert_eq!(status, 200, "response body: {body}");
-    serde_json::from_str(&body).expect("query response should be JSON")
+    assert_eq!(status, 200);
+    serde_json::from_str(&body).expect("")
 }
 
 fn vector_values(response: &JsonValue) -> Vec<String> {
@@ -46,7 +46,7 @@ fn vector_values(response: &JsonValue) -> Vec<String> {
     assert_eq!(response["data"]["resultType"], "vector");
     response["data"]["result"]
         .as_array()
-        .expect("vector result should be an array")
+        .expect("")
         .iter()
         .map(|sample| sample["value"][1].as_str().unwrap().to_string())
         .collect()
@@ -54,7 +54,7 @@ fn vector_values(response: &JsonValue) -> Vec<String> {
 
 #[test]
 fn metrics_ingest_and_query_are_isolated_by_tenant_and_namespace() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     exec(&rt, "CREATE METRICS sre RETENTION 30 d");
 
     write_same_label_series(&rt, "acme", "prod", 1.0);
@@ -65,7 +65,7 @@ fn metrics_ingest_and_query_are_isolated_by_tenant_and_namespace() {
         .db()
         .store()
         .get_collection("sre")
-        .expect("metrics collection should exist")
+        .expect("")
         .query_all(|entity| matches!(entity.data, EntityData::TimeSeries(_)));
     let mut internal_scopes = raw
         .iter()
@@ -98,31 +98,21 @@ fn metrics_ingest_and_query_are_isolated_by_tenant_and_namespace() {
     );
 
     let guessed = query(&rt, "acme", "prod", r#"up{__tenant_id="globex"}"#);
-    assert!(
-        vector_values(&guessed).is_empty(),
-        "tenant is not readable or selectable as a Prometheus label"
-    );
+    assert!(vector_values(&guessed).is_empty());
 
     let (status, body) = get(rt.clone(), "/api/v1/query?query=up");
-    assert_eq!(status, 200, "default-scope query should succeed: {body}");
-    let default_response: JsonValue = serde_json::from_str(&body).expect("json");
-    assert!(
-        vector_values(&default_response).is_empty(),
-        "unscoped default tenant must not see tenant-scoped data"
-    );
+    assert_eq!(status, 200);
+    let default_response: JsonValue = serde_json::from_str(&body).expect("");
+    assert!(vector_values(&default_response).is_empty());
 
     let (status, metrics) = get(rt.clone(), "/metrics");
-    assert_eq!(status, 200, "metrics endpoint should respond");
+    assert_eq!(status, 200);
     assert!(
         metrics.contains(
             "reddb_metrics_tenant_activity_total{tenant=\"acme\",namespace=\"prod\",operation=\"ingest\"} 1"
-        ),
-        "ingest activity should include tenant/namespace labels:\n{metrics}"
-    );
+        ));
     assert!(
         metrics.contains(
             "reddb_metrics_tenant_activity_total{tenant=\"acme\",namespace=\"prod\",operation=\"query\"} 2"
-        ),
-        "query activity should include tenant/namespace labels:\n{metrics}"
-    );
+        ));
 }

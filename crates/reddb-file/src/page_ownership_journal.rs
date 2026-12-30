@@ -246,15 +246,15 @@ mod tests {
             },
             PageOwnershipRecord::Finish { epoch: 7 },
         ] {
-            let bytes = encode(record).expect("encode");
-            assert_eq!(decode(&bytes).expect("decode"), record);
+            let bytes = encode(record).expect("");
+            assert_eq!(decode(&bytes).expect(""), record);
             for size in 0..RECORD_SIZE {
-                assert!(decode(&bytes[..size]).is_err(), "truncated at {size}");
+                assert!(decode(&bytes[..size]).is_err());
             }
             for index in 0..RECORD_SIZE {
                 let mut damaged = bytes;
                 damaged[index] ^= 1;
-                assert!(decode(&damaged).is_err(), "corrupt byte {index}");
+                assert!(decode(&damaged).is_err());
             }
         }
     }
@@ -284,7 +284,7 @@ mod tests {
         let bytes = |records: &[PageOwnershipRecord]| {
             records
                 .iter()
-                .flat_map(|record| encode(*record).expect("encode"))
+                .flat_map(|record| encode(*record).expect(""))
                 .collect::<Vec<_>>()
         };
         let begin = PageOwnershipRecord::Begin { epoch: 7 };
@@ -302,8 +302,8 @@ mod tests {
             page_id: 69,
         };
         let pending = pending_epoch(&bytes(&[begin, reserve, reserve, retire, detach]))
-            .expect("pending")
-            .expect("active epoch");
+            .expect("")
+            .expect("");
         assert_eq!(pending.epoch, 7);
         assert_eq!(pending.reserved_pages.into_iter().collect::<Vec<_>>(), [67]);
         assert_eq!(pending.retired_pages.into_iter().collect::<Vec<_>>(), [68]);
@@ -312,7 +312,7 @@ mod tests {
             [69]
         );
         assert_eq!(
-            pending_epoch(&bytes(&[begin, reserve, finish])).expect("finished"),
+            pending_epoch(&bytes(&[begin, reserve, finish])).expect(""),
             None
         );
         assert!(pending_epoch(&bytes(&[reserve])).is_err());
@@ -332,49 +332,31 @@ mod tests {
             retired_pages: [80].into_iter().collect(),
             detached_free_pages: [70, 72].into_iter().collect(),
         };
-        let before = recovery_plan(&pending, 6, 67, 100).expect("unpublished plan");
+        let before = recovery_plan(&pending, 6, 67, 100).expect("");
         assert_eq!(before.release, [70, 71, 72]);
         assert!(before.preserve.is_empty());
-        assert!(
-            recovery_plan(&pending, 7, 67, 100).is_err(),
-            "published page is outside the file"
-        );
+        assert!(recovery_plan(&pending, 7, 67, 100).is_err());
 
         let mut published = pending.clone();
         published.reserved_pages.remove(&120);
-        let after = recovery_plan(&published, 7, 67, 100).expect("published plan");
+        let after = recovery_plan(&published, 7, 67, 100).expect("");
         assert_eq!(after.preserve, [70, 71]);
         assert_eq!(after.release, [72, 80]);
         published.retired_pages.insert(70);
-        assert!(
-            recovery_plan(&published, 7, 67, 100).is_err(),
-            "ambiguous live page must not be freed"
-        );
+        assert!(recovery_plan(&published, 7, 67, 100).is_err());
         let mut given_back = pending.clone();
         given_back.retired_pages.insert(120);
-        assert_eq!(
-            recovery_plan(&given_back, 6, 67, 100).expect("unpublished plan"),
-            before
-        );
+        assert_eq!(recovery_plan(&given_back, 6, 67, 100).expect(""), before);
         given_back.detached_free_pages.insert(121);
-        assert_eq!(
-            recovery_plan(&given_back, 6, 67, 100).expect("unpublished plan"),
-            before
-        );
+        assert_eq!(recovery_plan(&given_back, 6, 67, 100).expect(""), before);
         published.retired_pages.remove(&70);
         assert!(recovery_plan(&published, 7, 67, 100).is_ok());
         let mut retired = published.clone();
         retired.retired_pages.insert(120);
         published.detached_free_pages.insert(120);
         for past in [retired, published] {
-            assert!(
-                recovery_plan(&past, 7, 67, 100).is_err(),
-                "a published epoch names only pages of the file"
-            );
+            assert!(recovery_plan(&past, 7, 67, 100).is_err());
         }
-        assert!(
-            recovery_plan(&pending, 8, 67, 100).is_err(),
-            "catalog must not outrun the journal"
-        );
+        assert!(recovery_plan(&pending, 8, 67, 100).is_err());
     }
 }

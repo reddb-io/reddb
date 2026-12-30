@@ -214,9 +214,9 @@ mod tests {
             for value in ["true", "TRUE", "1"] {
                 let uri = format!("{plain}://db.example:7000?token=a&tls={value}");
                 let target = crate::parse(&uri).unwrap();
-                assert_eq!(target, expected, "{uri}");
+                assert_eq!(target, expected);
                 let protocol = routing_uri(&uri, &target).unwrap().protocol;
-                assert_eq!(protocol, secure.trim_start_matches("red+"), "{uri}");
+                assert_eq!(protocol, secure.trim_start_matches("red+"));
             }
             assert_eq!(
                 crate::parse(&format!("{plain}://db.example?tls=true")).unwrap(),
@@ -304,7 +304,7 @@ mod tests {
         let spec = crate::parse_with_auth(
             "grpc://alice:password@primary:55055,replica:55056?route=primary",
         )
-        .expect("cluster URI");
+        .expect("");
         assert_eq!(
             spec.auth,
             crate::ConnectionAuth::Basic {
@@ -327,10 +327,7 @@ mod tests {
         for &(key, expected_slot) in HASH_SLOT_GOLDEN_VECTORS {
             let slot = hash_shard_key_to_slot(key);
             assert!(slot < HASH_SLOT_COUNT);
-            assert_eq!(
-                slot, expected_slot,
-                "hash_shard_key_to_slot mismatch for key {key:?}: got {slot}, expected {expected_slot}"
-            );
+            assert_eq!(slot, expected_slot);
             assert_eq!(
                 hash_shard_key_to_range_key(key),
                 expected_slot.to_be_bytes()

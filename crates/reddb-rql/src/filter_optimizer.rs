@@ -120,7 +120,7 @@ mod tests {
                 assert_eq!(column, "city");
                 assert_eq!(values.len(), 2);
             }
-            other => panic!("expected In, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
 
@@ -146,7 +146,7 @@ mod tests {
         let opt = optimize(f);
         match opt {
             Filter::In { values, .. } => assert_eq!(values.len(), 3),
-            other => panic!("expected In, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
 

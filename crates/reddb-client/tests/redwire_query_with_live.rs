@@ -82,13 +82,10 @@ async fn run_live_query_with(port: u16) -> Result<(), Box<dyn std::error::Error>
             &[Value::Int64(42)],
         )
         .await?;
-    assert!(
-        selected.rows.iter().any(|row| {
-            row.iter()
-                .any(|(column, value)| column == "name" && value == &ValueOut::String("Ada".into()))
-        }),
-        "expected selected row to contain Ada, got {selected:?}"
-    );
+    assert!(selected.rows.iter().any(|row| {
+        row.iter()
+            .any(|(column, value)| column == "name" && value == &ValueOut::String("Ada".into()))
+    }));
 
     let _ = client.close().await;
     Ok(())

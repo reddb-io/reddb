@@ -891,9 +891,7 @@ mod hidden_rows_tests {
 
     fn changes(runtime: &RedDBRuntime, operation: ChangeOperation) -> usize {
         let mut events = runtime.cdc_poll(0, 1_000);
-        runtime
-            .retain_readable_changes(&mut events)
-            .expect("changes");
+        runtime.retain_readable_changes(&mut events).expect("");
         events
             .iter()
             .filter(|event| event.collection == "notes" && event.operation == operation)
@@ -902,10 +900,7 @@ mod hidden_rows_tests {
 
     fn cell(runtime: &RedDBRuntime, sql: &str, column: &str) -> Value {
         let answer = runtime.execute_query(sql).expect(sql);
-        answer.result.records[0]
-            .get(column)
-            .cloned()
-            .expect("column")
+        answer.result.records[0].get(column).cloned().expect("")
     }
 
     #[test]
@@ -932,7 +927,7 @@ mod hidden_rows_tests {
             ("globex", "DELETE FROM notes WHERE n = 3"),
         ] {
             let answer = as_tenant(tenant, || runtime.execute_query(sql)).expect(sql);
-            assert_eq!(answer.affected_rows, 1, "{tenant}: {sql}");
+            assert_eq!(answer.affected_rows, 1);
         }
         assert_eq!(deleted(&runtime), 3);
         assert_eq!(as_tenant("acme", || deleted(&runtime)), 1);
@@ -969,7 +964,7 @@ mod hidden_rows_tests {
                     .collections
                     .iter()
                     .find(|item| item.name == name)
-                    .expect("listed")
+                    .expect("")
                     .entities
             };
             assert_eq!(count("notes"), crate::catalog::COUNT_LEFT_OUT);

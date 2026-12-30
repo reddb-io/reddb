@@ -218,7 +218,7 @@ mod tests {
 
     #[test]
     fn rollback_discards_schema_enrichment_event() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime
             .inner
             .db
@@ -247,7 +247,7 @@ mod tests {
 
     #[test]
     fn commit_releases_schema_enrichment_event() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime
             .inner
             .db
@@ -265,25 +265,25 @@ mod tests {
 
     fn read_provider_request(mut input: impl BufRead) {
         let mut line = String::new();
-        input.read_line(&mut line).expect("request line");
-        assert!(line.contains("/chat/completions"), "{line}");
+        input.read_line(&mut line).expect("");
+        assert!(line.contains("/chat/completions"));
         let mut length = None;
         loop {
             line.clear();
-            assert_ne!(input.read_line(&mut line).unwrap(), 0, "incomplete headers");
+            assert_ne!(input.read_line(&mut line).unwrap(), 0);
             if line == "\r\n" {
                 break;
             }
             if let Some((key, value)) = line.split_once(':') {
                 if key.eq_ignore_ascii_case("content-length") {
-                    length = Some(value.trim().parse::<usize>().expect("content length"));
+                    length = Some(value.trim().parse::<usize>().expect(""));
                 }
             }
         }
         let mut body = [0; 8192];
-        let len = length.expect("JSON request length");
+        let len = length.expect("");
         assert!((1..=body.len()).contains(&len));
-        input.read_exact(&mut body[..len]).expect("request body");
+        input.read_exact(&mut body[..len]).expect("");
     }
 
     #[test]
@@ -295,38 +295,34 @@ mod tests {
 
     #[test]
     fn configured_inference_provider_enriches_missing_descriptions() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("mock provider");
-        listener
-            .set_nonblocking(true)
-            .expect("nonblocking listener");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("");
+        listener.set_nonblocking(true).expect("");
         let api_base = format!("http://{}", listener.local_addr().unwrap());
         let provider = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while std::time::Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        stream.set_nonblocking(false).expect("blocking provider");
+                        stream.set_nonblocking(false).expect("");
                         stream
                             .set_read_timeout(Some(Duration::from_secs(2)))
                             .unwrap();
                         read_provider_request(BufReader::new((&stream).take(8192)));
                         let body = r#"{"choices":[{"message":{"content":"{\"collection\":\"Reading contacts\",\"columns\":{\"email\":\"Contact email\",\"amount\":\"Suggested amount\"}}"}}],"model":"gpt-test"}"#;
                         let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                        stream
-                            .write_all(response.as_bytes())
-                            .expect("provider response");
+                        stream.write_all(response.as_bytes()).expect("");
                         return;
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(10));
                     }
-                    Err(error) => panic!("provider accept: {error}"),
+                    Err(error) => panic!("{error}"),
                 }
             }
-            panic!("no enrichment request reached the provider");
+            panic!();
         });
 
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.exec(
             "CREATE TABLE contacts_for_ai (email EMAIL, amount MONEY DESCRIPTION 'Manual amount')",
         );
@@ -376,12 +372,9 @@ mod tests {
                 assert!(!contract.declared_columns[1].description_generated);
                 break;
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "description was not generated"
-            );
+            assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(20));
         }
-        provider.join().expect("provider thread");
+        provider.join().expect("");
     }
 }

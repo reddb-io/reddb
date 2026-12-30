@@ -7,15 +7,15 @@ use reddb_types::Value;
 fn int_field(record: &UnifiedRecord, field: &str) -> i64 {
     match record.get(field) {
         Some(Value::Integer(value)) => *value,
-        Some(Value::UnsignedInteger(value)) => i64::try_from(*value).expect("u64 should fit i64"),
-        other => panic!("expected {field} integer field, got {other:?} in {record:?}"),
+        Some(Value::UnsignedInteger(value)) => i64::try_from(*value).expect(""),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
 fn text_field(record: &UnifiedRecord, field: &str) -> String {
     match record.get(field) {
         Some(Value::Text(value)) => value.as_ref().to_string(),
-        other => panic!("expected {field} text field, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 

@@ -966,31 +966,22 @@ mod tests {
     fn pinned_bytes() {
         let mut buf = Vec::new();
         encode(&Value::Null, &mut buf);
-        assert_eq!(buf, vec![0x00], "Value::Null layout drifted");
+        assert_eq!(buf, vec![0x00]);
         let mut buf = Vec::new();
         encode(&Value::Integer(-1), &mut buf);
         assert_eq!(
             buf,
-            vec![0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
-            "Value::Integer layout drifted"
+            vec![0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
         );
         let mut buf = Vec::new();
         encode(&Value::text("hi"), &mut buf);
-        assert_eq!(
-            buf,
-            vec![0x04, 0x02, b'h', b'i'],
-            "Value::Text layout drifted"
-        );
+        assert_eq!(buf, vec![0x04, 0x02, b'h', b'i']);
         let mut buf = Vec::new();
         encode(&Value::Boolean(true), &mut buf);
-        assert_eq!(buf, vec![0x06, 0x01], "Value::Boolean layout drifted");
+        assert_eq!(buf, vec![0x06, 0x01]);
         let mut buf = Vec::new();
         encode(&Value::Blob(vec![0x01, 0x02, 0x03]), &mut buf);
-        assert_eq!(
-            buf,
-            vec![0x05, 0x03, 0x01, 0x02, 0x03],
-            "Value::Blob layout drifted"
-        );
+        assert_eq!(buf, vec![0x05, 0x03, 0x01, 0x02, 0x03]);
     }
 
     #[test]
@@ -1013,7 +1004,7 @@ mod tests {
                 assert_eq!(tag, 0);
             } else {
                 assert_eq!(tag, v.data_type().to_byte());
-                let kind = type_for_tag(tag).expect("registered tag");
+                let kind = type_for_tag(tag).expect("");
                 assert_eq!(kind, v.data_type());
             }
         }
@@ -1110,9 +1101,9 @@ mod tests {
         for original in values {
             let mut bytes = Vec::new();
             encode(&original, &mut bytes);
-            let (decoded, consumed) = decode(&bytes).expect("decode");
+            let (decoded, consumed) = decode(&bytes).expect("");
             assert_eq!(consumed, bytes.len());
-            assert_eq!(decoded, original, "{bytes:?}");
+            assert_eq!(decoded, original);
         }
     }
 
@@ -1196,7 +1187,7 @@ mod tests {
 
         for data_type in truncated_tags {
             let err = decode(&[data_type.to_byte()]).expect_err("short payload must error");
-            assert_eq!(err, ValueError::TruncatedData, "{data_type:?}");
+            assert_eq!(err, ValueError::TruncatedData);
         }
 
         assert_eq!(
@@ -1249,7 +1240,7 @@ mod tests {
         for original in cases {
             let mut bytes = Vec::new();
             encode(&original, &mut bytes);
-            let (recovered, consumed) = decode(&bytes).expect("decode");
+            let (recovered, consumed) = decode(&bytes).expect("");
             assert_eq!(consumed, bytes.len());
             assert_eq!(original, recovered);
         }
@@ -1289,7 +1280,7 @@ mod tests {
         fn prop_value_codec_round_trips_remaining_variants(original in value_variant_strategy()) {
             let mut bytes = Vec::new();
             encode(&original, &mut bytes);
-            let (recovered, consumed) = decode(&bytes).expect("decode");
+            let (recovered, consumed) = decode(&bytes).expect("");
             prop_assert_eq!(consumed, bytes.len());
             prop_assert!(
                 values_equivalent(&recovered, &original),

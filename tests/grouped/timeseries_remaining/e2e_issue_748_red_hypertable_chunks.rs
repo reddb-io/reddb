@@ -36,20 +36,20 @@ fn select(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
 fn assert_columns(actual: &[String], expected: &[&str]) {
     let actual: HashSet<&str> = actual.iter().map(String::as_str).collect();
     let expected: HashSet<&str> = expected.iter().copied().collect();
-    assert_eq!(actual, expected, "column set mismatch");
+    assert_eq!(actual, expected);
 }
 
 fn uint(row: &UnifiedRecord, col: &str) -> u64 {
     match row.get(col) {
         Some(Value::UnsignedInteger(n)) => *n,
-        other => panic!("expected uint at `{col}`, got {other:?}"),
+        other => panic!("{col} {other:?}"),
     }
 }
 
 fn boolean(row: &UnifiedRecord, col: &str) -> bool {
     match row.get(col) {
         Some(Value::Boolean(v)) => *v,
-        other => panic!("expected bool at `{col}`, got {other:?}"),
+        other => panic!("{col} {other:?}"),
     }
 }
 
@@ -65,9 +65,9 @@ fn red_hypertable_chunks_exposes_chunk_shaped_columns_and_ranges() {
     );
     let db = rt.db();
     let reg = db.hypertables();
-    reg.route("metrics", 0).expect("route 0");
-    reg.route("metrics", HOUR_NS).expect("route 1");
-    reg.route("metrics", 2 * HOUR_NS).expect("route 2");
+    reg.route("metrics", 0).expect("");
+    reg.route("metrics", HOUR_NS).expect("");
+    reg.route("metrics", 2 * HOUR_NS).expect("");
 
     let result = select(&rt, "SELECT * FROM red.hypertable_chunks");
     assert_columns(&result.result.columns, &HYPERTABLE_CHUNK_COLUMNS);
@@ -79,7 +79,7 @@ fn red_hypertable_chunks_exposes_chunk_shaped_columns_and_ranges() {
         .filter(|r| matches!(r.get("hypertable"), Some(Value::Text(t)) if &**t == "metrics"))
         .collect();
     rows.sort_by_key(|r| uint(r, "chunk_start_ms"));
-    assert_eq!(rows.len(), 3, "expected 3 chunks, got {}", rows.len());
+    assert_eq!(rows.len(), 3);
 
     assert_eq!(uint(rows[0], "chunk_start_ms"), 0);
     assert_eq!(uint(rows[0], "chunk_end_ms"), HOUR_MS);
@@ -88,7 +88,7 @@ fn red_hypertable_chunks_exposes_chunk_shaped_columns_and_ranges() {
     assert_eq!(uint(rows[2], "chunk_start_ms"), 2 * HOUR_MS);
 
     for row in &rows {
-        assert_eq!(uint(row, "row_count"), 1, "each chunk got one routed ts");
+        assert_eq!(uint(row, "row_count"), 1);
         assert_eq!(uint(row, "min_ts_ms"), uint(row, "chunk_start_ms"));
         assert_eq!(uint(row, "max_ts_ms"), uint(row, "chunk_start_ms"));
         assert_eq!(uint(row, "effective_ttl_ms"), 24 * HOUR_MS);
@@ -109,11 +109,7 @@ fn red_hypertable_chunks_marks_empty_chunks_with_null_bounds() {
         &rt,
         "SELECT * FROM red.hypertable_chunks WHERE hypertable = 'empty_ht'",
     );
-    assert!(
-        result.result.records.is_empty(),
-        "no chunks routed → no rows: {:?}",
-        result.result.records
-    );
+    assert!(result.result.records.is_empty());
 }
 
 #[test]
@@ -137,14 +133,8 @@ fn red_hypertable_chunks_includes_plain_timeseries_chunks() {
             _ => None,
         })
         .collect();
-    assert!(
-        names.contains("legacy"),
-        "plain timeseries chunks should be visible: {names:?}"
-    );
-    assert!(
-        !names.contains("plain_table"),
-        "plain tables are not hypertables: {names:?}"
-    );
+    assert!(names.contains("legacy"));
+    assert!(!names.contains("plain_table"));
 }
 
 #[test]
@@ -174,16 +164,16 @@ fn red_timeseries_surfaces_downsample_policies_and_continuous_aggregates() {
         .records
         .iter()
         .find(|r| matches!(r.get("name"), Some(Value::Text(t)) if &**t == "metrics"))
-        .expect("metrics row");
+        .expect("");
     let policies = match row.get("downsample_policies") {
         Some(Value::Text(t)) => t.to_string(),
-        other => panic!("expected text downsample_policies, got {other:?}"),
+        other => panic!("{other:?}"),
     };
     assert_eq!(policies, "1d:1h:max,1h:5m:avg");
     assert_eq!(uint(row, "continuous_aggregate_count"), 2);
     let names = match row.get("continuous_aggregate_names") {
         Some(Value::Text(t)) => t.to_string(),
-        other => panic!("expected text continuous_aggregate_names, got {other:?}"),
+        other => panic!("{other:?}"),
     };
     assert_eq!(names, "one_hour_load,one_min_load");
     assert!(matches!(row.get("last_sweep_ms"), Some(Value::Null)));
@@ -200,7 +190,7 @@ fn red_timeseries_reports_null_indicators_when_features_absent() {
         .records
         .iter()
         .find(|r| matches!(r.get("name"), Some(Value::Text(t)) if &**t == "bare"))
-        .expect("bare row");
+        .expect("");
 
     assert!(matches!(row.get("downsample_policies"), Some(Value::Null)));
     assert_eq!(uint(row, "continuous_aggregate_count"), 0);
@@ -236,11 +226,7 @@ fn red_timeseries_writes_buckets_rows_at_canonical_cohort_sizes() {
         let size = uint(r, "bucket_size_ms");
         let count = uint(r, "events_count");
         *totals_by_cohort.entry(size).or_insert(0) += count;
-        assert!(
-            matches!(r.get("writes_count"), Some(Value::Null)),
-            "writes_count must be NULL today, got {:?}",
-            r.get("writes_count"),
-        );
+        assert!(matches!(r.get("writes_count"), Some(Value::Null)));
     }
     assert_eq!(totals_by_cohort.get(&60_000).copied(), Some(4));
     assert_eq!(totals_by_cohort.get(&300_000).copied(), Some(4));
@@ -255,11 +241,7 @@ fn red_timeseries_writes_buckets_rows_at_canonical_cohort_sizes() {
         .iter()
         .map(|r| uint(r, "bucket_size_ms"))
         .collect();
-    assert_eq!(
-        bucket_sizes,
-        HashSet::from([60_000]),
-        "WHERE bucket_size_ms = 60000 narrows to that cohort: {bucket_sizes:?}"
-    );
+    assert_eq!(bucket_sizes, HashSet::from([60_000]));
     let mut one_min_buckets: Vec<(u64, u64)> = one_min
         .result
         .records
@@ -267,11 +249,7 @@ fn red_timeseries_writes_buckets_rows_at_canonical_cohort_sizes() {
         .map(|r| (uint(r, "bucket_start_ms"), uint(r, "events_count")))
         .collect();
     one_min_buckets.sort();
-    assert_eq!(
-        one_min_buckets,
-        vec![(0, 2), (60_000, 1), (360_000, 1)],
-        "1m bucket distribution"
-    );
+    assert_eq!(one_min_buckets, vec![(0, 2), (60_000, 1), (360_000, 1)]);
 }
 
 #[test]
@@ -301,11 +279,7 @@ fn red_timeseries_writes_collection_filter_narrows_to_one_hypertable() {
             _ => None,
         })
         .collect();
-    assert_eq!(
-        names,
-        HashSet::from(["alpha".to_string()]),
-        "WHERE collection = 'alpha' must drop beta: {names:?}"
-    );
+    assert_eq!(names, HashSet::from(["alpha".to_string()]));
 }
 
 #[test]
@@ -318,13 +292,9 @@ fn red_timeseries_writes_buckets_plain_timeseries_points() {
     );
 
     let result = select(&rt, "SELECT * FROM red.timeseries_writes");
-    assert!(
-        result.result.records.iter().any(
-            |row| matches!(row.get("collection"), Some(Value::Text(name)) if &**name == "legacy")
-        ),
-        "plain timeseries points should be bucketed: {:?}",
-        result.result.records
-    );
+    assert!(result.result.records.iter().any(
+        |row| matches!(row.get("collection"), Some(Value::Text(name)) if &**name == "legacy")
+    ));
 
     let filtered = select(
         &rt,
@@ -364,14 +334,8 @@ fn red_hypertable_chunks_respects_tenant_scope() {
             _ => None,
         })
         .collect();
-    assert!(
-        visible.contains("globex_ht"),
-        "globex sees its own chunks: {visible:?}"
-    );
-    assert!(
-        !visible.contains("acme_ht"),
-        "globex must not see acme chunks: {visible:?}"
-    );
+    assert!(visible.contains("globex_ht"));
+    assert!(!visible.contains("acme_ht"));
 
     exec(&rt, "SET TENANT NULL");
     let admin: HashSet<String> = select(&rt, "SELECT hypertable FROM red.hypertable_chunks")
@@ -402,9 +366,6 @@ fn red_hypertable_chunks_marks_expired_chunks_against_now() {
     );
     assert_eq!(result.result.records.len(), 1);
     let row = &result.result.records[0];
-    assert!(
-        boolean(row, "is_expired"),
-        "chunk with 1ms TTL routed at ts=0 must be expired against now()"
-    );
+    assert!(boolean(row, "is_expired"));
     assert_eq!(uint(row, "effective_ttl_ms"), 1);
 }

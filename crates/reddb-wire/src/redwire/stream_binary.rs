@@ -1019,8 +1019,8 @@ mod tests {
                 },
             ],
         };
-        let encoded = encode_stream_append(&req).expect("encode append");
-        let decoded = decode_stream_append(&encoded).expect("decode append");
+        let encoded = encode_stream_append(&req).expect("");
+        let decoded = decode_stream_append(&encoded).expect("");
         assert_eq!(decoded, req);
 
         let receipts = vec![
@@ -1037,11 +1037,8 @@ mod tests {
                 deduplicated: true,
             },
         ];
-        let enc_ok = encode_stream_append_ok(&receipts).expect("encode ok");
-        assert_eq!(
-            decode_stream_append_ok(&enc_ok).expect("decode ok"),
-            receipts
-        );
+        let enc_ok = encode_stream_append_ok(&receipts).expect("");
+        assert_eq!(decode_stream_append_ok(&enc_ok).expect(""), receipts);
     }
 
     #[test]
@@ -1057,11 +1054,8 @@ mod tests {
             wait_ms: Some(5_000),
             auto_commit: true,
         };
-        let enc_fetch = encode_stream_fetch(&fetch).expect("encode fetch");
-        assert_eq!(
-            decode_stream_fetch(&enc_fetch).expect("decode fetch"),
-            fetch
-        );
+        let enc_fetch = encode_stream_fetch(&fetch).expect("");
+        assert_eq!(decode_stream_fetch(&enc_fetch).expect(""), fetch);
 
         let resp = StreamFetchResponse {
             events: vec![BinaryStreamEvent {
@@ -1074,11 +1068,8 @@ mod tests {
             }],
             high_watermarks: vec![(0, 10), (1, 42)],
         };
-        let enc_resp = encode_stream_fetch_response(&resp).expect("encode fetch resp");
-        assert_eq!(
-            decode_stream_fetch_response(&enc_resp).expect("decode fetch resp"),
-            resp
-        );
+        let enc_resp = encode_stream_fetch_response(&resp).expect("");
+        assert_eq!(decode_stream_fetch_response(&enc_resp).expect(""), resp);
 
         let commit = StreamCommitOffsetRequest {
             stream: "orders".to_string(),
@@ -1087,11 +1078,8 @@ mod tests {
             offset: 42,
             refill_credits: 32,
         };
-        let enc_commit = encode_stream_commit_offset(&commit).expect("encode commit");
-        assert_eq!(
-            decode_stream_commit_offset(&enc_commit).expect("decode commit"),
-            commit
-        );
+        let enc_commit = encode_stream_commit_offset(&commit).expect("");
+        assert_eq!(decode_stream_commit_offset(&enc_commit).expect(""), commit);
 
         let sub = StreamSubscribeRequest {
             stream: "orders".to_string(),
@@ -1104,7 +1092,7 @@ mod tests {
             max_bytes: Some(1024 * 1024),
             auto_commit: false,
         };
-        let enc_sub = encode_stream_subscribe(&sub).expect("encode sub");
-        assert_eq!(decode_stream_subscribe(&enc_sub).expect("decode sub"), sub);
+        let enc_sub = encode_stream_subscribe(&sub).expect("");
+        assert_eq!(decode_stream_subscribe(&enc_sub).expect(""), sub);
     }
 }

@@ -148,7 +148,7 @@ mod tests {
             ("note", None),
             ("bodyguard.note", None),
         ] {
-            assert_eq!(field_of_document(name), field, "{name}");
+            assert_eq!(field_of_document(name), field);
         }
     }
 
@@ -167,8 +167,7 @@ mod tests {
         ] {
             assert_eq!(
                 resolved(&FieldRef::column(table, column), "docs", taken),
-                expected.map(|(table, column)| FieldRef::column(table, column)),
-                "{table}.{column}"
+                expected.map(|(table, column)| FieldRef::column(table, column))
             );
         }
     }

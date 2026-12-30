@@ -23,12 +23,12 @@ impl Drop for AuthIdentityGuard {
 
 fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
     rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("SQL failed `{sql}`: {err:?}"))
+        .unwrap_or_else(|err| panic!("{sql} {err:?}"))
 }
 
 fn exec_params(rt: &RedDBRuntime, sql: &str, params: &[Value]) -> RuntimeQueryResult {
     rt.execute_query_with_params(sql, params)
-        .unwrap_or_else(|err| panic!("parameterized SQL failed `{sql}`: {err:?}"))
+        .unwrap_or_else(|err| panic!("{sql} {err:?}"))
 }
 
 fn explain_ops(result: &RuntimeQueryResult) -> Vec<String> {
@@ -55,10 +55,8 @@ fn explain_seek_index(result: &RuntimeQueryResult) -> Option<String> {
 fn rid_u64(value: Option<&Value>, label: &str) -> u64 {
     match value {
         Some(Value::UnsignedInteger(n)) => *n,
-        Some(Value::Integer(n)) => {
-            u64::try_from(*n).expect("invariant: row rid must be non-negative")
-        }
-        other => panic!("expected numeric `{label}`, got {other:?}"),
+        Some(Value::Integer(n)) => u64::try_from(*n).expect(""),
+        other => panic!("{label} {other:?}"),
     }
 }
 
@@ -97,15 +95,15 @@ fn seed_turn_items(rt: &RedDBRuntime, row_count: usize) {
 #[test]
 fn btree_range_with_aliases_and_rid_uses_index_seek_without_limit() {
     const ROW_COUNT: usize = 5_200;
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("turn_items_paged.rdb");
     let options = RedDBOptions::persistent(&path)
         .with_memory_budget(64 * 1024 * 1024)
         .with_bounded_disk_residency(true);
-    let rt = RedDBRuntime::with_options(options).expect("persistent runtime");
+    let rt = RedDBRuntime::with_options(options).expect("");
     exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
     seed_turn_items(&rt, ROW_COUNT);
-    rt.checkpoint().expect("checkpoint paged btree");
+    rt.checkpoint().expect("");
 
     let lo = Value::text("t001:004100");
     let hi = Value::text("t001:004114");
@@ -120,19 +118,14 @@ fn btree_range_with_aliases_and_rid_uses_index_seek_without_limit() {
     );
     assert!(
         explain_ops(&explain).iter().any(|op| op == "index_seek"),
-        "expected index_seek for aliased BTREE range query, got {:?}",
+        "{:?}",
         explain_ops(&explain)
     );
     assert_eq!(
         explain_seek_index(&explain).as_deref(),
-        Some("idx_turn_items_ord"),
-        "EXPLAIN must expose chosen BTREE index name"
+        Some("idx_turn_items_ord")
     );
-    assert!(
-        explain.result.columns.iter().any(|col| col == "index"),
-        "EXPLAIN columns should include `index`: {:?}",
-        explain.result.columns
-    );
+    assert!(explain.result.columns.iter().any(|col| col == "index"));
     let (res, indexed_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
         exec_params(&rt, range_sql, &[lo.clone(), hi.clone()])
     });
@@ -179,17 +172,12 @@ fn btree_range_with_aliases_and_rid_uses_index_seek_without_limit() {
             &[Value::text("payload-body-for-row-004100-padding-text")],
         )
     });
-    assert!(
-        indexed_metrics.logical_page_reads < full_scan_metrics.logical_page_reads,
-        "aliased BTREE range scan should touch fewer pages than full scan: indexed={} full={}",
-        indexed_metrics.logical_page_reads,
-        full_scan_metrics.logical_page_reads
-    );
+    assert!(indexed_metrics.logical_page_reads < full_scan_metrics.logical_page_reads);
 }
 
 #[test]
 fn indexed_in_and_point_lookups_preserve_rid_and_rid_alias() {
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
     seed_turn_items(&rt, 1_000);
     exec(
@@ -208,13 +196,10 @@ fn indexed_in_and_point_lookups_preserve_rid_and_rid_alias() {
     let in_explain = exec_params(&rt, &format!("EXPLAIN {in_sql}"), &targets);
     assert!(
         explain_ops(&in_explain).iter().any(|op| op == "index_seek"),
-        "IN lookup with rid alias should use index_seek, got {:?}",
+        "{:?}",
         explain_ops(&in_explain)
     );
-    assert!(
-        explain_seek_index(&in_explain).is_some(),
-        "EXPLAIN for IN lookup must report chosen index name"
-    );
+    assert!(explain_seek_index(&in_explain).is_some());
 
     let in_res = exec_params(&rt, in_sql, &targets);
     assert_eq!(in_res.result.columns, vec!["rowid", "turn_item_id"]);
@@ -232,10 +217,7 @@ fn indexed_in_and_point_lookups_preserve_rid_and_rid_alias() {
             .iter_fields()
             .filter(|(name, _)| name.as_ref() == "rid")
             .count();
-        assert_eq!(
-            rid_field_count, 1,
-            "SELECT rid must not emit duplicate `rid` fields in columnar schema"
-        );
+        assert_eq!(rid_field_count, 1);
         let expected_rid = rid_u64(bare_row.get("rid"), "rid");
         assert_eq!(bare_row.get("turn_item_id"), Some(target));
 
@@ -256,7 +238,7 @@ fn indexed_in_and_point_lookups_preserve_rid_and_rid_alias() {
             .records
             .iter()
             .find(|rec| rec.get("turn_item_id") == Some(target))
-            .expect("target row must appear in IN result");
+            .expect("");
         assert_eq!(rid_u64(matching_in.get("rowid"), "rowid"), expected_rid);
         let shadowed = exec_params(
             &rt,
@@ -325,11 +307,7 @@ fn indexed_in_and_point_lookups_preserve_rid_and_rid_alias() {
         .result
         .records
         .iter()
-        .map(|rec| {
-            rec.get("score")
-                .and_then(Value::as_integer)
-                .expect("integer score")
-        })
+        .map(|rec| rec.get("score").and_then(Value::as_integer).expect(""))
         .collect();
     assert_eq!(returned_scores, vec![15, 14, 13]);
     for rec in &top_scores.result.records {
@@ -339,7 +317,7 @@ fn indexed_in_and_point_lookups_preserve_rid_and_rid_alias() {
 
 #[test]
 fn order_by_alias_vs_base_column_collision_semantics() {
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
     exec(&rt, "CREATE TABLE collision (id INT, a INT, b INT)");
     exec(
@@ -363,7 +341,7 @@ fn order_by_alias_vs_base_column_collision_semantics() {
         .result
         .records
         .iter()
-        .map(|r| r.get("id").and_then(Value::as_integer).expect("id"))
+        .map(|r| r.get("id").and_then(Value::as_integer).expect(""))
         .collect();
     assert_eq!(alias_ids, vec![15, 14, 13, 12, 11, 10]);
     let by_base = exec(
@@ -375,7 +353,7 @@ fn order_by_alias_vs_base_column_collision_semantics() {
         .result
         .records
         .iter()
-        .map(|r| r.get("id").and_then(Value::as_integer).expect("id"))
+        .map(|r| r.get("id").and_then(Value::as_integer).expect(""))
         .collect();
     assert_eq!(base_ids, vec![10, 11, 12, 13, 14, 15]);
     assert_eq!(
@@ -390,7 +368,7 @@ fn order_by_alias_vs_base_column_collision_semantics() {
         .result
         .records
         .iter()
-        .map(|r| r.get("id").and_then(Value::as_integer).expect("id"))
+        .map(|r| r.get("id").and_then(Value::as_integer).expect(""))
         .collect();
     assert_eq!(alias_limit_ids, vec![15, 14, 13]);
     let by_base_limit = exec(
@@ -401,7 +379,7 @@ fn order_by_alias_vs_base_column_collision_semantics() {
         .result
         .records
         .iter()
-        .map(|r| r.get("id").and_then(Value::as_integer).expect("id"))
+        .map(|r| r.get("id").and_then(Value::as_integer).expect(""))
         .collect();
     assert_eq!(base_limit_ids, vec![10, 11, 12]);
     let non_colliding_sql =
@@ -417,18 +395,14 @@ fn order_by_alias_vs_base_column_collision_semantics() {
         .result
         .records
         .iter()
-        .map(|r| {
-            r.get("sort_code")
-                .and_then(Value::as_integer)
-                .expect("code")
-        })
+        .map(|r| r.get("sort_code").and_then(Value::as_integer).expect(""))
         .collect();
     assert_eq!(codes, vec![10, 11, 12, 13]);
 }
 
 #[test]
 fn alias_guard_preserves_quoted_literals_rid_rls_masking_and_document_paths() {
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
     exec(
         &rt,
@@ -529,7 +503,7 @@ fn alias_guard_preserves_quoted_literals_rid_rls_masking_and_document_paths() {
         !explain_ops(&masked_explain)
             .iter()
             .any(|op| op == "index_seek"),
-        "predicate on masked column must not claim index_seek: {:?}",
+        "{:?}",
         explain_ops(&masked_explain)
     );
     let masked_rows = exec(
@@ -545,7 +519,7 @@ fn alias_guard_preserves_quoted_literals_rid_rls_masking_and_document_paths() {
 
 #[test]
 fn explain_binds_parameters_reports_index_name_and_is_truthful_on_guards() {
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     exec(&rt, "CREATE TABLE users (id INT, email TEXT, bio TEXT)");
     exec(&rt, "CREATE INDEX idx_users_email ON users (email)");
     exec(
@@ -563,7 +537,7 @@ fn explain_binds_parameters_reports_index_name_and_is_truthful_on_guards() {
     );
     assert!(
         explain_ops(&explain).iter().any(|op| op == "index_seek"),
-        "expected index_seek, got {:?}",
+        "{:?}",
         explain_ops(&explain)
     );
     assert_eq!(
@@ -575,21 +549,21 @@ fn explain_binds_parameters_reports_index_name_and_is_truthful_on_guards() {
             "SELECT id AS user_id FROM users WHERE email = $1",
             &[Value::text("a@x")],
         )
-        .expect("explain_query_with_params");
+        .expect("");
     assert_eq!(raw_explain.statement, "table");
 
     let prepared = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&rt, &prepared);
     let prep = prepared
         .prepare(&rt, "EXPLAIN SELECT id FROM users WHERE email = $1")
-        .expect("prepare EXPLAIN with $1");
+        .expect("");
     assert_eq!(prep.parameter_count, 1);
     let prep_explain = executor
         .execute(QueryRequest::prepared(
             prep.id,
             vec![ParamValue::Text("a@x".to_string())],
         ))
-        .expect("execute prepared EXPLAIN with $1");
+        .expect("");
     assert_eq!(
         prep_explain.result.records.iter().find_map(|rec| {
             (rec.get("op").and_then(Value::as_text) == Some("index_seek"))
@@ -602,24 +576,15 @@ fn explain_binds_parameters_reports_index_name_and_is_truthful_on_guards() {
         "EXPLAIN SELECT id FROM users WHERE email = $1",
         &[Value::text("a@x"), Value::text("extra")],
     );
-    assert!(
-        bad_arity.is_err(),
-        "extra parameter on EXPLAIN must return an arity error"
-    );
+    assert!(bad_arity.is_err());
     let computed_explain = exec_params(
         &rt,
         "EXPLAIN SELECT UPPER(email) AS upper_email FROM users WHERE email = $1",
         &[Value::text("a@x")],
     );
     let computed_ops = explain_ops(&computed_explain);
-    assert!(
-        computed_ops.iter().any(|op| op == "table_scan"),
-        "runtime projection must plan table_scan, got {computed_ops:?}"
-    );
-    assert!(
-        !computed_ops.iter().any(|op| op == "index_seek"),
-        "runtime projection must NOT falsely report index_seek, got {computed_ops:?}"
-    );
+    assert!(computed_ops.iter().any(|op| op == "table_scan"));
+    assert!(!computed_ops.iter().any(|op| op == "index_seek"));
     assert_eq!(explain_seek_index(&computed_explain), None);
     let unindexed_explain = exec_params(
         &rt,
@@ -627,14 +592,8 @@ fn explain_binds_parameters_reports_index_name_and_is_truthful_on_guards() {
         &[Value::text("first")],
     );
     let unindexed_ops = explain_ops(&unindexed_explain);
-    assert!(
-        unindexed_ops.iter().any(|op| op == "table_scan"),
-        "unindexed predicate must report table_scan, got {unindexed_ops:?}"
-    );
-    assert!(
-        !unindexed_ops.iter().any(|op| op == "index_seek"),
-        "unindexed predicate must not report index_seek, got {unindexed_ops:?}"
-    );
+    assert!(unindexed_ops.iter().any(|op| op == "table_scan"));
+    assert!(!unindexed_ops.iter().any(|op| op == "index_seek"));
     exec(&rt, "CREATE TABLE plain_hosts (id INT, os TEXT)");
     exec(&rt, "INSERT INTO plain_hosts (id, os) VALUES (1, 'Linux')");
     let plain_explain = exec(&rt, "EXPLAIN SELECT * FROM plain_hosts WHERE os = 'Linux'");

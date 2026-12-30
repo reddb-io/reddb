@@ -4,7 +4,7 @@ use reddb_types::Value;
 
 #[test]
 fn insert_uniqueness_preserves_keys_nulls_and_update_exclusion() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     runtime.exec(
         "CREATE TABLE accounts (org INT PRIMARY KEY, name TEXT, email TEXT UNIQUE, payload TEXT)",
     );
@@ -20,7 +20,7 @@ fn insert_uniqueness_preserves_keys_nulls_and_update_exclusion() {
         "INSERT INTO accounts (org,name,email) VALUES (4,'carol','a@fixture')",
         "INSERT INTO accounts (org,name,email) VALUES (NULL,'dave','d@fixture')",
     ] {
-        assert!(runtime.execute_query(sql).is_err(), "must reject {sql}");
+        assert!(runtime.execute_query(sql).is_err());
     }
     runtime
         .exec("UPDATE accounts SET name='alice',email='a@fixture',payload='new' WHERE org=1 AND name='alice'");
@@ -41,7 +41,7 @@ fn insert_uniqueness_preserves_keys_nulls_and_update_exclusion() {
 
 #[test]
 fn insert_uniqueness_compares_complete_text_and_integer_keys() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     runtime.exec("CREATE TABLE names (id TEXT PRIMARY KEY, serial_number INT UNIQUE)");
     let prefix = "á\\\"\n".repeat(512);
     let first = Value::text(format!("{prefix}a"));

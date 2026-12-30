@@ -838,12 +838,12 @@ mod tests {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024),
         )
-        .expect("runtime");
+        .expect("");
         let store = runtime.db().store();
         store.get_or_create_collection("links");
         let seed =
             UnifiedEntity::graph_node(store.next_entity_id(), "seed", "Node", HashMap::new());
-        store.insert("links", seed.clone()).expect("seed");
+        store.insert("links", seed.clone()).expect("");
         for _ in 0..degree {
             let id = store.next_entity_id();
             store
@@ -856,7 +856,7 @@ mod tests {
                         HashMap::from([("body".into(), Value::text("x".repeat(payload_bytes)))]),
                     ),
                 )
-                .expect("node");
+                .expect("");
             store
                 .insert(
                     "links",
@@ -869,14 +869,14 @@ mod tests {
                         HashMap::new(),
                     ),
                 )
-                .expect("edge");
+                .expect("");
         }
         if sealed {
             store
                 .get_collection("links")
-                .expect("collection")
+                .expect("")
                 .force_seal()
-                .expect("seal");
+                .expect("");
         }
         (runtime, seed)
     }
@@ -896,7 +896,7 @@ mod tests {
                         "competing writer",
                         headroom - allowance,
                     )
-                    .expect("writer reservation");
+                    .expect("");
                 let make_scored = || {
                     HashMap::from([(
                         seed.id.raw(),
@@ -920,19 +920,15 @@ mod tests {
                         &mut HashMap::new(),
                     )
                     .expect_err("graph must fit");
-                assert!(error.to_string().contains("over budget"), "{error}");
-                assert_eq!(
-                    scored.len(),
-                    1,
-                    "preparation fails before publishing a neighbor"
-                );
+                assert!(error.to_string().contains("over budget"));
+                assert_eq!(scored.len(), 1);
                 let reclaimed = runtime
                     .admit_non_evictable_growth(
                         MemoryPool::IndexMemory,
                         "failed query released all credits",
                         allowance,
                     )
-                    .expect("no leaked query credits");
+                    .expect("");
                 drop((reclaimed, held));
                 let mut memory = GraphMemory::new(&runtime);
                 let mut scored = make_scored();
@@ -947,24 +943,21 @@ mod tests {
                             &mut memory,
                             &mut HashMap::new()
                         )
-                        .expect("retry"),
+                        .expect(""),
                     1
                 );
-                assert_eq!(scored.len(), 2, "edge allowance is unchanged");
-                assert!(
-                    runtime
-                        .admit_non_evictable_growth(
-                            MemoryPool::IndexMemory,
-                            "results still owned",
-                            headroom
-                        )
-                        .is_err(),
-                    "query retains its reservation"
-                );
+                assert_eq!(scored.len(), 2);
+                assert!(runtime
+                    .admit_non_evictable_growth(
+                        MemoryPool::IndexMemory,
+                        "results still owned",
+                        headroom
+                    )
+                    .is_err());
                 drop((scored, memory));
                 let _returned = runtime
                     .admit_non_evictable_growth(MemoryPool::IndexMemory, "finished query", headroom)
-                    .expect("query completion returns credits");
+                    .expect("");
             }
         }
     }
@@ -981,7 +974,7 @@ mod tests {
                     "links",
                     UnifiedEntity::graph_node(neighbor_id, "neighbor", "Node", HashMap::new()),
                 )
-                .expect("neighbor");
+                .expect("");
             let payload = Value::text("x".repeat(4096));
             let edges = (0..2048)
                 .map(|_| {
@@ -995,13 +988,13 @@ mod tests {
                     )
                 })
                 .collect();
-            store.bulk_insert("links", edges).expect("parallel edges");
+            store.bulk_insert("links", edges).expect("");
             if sealed {
                 store
                     .get_collection("links")
-                    .expect("collection")
+                    .expect("")
                     .force_seal()
-                    .expect("seal");
+                    .expect("");
             }
             runtime.refresh_memory_accounting();
             let headroom = runtime.memory_budget().resolved_bytes
@@ -1012,7 +1005,7 @@ mod tests {
                     "competing query",
                     headroom - 4 * 1024 * 1024,
                 )
-                .expect("leave bounded scratch");
+                .expect("");
             let mut scored = HashMap::from([(
                 seed.id.raw(),
                 (
@@ -1034,7 +1027,7 @@ mod tests {
                         &mut memory,
                         &mut HashMap::new()
                     )
-                    .expect("batch payloads must reuse headroom"),
+                    .expect(""),
                 1
             );
             assert_eq!(scored.len(), 2);
@@ -1046,7 +1039,7 @@ mod tests {
                     "all query credits returned",
                     headroom,
                 )
-                .expect("no leaked batch credits");
+                .expect("");
         }
     }
 
@@ -1071,7 +1064,7 @@ mod tests {
                             HashMap::new(),
                         ),
                     )
-                    .expect("node");
+                    .expect("");
             }
             for id in 1..=255 {
                 let mut edge = UnifiedEntity::graph_edge(
@@ -1083,7 +1076,7 @@ mod tests {
                     HashMap::new(),
                 );
                 edge.xmax = deleted;
-                store.insert("earlier_edges", edge).expect("hidden prefix");
+                store.insert("earlier_edges", edge).expect("");
             }
             let mut first = UnifiedEntity::graph_edge(
                 EntityId::new(1000),
@@ -1096,9 +1089,7 @@ mod tests {
             if mode == "hidden" {
                 first.xmax = deleted;
             }
-            store
-                .insert("earlier_edges", first)
-                .expect("first copy at batch boundary");
+            store.insert("earlier_edges", first).expect("");
             store
                 .insert(
                     "later_edges",
@@ -1111,7 +1102,7 @@ mod tests {
                         HashMap::new(),
                     ),
                 )
-                .expect("later copy");
+                .expect("");
             if mode == "denied" {
                 for query in [
                     "CREATE POLICY edges ON EDGES OF earlier_edges USING (false)",
@@ -1126,7 +1117,7 @@ mod tests {
             let mut graph = SearchGraphRead {
                 runtime: &runtime,
                 store: store.as_ref(),
-                snapshot: runtime.read_view().expect("read view").snapshot,
+                snapshot: runtime.read_view().expect("").snapshot,
                 collections: vec!["earlier_edges".into(), "later_edges".into(), "nodes".into()],
                 nodes: HashMap::new(),
                 endpoints: HashMap::new(),
@@ -1141,7 +1132,7 @@ mod tests {
                     &mut memory,
                     &mut policies,
                 )
-                .expect("ordered read");
+                .expect("");
             let actual: Vec<_> = neighbors
                 .iter()
                 .map(|neighbor| neighbor.logical_id.as_str())
@@ -1151,7 +1142,7 @@ mod tests {
                 "denied" => vec![],
                 _ => vec!["200"],
             };
-            assert_eq!(actual, expected, "first copy is {mode}");
+            assert_eq!(actual, expected);
         }
     }
 
@@ -1162,12 +1153,12 @@ mod tests {
             let store = runtime.db().store();
             let seed =
                 UnifiedEntity::graph_node(EntityId::new(100), "source", "Node", HashMap::new());
-            store.insert("links", seed.clone()).expect("source");
+            store.insert("links", seed.clone()).expect("");
             let mut alias =
                 UnifiedEntity::graph_node(EntityId::new(101), "old source", "Node", HashMap::new());
             alias.set_logical_id(EntityId::new(100));
             alias.xmax = 1;
-            store.insert("links", alias).expect("retained alias");
+            store.insert("links", alias).expect("");
             for id in [200, 300] {
                 store
                     .insert(
@@ -1179,7 +1170,7 @@ mod tests {
                             HashMap::new(),
                         ),
                     )
-                    .expect("destination");
+                    .expect("");
             }
             for (id, to) in [(2000, "101"), (2001, "200"), (2002, "200"), (2003, "300")] {
                 store
@@ -1194,14 +1185,14 @@ mod tests {
                             HashMap::new(),
                         ),
                     )
-                    .expect("edge");
+                    .expect("");
             }
             if sealed {
                 store
                     .get_collection("links")
-                    .expect("collection")
+                    .expect("")
                     .force_seal()
-                    .expect("seal");
+                    .expect("");
             }
             for (max_edges, expected) in [
                 (2, vec![100, 200]),
@@ -1227,10 +1218,10 @@ mod tests {
                         &mut GraphMemory::new(&runtime),
                         &mut HashMap::new(),
                     )
-                    .expect("alias-aware expansion");
+                    .expect("");
                 let mut actual: Vec<_> = scored.keys().copied().collect();
                 actual.sort_unstable();
-                assert_eq!(actual, expected, "allowance {max_edges}, sealed {sealed}");
+                assert_eq!(actual, expected);
             }
         }
     }
@@ -1243,9 +1234,7 @@ mod tests {
             let store = runtime.db().store();
             let seed =
                 UnifiedEntity::graph_node(EntityId::new(100), "source", "Node", HashMap::new());
-            store
-                .insert("links", seed.clone())
-                .expect("explicit source");
+            store.insert("links", seed.clone()).expect("");
             store
                 .insert(
                     "links",
@@ -1256,7 +1245,7 @@ mod tests {
                         HashMap::new(),
                     ),
                 )
-                .expect("destination");
+                .expect("");
             let edges = (1000..33768)
                 .map(|id| {
                     UnifiedEntity::graph_edge(
@@ -1269,15 +1258,13 @@ mod tests {
                     )
                 })
                 .collect();
-            store
-                .bulk_insert("links", edges)
-                .expect("32768 parallel edges");
+            store.bulk_insert("links", edges).expect("");
             if sealed {
                 store
                     .get_collection("links")
-                    .expect("collection")
+                    .expect("")
                     .force_seal()
-                    .expect("seal");
+                    .expect("");
             }
             runtime.refresh_memory_accounting();
             let headroom = runtime.memory_budget().resolved_bytes
@@ -1288,7 +1275,7 @@ mod tests {
                     "competing query",
                     headroom - 512 * 1024,
                 )
-                .expect("leave merge scratch");
+                .expect("");
             let mut scored = HashMap::from([(
                 100,
                 (seed, 1.0, DiscoveryMethod::GlobalScan, "links".into()),
@@ -1305,7 +1292,7 @@ mod tests {
                         &mut memory,
                         &mut HashMap::new(),
                     )
-                    .expect("deduplication must not retain every incident ID"),
+                    .expect(""),
                 1
             );
             assert_eq!(scored.len(), 2);
@@ -1317,7 +1304,7 @@ mod tests {
                     "all query credits returned",
                     headroom,
                 )
-                .expect("no leaked merge credits");
+                .expect("");
         }
     }
 
@@ -1329,9 +1316,7 @@ mod tests {
             let store = runtime.db().store();
             let seed =
                 UnifiedEntity::graph_node(EntityId::new(100), "seed", "Node", HashMap::new());
-            store
-                .insert("links", seed.clone())
-                .expect("explicit source identity");
+            store.insert("links", seed.clone()).expect("");
             for (id, payload) in [(9, 2 * 1024 * 1024), (10, 0)] {
                 store
                     .insert(
@@ -1343,7 +1328,7 @@ mod tests {
                             HashMap::from([("body".into(), Value::text("x".repeat(payload)))]),
                         ),
                     )
-                    .expect("node");
+                    .expect("");
             }
             let edges = (0..8192)
                 .map(|index| {
@@ -1357,15 +1342,13 @@ mod tests {
                     )
                 })
                 .collect();
-            store
-                .bulk_insert("links", edges)
-                .expect("parallel edges with late lexical winner");
+            store.bulk_insert("links", edges).expect("");
             if sealed {
                 store
                     .get_collection("links")
-                    .expect("collection")
+                    .expect("")
                     .force_seal()
-                    .expect("seal");
+                    .expect("");
             }
             runtime.refresh_memory_accounting();
             let headroom = runtime.memory_budget().resolved_bytes
@@ -1376,7 +1359,7 @@ mod tests {
                     "competing query",
                     headroom - 1024 * 1024,
                 )
-                .expect("leave candidate scratch");
+                .expect("");
             let mut scored = HashMap::from([(
                 seed.id.raw(),
                 (seed, 1.0, DiscoveryMethod::GlobalScan, "links".into()),
@@ -1393,7 +1376,7 @@ mod tests {
                         &mut memory,
                         &mut HashMap::new(),
                     )
-                    .expect("bounded selection must fit without cloning the unselected payload"),
+                    .expect(""),
                 1
             );
             assert_eq!(scored.len(), 2);
@@ -1406,7 +1389,7 @@ mod tests {
                     "all query credits returned",
                     headroom,
                 )
-                .expect("no leaked candidate credits");
+                .expect("");
         }
     }
 
@@ -1419,9 +1402,7 @@ mod tests {
                 let store = runtime.db().store();
                 let seed =
                     UnifiedEntity::graph_node(EntityId::new(100), "seed", "Node", HashMap::new());
-                store
-                    .insert("links", seed.clone())
-                    .expect("explicit source identity");
+                store.insert("links", seed.clone()).expect("");
                 for index in 0..degree {
                     let id = 10000 + degree - 1 - index;
                     store
@@ -1437,7 +1418,7 @@ mod tests {
                                 ]),
                             ),
                         )
-                        .expect("node");
+                        .expect("");
                     store
                         .insert(
                             "links",
@@ -1450,7 +1431,7 @@ mod tests {
                                 HashMap::new(),
                             ),
                         )
-                        .expect("edge with increasingly competitive destination");
+                        .expect("");
                 }
                 for query in [
                 "CREATE POLICY nodes ON NODES OF links USING (label = 'seed' OR properties.allowed = true)",
@@ -1462,9 +1443,9 @@ mod tests {
                 if sealed {
                     store
                         .get_collection("links")
-                        .expect("collection")
+                        .expect("")
                         .force_seal()
-                        .expect("seal");
+                        .expect("");
                 }
                 runtime.refresh_memory_accounting();
                 let headroom = runtime.memory_budget().resolved_bytes
@@ -1475,7 +1456,7 @@ mod tests {
                         "competing query",
                         headroom - 512 * 1024,
                     )
-                    .expect("leave replacement scratch");
+                    .expect("");
                 let mut scored = HashMap::from([(
                     seed.id.raw(),
                     (seed, 1.0, DiscoveryMethod::GlobalScan, "links".into()),
@@ -1492,7 +1473,7 @@ mod tests {
                             &mut memory,
                             &mut HashMap::new(),
                         )
-                        .expect("displaced policy payloads must release credits"),
+                        .expect(""),
                     1
                 );
                 assert_eq!(scored.len(), 2);
@@ -1504,7 +1485,7 @@ mod tests {
                         "all query credits returned",
                         headroom,
                     )
-                    .expect("no leaked policy payload credits");
+                    .expect("");
             }
         }
     }
@@ -1518,11 +1499,11 @@ mod tests {
                 "links",
                 UnifiedEntity::graph_node(EntityId::new(11), "destination", "Node", HashMap::new()),
             )
-            .expect("destination");
+            .expect("");
         let graph = SearchGraphRead {
             runtime: &runtime,
             store: store.as_ref(),
-            snapshot: runtime.read_view().expect("read view").snapshot,
+            snapshot: runtime.read_view().expect("").snapshot,
             collections: vec!["links".into()],
             nodes: HashMap::new(),
             endpoints: HashMap::new(),
@@ -1530,9 +1511,9 @@ mod tests {
         };
         let mut memory = GraphMemory::new(&runtime);
         let mut selection = SearchGraphSelection::new(1, &memory);
-        selection.admit_slot().expect("candidate slot");
+        selection.admit_slot().expect("");
         let mut candidate_memory = memory.scratch();
-        candidate_memory.entry::<()>(45).expect("candidate strings");
+        candidate_memory.entry::<()>(45).expect("");
         let mut hydrated = HashMap::new();
         let mut policies = HashMap::new();
         selection
@@ -1552,7 +1533,7 @@ mod tests {
                 &mut memory,
                 &mut policies,
             )
-            .expect("unrestricted candidate");
+            .expect("");
         for query in [
             "CREATE POLICY nodes ON NODES OF links USING (false)",
             "ALTER TABLE links ENABLE ROW LEVEL SECURITY",
@@ -1562,7 +1543,7 @@ mod tests {
         let error = selection
             .finish(&graph, &mut hydrated, &mut memory, &mut policies)
             .err()
-            .expect("invalidated prefix must fail");
+            .expect("");
         assert!(error.to_string().contains("graph candidate changed"));
         assert!(hydrated.is_empty());
     }
@@ -1580,7 +1561,7 @@ mod tests {
                     "Node",
                     HashMap::from([("allowed".into(), Value::Boolean(allowed))]),
                 );
-                store.insert("links", entity.clone()).expect("node");
+                store.insert("links", entity.clone()).expect("");
                 if id >= 100 {
                     seeds.insert(
                         id,
@@ -1603,7 +1584,7 @@ mod tests {
                     .insert(
                         "links",
                         UnifiedEntity::graph_edge(
-                            EntityId::new(1000 + u64::try_from(index).expect("small edge index")),
+                            EntityId::new(1000 + u64::try_from(index).expect("")),
                             "step",
                             from.to_string(),
                             to.to_string(),
@@ -1611,7 +1592,7 @@ mod tests {
                             HashMap::new(),
                         ),
                     )
-                    .expect("edge");
+                    .expect("");
             }
             for query in [
                 "CREATE POLICY nodes ON NODES OF links USING (properties.allowed = true)",
@@ -1623,9 +1604,9 @@ mod tests {
             if sealed {
                 store
                     .get_collection("links")
-                    .expect("collection")
+                    .expect("")
                     .force_seal()
-                    .expect("seal");
+                    .expect("");
             }
             for (max_edges, expected) in [
                 (1, vec![100, 200]),
@@ -1644,13 +1625,10 @@ mod tests {
                         &mut GraphMemory::new(&runtime),
                         &mut HashMap::new(),
                     )
-                    .expect("ordered expansion with cached source revisits");
+                    .expect("");
                 let mut actual: Vec<_> = scored.keys().copied().collect();
                 actual.sort_unstable();
-                assert_eq!(
-                    actual, expected,
-                    "edge allowance {max_edges}, sealed {sealed}"
-                );
+                assert_eq!(actual, expected);
                 for id in [100, 200] {
                     assert!(matches!(scored[&id].2, DiscoveryMethod::GlobalScan));
                 }
@@ -1682,10 +1660,8 @@ mod tests {
                     "Node",
                     HashMap::new(),
                 );
-                store.insert("links", seed.clone()).expect("source");
-                store
-                    .insert("links", neighbor.clone())
-                    .expect("destination");
+                store.insert("links", seed.clone()).expect("");
+                store.insert("links", neighbor.clone()).expect("");
                 let edges = (0..2048)
                     .map(|_| {
                         UnifiedEntity::graph_edge(
@@ -1698,7 +1674,7 @@ mod tests {
                         )
                     })
                     .collect();
-                store.bulk_insert("links", edges).expect("parallel edges");
+                store.bulk_insert("links", edges).expect("");
                 expected.push(neighbor.id.raw());
                 scored.insert(
                     seed.id.raw(),
@@ -1708,9 +1684,9 @@ mod tests {
             if sealed {
                 store
                     .get_collection("links")
-                    .expect("collection")
+                    .expect("")
                     .force_seal()
-                    .expect("seal");
+                    .expect("");
             }
             runtime.refresh_memory_accounting();
             let headroom = runtime.memory_budget().resolved_bytes
@@ -1721,7 +1697,7 @@ mod tests {
                     "competing query",
                     headroom - 2 * 1024 * 1024,
                 )
-                .expect("leave adjacency scratch");
+                .expect("");
             let mut memory = GraphMemory::new(&runtime);
             assert_eq!(
                 runtime
@@ -1734,7 +1710,7 @@ mod tests {
                         &mut memory,
                         &mut HashMap::new(),
                     )
-                    .expect("discarded adjacency must release query credits"),
+                    .expect(""),
                 8
             );
             assert_eq!(scored.len(), 16);
@@ -1746,7 +1722,7 @@ mod tests {
                     "all query credits returned",
                     headroom,
                 )
-                .expect("no leaked adjacency credits");
+                .expect("");
         }
     }
 
@@ -1764,7 +1740,7 @@ mod tests {
                     "other query",
                     headroom - allowance,
                 )
-                .expect("small query allowance");
+                .expect("");
             let mut scored = HashMap::from([(
                 seed.id.raw(),
                 (seed, 1.0, DiscoveryMethod::GlobalScan, "links".into()),
@@ -1780,7 +1756,7 @@ mod tests {
                         &mut GraphMemory::new(&runtime),
                         &mut HashMap::new()
                     )
-                    .expect("nested scopes share credits"),
+                    .expect(""),
                 1
             );
             drop((scored, held));
@@ -1800,33 +1776,26 @@ mod tests {
                 "other operation",
                 headroom - 64 * 1024,
             )
-            .expect("query allowance");
+            .expect("");
         let mut memory = GraphMemory::new(&runtime);
-        memory.admit(16 * 1024).expect("retained results");
+        memory.admit(16 * 1024).expect("");
         let mut active = memory.scratch();
-        active.admit(16 * 1024).expect("live temporary buffer");
+        active.admit(16 * 1024).expect("");
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut temporary = memory.scratch();
-            temporary.admit(32 * 1024).expect("remaining credits");
-            assert!(
-                memory.admit(1).is_err(),
-                "active temporary credits cannot be reused"
-            );
-            panic!("cancel temporary work");
+            temporary.admit(32 * 1024).expect("");
+            assert!(memory.admit(1).is_err());
+            panic!();
         }));
         assert!(failed.is_err());
-        memory
-            .admit(32 * 1024)
-            .expect("only unwound scope credits return");
-        assert!(memory.admit(1).is_err(), "active scope remains charged");
+        memory.admit(32 * 1024).expect("");
+        assert!(memory.admit(1).is_err());
         drop(active);
-        memory
-            .admit(16 * 1024)
-            .expect("last scope returns its credits");
+        memory.admit(16 * 1024).expect("");
         drop((memory, held));
         let _returned = runtime
             .admit_non_evictable_growth(MemoryPool::IndexMemory, "finished query", headroom)
-            .expect("runtime guard finally released");
+            .expect("");
     }
 
     #[test]
@@ -1854,15 +1823,13 @@ mod tests {
                 "competing operation",
                 headroom - 4096,
             )
-            .expect("reserve");
+            .expect("");
         let error = runtime
             .search_context(request.clone())
             .expect_err("no partial public result");
-        assert!(error.to_string().contains("over budget"), "{error}");
+        assert!(error.to_string().contains("over budget"));
         drop(held);
-        let result = runtime
-            .search_context(request)
-            .expect("retry public search");
+        let result = runtime.search_context(request).expect("");
         assert_eq!(result.graph.nodes.len(), 2);
         assert_eq!(result.summary.expanded_via_graph, 1);
     }
@@ -1893,7 +1860,7 @@ mod tests {
                     RefType::RelatedTo,
                 ));
             }
-            store.insert("links", node).expect("payload");
+            store.insert("links", node).expect("");
             runtime.refresh_memory_accounting();
             let headroom = runtime.memory_budget().resolved_bytes
                 - runtime.memory_accounting().total_used_bytes();
@@ -1903,14 +1870,14 @@ mod tests {
                     "other query",
                     headroom - 64 * 1024,
                 )
-                .expect("reserve");
+                .expect("");
             assert!(GraphMemory::new(&runtime)
                 .entity(store.as_ref(), "links", id)
                 .is_err());
             drop(held);
             assert!(GraphMemory::new(&runtime)
                 .entity(store.as_ref(), "links", id)
-                .expect("payload now fits")
+                .expect("")
                 .is_some());
         }
     }
@@ -1931,10 +1898,7 @@ mod tests {
                 scope.spawn(move || {
                     let mut memory = GraphMemory::new(&runtime);
                     barrier.wait();
-                    if memory
-                        .admit(usize::try_from(headroom).expect("headroom fits usize"))
-                        .is_ok()
-                    {
+                    if memory.admit(usize::try_from(headroom).expect("")).is_ok() {
                         admitted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     barrier.wait();
@@ -1945,31 +1909,31 @@ mod tests {
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut memory = GraphMemory::new(&runtime);
             memory
-                .admit(usize::try_from(headroom).expect("headroom"))
-                .expect("all credits reusable");
-            panic!("query unwind");
+                .admit(usize::try_from(headroom).expect(""))
+                .expect("");
+            panic!();
         }));
         assert!(unwound.is_err());
         GraphMemory::new(&runtime)
-            .admit(usize::try_from(headroom).expect("headroom"))
-            .expect("unwind releases all credits");
+            .admit(usize::try_from(headroom).expect(""))
+            .expect("");
     }
 
     #[test]
     fn expansion_propagates_budget_failure_and_scope_recovers() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let store = runtime.db().store();
         store.get_or_create_collection("links");
         let id = store.next_entity_id();
         let node = UnifiedEntity::graph_node(id, "seed", "Node", HashMap::new());
-        store.insert("links", node.clone()).expect("seed");
+        store.insert("links", node.clone()).expect("");
         let mut scored = HashMap::from([(
             id.raw(),
             (node, 1.0, DiscoveryMethod::GlobalScan, "links".into()),
         )]);
         let mut policies = HashMap::new();
         {
-            let _budget = function_budget::Scope::enter(1, 10_000).expect("budget");
+            let _budget = function_budget::Scope::enter(1, 10_000).expect("");
             let error = runtime
                 .search_context_expand_graph(
                     &mut scored,
@@ -1981,10 +1945,7 @@ mod tests {
                     &mut policies,
                 )
                 .expect_err("indexed expansion exceeds budget");
-            assert!(
-                error.to_string().contains("execution work_max exceeded"),
-                "{error}"
-            );
+            assert!(error.to_string().contains("execution work_max exceeded"));
         }
         assert_eq!(
             runtime
@@ -1997,7 +1958,7 @@ mod tests {
                     &mut GraphMemory::new(&runtime),
                     &mut policies
                 )
-                .expect("scope restored"),
+                .expect(""),
             0
         );
     }
@@ -2005,19 +1966,19 @@ mod tests {
     #[test]
     fn indexed_expansion_budget_ignores_unreachable_graph() {
         for sealed in [false, true] {
-            let runtime = RedDBRuntime::in_memory().expect("runtime");
+            let runtime = RedDBRuntime::in_memory().expect("");
             let store = runtime.db().store();
             store.get_or_create_collection("links");
             let seed_id = store.next_entity_id();
             let seed = UnifiedEntity::graph_node(seed_id, "seed", "Node", HashMap::new());
-            store.insert("links", seed.clone()).expect("seed");
+            store.insert("links", seed.clone()).expect("");
             let neighbor_id = store.next_entity_id();
             store
                 .insert(
                     "links",
                     UnifiedEntity::graph_node(neighbor_id, "neighbor", "Node", HashMap::new()),
                 )
-                .expect("neighbor");
+                .expect("");
             store
                 .insert(
                     "links",
@@ -2030,7 +1991,7 @@ mod tests {
                         HashMap::new(),
                     ),
                 )
-                .expect("edge");
+                .expect("");
             let mut unrelated = Vec::new();
             for _ in 0..4096 {
                 let id = store.next_entity_id();
@@ -2049,22 +2010,20 @@ mod tests {
                     HashMap::new(),
                 ));
             }
-            store
-                .bulk_insert("links", unrelated)
-                .expect("unreachable graph");
+            store.bulk_insert("links", unrelated).expect("");
             if sealed {
                 store
                     .get_collection("links")
-                    .expect("collection")
+                    .expect("")
                     .force_seal()
-                    .expect("seal");
+                    .expect("");
             }
             let mut scored = HashMap::from([(
                 seed_id.raw(),
                 (seed, 1.0, DiscoveryMethod::GlobalScan, "links".into()),
             )]);
             let scope = BTreeSet::from(["links".into()]);
-            let _budget = function_budget::Scope::enter(128, 10_000).expect("budget");
+            let _budget = function_budget::Scope::enter(128, 10_000).expect("");
             assert_eq!(
                 runtime
                     .search_context_expand_graph(
@@ -2076,7 +2035,7 @@ mod tests {
                         &mut GraphMemory::new(&runtime),
                         &mut HashMap::new(),
                     )
-                    .expect("unrelated entities do not consume candidate budget"),
+                    .expect(""),
                 1
             );
             assert!(scored.contains_key(&neighbor_id.raw()));
@@ -2098,11 +2057,11 @@ mod tests {
         RedDBRuntime::with_options(
             RedDBOptions::persistent(path)
                 .with_storage_profile(crate::StorageDeployPreset::Embedded.selection())
-                .expect("paged storage profile")
+                .expect("")
                 .with_bounded_disk_residency(true)
                 .with_memory_budget(1 << 30),
         )
-        .expect("persistent graph runtime")
+        .expect("")
     }
 
     fn execute(runtime: &RedDBRuntime, query: &str) {
@@ -2157,13 +2116,13 @@ mod tests {
                 min_score: Some(0.0),
                 ..Default::default()
             })
-            .expect("context search");
+            .expect("");
         let (reached, direct): (Vec<_>, Vec<_>) = result
             .graph
             .nodes
             .iter()
             .partition(|node| matches!(node.discovery, DiscoveryMethod::GraphTraversal { .. }));
-        assert_eq!(direct.len(), 1, "the search found the seed itself");
+        assert_eq!(direct.len(), 1);
         labels(reached.into_iter().map(|node| &node.entity))
     }
 
@@ -2171,7 +2130,7 @@ mod tests {
         let mut labels: Vec<_> = nodes
             .map(|node| match &node.kind {
                 EntityKind::GraphNode(kind) => kind.label.clone(),
-                other => panic!("{other:?} is not a node"),
+                other => panic!("{other:?}"),
             })
             .collect();
         labels.sort();
@@ -2179,8 +2138,8 @@ mod tests {
     }
 
     fn expanded(runtime: &RedDBRuntime, max_edges: usize) -> Vec<String> {
-        let seed = crate::runtime::graph_dsl::resolve_graph_node_properties(runtime, "seed")
-            .expect("seed");
+        let seed =
+            crate::runtime::graph_dsl::resolve_graph_node_properties(runtime, "seed").expect("");
         let id = seed.id.raw();
         let mut scored = HashMap::from([(
             id,
@@ -2196,7 +2155,7 @@ mod tests {
                 &mut GraphMemory::new(runtime),
                 &mut HashMap::new(),
             )
-            .expect("expansion");
+            .expect("");
         scored.remove(&id);
         labels(scored.values().map(|(entity, ..)| entity))
     }
@@ -2208,7 +2167,7 @@ mod tests {
             .get_collection(collection)
             .expect(collection)
             .try_with_pinned_backing(|base| Ok(base.total_entities() > 0))
-            .expect("read base")
+            .expect("")
             .unwrap_or(false)
     }
 
@@ -2219,7 +2178,7 @@ mod tests {
         store.context_index().set_collection_enabled("disk", true);
         insert_nodes(&runtime, "disk", &["seed", "near", "far"]);
         insert_edges(&runtime, "disk", &[("seed", "near"), ("near", "far")]);
-        runtime.checkpoint().expect("move the graph to disk");
+        runtime.checkpoint().expect("");
         assert!(is_on_disk(&runtime, "disk"));
         if memory_collection != "disk" {
             execute(&runtime, &format!("CREATE GRAPH {memory_collection}"));
@@ -2234,21 +2193,21 @@ mod tests {
     #[test]
     fn b182_context_search_expands_over_edges_on_disk() {
         for memory_collection in ["disk", "memory"] {
-            let directory = tempfile::tempdir().expect("temporary database");
+            let directory = tempfile::tempdir().expect("");
             let path = directory.path().join("graph.rdb");
             let runtime = paged_fixture(&path, memory_collection);
-            assert_eq!(reached(&runtime, None, 20), EVERYTHING, "partly on disk");
-            runtime.checkpoint().expect("move everything to disk");
-            assert_eq!(reached(&runtime, None, 20), EVERYTHING, "all on disk");
+            assert_eq!(reached(&runtime, None, 20), EVERYTHING);
+            runtime.checkpoint().expect("");
+            assert_eq!(reached(&runtime, None, 20), EVERYTHING);
             drop(runtime);
             let runtime = open_paged(&path);
-            assert_eq!(expanded(&runtime, 20), EVERYTHING, "reopened");
+            assert_eq!(expanded(&runtime, 20), EVERYTHING);
         }
     }
 
     #[test]
     fn b182_edge_limit_picks_the_same_nodes_on_disk_and_in_memory() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let runtime = open_paged(&directory.path().join("graph.rdb"));
         execute(&runtime, "CREATE GRAPH disk");
         let others: Vec<String> = (0..300).map(|index| format!("n{index}")).collect();
@@ -2263,30 +2222,28 @@ mod tests {
         let in_memory = limits.map(|limit| expanded(&runtime, limit));
         assert_eq!(in_memory[4].len(), 300);
         assert!(!is_on_disk(&runtime, "disk"));
-        runtime.checkpoint().expect("move the graph to disk");
+        runtime.checkpoint().expect("");
         assert!(is_on_disk(&runtime, "disk"));
         assert_eq!(limits.map(|limit| expanded(&runtime, limit)), in_memory);
     }
 
     #[test]
     fn b182_edges_to_old_node_versions_on_disk_still_lead_to_the_node() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("graph.rdb");
         let runtime = open_paged(&path);
         execute(&runtime, "CREATE GRAPH disk");
         insert_nodes(&runtime, "disk", &["seed", "near"]);
-        runtime
-            .vcs_set_versioned("disk", true)
-            .expect("keep versions");
+        runtime.vcs_set_versioned("disk", true).expect("");
         let physical = |runtime: &RedDBRuntime| {
             crate::runtime::graph_dsl::resolve_graph_node_properties(runtime, "near")
-                .expect("near")
+                .expect("")
                 .id
         };
         let update = "UPDATE disk NODES SET score = 1 WHERE label = 'near'";
         execute(&runtime, update);
         let old = physical(&runtime);
-        assert_ne!(old.raw(), node_id(&runtime, "near"), "a second version");
+        assert_ne!(old.raw(), node_id(&runtime, "near"));
         let seed = node_id(&runtime, "seed");
         let store = runtime.db().store();
         store
@@ -2301,40 +2258,38 @@ mod tests {
                     HashMap::new(),
                 ),
             )
-            .expect("edge to the physical ID");
+            .expect("");
         execute(&runtime, update);
-        assert_ne!(physical(&runtime), old, "a third version");
-        assert_eq!(expanded(&runtime, 20), ["near"], "in memory");
-        runtime.checkpoint().expect("move the graph to disk");
+        assert_ne!(physical(&runtime), old);
+        assert_eq!(expanded(&runtime, 20), ["near"]);
+        runtime.checkpoint().expect("");
         assert!(is_on_disk(&runtime, "disk"));
-        assert_eq!(expanded(&runtime, 20), ["near"], "on disk");
+        assert_eq!(expanded(&runtime, 20), ["near"]);
         execute(&runtime, "DELETE FROM disk WHERE label = 'near'");
-        assert!(expanded(&runtime, 20).is_empty(), "deleted");
+        assert!(expanded(&runtime, 20).is_empty());
     }
 
     fn remove_old_versions(runtime: &RedDBRuntime) {
         let collections = runtime.db().store().list_collections().len();
         for _ in 0..4 * collections {
-            assert!(runtime.try_reclaim_history_tick(), "the cleanup runs");
+            assert!(runtime.try_reclaim_history_tick());
         }
     }
 
     #[test]
     fn the_cleanup_keeps_the_node_versions_that_edges_name() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let mut runtime = open_paged(&directory.path().join("graph.rdb"));
         runtime.stop_background_tasks_for_test();
         execute(&runtime, "CREATE GRAPH disk");
         insert_nodes(&runtime, "disk", &["seed", "near"]);
-        runtime
-            .vcs_set_versioned("disk", true)
-            .expect("keep versions");
+        runtime.vcs_set_versioned("disk", true).expect("");
         let update = "UPDATE disk NODES SET score = 1 WHERE label = 'near'";
         execute(&runtime, update);
         let old = crate::runtime::graph_dsl::resolve_graph_node_properties(&runtime, "near")
-            .expect("near")
+            .expect("")
             .id;
-        assert_ne!(old.raw(), node_id(&runtime, "near"), "a second version");
+        assert_ne!(old.raw(), node_id(&runtime, "near"));
         let seed = node_id(&runtime, "seed");
         execute(
             &runtime,
@@ -2345,23 +2300,21 @@ mod tests {
         );
         execute(&runtime, update);
         remove_old_versions(&runtime);
-        assert_eq!(expanded(&runtime, 20), ["near"], "in memory");
-        runtime.checkpoint().expect("move the graph to disk");
+        assert_eq!(expanded(&runtime, 20), ["near"]);
+        runtime.checkpoint().expect("");
         assert!(is_on_disk(&runtime, "disk"));
         remove_old_versions(&runtime);
-        assert_eq!(expanded(&runtime, 20), ["near"], "on disk");
+        assert_eq!(expanded(&runtime, 20), ["near"]);
     }
 
     #[test]
     fn the_cleanup_keeps_the_node_versions_that_labels_name() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let mut runtime = open_paged(&directory.path().join("graph.rdb"));
         runtime.stop_background_tasks_for_test();
         execute(&runtime, "CREATE GRAPH disk");
         insert_nodes(&runtime, "disk", &["seed", "near"]);
-        runtime
-            .vcs_set_versioned("disk", true)
-            .expect("keep versions");
+        runtime.vcs_set_versioned("disk", true).expect("");
         execute(
             &runtime,
             "UPDATE disk NODES SET score = 1 WHERE label = 'near'",
@@ -2379,7 +2332,7 @@ mod tests {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
         use crate::runtime::statement_frame::{StatementExecutionFrame, StatementIdentity};
 
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("graph.rdb");
         let mut runtime = open_paged(&path);
         execute(&runtime, "CREATE GRAPH g");
@@ -2406,7 +2359,7 @@ mod tests {
             rows.iter().filter(|row| *row == label).count()
         };
         for label in ["seed", "near", "gone", "again", "cut"] {
-            assert_eq!(rows_with(&runtime, label), 1, "{label} at the start");
+            assert_eq!(rows_with(&runtime, label), 1);
         }
         for (changes, end) in [
             (
@@ -2436,15 +2389,12 @@ mod tests {
         }
         let check_hidden = |runtime: &RedDBRuntime, labels: &[&str], when: &str| {
             for &hidden in labels {
-                assert_eq!(rows_with(runtime, hidden), 0, "{hidden} {when}");
+                assert_eq!(rows_with(runtime, hidden), 0);
                 let error = match runtime.execute_query(&edge("never", hidden)) {
-                    Ok(_) => panic!("an edge leads to {hidden} {when}"),
+                    Ok(_) => panic!("{hidden} {when}"),
                     Err(error) => error.to_string(),
                 };
-                assert!(
-                    error.contains("no graph node with label"),
-                    "{hidden} {when}: {error}"
-                );
+                assert!(error.contains("no graph node with label"));
             }
         };
         let ended = ["gone", "undone", "cut", "open"];
@@ -2456,21 +2406,21 @@ mod tests {
         let check = |runtime: &RedDBRuntime, when: &str| {
             check_hidden(runtime, &ended, when);
             for seen in ["seed", "near", "again"] {
-                assert_eq!(rows_with(runtime, seen), 1, "{seen} {when}");
+                assert_eq!(rows_with(runtime, seen), 1);
             }
             let rows = shown(runtime, "SELECT label FROM g", "label").len();
             let count = shown(runtime, "SELECT COUNT(*) AS n FROM g", "n");
-            assert_eq!(count, [rows.to_string()], "{when}");
+            assert_eq!(count, [rows.to_string()]);
             let found = {
                 let _view = StatementExecutionFrame::build(
                     runtime,
                     StatementIdentity::UncachedText("SEARCH CONTEXT"),
                 )
-                .expect("snapshot")
+                .expect("")
                 .install(runtime);
                 expanded(runtime, 20)
             };
-            assert_eq!(found, ["again", "near"], "{when}");
+            assert_eq!(found, ["again", "near"]);
             execute(runtime, &edge("step", "again"));
             execute(runtime, &edge("step", "near"));
         };
@@ -2478,7 +2428,7 @@ mod tests {
         drop(runtime);
         runtime = open_paged(&path);
         check(&runtime, "after a restart");
-        runtime.checkpoint().expect("move the graph to disk");
+        runtime.checkpoint().expect("");
         assert!(is_on_disk(&runtime, "g"));
         check(&runtime, "on disk");
         drop(runtime);
@@ -2487,7 +2437,7 @@ mod tests {
 
     #[test]
     fn b182_checkpoint_during_the_search_does_not_lose_edges() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let runtime = open_paged(&directory.path().join("graph.rdb"));
         execute(&runtime, "CREATE GRAPH disk");
         insert_nodes(&runtime, "disk", &["seed", "near", "far"]);
@@ -2495,19 +2445,11 @@ mod tests {
         assert!(!is_on_disk(&runtime, "disk"));
         let checkpointing = runtime.clone();
         BEFORE_INDEX_READ.set(Some(Box::new(move || {
-            checkpointing
-                .checkpoint()
-                .expect("checkpoint during search");
+            checkpointing.checkpoint().expect("");
         })));
         assert_eq!(reached(&runtime, Some(&["disk"]), 20), ["far", "near"]);
-        assert!(
-            BEFORE_INDEX_READ.take().is_none(),
-            "the search used the indexes"
-        );
-        assert!(
-            is_on_disk(&runtime, "disk"),
-            "the checkpoint moved the graph"
-        );
+        assert!(BEFORE_INDEX_READ.take().is_none());
+        assert!(is_on_disk(&runtime, "disk"));
     }
 
     #[test]
@@ -2517,9 +2459,9 @@ mod tests {
         use crate::auth::{AuthConfig, AuthStore, Role, UserId};
         use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
 
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let runtime = paged_fixture(&directory.path().join("graph.rdb"), "memory");
-        runtime.checkpoint().expect("move everything to disk");
+        runtime.checkpoint().expect("");
         assert!(is_on_disk(&runtime, "memory"));
         assert_eq!(reached(&runtime, Some(&["disk"]), 20), ["far", "near"]);
 
@@ -2532,16 +2474,15 @@ mod tests {
         const DENY: &str =
             r#",{"effect":"deny","actions":["select"],"resources":["collection:memory"]}"#;
         for (user, deny) in [("full", ""), ("limited", DENY)] {
-            auth.create_user(user, "password", Role::Write)
-                .expect("user");
+            auth.create_user(user, "password", Role::Write).expect("");
             let policy = format!(r#"{{"id":"p_{user}","version":1,"statements":[{ALLOW}{deny}]}}"#);
-            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-                .expect("put policy");
+            auth.put_policy(Policy::from_json_str(&policy).expect(""))
+                .expect("");
             auth.attach_policy(
                 PrincipalRef::User(UserId::platform(user)),
                 &format!("p_{user}"),
             )
-            .expect("attach policy");
+            .expect("");
         }
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
         runtime.set_auth_store(auth);
@@ -2563,12 +2504,12 @@ mod tests {
         ] {
             execute(&runtime, query);
         }
-        assert_eq!(as_user("full"), ["near"], "hidden node");
+        assert_eq!(as_user("full"), ["near"]);
         execute(&runtime, "DROP POLICY edges ON disk");
         execute(
             &runtime,
             "CREATE POLICY edges ON EDGES OF disk USING (false)",
         );
-        assert!(as_user("full").is_empty(), "hidden edges");
+        assert!(as_user("full").is_empty());
     }
 }

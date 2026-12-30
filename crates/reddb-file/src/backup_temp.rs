@@ -111,7 +111,7 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("reddb-file-backup-temp-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("create temp root");
+        fs::create_dir_all(&root).expect("");
 
         let temp = BackupTempJsonFile::with_clock(
             &root,
@@ -127,9 +127,9 @@ mod tests {
             temp.path(),
             root.join("reddb-json-object-7-10-20-99-3.json").as_path()
         );
-        assert_eq!(temp.write_bytes(b"{\"ok\":true}").expect("write"), 11);
-        assert_eq!(temp.read_bytes().expect("read"), b"{\"ok\":true}");
-        temp.cleanup().expect("cleanup");
+        assert_eq!(temp.write_bytes(b"{\"ok\":true}").expect(""), 11);
+        assert_eq!(temp.read_bytes().expect(""), b"{\"ok\":true}");
+        temp.cleanup().expect("");
         assert!(!temp.path().exists());
 
         let _ = fs::remove_dir_all(&root);
@@ -142,7 +142,7 @@ mod tests {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("create temp root");
+        fs::create_dir_all(&root).expect("");
 
         let temp = BackupTempJsonFile::with_clock(
             &root,
@@ -154,7 +154,7 @@ mod tests {
             None,
         );
 
-        temp.cleanup().expect("missing cleanup");
+        temp.cleanup().expect("");
         assert!(!temp.path().exists());
 
         let _ = fs::remove_dir_all(&root);

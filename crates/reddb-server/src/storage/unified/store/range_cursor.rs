@@ -171,7 +171,7 @@ mod tests {
         assert_eq!(hashed, format!("3:7:42:{}", "2a".repeat(32)));
         assert_eq!(RangeCursor::decode(&hashed.replace('a', "x")), None);
         for text in ["", "3:7", "3:7:41:0", "3:7:41:", "3:7:-1", "3:x:41"] {
-            assert_eq!(RangeCursor::decode(text), None, "{text}");
+            assert_eq!(RangeCursor::decode(text), None);
         }
         assert_eq!(RangeCursor::decode(&format!("{hashed}:0")), None);
         assert_eq!(RangeCursor::decode(&hashed[..hashed.len() - 2]), None);
@@ -193,9 +193,9 @@ mod tests {
         assert_eq!(store.range_cursor("items", 5).unwrap(), None);
         let rows = store
             .get_collection(RANGE_CURSOR_COLLECTION)
-            .expect("cursor collection")
+            .expect("")
             .count();
-        assert_eq!(rows, 2, "an update must not leave the stale row behind");
+        assert_eq!(rows, 2);
     }
 
     #[test]
@@ -233,7 +233,7 @@ mod tests {
         assert_eq!(
             store
                 .range_cursor_with_committed_lsn("legacy_items", 3)
-                .expect("read legacy text cursor"),
+                .expect(""),
             Some((legacy, 0))
         );
     }
@@ -277,80 +277,50 @@ mod tests {
     #[test]
     fn store_range_cursor_preserves_and_monotonically_advances_committed_lsn() {
         let store = UnifiedStore::new();
+        assert_eq!(store.range_committed_lsn("orders", 7).expect(""), 0);
         assert_eq!(
-            store
-                .range_committed_lsn("orders", 7)
-                .expect("read initial committed_lsn"),
-            0
-        );
-        assert_eq!(
-            store
-                .stage_range_committed_lsn("orders", 7, 10)
-                .expect("advance absent cursor"),
+            store.stage_range_committed_lsn("orders", 7, 10).expect(""),
             0
         );
         store
             .stage_range_cursor_with_committed_lsn("orders", 7, Some((cursor(42), 40)))
-            .expect("stage cursor v2");
+            .expect("");
         assert_eq!(
             store
                 .range_cursor_with_committed_lsn("orders", 7)
-                .expect("read cursor v2"),
+                .expect(""),
             Some((cursor(42), 40))
         );
-        assert_eq!(
-            store
-                .range_committed_lsn("orders", 7)
-                .expect("read committed_lsn"),
-            40
-        );
+        assert_eq!(store.range_committed_lsn("orders", 7).expect(""), 40);
         store
             .stage_range_cursor("orders", 7, Some(cursor(45)))
-            .expect("update cursor");
+            .expect("");
         assert_eq!(
             store
                 .range_cursor_with_committed_lsn("orders", 7)
-                .expect("read preserved committed_lsn"),
+                .expect(""),
             Some((cursor(45), 40))
         );
         assert_eq!(
-            store
-                .stage_range_committed_lsn("orders", 7, 30)
-                .expect("refuse regression"),
+            store.stage_range_committed_lsn("orders", 7, 30).expect(""),
             40
         );
         assert_eq!(
-            store
-                .stage_range_committed_lsn("orders", 7, 44)
-                .expect("advance committed_lsn"),
+            store.stage_range_committed_lsn("orders", 7, 44).expect(""),
             44
         );
         assert_eq!(
-            store
-                .stage_range_committed_lsn("orders", 7, 999)
-                .expect("clamp to applied lsn"),
+            store.stage_range_committed_lsn("orders", 7, 999).expect(""),
             45
         );
-        assert_eq!(
-            store
-                .range_committed_lsn("orders", 7)
-                .expect("read clamped committed_lsn"),
-            45
-        );
-        store
-            .stage_range_cursor("orders", 7, None)
-            .expect("clear cursor");
+        assert_eq!(store.range_committed_lsn("orders", 7).expect(""), 45);
+        store.stage_range_cursor("orders", 7, None).expect("");
         assert_eq!(
             store
                 .range_cursor_with_committed_lsn("orders", 7)
-                .expect("read cleared cursor"),
+                .expect(""),
             None
         );
-        assert_eq!(
-            store
-                .range_committed_lsn("orders", 7)
-                .expect("read cleared committed_lsn"),
-            0
-        );
+        assert_eq!(store.range_committed_lsn("orders", 7).expect(""), 0);
     }
 }

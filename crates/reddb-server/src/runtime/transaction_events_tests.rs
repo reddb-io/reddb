@@ -19,8 +19,8 @@ fn events(rt: &RedDBRuntime) -> Vec<String> {
             let Some(Value::Json(bytes)) = record.get("payload") else {
                 panic!("payload: {:?}", record.get("payload"))
             };
-            let event: JsonValue = crate::json::from_slice(bytes).expect("payload");
-            let op = event.get("op").and_then(JsonValue::as_str).expect("op");
+            let event: JsonValue = crate::json::from_slice(bytes).expect("");
+            let op = event.get("op").and_then(JsonValue::as_str).expect("");
             if op == "update" {
                 return op.to_string();
             }
@@ -46,7 +46,7 @@ fn change_log(rt: &RedDBRuntime, since: u64) -> Vec<ChangeOperation> {
 }
 
 fn table(documents: bool, options: RedDBOptions) -> RedDBRuntime {
-    let rt = RedDBRuntime::with_options(options).expect("runtime");
+    let rt = RedDBRuntime::with_options(options).expect("");
     run(&rt, 2, "CREATE TABLE other (id INT)");
     run(&rt, 2, "INSERT INTO other (id) VALUES (1)");
     if documents {
@@ -148,7 +148,7 @@ fn a_delete_in_a_transaction_sends_its_events_with_the_commit() {
                 for sql in &statements {
                     run(&rt, 1, sql);
                 }
-                assert!(events(&rt).is_empty(), "before the end: {state}");
+                assert!(events(&rt).is_empty());
                 run(&rt, 1, end);
                 let (expected, deleted) = if end == "COMMIT" {
                     (expected.clone(), deleted)
@@ -159,10 +159,10 @@ fn a_delete_in_a_transaction_sends_its_events_with_the_commit() {
                 if statements[0] == "DELETE FROM t" {
                     sent.sort();
                 }
-                assert_eq!(sent, expected, "{state}");
+                assert_eq!(sent, expected);
                 let logged = change_log(&rt, since);
                 let deletes = |change: &&ChangeOperation| **change == ChangeOperation::Delete;
-                assert_eq!(logged.iter().filter(deletes).count(), deleted, "{state}");
+                assert_eq!(logged.iter().filter(deletes).count(), deleted);
             }
         }
     }
@@ -187,9 +187,9 @@ fn two_rows_with_the_same_id_have_two_events() {
             let Some(Value::Json(bytes)) = record.get("payload") else {
                 panic!("payload: {:?}", record.get("payload"))
             };
-            let event: JsonValue = crate::json::from_slice(bytes).expect("payload");
+            let event: JsonValue = crate::json::from_slice(bytes).expect("");
             let id = event.get("event_id").and_then(JsonValue::as_str);
-            id.expect("event_id").to_string()
+            id.expect("").to_string()
         })
         .collect();
     assert_eq!(ids.len(), 2);
@@ -197,14 +197,14 @@ fn two_rows_with_the_same_id_have_two_events() {
 
 #[test]
 fn an_event_of_a_delete_in_a_transaction_survives_a_restart() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("events.rdb");
     let rt = table(false, RedDBOptions::persistent(&path));
     run(&rt, 1, "BEGIN");
     run(&rt, 1, "DELETE FROM t WHERE id = 1");
     run(&rt, 1, "COMMIT");
     drop(rt);
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     assert_eq!(events(&rt), ["delete 1"]);
     let left = run(&rt, 2, "SELECT id FROM t").result.records.len();
     assert_eq!(left, 2);
@@ -212,12 +212,12 @@ fn an_event_of_a_delete_in_a_transaction_survives_a_restart() {
 
 #[test]
 fn a_replica_gets_the_delete_and_its_event() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let open = |name: &str| RedDBOptions::persistent(directory.path().join(name));
     let primary =
         open("primary.rdb").with_replication(crate::replication::ReplicationConfig::primary());
-    let primary = RedDBRuntime::with_options(primary).expect("primary");
-    let replica = RedDBRuntime::with_options(open("replica.rdb")).expect("replica");
+    let primary = RedDBRuntime::with_options(primary).expect("");
+    let replica = RedDBRuntime::with_options(open("replica.rdb")).expect("");
     for rt in [&primary, &replica] {
         run(rt, 2, "CREATE QUEUE q");
         run(rt, 2, "CREATE TABLE t (id INT, name TEXT) WITH EVENTS TO q");
@@ -232,23 +232,22 @@ fn a_replica_gets_the_delete_and_its_event() {
         run(&primary, 1, &format!("DELETE FROM t WHERE id = {delete}"));
         run(&primary, 1, end);
     }
-    let replication = primary.primary_replication().expect("primary");
-    replication.sync_durable_projections().expect("files");
-    let plan = primary.primary_replica_file_plan().expect("file plan");
+    let replication = primary.primary_replication().expect("");
+    replication.sync_durable_projections().expect("");
+    let plan = primary.primary_replica_file_plan().expect("");
     let records = reddb_file::PrimaryReplicaWalSegment::read_from_path(plan.wal_segment_path(1))
-        .expect("logical log")
+        .expect("")
         .records;
     let applier = crate::replication::logical::LogicalChangeApplier::new(0);
     for record in records {
-        let change =
-            crate::replication::cdc::ChangeRecord::decode(&record.payload).expect("record");
+        let change = crate::replication::cdc::ChangeRecord::decode(&record.payload).expect("");
         applier
             .apply(
                 replica.db().as_ref(),
                 &change,
                 crate::replication::logical::ApplyMode::Replica,
             )
-            .expect("apply");
+            .expect("");
     }
     for rt in [&primary, &replica] {
         let left = run(rt, 2, "SELECT id FROM t").result.records;

@@ -991,12 +991,12 @@ mod tests {
             },
         };
         let mut bytes = Vec::new();
-        encode_main_wal_record_frame_into(&frame, 1, &mut bytes).expect("encode");
+        encode_main_wal_record_frame_into(&frame, 1, &mut bytes).expect("");
         for end in 1..bytes.len() {
             let error =
                 decode_main_wal_record_frame(&mut Cursor::new(&bytes[..end]), WAL_FILE_VERSION, 0)
                     .expect_err("a partial ownership record is not a record");
-            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "prefix {end}");
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         }
     }
 
@@ -1064,9 +1064,9 @@ mod tests {
             entity_id: 42,
             vector: (0..1025).map(|index| index as f32).collect(),
         };
-        let mut encoded = encode_main_wal_record_frame(&frame, 1).expect("encode vector");
+        let mut encoded = encode_main_wal_record_frame(&frame, 1).expect("");
         let decoded = decode_main_wal_record_frame(&mut Cursor::new(&encoded), WAL_FILE_VERSION, 0)
-            .expect("decode vector");
+            .expect("");
         assert_eq!(decoded, Some((1, frame)));
 
         let last_value = encoded.len() - size_of::<u32>() - size_of::<f32>();
@@ -1119,7 +1119,7 @@ mod tests {
         let read = decode_main_wal_record_frame(&mut Cursor::new(encoded), WAL_FILE_VERSION, 1)?;
         match read {
             Some((_, MainWalRecordFrame::TxCommitBatch { actions, .. })) => Ok(actions),
-            _ => panic!("not a commit"),
+            _ => panic!(),
         }
     }
     const COUNT_AT: usize = 1 + 8 + 8 + 8;
@@ -1173,7 +1173,7 @@ mod tests {
 
     fn assert_kind(log: &[u8], kind: io::ErrorKind, what: &str) {
         let error = read_commit(log).unwrap_err();
-        assert_eq!(error.kind(), kind, "{what}: {error}");
+        assert_eq!(error.kind(), kind);
     }
 
     #[test]
@@ -1314,15 +1314,11 @@ mod tests {
                 )
                 .unwrap();
 
-                assert_eq!(
-                    fast, standard,
-                    "byte mismatch for case={case_idx} extras={extra_idx}"
-                );
+                assert_eq!(fast, standard);
                 let frame_slice = &fast[prefix.len()..];
                 assert_eq!(
                     &frame_slice[primary_offset..primary_offset + primary_bytes.len()],
-                    primary_bytes.as_slice(),
-                    "primary_offset does not locate primary action bytes"
+                    primary_bytes.as_slice()
                 );
                 let mut cursor = Cursor::new(frame_slice);
                 let (decoded_term, decoded) =

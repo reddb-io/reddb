@@ -190,7 +190,7 @@ mod tests {
                     ownership_epoch: 7,
                 },
             ))
-            .expect("leader may append");
+            .expect("");
 
         assert_eq!(idx, ControlPlaneIndex(0));
         assert_eq!(cp.commit_index(), Some(ControlPlaneIndex(0)));

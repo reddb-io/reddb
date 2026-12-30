@@ -10,13 +10,13 @@ fn names(res: &RuntimeQueryResult) -> Vec<String> {
         .iter()
         .map(|r| match r.get("name") {
             Some(Value::Text(t)) => t.to_string(),
-            other => panic!("expected text `name`, got {other:?}"),
+            other => panic!("{other:?}"),
         })
         .collect()
 }
 
 fn seeded_runtime() -> RedDBRuntime {
-    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE DOCUMENT docs");
     for (name, score) in [("alice", 30), ("bob", 10), ("carol", 50), ("dave", 20)] {
         rt.exec(&format!(
@@ -30,15 +30,9 @@ fn seeded_runtime() -> RedDBRuntime {
 #[test]
 fn create_index_declares_ordered_index_on_document_field() {
     let rt = seeded_runtime();
-    assert!(
-        rt.index_store_ref().sorted.has_index("docs", "score"),
-        "CREATE INDEX ... USING BTREE must register an ordered index on the document field"
-    );
+    assert!(rt.index_store_ref().sorted.has_index("docs", "score"));
     rt.exec("CREATE INDEX idx_body_score ON docs (body.score) USING BTREE");
-    assert!(
-        rt.index_store_ref().sorted.has_index("docs", "body.score"),
-        "dotted document-path ordered index must be registered"
-    );
+    assert!(rt.index_store_ref().sorted.has_index("docs", "body.score"));
 }
 
 #[test]
@@ -76,7 +70,7 @@ fn equality_resolves_with_hash_index_retained() {
     assert_eq!(
         match by_name.result.records[0].get("score") {
             Some(Value::Integer(v)) => *v,
-            other => panic!("expected integer score, got {other:?}"),
+            other => panic!("{other:?}"),
         },
         20
     );

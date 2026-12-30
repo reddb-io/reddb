@@ -85,11 +85,7 @@ mod tests {
         let before = store.unindex_cross_refs_fast_path_hits();
         store.delete_batch("rows", &ids).unwrap();
         let after = store.unindex_cross_refs_fast_path_hits();
-        assert_eq!(
-            after - before,
-            1,
-            "expected unindex_cross_refs_batch to take the read-only fast path"
-        );
+        assert_eq!(after - before, 1);
         for id in &ids {
             assert!(store.get("rows", *id).is_none());
         }
@@ -122,10 +118,7 @@ mod tests {
         let before = store.unindex_cross_refs_fast_path_hits();
         store.delete_batch("vulns", &[vuln_id]).unwrap();
         let after = store.unindex_cross_refs_fast_path_hits();
-        assert_eq!(
-            after, before,
-            "fast-path counter must not advance when inbound refs exist"
-        );
+        assert_eq!(after, before);
         assert!(store.get_refs_to(vuln_id).is_empty());
     }
 
@@ -340,28 +333,24 @@ mod tests {
             .collect();
         let mut errors: Vec<String> = writers
             .into_iter()
-            .flat_map(|writer| writer.join().expect("writer thread panicked"))
+            .flat_map(|writer| writer.join().expect(""))
             .collect();
-        errors.extend(persister.join().expect("persist thread panicked"));
-        assert!(
-            errors.is_empty(),
-            "race produced errors:\n{}",
-            errors.join("\n")
-        );
+        errors.extend(persister.join().expect(""));
+        assert!(errors.is_empty());
 
-        store.persist().expect("final persist");
+        store.persist().expect("");
         let row_count = WRITER_COUNT * ROW_COUNT_PER_WRITER;
         let btree = store
             .btree_indices
             .read()
             .get(COLLECTION)
             .cloned()
-            .expect("collection B-tree exists");
-        assert_eq!(btree.count().expect("B-tree count"), row_count);
+            .expect("");
+        assert_eq!(btree.count().expect(""), row_count);
         drop(btree);
-        drop(Arc::try_unwrap(store).ok().expect("all threads joined"));
+        drop(Arc::try_unwrap(store).ok().expect(""));
 
-        let reopened = UnifiedStore::open(&path).expect("reopen after concurrent persist");
+        let reopened = UnifiedStore::open(&path).expect("");
         let reopened_count = reopened
             .get_collection(COLLECTION)
             .map(|manager| manager.query_all(|_| true).len())
@@ -443,16 +432,12 @@ mod tests {
         let before = ids_of(&store);
 
         store.set_config_tree("system", &crate::json!({ "os": "linux", "pid": 1_u64 }));
-        assert_eq!(
-            ids_of(&store),
-            before,
-            "identical values must not rewrite rows"
-        );
+        assert_eq!(ids_of(&store), before);
 
         store.set_config_tree("system", &crate::json!({ "os": "linux", "pid": 2_u64 }));
         let after = ids_of(&store);
         assert_eq!(after.len(), before.len());
-        assert_ne!(after, before, "a changed value is rewritten");
+        assert_ne!(after, before);
         assert_eq!(
             store.get_config("system.pid"),
             Some(reddb_types::Value::UnsignedInteger(2))
@@ -482,7 +467,7 @@ mod tests {
                 .try_set_config_tree("system", &crate::json!({"value": "old", "other": 1}))
                 .unwrap();
             add_duplicate_system_value(&store);
-            let snapshot = store.to_binary_dump_bytes().expect("encode test snapshot");
+            let snapshot = store.to_binary_dump_bytes().expect("");
             let initial =
                 crate::storage::EmbeddedRdbArtifact::create_with_snapshot(&path, &snapshot)
                     .unwrap();
@@ -497,7 +482,7 @@ mod tests {
                 initial.selected_superblock.generation
             );
             let payloads = crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&open).unwrap();
-            assert_eq!(payloads.len(), 1, "{mode:?}");
+            assert_eq!(payloads.len(), 1);
             assert!(reddb_file::is_store_wal_tx_batch_envelope(&payloads[0]));
             let replay = UnifiedStore::load_from_bytes(&snapshot).unwrap();
             replay.apply_encoded_store_wal_action(&payloads[0]).unwrap();
@@ -572,7 +557,7 @@ mod tests {
             store
                 .try_set_config_tree("system", &crate::json!({"value": "new", "other": 2}))
                 .unwrap();
-            panic!("crash point was not reached");
+            panic!();
         }
         let directory = tempfile::tempdir().unwrap();
         for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
@@ -582,7 +567,7 @@ mod tests {
                 store
                     .try_set_config_tree("system", &crate::json!({"value": "old", "other": 1}))
                     .unwrap();
-                let snapshot = store.to_binary_dump_bytes().expect("encode test snapshot");
+                let snapshot = store.to_binary_dump_bytes().expect("");
                 crate::storage::EmbeddedRdbArtifact::create_with_snapshot(&path, &snapshot)
                     .unwrap();
                 let mut command = std::process::Command::new(std::env::current_exe().unwrap());
@@ -592,12 +577,7 @@ mod tests {
                     command.env("REDDB_TEST_SYSTEM_CONFIG_GROUPED", "1");
                 }
                 let output = command.output().unwrap();
-                assert_eq!(
-                    output.status.code(),
-                    Some(173),
-                    "child did not reach {point}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
+                assert_eq!(output.status.code(), Some(173));
                 let (open, snapshot) =
                     crate::storage::EmbeddedRdbArtifact::open_with_snapshot(&path).unwrap();
                 let recovered = UnifiedStore::load_from_bytes(&snapshot.unwrap()).unwrap();
@@ -610,10 +590,7 @@ mod tests {
                         recovered.apply_encoded_store_wal_action(payload).unwrap();
                         ("new", 2)
                     }
-                    _ => panic!(
-                        "unexpected frame count at {mode:?} {point}: {}",
-                        payloads.len()
-                    ),
+                    _ => panic!("{mode:?} {point} {}", payloads.len()),
                 };
                 let values = (
                     recovered.get_config("system.value"),
@@ -624,8 +601,7 @@ mod tests {
                     (
                         Some(reddb_types::Value::text(expected.0)),
                         Some(reddb_types::Value::UnsignedInteger(expected.1))
-                    ),
-                    "{mode:?} {point}"
+                    )
                 );
                 assert_eq!(
                     recovered

@@ -853,8 +853,7 @@ fn rewrite_expr(expr: &mut Expr, ctes: &HashMap<String, QueryExpr>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reddb_rql::ast::CteQueryBuilder;
-    use reddb_rql::ast::WithClause;
+    use reddb_rql::ast::{CteQueryBuilder, WithClause};
 
     fn mock_execute(
         _query: &QueryExpr,

@@ -220,7 +220,7 @@ mod tests {
             bloom.insert(i);
         }
         for i in 0u32..100 {
-            assert!(bloom.probe(i), "false negative for key {i}");
+            assert!(bloom.probe(i));
         }
     }
 
@@ -231,7 +231,7 @@ mod tests {
             bloom.insert(i * 2);
         }
         for i in 0u32..1000 {
-            assert!(bloom.probe(i * 2), "false negative for key {}", i * 2);
+            assert!(bloom.probe(i * 2));
         }
     }
 
@@ -242,7 +242,7 @@ mod tests {
             bloom.insert(i.wrapping_mul(2_654_435_761));
         }
         let blob = bloom.to_bytes();
-        let restored = SplitBlockBloom::from_bytes(&blob).expect("round-trips");
+        let restored = SplitBlockBloom::from_bytes(&blob).expect("");
         assert_eq!(restored, bloom);
         for i in 0u32..500 {
             assert!(restored.probe(i.wrapping_mul(2_654_435_761)));
@@ -259,7 +259,7 @@ mod tests {
             let original_size = bloom.byte_size();
             bloom.compact();
             assert!(bloom.byte_size() < original_size);
-            let restored = SplitBlockBloom::from_bytes(&bloom.to_bytes()).expect("compacted bloom");
+            let restored = SplitBlockBloom::from_bytes(&bloom.to_bytes()).expect("");
             for value in 0..distinct {
                 assert!(restored.probe(hash_bytes_u32(&value.to_le_bytes())));
             }
@@ -276,8 +276,7 @@ mod tests {
             sparse.insert_bytes(&value.to_le_bytes());
         }
         sparse.compact();
-        let restored =
-            SplitBlockBloom::from_bytes(&sparse.to_bytes()).expect("compacted byte bloom");
+        let restored = SplitBlockBloom::from_bytes(&sparse.to_bytes()).expect("");
         for value in 0u64..16 {
             assert!(restored.probe_bytes(&value.to_le_bytes()));
         }
@@ -288,10 +287,7 @@ mod tests {
         }
         let original = dense.clone();
         dense.compact();
-        assert_eq!(
-            dense, original,
-            "dense filters should not pay for a rebuild"
-        );
+        assert_eq!(dense, original);
     }
 
     #[test]
@@ -324,7 +320,7 @@ mod tests {
             }
         }
         let fpr = fp as f64 / probes as f64;
-        assert!(fpr < 0.05, "FPR too high: {fpr:.3}");
+        assert!(fpr < 0.05);
     }
 
     #[test]
@@ -335,10 +331,7 @@ mod tests {
             bloom.insert_bytes(&byte_key(i));
         }
         for i in 0..N as u64 {
-            assert!(
-                bloom.probe_bytes(&byte_key(i)),
-                "false negative for key {i}"
-            );
+            assert!(bloom.probe_bytes(&byte_key(i)));
         }
     }
 
@@ -357,7 +350,7 @@ mod tests {
             }
         }
         let fpr = fp as f64 / probes as f64;
-        assert!(fpr < 0.02, "FPR too high: {fpr:.3}");
+        assert!(fpr < 0.02);
     }
 
     #[test]
@@ -368,13 +361,10 @@ mod tests {
             bloom.insert_bytes(&byte_key(i));
         }
         let blob = bloom.to_bytes();
-        let restored = SplitBlockBloom::from_bytes(&blob).expect("round-trips");
+        let restored = SplitBlockBloom::from_bytes(&blob).expect("");
         assert_eq!(restored, bloom);
         for i in 0..N as u64 {
-            assert!(
-                restored.probe_bytes(&byte_key(i)),
-                "false negative for key {i}"
-            );
+            assert!(restored.probe_bytes(&byte_key(i)));
         }
     }
 
@@ -392,7 +382,7 @@ mod tests {
         for i in 0..N as u64 {
             let key = byte_key(i);
             assert_eq!(a.probe_bytes(&key), b.probe_bytes(&key));
-            assert!(a.probe_bytes(&key), "false negative for key {i}");
+            assert!(a.probe_bytes(&key));
         }
     }
 

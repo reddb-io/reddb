@@ -89,8 +89,7 @@ mod architecture_tests {
                 !MODULE.contains(retired_name)
                     && !PORTS.contains(retired_name)
                     && !PORT_IMPLS.contains(retired_name)
-                    && !QUERY.contains(retired_name),
-                "retired pass-through surface reappeared: {retired_name}"
+                    && !QUERY.contains(retired_name)
             );
         }
     }

@@ -489,7 +489,7 @@ mod tests {
             assert_eq!(flag, "--verbos");
             assert!(suggestions.contains(&"--verbose".to_string()));
         } else {
-            panic!("expected UnknownFlag error");
+            panic!();
         }
     }
 
@@ -616,7 +616,7 @@ mod tests {
         ]));
         let result = parser.parse(&tokens);
 
-        assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
+        assert!(result.errors.is_empty());
         assert_eq!(result.positionals, vec!["server"]);
         assert_eq!(
             result.flags.get("path"),
@@ -648,7 +648,7 @@ mod tests {
         let tokens = tokenize(&args(&["--no-auth", "--no-verbose"]));
         let result = parser.parse(&tokens);
 
-        assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
+        assert!(result.errors.is_empty());
         assert_eq!(result.flags.get("no-auth"), Some(&FlagValue::Bool(true)));
         assert_eq!(result.flags.get("verbose"), Some(&FlagValue::Bool(false)));
     }

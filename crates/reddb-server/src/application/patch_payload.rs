@@ -216,8 +216,8 @@ mod tests {
             ),
         ] {
             let read = json(payload);
-            assert_eq!(lifetime_orders(&read, &document), orders, "{payload}");
-            assert_eq!(*document_fields(&read, orders), json(fields), "{payload}");
+            assert_eq!(lifetime_orders(&read, &document), orders);
+            assert_eq!(*document_fields(&read, orders), json(fields));
         }
     }
 
@@ -237,10 +237,10 @@ mod tests {
                 .to_string()
         };
         let message = refused(r#"{"a": 1, "b": 2, "ttl": 3, "fields": {"c": 1}}"#);
-        assert!(message.contains("names 'a', 'b': write"), "{message}");
-        assert!(!message.contains("whole answer"), "{message}");
+        assert!(message.contains("names 'a', 'b': write"));
+        assert!(!message.contains("whole answer"));
         let message = refused(r#"{"a": 1, "rid": 7}"#);
-        assert!(message.contains("whole answer"), "{message}");
+        assert!(message.contains("whole answer"));
         assert!(refused(r#"{"fields": "x"}"#).contains("'fields' must be"));
         assert!(refused("[1]").contains("JSON object"));
     }

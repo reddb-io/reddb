@@ -1558,9 +1558,9 @@ mod artifact_memory_tests {
 
     #[test]
     fn a_collection_root_changes_with_every_change_and_only_then() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("data.rdb"));
-        let runtime = crate::RedDBRuntime::with_options(options.clone()).expect("runtime");
+        let runtime = crate::RedDBRuntime::with_options(options.clone()).expect("");
         let run = |sql: &str| {
             runtime.exec(sql);
         };
@@ -1578,23 +1578,23 @@ mod artifact_memory_tests {
         ] {
             run(sql);
             let after = runtime.db().physical_collection_roots();
-            assert_ne!(after["changed"], before["changed"], "{sql}");
-            assert_eq!(after["other"], before["other"], "{sql}");
+            assert_ne!(after["changed"], before["changed"]);
+            assert_eq!(after["other"], before["other"]);
             before = after;
         }
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         before = runtime.db().physical_collection_roots();
         run("DELETE FROM changed WHERE id = 1");
         let after = runtime.db().physical_collection_roots();
-        assert_ne!(after["changed"], before["changed"], "a row on disk");
-        runtime.graceful_shutdown(false).expect("close");
+        assert_ne!(after["changed"], before["changed"]);
+        runtime.graceful_shutdown(false).expect("");
         drop(runtime);
         let mut first_changes = Vec::new();
         for n in [1, 2] {
-            let runtime = crate::RedDBRuntime::with_options(options.clone()).expect("reopen");
+            let runtime = crate::RedDBRuntime::with_options(options.clone()).expect("");
             runtime.exec(&format!("UPDATE changed SET n = {n} WHERE id = 2"));
             first_changes.push(runtime.db().physical_collection_roots()["changed"]);
-            runtime.graceful_shutdown(false).expect("close");
+            runtime.graceful_shutdown(false).expect("");
         }
         assert_ne!(first_changes[0], first_changes[1]);
     }
@@ -1606,32 +1606,29 @@ mod artifact_memory_tests {
             vec![Value::Json(br#"{"thing":"kept"}"#.to_vec())],
             vec!["body".into()],
         ));
-        let before = RedDB::native_document_pathvalue_for_entity(entity.id, &entity.data, 4096)
-            .expect("named document");
+        let before =
+            RedDB::native_document_pathvalue_for_entity(entity.id, &entity.data, 4096).expect("");
         let EntityData::Row(row) = &mut entity.data else {
             unreachable!("fixture is a row");
         };
         *row = crate::storage::unified::entity::RowData {
-            columns: vec![row.get_field("body").expect("body field").clone()],
+            columns: vec![row.get_field("body").expect("").clone()],
             named: None,
             schema: Some(Arc::new(vec!["body".into()])),
         };
-        let after = RedDB::native_document_pathvalue_for_entity(entity.id, &entity.data, 4096)
-            .expect("shared document");
-        assert_eq!(
-            before, after,
-            "compaction must preserve named document paths"
-        );
+        let after =
+            RedDB::native_document_pathvalue_for_entity(entity.id, &entity.data, 4096).expect("");
+        assert_eq!(before, after);
     }
 
     #[test]
     fn disabled_fulltext_does_not_copy_rows_or_publish_search_artifacts() {
-        let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+        let runtime = crate::RedDBRuntime::in_memory().expect("");
         runtime.exec("CREATE TABLE source (payload BLOB)");
         let db = runtime.db();
-        let manager = db.store().get_collection("source").expect("manager");
+        let manager = db.store().get_collection("source").expect("");
         let (_, baseline) = crate::storage::no_malloc_hot_paths::measure_allocations(|| {
-            db.native_vector_artifact_records().expect("empty build")
+            db.native_vector_artifact_records().expect("")
         });
         for id in 1..=32 {
             manager
@@ -1641,26 +1638,19 @@ mod artifact_memory_tests {
                     id,
                     vec![Value::Blob(vec![255; 64 * 1024])],
                 ))
-                .expect("source row");
+                .expect("");
         }
         let (build, measured) = crate::storage::no_malloc_hot_paths::measure_allocations(|| {
-            db.native_vector_artifact_records().expect("disabled build")
+            db.native_vector_artifact_records().expect("")
         });
         assert!(build.records.is_empty());
-        assert!(
-            build.deferred_collections.is_empty(),
-            "disabled capabilities do not consume artifact allowance"
-        );
-        assert!(
-            measured.allocated_bytes <= baseline.allocated_bytes + 4096,
-            "disabled fulltext copied source payloads: {baseline:?} -> {measured:?}"
-        );
+        assert!(build.deferred_collections.is_empty());
+        assert!(measured.allocated_bytes <= baseline.allocated_bytes + 4096);
     }
 
     #[test]
     fn document_artifact_traversal_is_ordered_and_bounded() {
-        let json = crate::json::from_slice::<JsonValue>(br#"{"a":{"b":1},"z":[2,3]}"#)
-            .expect("JSON fixture");
+        let json = crate::json::from_slice::<JsonValue>(br#"{"a":{"b":1},"z":[2,3]}"#).expect("");
         let mut entries = Vec::new();
         let mut bytes = 0;
         RedDB::collect_native_document_entries_from_json(
@@ -1670,7 +1660,7 @@ mod artifact_memory_tests {
             &mut bytes,
             4096,
         )
-        .expect("small document fits");
+        .expect("");
         assert_eq!(
             entries,
             vec![

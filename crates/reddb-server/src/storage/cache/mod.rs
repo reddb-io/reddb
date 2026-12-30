@@ -113,14 +113,12 @@ mod backup_helpers_tests {
         let backend_root = scratch("pair-be");
         let prefix = format!("{}/blob_cache/", backend_root.display());
 
-        let uploaded =
-            archive_blob_cache_l2(&LocalBackend, &l2_src, &prefix).expect("archive succeeds");
-        assert_eq!(uploaded, 2, "pager + control sidecar uploaded");
+        let uploaded = archive_blob_cache_l2(&LocalBackend, &l2_src, &prefix).expect("");
+        assert_eq!(uploaded, 2);
 
         let dst_dir = scratch("pair-dst");
         let l2_dst = dst_dir.join("cache.rdb");
-        let downloaded =
-            restore_blob_cache_l2(&LocalBackend, &prefix, &l2_dst).expect("restore succeeds");
+        let downloaded = restore_blob_cache_l2(&LocalBackend, &prefix, &l2_dst).expect("");
         assert_eq!(downloaded, 2);
 
         assert_eq!(std::fs::read(&l2_dst).unwrap(), b"pager-bytes-on-disk");
@@ -143,7 +141,7 @@ mod backup_helpers_tests {
             std::path::Path::new("/nonexistent/path/for/reddb-test.rdb"),
             &prefix,
         )
-        .expect("missing path treated as nothing to archive");
+        .expect("");
         assert_eq!(count, 0);
         let _ = std::fs::remove_dir_all(&backend_root);
     }
@@ -154,8 +152,7 @@ mod backup_helpers_tests {
         let prefix = format!("{}/blob_cache/", backend_root.display());
         let dst_dir = scratch("dst-empty");
         let l2_dst = dst_dir.join("cache.rdb");
-        let count =
-            restore_blob_cache_l2(&LocalBackend, &prefix, &l2_dst).expect("empty restore is ok");
+        let count = restore_blob_cache_l2(&LocalBackend, &prefix, &l2_dst).expect("");
         assert_eq!(count, 0);
         let _ = std::fs::remove_dir_all(&backend_root);
         let _ = std::fs::remove_dir_all(&dst_dir);
@@ -179,23 +176,23 @@ mod backup_helpers_tests {
                     .with_max_namespaces(8)
                     .with_l2_path(&l2_src),
             )
-            .expect("open l2 src");
+            .expect("");
             cache
                 .put("ns-a", "k1", BlobCachePut::new(b"value-1".to_vec()))
-                .expect("put k1");
+                .expect("");
             cache
                 .put(
                     "ns-b",
                     "k2",
                     BlobCachePut::new(b"value-2-longer-payload".to_vec()),
                 )
-                .expect("put k2");
+                .expect("");
             assert_eq!(cache.l2_path(), Some(l2_src.as_path()));
         }
-        let uploaded = archive_blob_cache_l2(&LocalBackend, &l2_src, &prefix).expect("archive l2");
-        assert_eq!(uploaded, 2, "pager + control uploaded");
-        let restored = restore_blob_cache_l2(&LocalBackend, &prefix, &l2_dst).expect("restore l2");
-        assert_eq!(restored, 2, "pager + control downloaded");
+        let uploaded = archive_blob_cache_l2(&LocalBackend, &l2_src, &prefix).expect("");
+        assert_eq!(uploaded, 2);
+        let restored = restore_blob_cache_l2(&LocalBackend, &prefix, &l2_dst).expect("");
+        assert_eq!(restored, 2);
         let restored_cache = BlobCache::open_with_l2(
             BlobCacheConfig::default()
                 .with_l1_bytes_max(64 * 1024)
@@ -203,14 +200,10 @@ mod backup_helpers_tests {
                 .with_max_namespaces(8)
                 .with_l2_path(&l2_dst),
         )
-        .expect("open l2 dst");
-        let hit_a = restored_cache
-            .get("ns-a", "k1")
-            .expect("k1 survives restore");
+        .expect("");
+        let hit_a = restored_cache.get("ns-a", "k1").expect("");
         assert_eq!(hit_a.value(), b"value-1");
-        let hit_b = restored_cache
-            .get("ns-b", "k2")
-            .expect("k2 survives restore");
+        let hit_b = restored_cache.get("ns-b", "k2").expect("");
         assert_eq!(hit_b.value(), b"value-2-longer-payload");
 
         let _ = std::fs::remove_dir_all(&src_dir);
@@ -229,17 +222,14 @@ mod backup_helpers_tests {
 
         {
             let cache = BlobCache::open_with_l2(BlobCacheConfig::default().with_l2_path(&l2_src))
-                .expect("open l2 src");
+                .expect("");
             cache
                 .put("ns", "k", BlobCachePut::new(b"value".to_vec()))
-                .expect("put k");
+                .expect("");
         }
-        let cold_cache = BlobCache::open_with_l2(BlobCacheConfig::default().with_l2_path(&l2_dst))
-            .expect("open l2 dst");
-        assert!(
-            cold_cache.get("ns", "k").is_none(),
-            "restore without include_blob_cache must yield a cold cache"
-        );
+        let cold_cache =
+            BlobCache::open_with_l2(BlobCacheConfig::default().with_l2_path(&l2_dst)).expect("");
+        assert!(cold_cache.get("ns", "k").is_none());
 
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&dst_dir);

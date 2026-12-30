@@ -194,20 +194,14 @@ fn quorum_threshold_is_strict_majority_of_voting_members() {
         Member::data_voting("c"),
         Member::data_catching_up("d"),
     ];
-    assert_eq!(quorum_threshold(&with_catch_up), 2, "3 voters, not 4");
+    assert_eq!(quorum_threshold(&with_catch_up), 2);
 }
 
 #[test]
 fn electability_excludes_witness_and_catching_up() {
     assert!(Member::data_voting("a").is_electable());
-    assert!(
-        !Member::witness("w").is_electable(),
-        "witness holds no data"
-    );
-    assert!(
-        !Member::data_catching_up("d").is_electable(),
-        "catch-up replica is not healthy"
-    );
+    assert!(!Member::witness("w").is_electable());
+    assert!(!Member::data_catching_up("d").is_electable());
 }
 
 #[test]
@@ -216,8 +210,8 @@ fn randomized_timeout_stays_within_band() {
     let jitter = Duration::from_millis(150);
     for seed in 0..1000u64 {
         let t = randomized_election_timeout(base, jitter, seed);
-        assert!(t >= base, "never below base");
-        assert!(t < base + jitter, "never at or beyond base+jitter");
+        assert!(t >= base);
+        assert!(t < base + jitter);
     }
     assert_ne!(
         randomized_election_timeout(base, jitter, 10),
@@ -290,7 +284,7 @@ impl ElectionTransport for ClusterTransport {
     }
 
     fn request_vote(&mut self, peer_id: &str, req: &VoteRequest) -> VoteDecision {
-        let p = self.peers.get(peer_id).expect("known peer");
+        let p = self.peers.get(peer_id).expect("");
         if !p.reachable {
             return VoteDecision::Refused(RefusalReason::StaleTerm {
                 candidate_term: req.term,
@@ -326,9 +320,7 @@ struct VoterRef {
 impl VoterRef {
     fn consider(&self, req: &VoteRequest, watermark: u64) -> VoteDecision {
         let voter = Voter::new("peer", RcStore(Rc::clone(&self.store)));
-        voter
-            .consider(req, watermark)
-            .expect("memory store infallible")
+        voter.consider(req, watermark).expect("")
     }
 }
 
@@ -373,8 +365,8 @@ fn covering_candidate_is_elected_by_majority() {
             needed: 2,
         }
     );
-    assert_eq!(tx.bumped_term, Some(5), "real election bumps the term");
-    assert_eq!(tx.promoted_term, Some(5), "winner is promoted via handover");
+    assert_eq!(tx.bumped_term, Some(5));
+    assert_eq!(tx.promoted_term, Some(5));
 }
 
 #[test]
@@ -390,10 +382,7 @@ fn candidate_not_covering_watermark_cannot_win() {
     let outcome = ElectionCoordinator::run(&req, &mut tx, LONG);
 
     assert_eq!(outcome, ElectionOutcome::NotElectable);
-    assert_eq!(
-        tx.bumped_term, None,
-        "no term bump for an unelectable candidate"
-    );
+    assert_eq!(tx.bumped_term, None);
     assert_eq!(tx.promoted_term, None);
 }
 
@@ -441,10 +430,7 @@ fn dry_run_probe_does_not_bump_term_when_it_fails() {
             needed: 3
         }
     );
-    assert_eq!(
-        tx.bumped_term, None,
-        "a failed probe must NOT bump the term"
-    );
+    assert_eq!(tx.bumped_term, None);
     assert_eq!(tx.promoted_term, None);
 }
 
@@ -466,8 +452,7 @@ fn witness_vote_counts_toward_quorum() {
             term: 5,
             votes: 2,
             needed: 2,
-        },
-        "the witness vote completes the majority",
+        }
     );
 }
 
@@ -506,11 +491,11 @@ fn election_times_out_without_a_majority() {
 
     let outcome = ElectionCoordinator::run(&req, &mut tx, Duration::from_millis(5));
 
-    assert!(
-        matches!(outcome, ElectionOutcome::TimedOut { needed: 2, .. }),
-        "got {outcome:?}",
-    );
-    assert_eq!(tx.bumped_term, None, "timed-out probe does not bump term");
+    assert!(matches!(
+        outcome,
+        ElectionOutcome::TimedOut { needed: 2, .. }
+    ));
+    assert_eq!(tx.bumped_term, None);
 }
 
 #[test]
@@ -533,7 +518,7 @@ fn partition_minority_candidate_cannot_win() {
             needed: 3
         }
     );
-    assert_eq!(tx.promoted_term, None, "minority side promotes no one");
+    assert_eq!(tx.promoted_term, None);
 }
 
 #[test]
@@ -558,8 +543,7 @@ fn partition_majority_candidate_wins_and_minority_cannot_take_same_term() {
             term: 5,
             votes: 3,
             needed: 3,
-        },
-        "majority side elects c for term 5",
+        }
     );
     assert_eq!(majority.promoted_term, Some(5));
     let mut minority = ClusterTransport::new(members).with_watermark(100);
@@ -571,11 +555,8 @@ fn partition_majority_candidate_wins_and_minority_cannot_take_same_term() {
     minority.partition_away("e");
     let a_req = candidate_request("a", 4, 150, 100);
     let a_outcome = ElectionCoordinator::run(&a_req, &mut minority, LONG);
-    assert!(
-        !a_outcome.is_elected(),
-        "minority candidate must not also win term 5, got {a_outcome:?}",
-    );
-    assert_eq!(minority.promoted_term, None, "no second primary for term 5");
+    assert!(!a_outcome.is_elected());
+    assert_eq!(minority.promoted_term, None);
     let shared_voter = Voter::new("d", RcStore(Rc::clone(&stores["d"])));
     assert_eq!(
         shared_voter
@@ -584,7 +565,6 @@ fn partition_majority_candidate_wins_and_minority_cannot_take_same_term() {
         VoteDecision::Refused(RefusalReason::AlreadyVoted {
             term: 5,
             voted_for: "c".to_string(),
-        }),
-        "a voter that granted c in term 5 blocks a second primary in term 5",
+        })
     );
 }

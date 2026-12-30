@@ -13,7 +13,7 @@ fn send_request(addr: &str, path: &str) -> String {
 }
 
 fn send_method(addr: &str, method: &str, path: &str) -> String {
-    let mut tcp = TcpStream::connect(addr).expect("connect");
+    let mut tcp = TcpStream::connect(addr).expect("");
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
     let req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
@@ -42,7 +42,7 @@ fn boot_with_execution_workers(
         .with_http_limiter_cap(cap)
         .with_http_execution_workers(execution_workers)
         .with_handler_timeout(handler_timeout);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().unwrap().to_string();
     let server_clone = server.clone();
     thread::spawn(move || {
@@ -60,7 +60,7 @@ fn boot_with_health_cap(
     let server = RedDBServer::new(runtime)
         .with_http_limiter_cap(cap)
         .with_health_limiter_cap(health_cap);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().unwrap().to_string();
     let server_clone = server.clone();
     thread::spawn(move || {
@@ -85,10 +85,7 @@ fn health_reserve_is_exact_bounded_and_independent() {
     assert_eq!(server.health_limiter().current(), 1);
     assert_eq!(server.http_limiter().current(), 0);
     let rejected_health = send_request(&addr, "/health/startup");
-    assert!(
-        rejected_health.starts_with("HTTP/1.1 503"),
-        "full health reserve must reject another probe: {rejected_health:?}"
-    );
+    assert!(rejected_health.starts_with("HTTP/1.1 503"));
     assert!(rejected_health.contains("health_reserve_exhausted"));
     let held_query_addr = addr.clone();
     let held_query = thread::spawn(move || send_request(&held_query_addr, "/__test/normal-query"));
@@ -102,23 +99,14 @@ fn health_reserve_is_exact_bounded_and_independent() {
     assert_eq!(server.health_limiter().current(), 1);
     for (method, path) in [("GET", "/health/live/extra"), ("POST", "/health/live")] {
         let rejected = send_method(&addr, method, path);
-        assert!(
-            rejected.starts_with("HTTP/1.1 503"),
-            "{method} {path} must use the saturated normal limiter: {rejected:?}"
-        );
+        assert!(rejected.starts_with("HTTP/1.1 503"));
     }
 
     server.set_test_slow_inject_ms(0);
-    let health = held_health.join().expect("held health request");
-    assert!(
-        health.starts_with("HTTP/1.1 2"),
-        "health failed: {health:?}"
-    );
-    let query = held_query.join().expect("held query request");
-    assert!(
-        query.starts_with("HTTP/1.1 404"),
-        "normal request did not route after admission: {query:?}"
-    );
+    let health = held_health.join().expect("");
+    assert!(health.starts_with("HTTP/1.1 2"));
+    let query = held_query.join().expect("");
+    assert!(query.starts_with("HTTP/1.1 404"));
 }
 
 #[test]
@@ -136,44 +124,21 @@ fn rejects_with_503_when_cap_saturated_then_recovers() {
         }
         thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(
-        server.http_limiter().current(),
-        cap,
-        "cap should be saturated by the held request"
-    );
+    assert_eq!(server.http_limiter().current(), cap);
     let text = send_request(&addr, "/__test/rejected-query");
-    assert!(
-        text.starts_with("HTTP/1.1 503"),
-        "expected 503 status line, got: {text:?}"
-    );
+    assert!(text.starts_with("HTTP/1.1 503"));
     let text_lower = text.to_ascii_lowercase();
-    assert!(
-        text_lower.contains("retry-after: 5"),
-        "expected Retry-After header, got: {text:?}"
-    );
-    assert!(
-        text.contains("global_inflight_exhausted"),
-        "expected a machine-readable refusal reason, got: {text:?}"
-    );
+    assert!(text_lower.contains("retry-after: 5"));
+    assert!(text.contains("global_inflight_exhausted"));
     assert!(text.contains("\"resource\":\"http_inflight_requests\""));
     assert!(text.contains("\"incident_id\":\"overload-"));
     let health = send_request(&addr, "/health/ready");
-    assert_eq!(
-        server.http_limiter().current(),
-        cap,
-        "health admission must not consume or release normal capacity"
-    );
-    assert!(
-        health.starts_with("HTTP/1.1 2"),
-        "health must remain available while normal capacity is saturated: {health:?}"
-    );
+    assert_eq!(server.http_limiter().current(), cap);
+    assert!(health.starts_with("HTTP/1.1 2"));
     server.set_test_slow_inject_ms(0);
     for handle in held {
-        let body = handle.join().expect("held request thread");
-        assert!(
-            body.starts_with("HTTP/1.1 404"),
-            "held non-health request should complete normally, got: {body:?}"
-        );
+        let body = handle.join().expect("");
+        assert!(body.starts_with("HTTP/1.1 404"));
     }
     for _ in 0..100 {
         if server.http_limiter().current() == 0 {
@@ -181,13 +146,9 @@ fn rejects_with_503_when_cap_saturated_then_recovers() {
         }
         thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(
-        server.http_limiter().current(),
-        0,
-        "permits should drain back to zero"
-    );
+    assert_eq!(server.http_limiter().current(), 0);
     thread::sleep(Duration::from_millis(100));
-    let mut tcp = TcpStream::connect(&addr).expect("connect-recovered");
+    let mut tcp = TcpStream::connect(&addr).expect("");
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
     tcp.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
@@ -200,10 +161,7 @@ fn rejects_with_503_when_cap_saturated_then_recovers() {
     let is_limiter_reject = resp.starts_with("HTTP/1.1 503")
         && resp_lower.contains("retry-after: 5")
         && resp_lower.contains("server at capacity");
-    assert!(
-        !is_limiter_reject,
-        "fresh connection should not be rejected by the limiter, got: {resp:?}"
-    );
+    assert!(!is_limiter_reject);
 }
 
 #[test]
@@ -232,17 +190,11 @@ fn queues_admitted_requests_without_exceeding_execution_workers() {
     assert_eq!(server.http_execution_queued(), 2);
 
     let rejected = send_request(&addr, "/__test/envelope-full");
-    assert!(
-        rejected.starts_with("HTTP/1.1 503"),
-        "the request envelope should reject only after its active and queued slots fill: {rejected:?}"
-    );
+    assert!(rejected.starts_with("HTTP/1.1 503"));
     server.set_test_slow_inject_ms(0);
     for handle in held {
-        let response = handle.join().expect("admitted request thread");
-        assert!(
-            response.starts_with("HTTP/1.1 404"),
-            "admitted request should eventually execute: {response:?}"
-        );
+        let response = handle.join().expect("");
+        assert!(response.starts_with("HTTP/1.1 404"));
     }
 
     for _ in 0..100 {
@@ -274,19 +226,12 @@ fn queue_wait_consumes_the_total_handler_deadline() {
     assert_eq!(server.http_execution_active(), 1);
 
     let queued = send_request(&addr, "/__test/queued-timeout");
-    assert!(
-        queued.starts_with("HTTP/1.1 503"),
-        "queued request should exhaust its handler deadline: {queued:?}"
-    );
+    assert!(queued.starts_with("HTTP/1.1 503"));
     assert!(queued.contains("execution_queue_timeout"));
     assert!(queued.contains("request deadline expired while waiting to execute"));
-    assert_eq!(
-        server.http_execution_queued(),
-        0,
-        "timed-out waiter must release queue accounting"
-    );
+    assert_eq!(server.http_execution_queued(), 0);
 
-    let active_response = active.join().expect("active request thread");
+    let active_response = active.join().expect("");
     assert!(active_response.starts_with("HTTP/1.1 503"));
     assert!(active_response.contains("handler_deadline_exceeded"));
     server.set_test_slow_inject_ms(0);

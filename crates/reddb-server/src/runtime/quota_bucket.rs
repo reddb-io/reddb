@@ -233,10 +233,7 @@ mod tests {
     #[test]
     fn the_label_of_a_user_hides_the_name_and_keeps_tenants_apart() {
         let label = user_caller(Some("acme"), "alice");
-        assert!(
-            label.starts_with("user:") && !label.contains("alice"),
-            "{label}"
-        );
+        assert!(label.starts_with("user:") && !label.contains("alice"));
         assert_eq!(label, user_caller(Some("acme"), "alice"));
         assert_ne!(label, user_caller(None, "alice"));
         assert_ne!(label, user_caller(Some("globex"), "alice"));
@@ -251,7 +248,7 @@ mod tests {
             "Commit Work;",
             "ABORT TRANSACTION",
         ] {
-            assert!(ends_transaction(sql), "{sql}");
+            assert!(ends_transaction(sql));
         }
         for sql in [
             "",
@@ -261,7 +258,7 @@ mod tests {
             "COMMIT PREPARED 'x'",
             "SELECT 1",
         ] {
-            assert!(!ends_transaction(sql), "{sql}");
+            assert!(!ends_transaction(sql));
         }
     }
 

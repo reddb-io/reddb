@@ -2034,7 +2034,7 @@ impl UnifiedStore {
     #[cfg(test)]
     pub(crate) fn note_room_event(&self, collection: &str, what: &str) {
         let collection = Self::canonical_collection(collection);
-        let manager = self.get_collection(collection).expect("collection");
+        let manager = self.get_collection(collection).expect("");
         let event = format!(
             "{:?} {what}: {} mutations, bound {:?}, {} announced, checkpoint in flight {}, base free {}, saved {:?}, now {:?}",
             std::thread::current().id(),
@@ -3549,7 +3549,7 @@ mod tests {
                     .unwrap()
             };
             let bound = at_most(false);
-            assert!(rows <= bound, "{rows} rows, bound {bound}");
+            assert!(rows <= bound);
             assert_eq!(at_most(true), rows);
             assert_eq!(at_most(false), rows);
             rows
@@ -3675,8 +3675,8 @@ mod tests {
         let manager = store.get_collection("indexed").unwrap();
         if sparse > 0 {
             let trees = store.key_indices.read()["indexed"].secondary.len();
-            assert!(trees >= 2 * indexes + sparse, "{trees} trees");
-            assert!(trees * DELTA_CHECKPOINT_ROWS > 131_072, "{trees} trees");
+            assert!(trees >= 2 * indexes + sparse);
+            assert!(trees * DELTA_CHECKPOINT_ROWS > 131_072);
         }
         let mut checkpoints = 0;
         let mut pending = store.checkpoint_mutations("indexed", &manager);
@@ -3698,7 +3698,7 @@ mod tests {
         let answers = |rt: &crate::RedDBRuntime| {
             let one = |sql: &str| {
                 let answer = rt.exec(sql);
-                assert_eq!(answer.result.records.len(), 1, "{sql}");
+                assert_eq!(answer.result.records.len(), 1);
                 answer.result.records[0].get("n").unwrap().display_string()
             };
             assert_eq!(one("SELECT COUNT(*) AS n FROM indexed"), rows.to_string());
@@ -3716,7 +3716,7 @@ mod tests {
                         "SELECT n FROM indexed WHERE c0 = '{}' AND {mark} = 'x'",
                         text(id)
                     );
-                    assert_eq!(one(&sql), n, "{sql}");
+                    assert_eq!(one(&sql), n);
                 }
             }
         };
@@ -3752,16 +3752,16 @@ mod tests {
     fn updates_never_copy_it(sparse: usize, mebibytes: u64) {
         let memory = mebibytes * 1024 * 1024;
         let (checkpoints, copied) = update_a_table_with_indexes(1, sparse, memory, 8, 8_000);
-        assert!(copied.is_empty(), "{copied:?}");
-        assert!(checkpoints >= 1, "no checkpoint by volume");
+        assert!(copied.is_empty());
+        assert!(checkpoints >= 1);
     }
 
     #[test]
     fn long_index_keys_copy_a_table_once_at_most() {
         let (checkpoints, copied) =
             update_a_table_with_indexes(2, 0, 256 * 1024 * 1024, 500, 13_000);
-        assert!(checkpoints >= 2, "{checkpoints} checkpoints by volume");
-        assert!(copied.len() <= 1, "{copied:?}");
+        assert!(checkpoints >= 2);
+        assert!(copied.len() <= 1);
     }
 
     #[test]
@@ -3808,12 +3808,9 @@ mod tests {
             pending = now;
         }
         let counted = counts() - before;
-        assert_eq!(checkpoints, 1, "no checkpoint after {updated} updates");
-        assert!(samples >= 20, "{samples} samples could have counted");
-        assert!(
-            counted <= samples / 2,
-            "{samples} samples counted the rows {counted} times"
-        );
+        assert_eq!(checkpoints, 1);
+        assert!(samples >= 20);
+        assert!(counted <= samples / 2);
     }
 
     #[test]
@@ -3870,9 +3867,7 @@ mod tests {
                 let revisions = pending as u64 * if metadata { 2 } else { 1 };
                 assert_eq!(store.checkpoint_mutations(name, &manager), revisions);
                 store.reset_delta_sample_clock_for_test();
-                let trigger = store
-                    .collection_outgrowing_its_delta()
-                    .expect("volume trigger");
+                let trigger = store.collection_outgrowing_its_delta().expect("");
                 let critical = pending == DELTA_HANDOFF_HEADROOM_LIMIT;
                 assert_eq!(trigger.pending_rows, pending);
                 assert_eq!(trigger.headroom_critical, critical);
@@ -3885,11 +3880,7 @@ mod tests {
                 store.pace_in_flight_volume_deltas(|n| n == "unrelated", std::time::Duration::ZERO);
                 assert_eq!(waits(), before);
                 store.pace_in_flight_volume_deltas(|n| n == name, std::time::Duration::ZERO);
-                assert_eq!(
-                    waits() - before,
-                    u64::from(critical),
-                    "metadata={metadata}, pending={pending}"
-                );
+                assert_eq!(waits() - before, u64::from(critical));
                 if metadata && pending == OFF_LOCK_DELTA_TRIGGER_ROWS {
                     let saved = store
                         .checkpoint_versions
@@ -3986,7 +3977,7 @@ mod tests {
             retained.remember("rows", record(id, 256), limit);
             assert!(retained.memory_bytes() <= limit);
         }
-        assert!(retained.rows.len() < 200, "byte pressure must evict images");
+        assert!(retained.rows.len() < 200);
         assert_eq!(
             retained.rows.get(&("rows".into(), EntityId::new(200))),
             Some(&record(200, 256))
@@ -4016,8 +4007,7 @@ mod tests {
             retained.remember("noise", record(id, 16), limit);
             assert_eq!(
                 retained.rows.get(&("payload".into(), EntityId::new(1))),
-                Some(&expected),
-                "unrelated row pressure discarded the earlier WAL proof"
+                Some(&expected)
             );
             assert!(retained.memory_bytes() <= limit);
         }
@@ -4090,7 +4080,7 @@ mod tests {
 
     #[test]
     fn overlapping_staging_first_publication_guards_keep_isolated_watermarks() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("overlapping_guards.rdb");
         let store = UnifiedStore::open_with_config(
             &path,
@@ -4099,7 +4089,7 @@ mod tests {
                 ..UnifiedStoreConfig::default()
             },
         )
-        .expect("open store");
+        .expect("");
         let insert_range = |start: u64, end: u64| {
             let entities: Vec<_> = (start..end)
                 .map(|id| {
@@ -4111,33 +4101,27 @@ mod tests {
                     )
                 })
                 .collect();
-            store.bulk_insert("items", entities).expect("bulk insert");
+            store.bulk_insert("items", entities).expect("");
         };
 
         insert_range(1, 501);
-        let manager = store.get_collection("items").expect("items");
+        let manager = store.get_collection("items").expect("");
         let rev_500 = manager.checkpoint_revisions();
         let guard1 = store.claim_staging_first_publication("items", &manager, rev_500.clone());
         insert_range(501, 1_501);
         let rev_1500 = manager.checkpoint_revisions();
         let guard2 = store.claim_staging_first_publication("items", &manager, rev_1500.clone());
-        let (mut ids2, _) = guard2
-            .collect_mutations(&rev_1500, &manager)
-            .expect("guard2 collect");
+        let (mut ids2, _) = guard2.collect_mutations(&rev_1500, &manager).expect("");
         ids2.sort_unstable();
-        assert!(ids2.is_empty(), "expected 0 mutations for guard2");
+        assert!(ids2.is_empty());
 
-        let (mut ids1, _) = guard1
-            .collect_mutations(&rev_500, &manager)
-            .expect("guard1 collect");
+        let (mut ids1, _) = guard1.collect_mutations(&rev_500, &manager).expect("");
         ids1.sort_unstable();
-        assert_eq!(ids1.len(), 1_000, "guard1 must retain all 1,000 rows");
+        assert_eq!(ids1.len(), 1_000);
         assert_eq!(ids1[0], EntityId::new(501));
         assert_eq!(ids1[999], EntityId::new(1_500));
         drop(guard2);
-        let (ids1_after, _) = guard1
-            .collect_mutations(&rev_500, &manager)
-            .expect("guard1 survives guard2 drop");
+        let (ids1_after, _) = guard1.collect_mutations(&rev_500, &manager).expect("");
         assert_eq!(ids1_after.len(), 1_000);
         assert!(guard1.collect_mutations(&rev_1500, &manager).is_none());
 
@@ -4171,7 +4155,7 @@ mod tests {
                 .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
                 .with_auto_checkpoint(0),
         )
-        .expect("open disk runtime");
+        .expect("");
         rt.stop_background_tasks_for_test();
         rt
     }
@@ -4192,48 +4176,31 @@ mod tests {
     }
 
     fn b114b2_assert_scrub_clean(path: &std::path::Path) {
-        let report = crate::storage::compact::scrub_paged(path).expect("scrub_paged");
-        assert!(
-            report.trees.findings.is_empty(),
-            "expected 0 scrub tree findings, got {:?}",
-            report.trees.findings
-        );
-        assert_eq!(
-            report.unclassified_pages, 0,
-            "expected 0 unclassified pages after off-lock overflow prewrite"
-        );
+        let report = crate::storage::compact::scrub_paged(path).expect("");
+        assert!(report.trees.findings.is_empty());
+        assert_eq!(report.unclassified_pages, 0);
     }
 
     #[test]
     fn b114b2_offlock_overflow_prewrite_attaches_and_reopens_clean() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b114b2_attach.rdb");
 
         {
             let rt = b114b2_open_runtime(&path);
             rt.exec("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)");
             b114b2_insert_blobs(&rt, 1..41);
-            rt.checkpoint().expect("seed checkpoint");
+            rt.checkpoint().expect("");
             b114b2_insert_blobs(&rt, 41..641);
-            rt.checkpoint().expect("delta checkpoint");
+            rt.checkpoint().expect("");
 
             let telemetry = rt.db().store().volume_delta_telemetry();
-            assert!(
-                telemetry.off_lock_overflow_pages_prewritten >= 600,
-                "expected >= 600 off-lock prewritten overflow pages, got {:?}",
-                telemetry
-            );
+            assert!(telemetry.off_lock_overflow_pages_prewritten >= 600);
             assert_eq!(
                 telemetry.off_lock_overflow_pages_attached,
-                telemetry.off_lock_overflow_pages_prewritten,
-                "every prewritten overflow page should attach cleanly when nothing is superseded: {:?}",
-                telemetry
+                telemetry.off_lock_overflow_pages_prewritten
             );
-            assert_eq!(
-                telemetry.off_lock_overflow_pages_reclaimed, 0,
-                "expected 0 reclaimed pages on clean attach: {:?}",
-                telemetry
-            );
+            assert_eq!(telemetry.off_lock_overflow_pages_reclaimed, 0);
             assert_eq!(
                 rt.db()
                     .store()
@@ -4241,7 +4208,7 @@ mod tests {
                     .load(Ordering::Acquire),
                 0
             );
-            rt.graceful_shutdown(false).expect("shutdown");
+            rt.graceful_shutdown(false).expect("");
         }
         {
             let rt = b114b2_open_runtime(&path);
@@ -4258,31 +4225,31 @@ mod tests {
                     .cloned();
                 assert_eq!(body, Some(Value::text(b114b2_incompressible_body(id))));
             }
-            rt.graceful_shutdown(false).expect("shutdown");
+            rt.graceful_shutdown(false).expect("");
         }
         b114b2_assert_scrub_clean(&path);
     }
 
     #[test]
     fn b114b2_superseded_and_registry_reclaimed_prewritten_pages_stay_clean() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b114b2_reclaim.rdb");
 
         {
             let rt = b114b2_open_runtime(&path);
             rt.exec("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)");
             b114b2_insert_blobs(&rt, 1..41);
-            rt.checkpoint().expect("seed checkpoint");
+            rt.checkpoint().expect("");
             b114b2_insert_blobs(&rt, 41..641);
             let store = rt.db().store();
             let prepared = store
                 .prepare_paced_primary(16 * 1024 * 1024)
-                .expect("prepare_paced_primary")
-                .expect("expected prepared sparse delta");
+                .expect("")
+                .expect("");
             let prewritten_a = store
                 .volume_delta_telemetry()
                 .off_lock_overflow_pages_prewritten;
-            assert!(prewritten_a >= 600, "prewritten_a={prewritten_a}");
+            assert!(prewritten_a >= 600);
             assert_ne!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
 
             for id in 50u64..60 {
@@ -4301,37 +4268,27 @@ mod tests {
                     None,
                     &HashMap::new(),
                 )
-                .expect("flush superseded delta");
+                .expect("");
 
             let tel_a = store.volume_delta_telemetry();
-            assert!(
-                tel_a.off_lock_overflow_pages_attached >= 590,
-                "expected >= 590 attached pages: {:?}",
-                tel_a
-            );
-            assert!(
-                tel_a.off_lock_overflow_pages_reclaimed >= 10,
-                "expected >= 10 superseded prewritten pages reclaimed: {:?}",
-                tel_a
-            );
+            assert!(tel_a.off_lock_overflow_pages_attached >= 590);
+            assert!(tel_a.off_lock_overflow_pages_reclaimed >= 10);
             assert_eq!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
             b114b2_insert_blobs(&rt, 646..1246);
             let prepared_b = store
                 .prepare_paced_primary(16 * 1024 * 1024)
-                .expect("prepare_b")
-                .expect("expected prepared_b");
+                .expect("")
+                .expect("");
             let prewritten_b_total = store
                 .volume_delta_telemetry()
                 .off_lock_overflow_pages_prewritten;
             assert!(prewritten_b_total >= prewritten_a + 600);
-            store.flush_paged_registry().expect("flush_paged_registry");
+            store.flush_paged_registry().expect("");
             let tel_after_ddl = store.volume_delta_telemetry();
             assert_eq!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
             assert!(
                 tel_after_ddl.off_lock_overflow_pages_reclaimed
-                    >= tel_a.off_lock_overflow_pages_reclaimed + 600,
-                "expected flush_paged_registry to reclaim >= 600 prewritten pages: {:?}",
-                tel_after_ddl
+                    >= tel_a.off_lock_overflow_pages_reclaimed + 600
             );
             store
                 .persist_checkpoint(
@@ -4341,9 +4298,9 @@ mod tests {
                     None,
                     &HashMap::new(),
                 )
-                .expect("flush with invalidated prepared_b");
-            rt.checkpoint().expect("final clean checkpoint");
-            rt.graceful_shutdown(false).expect("shutdown");
+                .expect("");
+            rt.checkpoint().expect("");
+            rt.graceful_shutdown(false).expect("");
         }
         {
             let rt = b114b2_open_runtime(&path);
@@ -4372,7 +4329,7 @@ mod tests {
                     .cloned();
                 assert_eq!(body, Some(Value::text(b114b2_incompressible_body(id))));
             }
-            rt.graceful_shutdown(false).expect("shutdown");
+            rt.graceful_shutdown(false).expect("");
         }
         b114b2_assert_scrub_clean(&path);
     }
@@ -4380,11 +4337,11 @@ mod tests {
     #[test]
     fn a_catalog_change_gets_past_a_checkpoint_that_prepares_large_rows() {
         use std::sync::mpsc;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let rt = b114b2_open_runtime(&dir.path().join("prepare.rdb"));
         rt.exec("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)");
         b114b2_insert_blobs(&rt, 1..41);
-        rt.checkpoint().expect("first checkpoint");
+        rt.checkpoint().expect("");
         b114b2_insert_blobs(&rt, 41..641);
         let store = rt.db().store();
         let (writing, about_to_write) = mpsc::channel();
@@ -4401,22 +4358,20 @@ mod tests {
                     }
                 },
             )));
-            preparing
-                .prepare_paced_primary(16 * 1024 * 1024)
-                .expect("preparation");
+            preparing.prepare_paced_primary(16 * 1024 * 1024).expect("");
             prepared.send(()).unwrap();
         });
         about_to_write
             .recv_timeout(std::time::Duration::from_secs(60))
-            .expect("the checkpoint prepares its large rows");
+            .expect("");
         let change = std::thread::spawn(move || {
-            store.flush_paged_registry().expect("catalog change");
+            store.flush_paged_registry().expect("");
             done.send(()).unwrap();
         });
         for _ in 0..2 {
             finished
                 .recv_timeout(std::time::Duration::from_secs(30))
-                .expect("the checkpoint and the catalog change wait for each other");
+                .expect("");
         }
         preparation.join().unwrap();
         change.join().unwrap();
@@ -4427,8 +4382,8 @@ mod tests {
                 .load(Ordering::Acquire),
             0
         );
-        rt.checkpoint().expect("next checkpoint");
-        rt.graceful_shutdown(false).expect("shutdown");
+        rt.checkpoint().expect("");
+        rt.graceful_shutdown(false).expect("");
         drop(rt);
         b114b2_assert_scrub_clean(&dir.path().join("prepare.rdb"));
     }
@@ -4440,21 +4395,19 @@ mod tests {
         rt.exec("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)");
         rt.exec("CREATE TABLE fresh (id INTEGER PRIMARY KEY, n INTEGER)");
         b114b2_insert_blobs(&rt, 1..41);
-        rt.checkpoint().expect("first checkpoint");
+        rt.checkpoint().expect("");
         b114b2_insert_blobs(&rt, 41..641);
         let store = rt.db().store();
-        let prepared = store
-            .prepare_paced_primary(16 * 1024 * 1024)
-            .expect("preparation");
+        let prepared = store.prepare_paced_primary(16 * 1024 * 1024).expect("");
         assert_ne!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
         (rt, prepared)
     }
 
     fn assert_saves_and_keeps(rt: crate::RedDBRuntime, path: &std::path::Path, fresh: usize) {
-        rt.checkpoint().expect("last checkpoint");
+        rt.checkpoint().expect("");
         for (table, rows) in [("blobs", 640), ("fresh", fresh)] {
             let found = rt.exec(&format!("SELECT id FROM {table}"));
-            assert_eq!(found.result.records.len(), rows, "{table}");
+            assert_eq!(found.result.records.len(), rows);
         }
         assert_eq!(
             rt.db()
@@ -4463,14 +4416,14 @@ mod tests {
                 .load(Ordering::Acquire),
             0
         );
-        rt.graceful_shutdown(false).expect("shutdown");
+        rt.graceful_shutdown(false).expect("");
         drop(rt);
         b114b2_assert_scrub_clean(path);
     }
 
     #[test]
     fn a_table_is_copied_while_another_checkpoint_has_large_rows_prepared() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("copy.rdb");
         let (rt, prepared) = with_prepared_large_rows(&path);
         let rows: Vec<String> = (0..2_000).map(|id| format!("({id}, {id})")).collect();
@@ -4480,7 +4433,7 @@ mod tests {
         ));
         let store = rt.db().store();
         let copied = store.paced_primary_telemetry.lock().staged_collections;
-        rt.checkpoint().expect("a checkpoint that copies a table");
+        rt.checkpoint().expect("");
         assert_eq!(
             store.paced_primary_telemetry.lock().staged_collections,
             copied + 1
@@ -4491,51 +4444,38 @@ mod tests {
 
     #[test]
     fn a_count_is_built_while_a_checkpoint_has_large_rows_prepared() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("count.rdb");
         let (rt, prepared) = with_prepared_large_rows(&path);
         let store = rt.db().store();
         store.unregister_secondary_index("blobs", "\0reddb/visibility-count-v1");
-        store
-            .register_count_index_deferred("blobs")
-            .expect("ask for a new count");
-        let mut build = store
-            .start_count_build("blobs")
-            .expect("count build")
-            .expect("the table has no count");
-        while !build.step(&store).expect("count batch") {}
+        store.register_count_index_deferred("blobs").expect("");
+        let mut build = store.start_count_build("blobs").expect("").expect("");
+        while !build.step(&store).expect("") {}
         drop((build, prepared, store));
         assert_saves_and_keeps(rt, &path, 0);
     }
 
     #[test]
     fn b114b2_crash_recovery_reclaims_unfinished_prewritten_overflow_epoch() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b114b2_crash.rdb");
 
         {
             let rt = b114b2_open_runtime(&path);
             rt.exec("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)");
             b114b2_insert_blobs(&rt, 1..41);
-            rt.checkpoint().expect("seed checkpoint");
+            rt.checkpoint().expect("");
             b114b2_insert_blobs(&rt, 41..641);
             let store = rt.db().store();
             let _prepared = store
                 .prepare_paced_primary(16 * 1024 * 1024)
-                .expect("prepare_paced_primary")
-                .expect("expected prepared sparse delta");
+                .expect("")
+                .expect("");
 
             let tel = store.volume_delta_telemetry();
-            assert!(
-                tel.off_lock_overflow_pages_prewritten >= 600,
-                "expected >= 600 prewritten overflow pages: {:?}",
-                tel
-            );
-            assert_ne!(
-                store.ownership_active_epoch.load(Ordering::Acquire),
-                0,
-                "prewrite ownership epoch must be active before simulated crash"
-            );
+            assert!(tel.off_lock_overflow_pages_prewritten >= 600);
+            assert_ne!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
         }
         {
             let rt = b114b2_open_runtime(&path);
@@ -4552,8 +4492,8 @@ mod tests {
                     .cloned();
                 assert_eq!(body, Some(Value::text(b114b2_incompressible_body(id))));
             }
-            rt.checkpoint().expect("post-recovery checkpoint");
-            rt.graceful_shutdown(false).expect("shutdown");
+            rt.checkpoint().expect("");
+            rt.graceful_shutdown(false).expect("");
         }
         b114b2_assert_scrub_clean(&path);
     }

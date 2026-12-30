@@ -7,7 +7,7 @@ use reddb_types::Value;
 fn text_field<'a>(row: &'a UnifiedRecord, field: &str) -> &'a str {
     match row.get(field) {
         Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected text {field}, got {other:?} in {row:?}"),
+        other => panic!("{field} {other:?} {row:?}"),
     }
 }
 
@@ -32,12 +32,7 @@ fn sql_select_body_field_with_where_returns_matching_rows() {
         "SELECT body.level FROM issue551_body_field \
              WHERE body.level = 'info'",
     );
-    assert_eq!(
-        page.result.records.len(),
-        2,
-        "WHERE body.level = 'info' should match two rows; got {:?}",
-        page.result.records
-    );
+    assert_eq!(page.result.records.len(), 2);
     for record in &page.result.records {
         assert_eq!(text_field(record, "body.level"), "info");
     }
@@ -65,7 +60,7 @@ fn indexed_document_fields_filter_project_and_sort_with_or_without_body() {
         );
         let page = rt.exec(&sql);
         let rows = &page.result.records;
-        assert_eq!(rows.len(), 2, "{sql}: {rows:?}");
+        assert_eq!(rows.len(), 2);
         for (row, name, sku, city) in [
             (&rows[0], "Ana", "B", "Natal"),
             (&rows[1], "Zoe", "A", "Recife"),
@@ -161,7 +156,7 @@ fn document_ordering_does_not_read_unrelated_literal_or_flat_fields() {
     ] {
         let rows = rt.exec(sql).result.records;
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].get("output_key"), Some(&Value::Integer(1)), "{sql}");
+        assert_eq!(rows[0].get("output_key"), Some(&Value::Integer(1)));
     }
 }
 
@@ -211,23 +206,15 @@ fn sql_json_extract_in_select_projects_leaf_value() {
         "SELECT json_extract(body, '$.level') FROM issue551_json_extract_select \
              WHERE level = 'warn'",
     );
-    assert_eq!(
-        page.result.records.len(),
-        1,
-        "WHERE level = 'warn' should match one row; got {:?}",
-        page.result.records
-    );
+    assert_eq!(page.result.records.len(), 1);
     let record = &page.result.records[0];
     let label = "JSON_EXTRACT(body, '$.level')";
     match record.get(label) {
         Some(Value::Text(value)) => {
             let raw = value.as_ref();
-            assert!(
-                raw == "\"warn\"" || raw == "warn",
-                "expected warn (raw or quoted), got {raw:?}"
-            );
+            assert!(raw == "\"warn\"" || raw == "warn");
         }
-        other => panic!("expected text json_extract result, got {other:?} in {record:?}"),
+        other => panic!("{other:?} {record:?}"),
     }
 }
 
@@ -240,12 +227,7 @@ fn sql_json_extract_in_where_filters_rows() {
         "SELECT seq FROM issue551_json_extract_where \
              WHERE json_extract(body, '$.level') = '\"info\"'",
     );
-    assert_eq!(
-        page.result.records.len(),
-        2,
-        "json_extract WHERE should match the two info rows; got {:?}",
-        page.result.records
-    );
+    assert_eq!(page.result.records.len(), 2);
 }
 
 #[test]
@@ -257,12 +239,7 @@ fn sql_contains_operator_filters_document_arrays() {
         "SELECT seq FROM issue551_contains_op \
              WHERE body.tags CONTAINS 'checkout'",
     );
-    assert_eq!(
-        page.result.records.len(),
-        2,
-        "infix CONTAINS should match the two rows whose tags include checkout; got {:?}",
-        page.result.records
-    );
+    assert_eq!(page.result.records.len(), 2);
 }
 
 #[test]
@@ -274,12 +251,7 @@ fn sql_combined_select_body_field_with_contains_where() {
         "SELECT body.level, seq FROM issue551_combined \
              WHERE body.tags CONTAINS 'checkout' ORDER BY seq",
     );
-    assert_eq!(
-        page.result.records.len(),
-        2,
-        "combined query should match the two checkout rows; got {:?}",
-        page.result.records
-    );
+    assert_eq!(page.result.records.len(), 2);
     let seqs: Vec<i64> = page
         .result
         .records
@@ -288,7 +260,7 @@ fn sql_combined_select_body_field_with_contains_where() {
             Some(Value::Integer(n)) => *n,
             Some(Value::Float(n)) => *n as i64,
             Some(Value::UnsignedInteger(n)) => *n as i64,
-            other => panic!("expected numeric seq, got {other:?}"),
+            other => panic!("{other:?}"),
         })
         .collect();
     assert_eq!(seqs, vec![1, 3]);

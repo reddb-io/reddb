@@ -9,12 +9,12 @@ fn field<'a>(row: &'a [(String, ValueOut)], name: &str) -> &'a ValueOut {
     row.iter()
         .find(|(column, _)| column == name)
         .map(|(_, value)| value)
-        .unwrap_or_else(|| panic!("missing column {name}: {row:?}"))
+        .unwrap_or_else(|| panic!("{name} {row:?}"))
 }
 
 #[tokio::test]
 async fn document_helpers_cover_crud_filter_and_patch() {
-    let db = Reddb::connect("memory://").await.expect("connect");
+    let db = Reddb::connect("memory://").await.expect("");
     let docs = db.documents();
 
     let inserted = docs
@@ -27,17 +27,14 @@ async fn document_helpers_cover_crud_filter_and_patch() {
             ]),
         )
         .await
-        .expect("insert document");
+        .expect("");
     assert!(!inserted.rid.is_empty());
     assert_eq!(
         field(&inserted.fields, "event_type"),
         &ValueOut::String("login".into())
     );
 
-    let fetched = docs
-        .get("events", &inserted.rid)
-        .await
-        .expect("get document");
+    let fetched = docs.get("events", &inserted.rid).await.expect("");
     assert_eq!(fetched.rid, inserted.rid);
 
     let patched = docs
@@ -50,7 +47,7 @@ async fn document_helpers_cover_crud_filter_and_patch() {
             ]),
         )
         .await
-        .expect("patch document");
+        .expect("");
     assert_eq!(field(&patched.fields, "attempts"), &ValueOut::Integer(3));
     assert_eq!(
         field(&patched.fields, "status"),
@@ -66,13 +63,10 @@ async fn document_helpers_cover_crud_filter_and_patch() {
                 .limit(5),
         )
         .await
-        .expect("list documents");
+        .expect("");
     assert_eq!(listed.items.len(), 1);
 
-    let deleted = docs
-        .delete("events", &inserted.rid)
-        .await
-        .expect("delete document");
+    let deleted = docs.delete("events", &inserted.rid).await.expect("");
     assert!(deleted.deleted);
     let missing = docs
         .get("events", &inserted.rid)
@@ -83,43 +77,35 @@ async fn document_helpers_cover_crud_filter_and_patch() {
 
 #[tokio::test]
 async fn kv_helpers_preserve_namespaced_keys_and_missing_state() {
-    let db = Reddb::connect("memory://").await.expect("connect");
+    let db = Reddb::connect("memory://").await.expect("");
     let kv = db.kv_collection("settings");
 
     kv.set("characters:hansel", JsonValue::string("trail"))
         .await
-        .expect("set namespaced key");
-    let item = kv
-        .get("characters:hansel")
-        .await
-        .expect("get namespaced key")
-        .expect("key present");
+        .expect("");
+    let item = kv.get("characters:hansel").await.expect("").expect("");
     assert_eq!(item.collection, "settings");
     assert_eq!(item.key, "characters:hansel");
     assert_eq!(item.value, ValueOut::String("trail".into()));
-    assert!(kv.exists("characters:hansel").await.expect("exists").exists);
+    assert!(kv.exists("characters:hansel").await.expect("").exists);
 
     let listed = kv
         .list(ListOptions::new().filter("key = 'characters:hansel'"))
         .await
-        .expect("list kv");
+        .expect("");
     assert_eq!(listed.items.len(), 1);
 
-    let deleted = kv.delete("characters:hansel").await.expect("delete key");
+    let deleted = kv.delete("characters:hansel").await.expect("");
     assert!(deleted.deleted);
-    assert!(kv
-        .get("characters:hansel")
-        .await
-        .expect("get deleted key")
-        .is_none());
+    assert!(kv.get("characters:hansel").await.expect("").is_none());
 }
 
 #[tokio::test]
 async fn queue_and_transaction_helpers_use_engine_contracts() {
-    let db = Reddb::connect("memory://").await.expect("connect");
+    let db = Reddb::connect("memory://").await.expect("");
     let queue = db.queue();
 
-    queue.create("tasks").await.expect("create queue");
+    queue.create("tasks").await.expect("");
     queue
         .push(
             "tasks",
@@ -130,47 +116,36 @@ async fn queue_and_transaction_helpers_use_engine_contracts() {
             QueuePushOptions::new(),
         )
         .await
-        .expect("push queue");
-    assert_eq!(queue.len("tasks").await.expect("queue len"), 1);
-    assert_eq!(
-        queue
-            .peek("tasks", Some(1))
-            .await
-            .expect("peek")
-            .items
-            .len(),
-        1
-    );
-    assert_eq!(queue.pop("tasks").await.expect("pop").items.len(), 1);
-    assert_eq!(queue.len("tasks").await.expect("queue len after pop"), 0);
+        .expect("");
+    assert_eq!(queue.len("tasks").await.expect(""), 1);
+    assert_eq!(queue.peek("tasks", Some(1)).await.expect("").items.len(), 1);
+    assert_eq!(queue.pop("tasks").await.expect("").items.len(), 1);
+    assert_eq!(queue.len("tasks").await.expect(""), 0);
 
     db.query("CREATE TABLE tx_items (name TEXT)")
         .await
-        .expect("create tx table");
-    db.begin().await.expect("begin");
+        .expect("");
+    db.begin().await.expect("");
     db.query("INSERT INTO tx_items (name) VALUES ('rollback')")
         .await
-        .expect("insert in tx");
-    db.rollback().await.expect("rollback");
+        .expect("");
+    db.rollback().await.expect("");
     let rows = db
         .query("SELECT name FROM tx_items WHERE name = 'rollback'")
         .await
-        .expect("select tx rows");
+        .expect("");
     assert!(rows.rows.is_empty());
 }
 
 #[tokio::test]
 async fn scoped_queue_consumer_handles_and_acks() {
-    let db = Reddb::connect("memory://").await.expect("connect");
-    let queue = db.queue_scope("worker_tasks").expect("queue scope");
-    db.queue()
-        .create("worker_tasks")
-        .await
-        .expect("create queue");
+    let db = Reddb::connect("memory://").await.expect("");
+    let queue = db.queue_scope("worker_tasks").expect("");
+    db.queue().create("worker_tasks").await.expect("");
     queue
         .push(&JsonValue::string("work"), QueuePushOptions::new())
         .await
-        .expect("push");
+        .expect("");
 
     let stopping = std::sync::atomic::AtomicBool::new(false);
     queue
@@ -188,22 +163,22 @@ async fn scoped_queue_consumer_handles_and_acks() {
             },
         )
         .await
-        .expect("consume");
+        .expect("");
 
-    assert_eq!(queue.len().await.expect("queue len"), 0);
+    assert_eq!(queue.len().await.expect(""), 0);
 }
 
 #[tokio::test]
 async fn scoped_queue_extends_an_active_delivery() {
-    let db = Reddb::connect("memory://").await.expect("connect");
-    let queue = db.queue_scope("lease_tasks").expect("queue scope");
+    let db = Reddb::connect("memory://").await.expect("");
+    let queue = db.queue_scope("lease_tasks").expect("");
     db.query("CREATE QUEUE lease_tasks LOCK_DEADLINE_MS 1000")
         .await
-        .expect("create queue");
+        .expect("");
     queue
         .push(&JsonValue::string("work"), QueuePushOptions::new())
         .await
-        .expect("push");
+        .expect("");
     let message = queue
         .read_wait_entries(
             "worker1",
@@ -211,29 +186,26 @@ async fn scoped_queue_extends_an_active_delivery() {
             Default::default(),
         )
         .await
-        .expect("read")
+        .expect("")
         .into_iter()
         .next()
-        .expect("message");
+        .expect("");
 
-    queue
-        .extend(&message.delivery_id)
-        .await
-        .expect("extend lease");
-    queue.ack(&message.delivery_id).await.expect("ack");
+    queue.extend(&message.delivery_id).await.expect("");
+    queue.ack(&message.delivery_id).await.expect("");
 }
 
 #[tokio::test]
 async fn queue_worker_heartbeats_and_stops_gracefully() {
-    let db = Reddb::connect("memory://").await.expect("connect");
-    let queue = db.queue_scope("heartbeat_tasks").expect("queue scope");
+    let db = Reddb::connect("memory://").await.expect("");
+    let queue = db.queue_scope("heartbeat_tasks").expect("");
     db.query("CREATE QUEUE heartbeat_tasks LOCK_DEADLINE_MS 40")
         .await
-        .expect("create queue");
+        .expect("");
     queue
         .push(&JsonValue::string("work"), QueuePushOptions::new())
         .await
-        .expect("push");
+        .expect("");
 
     let worker = queue
         .worker(
@@ -241,7 +213,7 @@ async fn queue_worker_heartbeats_and_stops_gracefully() {
                 .wait(std::time::Duration::from_secs(1))
                 .lease_heartbeat(std::time::Duration::from_millis(10)),
         )
-        .expect("worker");
+        .expect("");
     let control = worker.control();
     let handler_control = control.clone();
     worker
@@ -254,24 +226,24 @@ async fn queue_worker_heartbeats_and_stops_gracefully() {
             }
         })
         .await
-        .expect("run worker");
+        .expect("");
 
-    assert_eq!(queue.len().await.expect("queue len"), 0);
+    assert_eq!(queue.len().await.expect(""), 0);
     assert_eq!(control.status().state, QueueWorkerState::Stopped);
     assert_eq!(control.status().in_flight, 0);
 }
 
 #[tokio::test]
 async fn queue_worker_times_out_then_nacks() {
-    let db = Reddb::connect("memory://").await.expect("connect");
-    let queue = db.queue_scope("timeout_tasks").expect("queue scope");
+    let db = Reddb::connect("memory://").await.expect("");
+    let queue = db.queue_scope("timeout_tasks").expect("");
     db.query("CREATE QUEUE timeout_tasks LOCK_DEADLINE_MS 1000")
         .await
-        .expect("create queue");
+        .expect("");
     queue
         .push(&JsonValue::string("work"), QueuePushOptions::new())
         .await
-        .expect("push");
+        .expect("");
 
     let worker = queue
         .worker(
@@ -279,7 +251,7 @@ async fn queue_worker_times_out_then_nacks() {
                 .wait(std::time::Duration::from_secs(1))
                 .handler_timeout(std::time::Duration::from_millis(20)),
         )
-        .expect("worker");
+        .expect("");
     let error = worker
         .run(|_| async {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -290,5 +262,5 @@ async fn queue_worker_times_out_then_nacks() {
 
     assert_eq!(error.code, ErrorCode::QueueHandlerTimeout);
     assert_eq!(worker.status().state, QueueWorkerState::Failed);
-    assert_eq!(queue.len().await.expect("queue len"), 1);
+    assert_eq!(queue.len().await.expect(""), 1);
 }

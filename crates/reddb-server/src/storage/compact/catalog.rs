@@ -267,14 +267,14 @@ mod b99_tests {
 
     #[test]
     fn b99_scrub_and_compact_accept_v14_and_preserve_timeseries_fields() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let src_path = dir.path().join("b99_src.rdb");
         let options = RedDBOptions::persistent(&src_path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
 
         {
-            let rt = RedDBRuntime::with_options(options.clone()).expect("open fresh V14 db");
+            let rt = RedDBRuntime::with_options(options.clone()).expect("");
             assert_eq!(rt.db().store().format_version(), f::STORE_VERSION_CURRENT);
 
             rt.exec("CREATE TABLE items (id INT PRIMARY KEY, label TEXT, amount INT)");
@@ -292,35 +292,27 @@ mod b99_tests {
                  VALUES ('cpu', 2.5, 1700000000000000001, 900002, 'eu-west', 41)",
             );
 
-            rt.checkpoint().expect("checkpoint v14 db");
-            rt.graceful_shutdown(true).expect("shutdown v14 db");
+            rt.checkpoint().expect("");
+            rt.graceful_shutdown(true).expect("");
         }
-        let scrub = scrub_paged(&src_path).expect("scrub fresh V14 db");
-        assert!(
-            scrub.trees.findings.is_empty(),
-            "scrub findings: {:?}",
-            scrub.trees.findings
-        );
+        let scrub = scrub_paged(&src_path).expect("");
+        assert!(scrub.trees.findings.is_empty());
         assert!(scrub.assets_verified);
         assert_eq!(scrub.unclassified_pages, 0);
         let compact_dir = dir.path().join("compacted");
-        let report = compact_paged(&src_path, &compact_dir).expect("compact fresh V14 db");
+        let report = compact_paged(&src_path, &compact_dir).expect("");
         assert!(report.records > 0);
         assert!(report.trees > 0);
 
         let compacted_path = compact_dir.join("b99_src.rdb");
-        let scrub_out = scrub_paged(&compacted_path).expect("scrub compacted V14 db");
-        assert!(
-            scrub_out.trees.findings.is_empty(),
-            "compacted scrub findings: {:?}",
-            scrub_out.trees.findings
-        );
+        let scrub_out = scrub_paged(&compacted_path).expect("");
+        assert!(scrub_out.trees.findings.is_empty());
         assert!(scrub_out.assets_verified);
         assert_eq!(scrub_out.unclassified_pages, 0);
         let reopened_opts = RedDBOptions::persistent(&compacted_path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
-        let reopened = RedDBRuntime::with_options(reopened_opts).expect("reopen compacted V14 db");
+        let reopened = RedDBRuntime::with_options(reopened_opts).expect("");
         assert_eq!(
             reopened.db().store().format_version(),
             f::STORE_VERSION_CURRENT
@@ -362,27 +354,27 @@ mod b99_tests {
             ts_rows.result.records[1].get("units"),
             Some(&Value::Integer(41))
         );
-        reopened.graceful_shutdown(true).expect("shutdown reopened");
+        reopened.graceful_shutdown(true).expect("");
     }
 
     #[test]
     fn b99_catalog_rejects_unsupported_future_and_legacy_format_versions() {
         for bad_version in [f::STORE_VERSION_V11 - 1, f::STORE_VERSION_CURRENT + 1] {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let path = dir.path().join(format!("b99_bad_v{bad_version}.rdb"));
             let options = RedDBOptions::persistent(&path)
                 .with_memory_budget(64 * 1024 * 1024)
                 .with_bounded_disk_residency(true);
             {
-                let rt = RedDBRuntime::with_options(options).expect("open db");
+                let rt = RedDBRuntime::with_options(options).expect("");
                 rt.exec("CREATE TABLE t (id INT PRIMARY KEY)");
                 rt.exec("INSERT INTO t (id) VALUES (1)");
-                rt.checkpoint().expect("checkpoint");
-                rt.graceful_shutdown(true).expect("shutdown");
+                rt.checkpoint().expect("");
+                rt.graceful_shutdown(true).expect("");
             }
             let mut catalog = {
-                let source = Source::open(&path).expect("open source");
-                Catalog::read(&source).expect("read valid v14 catalog")
+                let source = Source::open(&path).expect("");
+                Catalog::read(&source).expect("")
             };
             let identity_roots: BTreeMap<u32, u32> = catalog
                 .roots
@@ -406,9 +398,7 @@ mod b99_tests {
                 .filter(|(k, _)| *k != 0)
                 .collect();
             catalog.header.format_version = bad_version;
-            let patched = catalog
-                .encode(&identity_roots)
-                .expect("encode patched catalog");
+            let patched = catalog.encode(&identity_roots).expect("");
             {
                 let pager = Pager::open(
                     &path,
@@ -417,18 +407,15 @@ mod b99_tests {
                         ..PagerConfig::default()
                     },
                 )
-                .expect("open pager");
-                write_catalog(&pager, &patched).expect("publish patched catalog");
-                pager.sync().expect("sync pager");
+                .expect("");
+                write_catalog(&pager, &patched).expect("");
+                pager.sync().expect("");
             }
 
             let err = scrub_paged(&path)
                 .expect_err("scrub_paged must reject unsupported format_version")
                 .to_string();
-            assert!(
-                err.contains("unsupported native record format"),
-                "bad_version={bad_version}: expected unsupported native record format, got: {err}"
-            );
+            assert!(err.contains("unsupported native record format"));
         }
     }
 }

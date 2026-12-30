@@ -1,5 +1,4 @@
-use crate::runtime_ext::rt;
-use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{rt, RuntimeTestExt};
 use reddb::application::ExecuteQueryInput;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::{RedDBOptions, RedDBRuntime};
@@ -11,7 +10,7 @@ const GEOFENCE_POLYGON: &str =
 
 #[test]
 fn sealed_time_window_prunes_hypertable_after_reopen() {
-    let dir = tempfile::tempdir().expect("temporary database");
+    let dir = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(dir.path().join("events.rdb"))
         .with_bounded_disk_residency(true)
         .with_memory_budget(64 << 20)
@@ -24,11 +23,11 @@ fn sealed_time_window_prunes_hypertable_after_reopen() {
             .result
             .records
             .iter()
-            .map(|row| row.get("seq").expect("projected sequence").clone())
+            .map(|row| row.get("seq").expect("").clone())
             .collect()
     };
     let before = {
-        let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+        let rt = RedDBRuntime::with_options(options.clone()).expect("");
         rt.exec("CREATE HYPERTABLE events TIME_COLUMN emitted CHUNK_INTERVAL '1h' NO COLUMNAR");
         let body = "temperature reading from lab sensor ".repeat(8);
         let values: Vec<_> = (0..3)
@@ -41,11 +40,10 @@ fn sealed_time_window_prunes_hypertable_after_reopen() {
         ));
         let before = selected(&rt);
         assert_eq!(before, [Value::Integer(6), Value::Integer(7)]);
-        rt.compact_append_only_history("events")
-            .expect("seal events");
+        rt.compact_append_only_history("events").expect("");
         before
     };
-    let rt = RedDBRuntime::with_options(options).expect("reopen");
+    let rt = RedDBRuntime::with_options(options).expect("");
     rt.exec("SET CONFIG runtime.result_cache.enabled = false");
     assert_eq!(selected(&rt), before);
     for (where_sql, expected) in [
@@ -64,11 +62,7 @@ fn sealed_time_window_prunes_hypertable_after_reopen() {
         .into_iter()
         .zip(expected)
         {
-            assert_eq!(
-                record.get(name),
-                Some(&Value::UnsignedInteger(count)),
-                "{name}"
-            );
+            assert_eq!(record.get(name), Some(&Value::UnsignedInteger(count)));
         }
     }
 
@@ -97,7 +91,7 @@ fn sealed_time_window_prunes_hypertable_after_reopen() {
         set_current_connection_id(connection);
         let result = rt.execute_query(sql);
         clear_current_connection_id();
-        result.expect("valid snapshot fixture statement")
+        result.expect("")
     };
     let count_sql = format!("SELECT COUNT(*) AS n FROM events WHERE {predicate}");
     execute(10, "BEGIN ISOLATION LEVEL SNAPSHOT");
@@ -142,9 +136,9 @@ fn prune_chunks_returns_overlapping_window() {
     q.exec("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'");
     let db = rt.db();
     let reg = db.hypertables();
-    reg.route("metrics", 0).expect("route 0");
-    reg.route("metrics", HOUR_NS).expect("route 1");
-    reg.route("metrics", 2 * HOUR_NS).expect("route 2");
+    reg.route("metrics", 0).expect("");
+    reg.route("metrics", HOUR_NS).expect("");
+    reg.route("metrics", 2 * HOUR_NS).expect("");
     assert_eq!(reg.show_chunks("metrics").len(), 3);
     let r = q
         .execute(ExecuteQueryInput {
@@ -154,13 +148,13 @@ fn prune_chunks_returns_overlapping_window() {
                 hi = 2 * HOUR_NS,
             ),
         })
-        .expect("prune ok");
-    let kept = r.result.records[0].get("kept").expect("kept");
+        .expect("");
+    let kept = r.result.records[0].get("kept").expect("");
     let arr = match kept {
         Value::Array(v) => v,
-        other => panic!("expected Array, got {other:?}"),
+        other => panic!("{other:?}"),
     };
-    assert_eq!(arr.len(), 1, "one overlapping chunk, got {arr:?}");
+    assert_eq!(arr.len(), 1);
 }
 
 #[test]
@@ -180,11 +174,11 @@ fn prune_wide_window_keeps_everything() {
                 hi = 100 * HOUR_NS,
             ),
         })
-        .expect("ok");
-    let kept = r.result.records[0].get("kept").expect("kept");
+        .expect("");
+    let kept = r.result.records[0].get("kept").expect("");
     match kept {
         Value::Array(v) => assert_eq!(v.len(), 3),
-        other => panic!("expected Array, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -205,11 +199,11 @@ fn prune_narrow_window_keeps_nothing() {
                 hi = 200 * HOUR_NS,
             ),
         })
-        .expect("ok");
-    let kept = r.result.records[0].get("kept").expect("kept");
+        .expect("");
+    let kept = r.result.records[0].get("kept").expect("");
     match kept {
-        Value::Array(v) => assert!(v.is_empty(), "expected empty, got {v:?}"),
-        other => panic!("expected Array, got {other:?}"),
+        Value::Array(v) => assert!(v.is_empty()),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -227,7 +221,7 @@ fn prune_after_real_inserts_returns_expected_chunk() {
                 hour + 1
             ),
         })
-        .expect("insert");
+        .expect("");
     }
 
     let r = q
@@ -238,11 +232,11 @@ fn prune_after_real_inserts_returns_expected_chunk() {
                 hi = 2 * HOUR_NS,
             ),
         })
-        .expect("ok");
-    let kept = r.result.records[0].get("kept").expect("kept");
+        .expect("");
+    let kept = r.result.records[0].get("kept").expect("");
     match kept {
-        Value::Array(v) => assert_eq!(v.len(), 1, "one overlapping chunk, got {v:?}"),
-        other => panic!("expected Array, got {other:?}"),
+        Value::Array(v) => assert_eq!(v.len(), 1),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -262,14 +256,10 @@ fn insert_routes_rows_into_chunks_automatically() {
             2 * HOUR_NS
         ),
     })
-    .expect("ins3");
+    .expect("");
     let db = rt.db();
     let chunks = db.hypertables().show_chunks("metrics");
-    assert_eq!(
-        chunks.len(),
-        3,
-        "expected 3 chunks auto-allocated by INSERT, got {chunks:?}"
-    );
+    assert_eq!(chunks.len(), 3);
 }
 
 fn ts_values(records: &[reddb::storage::query::UnifiedRecord], col: &str) -> Vec<i64> {
@@ -298,7 +288,7 @@ fn select_temporal_predicate_matches_unpruned_full_scan() {
                 hour + 1
             ),
         })
-        .expect("insert");
+        .expect("");
     }
     let lo = 2 * HOUR_NS;
     let hi = 4 * HOUR_NS;
@@ -312,10 +302,7 @@ fn select_temporal_predicate_matches_unpruned_full_scan() {
         .into_iter()
         .filter(|t| *t >= lo as i64 && *t < hi as i64)
         .collect();
-    assert_eq!(
-        pruned_ts, expected,
-        "pruned rows must equal filtered full scan"
-    );
+    assert_eq!(pruned_ts, expected);
     assert_eq!(pruned_ts, vec![(2 * HOUR_NS) as i64, (3 * HOUR_NS) as i64]);
 }
 
@@ -339,7 +326,7 @@ fn geo_within_time_range_matches_unindexed_timeseries_scan() {
                 hour * HOUR_NS
             ),
         })
-        .expect("insert position point");
+        .expect("");
     }
 
     let lo = HOUR_NS;
@@ -355,28 +342,19 @@ fn geo_within_time_range_matches_unindexed_timeseries_scan() {
         .execute(ExecuteQueryInput {
             query: query.clone(),
         })
-        .expect("unindexed scan query");
+        .expect("");
     q.execute(ExecuteQueryInput {
         query: "CREATE INDEX idx_vehicle_location ON vehicle_positions (location) USING H3 (9)"
             .into(),
     })
-    .expect("create h3 index");
+    .expect("");
 
-    let indexed = q
-        .execute(ExecuteQueryInput { query })
-        .expect("indexed query");
+    let indexed = q.execute(ExecuteQueryInput { query }).expect("");
 
     let unindexed_ts = ts_values(&unindexed.result.records, "ts");
     let indexed_ts = ts_values(&indexed.result.records, "ts");
-    assert_eq!(
-        indexed_ts, unindexed_ts,
-        "H3-accelerated timeseries GEO_WITHIN must match the unindexed scan"
-    );
-    assert_eq!(
-        indexed_ts,
-        vec![HOUR_NS as i64, (2 * HOUR_NS) as i64],
-        "time and geofence predicates must both contribute to the result"
-    );
+    assert_eq!(indexed_ts, unindexed_ts);
+    assert_eq!(indexed_ts, vec![HOUR_NS as i64, (2 * HOUR_NS) as i64]);
 }
 
 #[test]
@@ -394,13 +372,13 @@ fn geo_within_time_range_explain_shows_spatial_and_chunk_pruning() {
                 hour * HOUR_NS
             ),
         })
-        .expect("insert point");
+        .expect("");
     }
     q.execute(ExecuteQueryInput {
         query: "CREATE INDEX idx_vehicle_location ON vehicle_positions (location) USING H3 (9)"
             .into(),
     })
-    .expect("create h3 index");
+    .expect("");
 
     let ops = explain_ops(
         &rt,
@@ -413,14 +391,8 @@ fn geo_within_time_range_explain_shows_spatial_and_chunk_pruning() {
         ),
     );
 
-    assert!(
-        ops.iter().any(|op| op == "geo_h3_index_seek"),
-        "composed query must expose spatial index use: {ops:?}"
-    );
-    assert!(
-        ops.iter().any(|op| op == "hypertable_chunk_prune"),
-        "composed query must expose time chunk pruning: {ops:?}"
-    );
+    assert!(ops.iter().any(|op| op == "geo_h3_index_seek"));
+    assert!(ops.iter().any(|op| op == "hypertable_chunk_prune"));
 }
 
 #[test]
@@ -435,17 +407,13 @@ fn select_window_outside_all_chunks_returns_empty() {
                 hour * HOUR_NS
             ),
         })
-        .expect("insert");
+        .expect("");
     }
     let r = q.exec(&format!(
         "SELECT ts FROM metrics WHERE ts >= {}",
         100 * HOUR_NS
     ));
-    assert!(
-        r.result.records.is_empty(),
-        "window past every chunk must prune to empty, got {:?}",
-        r.result.records
-    );
+    assert!(r.result.records.is_empty());
 }
 
 #[test]
@@ -461,7 +429,7 @@ fn select_without_temporal_predicate_is_unaffected() {
                 hour + 1
             ),
         })
-        .expect("insert");
+        .expect("");
     }
     let r = q.exec("SELECT ts FROM metrics WHERE load >= 1.0");
     assert_eq!(ts_values(&r.result.records, "ts").len(), 4);
@@ -480,15 +448,10 @@ fn select_on_non_hypertable_collection_is_unaffected() {
                 i * 10
             ),
         })
-        .expect("insert");
+        .expect("");
     }
     let r = q.exec("SELECT * FROM events WHERE ts BETWEEN 10 AND 100");
-    assert_eq!(
-        r.result.records.len(),
-        2,
-        "plain-table range scan unaffected, got {:?}",
-        r.result.records
-    );
+    assert_eq!(r.result.records.len(), 2);
 }
 
 #[test]
@@ -496,6 +459,6 @@ fn prune_unknown_hypertable_returns_null() {
     let rt = rt();
     let q = &rt;
     let r = q.exec("SELECT HYPERTABLE_PRUNE_CHUNKS('nope', 0, 1) AS kept");
-    let kept = r.result.records[0].get("kept").expect("kept");
-    assert!(matches!(kept, Value::Null), "expected Null, got {kept:?}");
+    let kept = r.result.records[0].get("kept").expect("");
+    assert!(matches!(kept, Value::Null));
 }

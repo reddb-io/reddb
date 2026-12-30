@@ -8,7 +8,7 @@ fn int_field(record: &UnifiedRecord, field: &str) -> i64 {
     match record.get(field) {
         Some(Value::Integer(value)) => *value,
         Some(Value::UnsignedInteger(value)) => *value as i64,
-        other => panic!("expected {field} integer field, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
@@ -53,7 +53,7 @@ fn claim_metric_count(
         "successful" => &snapshot.successful,
         "misses" => &snapshot.misses,
         "skipped_locked" => &snapshot.skipped_locked,
-        other => panic!("unknown claim metric {other}"),
+        other => panic!("{other}"),
     };
     rows.iter()
         .find(|((actual_collection, actual_model), _)| {
@@ -274,10 +274,7 @@ fn ordinary_dml_against_claimed_row_keeps_mvcc_conflict_behavior() {
         &rt,
         "UPDATE tx_claim_dml SET note = 'ordinary' WHERE id = 1",
     );
-    assert_eq!(
-        ordinary.affected_rows, 0,
-        "ordinary DML keeps the existing MVCC visibility behavior while the claim update is open"
-    );
+    assert_eq!(ordinary.affected_rows, 0);
 
     set_current_connection_id(145207);
     exec(&rt, "ROLLBACK");
@@ -334,11 +331,7 @@ fn claim_metrics_increment_for_success_and_miss_with_bounded_labels() {
         claim_metric_count(&snapshot, "skipped_locked", "claim_metric_jobs", "table"),
         0
     );
-    assert_eq!(
-        snapshot.attempts.len(),
-        1,
-        "collection/model labels stay bounded"
-    );
+    assert_eq!(snapshot.attempts.len(), 1);
     assert_eq!(
         snapshot
             .attempts

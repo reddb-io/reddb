@@ -1769,7 +1769,7 @@ mod tests {
         ] {
             let result = evaluate(&binop(op, lit(l.clone()), lit(r.clone())), &empty_row());
             let expected = expected.ok_or(EvalError::ArithmeticOverflow { op });
-            assert_eq!(result, expected, "{l:?} {op:?} {r:?}");
+            assert_eq!(result, expected);
         }
     }
 
@@ -1809,10 +1809,8 @@ mod tests {
                 ] {
                     let expression = binop(operator, lit(left.clone()), lit(right.clone()));
                     assert_eq!(
-                        evaluate(&expression, &empty_row())
-                            .expect("integer comparison is supported"),
-                        Value::Boolean(expected),
-                        "{left:?} {operator:?} {right:?}"
+                        evaluate(&expression, &empty_row()).expect(""),
+                        Value::Boolean(expected)
                     );
                 }
                 for negated in [false, true] {
@@ -1832,10 +1830,8 @@ mod tests {
                     };
                     for expression in [membership, interval] {
                         assert_eq!(
-                            evaluate(&expression, &empty_row())
-                                .expect("integer predicate is supported"),
-                            Value::Boolean(expected),
-                            "{expression:?}"
+                            evaluate(&expression, &empty_row()).expect(""),
+                            Value::Boolean(expected)
                         );
                     }
                 }
@@ -1905,7 +1901,7 @@ mod tests {
                 assert_eq!(name, "no_such_fn");
                 assert_eq!(args, vec![DataType::Integer]);
             }
-            other => panic!("expected UnknownFunction, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -2104,7 +2100,7 @@ mod tests {
         let err = evaluate(&expr, &row).unwrap_err();
         match err {
             EvalError::UnknownColumn(_) => {}
-            other => panic!("expected UnknownColumn, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -2145,13 +2141,10 @@ mod tests {
                 span: Span::synthetic(),
             },
         ] {
-            assert!(
-                matches!(
-                    evaluate(&condition, &empty_row()),
-                    Err(EvalError::ExistsFailed(_))
-                ),
-                "{condition:?}"
-            );
+            assert!(matches!(
+                evaluate(&condition, &empty_row()),
+                Err(EvalError::ExistsFailed(_))
+            ));
         }
     }
 
@@ -2225,7 +2218,7 @@ mod tests {
             args,
             span: Span::synthetic(),
         };
-        let empty = ExplicitBucketHistogram::new(vec![10.0, 50.0, 100.0]).expect("empty hist");
+        let empty = ExplicitBucketHistogram::new(vec![10.0, 50.0, 100.0]).expect("");
         let empty_blob = Value::Blob(empty.encode_binary());
         assert_eq!(
             evaluate(
@@ -2235,7 +2228,7 @@ mod tests {
                 ),
                 &empty_row(),
             )
-            .expect("empty quantile"),
+            .expect(""),
             Value::Null
         );
         assert_eq!(
@@ -2243,7 +2236,7 @@ mod tests {
                 &call("HISTOGRAM_MEAN", vec![lit(empty_blob.clone())]),
                 &empty_row()
             )
-            .expect("empty mean"),
+            .expect(""),
             Value::Null
         );
         assert_eq!(
@@ -2251,7 +2244,7 @@ mod tests {
                 &call("HISTOGRAM_COUNT", vec![lit(empty_blob.clone())]),
                 &empty_row()
             )
-            .expect("empty count"),
+            .expect(""),
             Value::Integer(0)
         );
         assert_eq!(
@@ -2262,7 +2255,7 @@ mod tests {
                 ),
                 &empty_row(),
             )
-            .expect("null blob quantile"),
+            .expect(""),
             Value::Null
         );
         assert_eq!(
@@ -2270,7 +2263,7 @@ mod tests {
                 &call("HISTOGRAM_MEAN", vec![lit(Value::Null)]),
                 &empty_row()
             )
-            .expect("null mean"),
+            .expect(""),
             Value::Null
         );
         assert_eq!(
@@ -2278,13 +2271,12 @@ mod tests {
                 &call("HISTOGRAM_COUNT", vec![lit(Value::Null)]),
                 &empty_row()
             )
-            .expect("null count"),
+            .expect(""),
             Value::Null
         );
-        let mut populated =
-            ExplicitBucketHistogram::new(vec![10.0, 50.0, 100.0]).expect("populated hist");
+        let mut populated = ExplicitBucketHistogram::new(vec![10.0, 50.0, 100.0]).expect("");
         for obs in [5.0, 10.0, 30.0, 80.0] {
-            populated.observe(obs).expect("observe");
+            populated.observe(obs).expect("");
         }
         let blob = Value::Blob(populated.encode_binary());
         assert_eq!(
@@ -2292,7 +2284,7 @@ mod tests {
                 &call("HISTOGRAM_COUNT", vec![lit(blob.clone())]),
                 &empty_row()
             )
-            .expect("count"),
+            .expect(""),
             Value::Integer(4)
         );
         assert_eq!(
@@ -2300,7 +2292,7 @@ mod tests {
                 &call("HISTOGRAM_MEAN", vec![lit(blob.clone())]),
                 &empty_row()
             )
-            .expect("mean"),
+            .expect(""),
             Value::Float(31.25)
         );
         assert_eq!(
@@ -2311,8 +2303,8 @@ mod tests {
                 ),
                 &empty_row(),
             )
-            .expect("p50"),
-            Value::Float(populated.quantile(0.5).expect("q").expect("some"))
+            .expect(""),
+            Value::Float(populated.quantile(0.5).expect("").expect(""))
         );
         let corrupt = Value::Blob(b"NOPE_BAD_HIST".to_vec());
         for bad_expr in [
@@ -2337,13 +2329,10 @@ mod tests {
             call("HISTOGRAM_MEAN", vec![lit(Value::Integer(7))]),
             call("HISTOGRAM_COUNT", vec![lit(Value::Text(Arc::from("x")))]),
         ] {
-            assert!(
-                matches!(
-                    evaluate(&bad_expr, &empty_row()),
-                    Err(EvalError::HistogramFailed(_))
-                ),
-                "expected HistogramFailed for {bad_expr:?}"
-            );
+            assert!(matches!(
+                evaluate(&bad_expr, &empty_row()),
+                Err(EvalError::HistogramFailed(_))
+            ));
         }
     }
 }

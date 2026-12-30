@@ -52,10 +52,10 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
 fn open_paged(path: &std::path::Path) -> RedDBRuntime {
     let options = RedDBOptions::persistent(path)
         .with_storage_profile(StorageDeployPreset::Embedded.selection())
-        .expect("invariant: embedded storage profile must be valid")
+        .expect("")
         .with_bounded_disk_residency(true)
         .with_memory_budget(1 << 30);
-    RedDBRuntime::with_options(options).expect("invariant: persistent runtime must open")
+    RedDBRuntime::with_options(options).expect("")
 }
 
 fn entity_ids_from_result(result: &reddb_server::runtime::RuntimeQueryResult) -> Vec<u64> {
@@ -65,21 +65,15 @@ fn entity_ids_from_result(result: &reddb_server::runtime::RuntimeQueryResult) ->
         .iter()
         .map(|record| match record.get("entity_id") {
             Some(Value::UnsignedInteger(id)) => *id,
-            Some(Value::Integer(id)) => {
-                u64::try_from(*id).expect("invariant: entity_id must be non-negative")
-            }
-            other => panic!("expected entity_id integer column, got {other:?}"),
+            Some(Value::Integer(id)) => u64::try_from(*id).expect(""),
+            other => panic!("{other:?}"),
         })
         .collect()
 }
 
 fn seed_corpus(runtime: &RedDBRuntime, table: &str, total_rows: usize) {
     const BATCH_SIZE: usize = 500;
-    assert_eq!(
-        total_rows % BATCH_SIZE,
-        0,
-        "invariant: total_rows must be divisible by BATCH_SIZE"
-    );
+    assert_eq!(total_rows % BATCH_SIZE, 0);
 
     for batch_start in (0..total_rows).step_by(BATCH_SIZE) {
         let mut sql = format!("INSERT INTO {table} (id, body) VALUES ");
@@ -113,7 +107,7 @@ fn search_text_20k_context_index_and_paged_reopen_hits_inverted_index() {
     const TOTAL_ROWS: usize = 20_000;
     const LIMIT: usize = 50;
 
-    let directory = tempfile::tempdir().expect("invariant: tempdir must create");
+    let directory = tempfile::tempdir().expect("");
     let db_path = directory.path().join("search_text_20k.rdb");
 
     let expected_ids_before_reopen: Vec<u64>;
@@ -142,7 +136,7 @@ fn search_text_20k_context_index_and_paged_reopen_hits_inverted_index() {
                 Some(LIMIT),
                 false,
             )
-            .expect("indexed search_text must succeed");
+            .expect("");
         let idx_ms = idx_start.elapsed().as_secs_f64() * 1000.0;
         let scan_start = Instant::now();
         let scan_result = runtime
@@ -155,7 +149,7 @@ fn search_text_20k_context_index_and_paged_reopen_hits_inverted_index() {
                 Some(LIMIT),
                 false,
             )
-            .expect("full-scan search_text must succeed");
+            .expect("");
         let scan_ms = scan_start.elapsed().as_secs_f64() * 1000.0;
 
         eprintln!(
@@ -165,30 +159,23 @@ fn search_text_20k_context_index_and_paged_reopen_hits_inverted_index() {
 
         assert_eq!(idx_result.matches.len(), LIMIT);
         assert_eq!(scan_result.matches.len(), LIMIT);
-        assert!(
-            idx_result.scanned <= LIMIT * 4,
-            "context_index path should inspect only top candidates, scanned={}",
-            idx_result.scanned
-        );
-        assert_eq!(
-            scan_result.scanned, TOTAL_ROWS,
-            "baseline table without context_index should scan full collection"
-        );
+        assert!(idx_result.scanned <= LIMIT * 4);
+        assert_eq!(scan_result.scanned, TOTAL_ROWS);
         let literal_res = runtime
             .execute_query("SEARCH TEXT 'reddb' COLLECTION articles LIMIT 50")
-            .expect("literal SEARCH TEXT must succeed");
+            .expect("");
         let param_res = runtime
             .execute_query_with_params(
                 "SEARCH TEXT $1 COLLECTION articles LIMIT 50",
                 &[Value::text("reddb")],
             )
-            .expect("parameterized SEARCH TEXT $1 must succeed");
+            .expect("");
         let both_params_res = runtime
             .execute_query_with_params(
                 "SEARCH TEXT $1 COLLECTION articles LIMIT $2",
                 &[Value::text("reddb"), Value::Integer(25)],
             )
-            .expect("parameterized SEARCH TEXT $1 LIMIT $2 must succeed");
+            .expect("");
 
         let literal_ids = entity_ids_from_result(&literal_res);
         let param_ids = entity_ids_from_result(&param_res);
@@ -199,23 +186,18 @@ fn search_text_20k_context_index_and_paged_reopen_hits_inverted_index() {
         assert_eq!(both_params_ids.as_slice(), &literal_ids[..25]);
         expected_ids_before_reopen = literal_ids;
 
-        runtime
-            .checkpoint()
-            .expect("invariant: checkpoint must succeed");
+        runtime.checkpoint().expect("");
     }
     let reopened = open_paged(&db_path);
     run(&reopened, "SET CONFIG runtime.result_cache.enabled = false");
-    assert!(
-        reopened
-            .db()
-            .store()
-            .context_index()
-            .is_collection_enabled("articles"),
-        "context_index enablement must survive paged reopen"
-    );
+    assert!(reopened
+        .db()
+        .store()
+        .context_index()
+        .is_collection_enabled("articles"));
     let first_after_reopen = reopened
         .execute_query("SEARCH TEXT 'reddb' COLLECTION articles LIMIT 50")
-        .expect("first SEARCH TEXT after reopen must succeed");
+        .expect("");
     assert_eq!(
         entity_ids_from_result(&first_after_reopen),
         expected_ids_before_reopen
@@ -231,25 +213,21 @@ fn search_text_20k_context_index_and_paged_reopen_hits_inverted_index() {
             Some(LIMIT),
             false,
         )
-        .expect("warm post-reopen search_text must succeed");
+        .expect("");
     let warm_ms = warm_start.elapsed().as_secs_f64() * 1000.0;
     eprintln!(
         "SEARCH TEXT 20k docs post-reopen warm: {warm_ms:.2} ms (scanned={})",
         warm_result.scanned
     );
     assert_eq!(warm_result.matches.len(), LIMIT);
-    assert!(
-        warm_result.scanned <= LIMIT * 4,
-        "warm post-reopen query should only fetch top candidates, scanned={}",
-        warm_result.scanned
-    );
+    assert!(warm_result.scanned <= LIMIT * 4);
 
     let param_after_reopen = reopened
         .execute_query_with_params(
             "SEARCH TEXT $1 COLLECTION articles LIMIT 50",
             &[Value::text("reddb")],
         )
-        .expect("parameterized SEARCH TEXT $1 after reopen must succeed");
+        .expect("");
     assert_eq!(
         entity_ids_from_result(&param_after_reopen),
         expected_ids_before_reopen
@@ -258,8 +236,7 @@ fn search_text_20k_context_index_and_paged_reopen_hits_inverted_index() {
 
 #[test]
 fn search_text_parameter_binding_variants_and_validation() {
-    let runtime =
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("invariant: runtime opens");
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("");
     run(
         &runtime,
         "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT) WITH (context_index = true)",
@@ -274,19 +251,19 @@ fn search_text_parameter_binding_variants_and_validation() {
 
     let literal = runtime
         .execute_query("SEARCH TEXT 'reddb' COLLECTION notes LIMIT 10")
-        .expect("literal query");
+        .expect("");
     let dollar_query = runtime
         .execute_query_with_params(
             "SEARCH TEXT $1 COLLECTION notes LIMIT 10",
             &[Value::text("reddb")],
         )
-        .expect("$1 query");
+        .expect("");
     let question_params = runtime
         .execute_query_with_params(
             "SEARCH TEXT ? IN notes LIMIT ?",
             &[Value::text("reddb"), Value::Integer(10)],
         )
-        .expect("? IN ... LIMIT ? query");
+        .expect("");
 
     let expected_ids = entity_ids_from_result(&literal);
     assert_eq!(expected_ids.len(), 2);
@@ -297,36 +274,29 @@ fn search_text_parameter_binding_variants_and_validation() {
             "SEARCH TEXT $1 COLLECTION notes LIMIT 10",
             &[Value::text("o'reilly")],
         )
-        .expect("quoted param must bind safely");
+        .expect("");
     assert_eq!(entity_ids_from_result(&quoted_param).len(), 1);
     let fuzzy_param = runtime
         .execute_query_with_params(
             "SEARCH TEXT $1 COLLECTION notes LIMIT 10 FUZZY",
             &[Value::text("handbok")],
         )
-        .expect("fuzzy $1 query");
+        .expect("");
     assert_eq!(entity_ids_from_result(&fuzzy_param).len(), 1);
-    assert!(
-        runtime
-            .execute_query_with_params(
-                "SEARCH TEXT $1 COLLECTION notes LIMIT 10",
-                &[Value::Integer(42)],
-            )
-            .is_err(),
-        "integer bound to SEARCH TEXT $1 must be rejected"
-    );
-    assert!(
-        runtime
-            .execute_query_with_params("SEARCH TEXT $1 COLLECTION notes LIMIT 10", &[])
-            .is_err(),
-        "missing parameter for SEARCH TEXT $1 must be rejected"
-    );
+    assert!(runtime
+        .execute_query_with_params(
+            "SEARCH TEXT $1 COLLECTION notes LIMIT 10",
+            &[Value::Integer(42)],
+        )
+        .is_err());
+    assert!(runtime
+        .execute_query_with_params("SEARCH TEXT $1 COLLECTION notes LIMIT 10", &[])
+        .is_err());
 }
 
 #[test]
 fn search_text_context_index_mvcc_visibility_updates_and_deletes() {
-    let runtime =
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("invariant: runtime opens");
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("");
     run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
     run(
         &runtime,
@@ -348,21 +318,18 @@ fn search_text_context_index_mvcc_visibility_updates_and_deletes() {
         );
         let own = runtime
             .execute_query("SEARCH TEXT 'uncommitted' COLLECTION docs LIMIT 10")
-            .expect("writer search");
+            .expect("");
         assert_eq!(entity_ids_from_result(&own).len(), 1);
     }
     {
         let _reader = ConnectionGuard::enter(12);
         let hidden = runtime
             .execute_query("SEARCH TEXT 'uncommitted' COLLECTION docs LIMIT 10")
-            .expect("reader search for uncommitted token");
-        assert!(
-            hidden.result.records.is_empty(),
-            "uncommitted insert must be invisible to concurrent readers"
-        );
+            .expect("");
+        assert!(hidden.result.records.is_empty());
         let visible = runtime
             .execute_query("SEARCH TEXT 'reddb' COLLECTION docs LIMIT 10")
-            .expect("reader search for committed token");
+            .expect("");
         assert_eq!(entity_ids_from_result(&visible).len(), 3);
     }
     {
@@ -370,17 +337,17 @@ fn search_text_context_index_mvcc_visibility_updates_and_deletes() {
         run(&runtime, "ROLLBACK");
         let after_rollback = runtime
             .execute_query("SEARCH TEXT 'uncommitted' COLLECTION docs LIMIT 10")
-            .expect("post-rollback search");
+            .expect("");
         assert!(after_rollback.result.records.is_empty());
     }
     run(&runtime, "DELETE FROM docs WHERE id = 2");
     let deleted_hit = runtime
         .execute_query("SEARCH TEXT 'beta' COLLECTION docs LIMIT 10")
-        .expect("search deleted row");
+        .expect("");
     assert!(deleted_hit.result.records.is_empty());
     let remaining_hits = runtime
         .execute_query("SEARCH TEXT 'reddb' COLLECTION docs LIMIT 10")
-        .expect("search remaining rows");
+        .expect("");
     assert_eq!(entity_ids_from_result(&remaining_hits).len(), 2);
     run(
         &runtime,
@@ -388,21 +355,18 @@ fn search_text_context_index_mvcc_visibility_updates_and_deletes() {
     );
     let stale_hit = runtime
         .execute_query("SEARCH TEXT 'alpha' COLLECTION docs LIMIT 10")
-        .expect("search stale old text");
-    assert!(
-        stale_hit.result.records.is_empty(),
-        "stale text from updated row must not match"
-    );
+        .expect("");
+    assert!(stale_hit.result.records.is_empty());
     let fresh_hit = runtime
         .execute_query("SEARCH TEXT 'quantum' COLLECTION docs LIMIT 10")
-        .expect("search updated text");
+        .expect("");
     assert_eq!(entity_ids_from_result(&fresh_hit).len(), 1);
     {
         let _reader = ConnectionGuard::enter(21);
         run(&runtime, "BEGIN ISOLATION LEVEL REPEATABLE READ");
         let _ = runtime
             .execute_query("SELECT id FROM docs WHERE id = 3")
-            .expect("pin repeatable-read snapshot");
+            .expect("");
     }
     {
         let _writer = ConnectionGuard::enter(22);
@@ -415,28 +379,23 @@ fn search_text_context_index_mvcc_visibility_updates_and_deletes() {
         let _reader = ConnectionGuard::enter(21);
         let old_snap = runtime
             .execute_query("SEARCH TEXT 'gamma' COLLECTION docs LIMIT 10")
-            .expect("repeatable-read search");
-        assert_eq!(
-            entity_ids_from_result(&old_snap).len(),
-            1,
-            "repeatable-read snapshot must still observe pre-update text"
-        );
+            .expect("");
+        assert_eq!(entity_ids_from_result(&old_snap).len(), 1);
         run(&runtime, "COMMIT");
     }
     let after_commit_old = runtime
         .execute_query("SEARCH TEXT 'gamma' COLLECTION docs LIMIT 10")
-        .expect("post-update search old token");
+        .expect("");
     assert!(after_commit_old.result.records.is_empty());
     let after_commit_new = runtime
         .execute_query("SEARCH TEXT 'nova' COLLECTION docs LIMIT 10")
-        .expect("post-update search new token");
+        .expect("");
     assert_eq!(entity_ids_from_result(&after_commit_new).len(), 1);
 }
 
 #[test]
 fn search_text_context_index_enforces_rls_and_collection_permissions() {
-    let runtime =
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("invariant: runtime opens");
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("");
     run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
     run(
         &runtime,
@@ -472,19 +431,18 @@ fn search_text_context_index_enforces_rls_and_collection_permissions() {
         require_auth: true,
         ..AuthConfig::default()
     }));
-    auth.create_user("alice", "password", Role::Read)
-        .expect("create alice");
+    auth.create_user("alice", "password", Role::Read).expect("");
     auth.create_user("denied_user", "password", Role::Read)
-        .expect("create denied_user");
+        .expect("");
     auth.put_policy(
         Policy::from_json_str(
             r#"{"id":"p_alice","version":1,"statements":[
                 {"effect":"allow","actions":["select"],"resources":["database:*","table:*","collection:*"]}
             ]}"#,
         )
-        .expect("valid alice policy"),
+        .expect(""),
     )
-    .expect("put alice policy");
+    .expect("");
     auth.put_policy(
         Policy::from_json_str(
             r#"{"id":"p_denied","version":1,"statements":[
@@ -492,16 +450,16 @@ fn search_text_context_index_enforces_rls_and_collection_permissions() {
                 {"effect":"deny","actions":["select"],"resources":["collection:secret_docs"]}
             ]}"#,
         )
-        .expect("valid denied policy"),
+        .expect(""),
     )
-    .expect("put denied policy");
+    .expect("");
     auth.attach_policy(PrincipalRef::User(UserId::platform("alice")), "p_alice")
-        .expect("attach alice policy");
+        .expect("");
     auth.attach_policy(
         PrincipalRef::User(UserId::platform("denied_user")),
         "p_denied",
     )
-    .expect("attach denied policy");
+    .expect("");
     auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     runtime.set_auth_store(auth);
     {
@@ -516,17 +474,13 @@ fn search_text_context_index_enforces_rls_and_collection_permissions() {
                 Some(10),
                 false,
             )
-            .expect("alice search_text must succeed");
+            .expect("");
         assert_eq!(dsl_res.matches.len(), 5);
         for item in &dsl_res.matches {
             let EntityData::Row(row) = &item.entity.data else {
-                panic!("expected table row entity");
+                panic!();
             };
-            assert_eq!(
-                row.get_field("owner"),
-                Some(&Value::text("alice")),
-                "RLS must exclude non-alice rows"
-            );
+            assert_eq!(row.get_field("owner"), Some(&Value::text("alice")));
         }
 
         let sql_res = runtime
@@ -534,7 +488,7 @@ fn search_text_context_index_enforces_rls_and_collection_permissions() {
                 "SEARCH TEXT $1 COLLECTION secret_docs LIMIT 10",
                 &[Value::text("reddb")],
             )
-            .expect("alice parameterized SEARCH TEXT must succeed");
+            .expect("");
         assert_eq!(entity_ids_from_result(&sql_res).len(), 5);
     }
     {
@@ -549,24 +503,20 @@ fn search_text_context_index_enforces_rls_and_collection_permissions() {
                 Some(10),
                 false,
             )
-            .expect("denied_user search_text returns empty scope");
+            .expect("");
         assert!(dsl_res.matches.is_empty());
 
         if let Ok(res) =
             runtime.execute_query("SEARCH TEXT 'reddb' COLLECTION secret_docs LIMIT 10")
         {
-            assert!(
-                res.result.records.is_empty(),
-                "denied_user must never see rows from secret_docs"
-            );
+            assert!(res.result.records.is_empty());
         }
     }
 }
 
 #[test]
 fn search_text_non_context_index_fuzzy_and_punctuation_fallback() {
-    let runtime =
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("invariant: runtime opens");
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("");
     run(
         &runtime,
         "CREATE TABLE plain_docs (id INT PRIMARY KEY, body TEXT)",
@@ -587,18 +537,18 @@ fn search_text_non_context_index_fuzzy_and_punctuation_fallback() {
     }
     let plain_exact = runtime
         .execute_query("SEARCH TEXT 'database' COLLECTION plain_docs LIMIT 10")
-        .expect("plain exact");
+        .expect("");
     assert_eq!(entity_ids_from_result(&plain_exact).len(), 1);
     let plain_fuzzy = runtime
         .execute_query("SEARCH TEXT 'databse' COLLECTION plain_docs LIMIT 10 FUZZY")
-        .expect("plain fuzzy");
+        .expect("");
     let indexed_fuzzy = runtime
         .execute_query("SEARCH TEXT 'databse' COLLECTION indexed_docs LIMIT 10 FUZZY")
-        .expect("indexed fuzzy");
+        .expect("");
     assert_eq!(entity_ids_from_result(&plain_fuzzy).len(), 1);
     assert_eq!(entity_ids_from_result(&indexed_fuzzy).len(), 1);
     let punct = runtime
         .execute_query("SEARCH TEXT '!!!' COLLECTION indexed_docs LIMIT 10")
-        .expect("punctuation-only fallback");
+        .expect("");
     assert_eq!(entity_ids_from_result(&punct).len(), 1);
 }

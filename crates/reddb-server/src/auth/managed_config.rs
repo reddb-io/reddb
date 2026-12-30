@@ -303,7 +303,7 @@ mod tests {
                 1_000,
             )
             .unwrap();
-        assert!(entry.managed, "draft.managed must propagate to entry");
+        assert!(entry.managed);
         let unmanaged = reg
             .register(
                 &store,
@@ -348,14 +348,11 @@ mod tests {
                 &ctx,
                 content_key,
             );
-            assert!(
-                matches!(
-                    decision,
-                    ManagedConfigDecision::Deny { ref entry_id, .. }
-                        if entry_id == registry_id
-                ),
-                "canonical key {content_key} bypassed managed registry {registry_id}: {decision:?}"
-            );
+            assert!(matches!(
+                decision,
+                ManagedConfigDecision::Deny { ref entry_id, .. }
+                    if entry_id == registry_id
+            ));
         }
     }
 
@@ -388,10 +385,7 @@ mod tests {
             ..Default::default()
         };
         let decision = gate.check_write(&store, &alice, &ctx, "red.config.audit.enabled");
-        assert!(
-            matches!(decision, ManagedConfigDecision::Allow { .. }),
-            "got {decision:?}"
-        );
+        assert!(matches!(decision, ManagedConfigDecision::Allow { .. }));
     }
 
     #[test]
@@ -400,7 +394,7 @@ mod tests {
         let seeder = seed_registry_admin(&store);
         store
             .create_admin_user("ops", "p", Role::Admin, None)
-            .expect("create user");
+            .expect("");
         let ops = UserId::platform("ops");
         store
             .put_policy(allow_config_write(
@@ -430,10 +424,7 @@ mod tests {
             ..Default::default()
         };
         let decision = gate.check_write(&store, &ops, &ctx, "red.config.audit.enabled");
-        assert!(
-            matches!(decision, ManagedConfigDecision::Allow { .. }),
-            "got {decision:?}"
-        );
+        assert!(matches!(decision, ManagedConfigDecision::Allow { .. }));
         assert!(decision.permitted());
     }
 
@@ -476,9 +467,9 @@ mod tests {
         let decision = gate.check_write(&store, &ops, &ctx, "red.config.audit.enabled");
         match decision {
             ManagedConfigDecision::Deny { reason, .. } => {
-                assert!(matches!(reason, DenyReason::PolicyDenied), "got {reason:?}");
+                assert!(matches!(reason, DenyReason::PolicyDenied));
             }
-            other => panic!("expected Deny(PolicyDenied), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -521,9 +512,9 @@ mod tests {
         let decision = gate.check_write(&store, &ops, &ctx, "red.config.audit.enabled");
         match decision {
             ManagedConfigDecision::Deny { reason, .. } => {
-                assert!(matches!(reason, DenyReason::PolicyDenied), "got {reason:?}");
+                assert!(matches!(reason, DenyReason::PolicyDenied));
             }
-            other => panic!("expected Deny(PolicyDenied), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -562,12 +553,9 @@ mod tests {
                 assert_eq!(matched_action, "config:write");
                 assert_eq!(matched_resource, "config:red.config.backup.retention_days");
                 let rendered = reason.to_string();
-                assert!(
-                    rendered.contains("policy permission"),
-                    "reason should be Control-Event-renderable: {rendered}"
-                );
+                assert!(rendered.contains("policy permission"));
             }
-            other => panic!("expected Deny, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -640,14 +628,11 @@ mod tests {
                     assert_eq!(entry_id, "red.config.audit");
                     assert_eq!(matched_resource, "config:red.config.audit.*");
                 }
-                other => panic!("expected Deny for {key}, got {other:?}"),
+                other => panic!("{key} {other:?}"),
             }
         }
         let d = gate.check_write(&store, &alice, &ctx, "red.config.storage.tier");
-        assert!(
-            matches!(d, ManagedConfigDecision::PassThrough { .. }),
-            "got {d:?}"
-        );
+        assert!(matches!(d, ManagedConfigDecision::PassThrough { .. }));
     }
 
     #[test]
@@ -675,12 +660,9 @@ mod tests {
             ..EvalContext::default()
         };
         let d = gate.check_write(&store, &alice, &ctx, "red.config.audit.enabled");
-        assert!(matches!(d, ManagedConfigDecision::Deny { .. }), "got {d:?}");
+        assert!(matches!(d, ManagedConfigDecision::Deny { .. }));
         let d = gate.check_write(&store, &alice, &ctx, "red.config.audit.sink");
-        assert!(
-            matches!(d, ManagedConfigDecision::PassThrough { .. }),
-            "got {d:?}"
-        );
+        assert!(matches!(d, ManagedConfigDecision::PassThrough { .. }));
     }
 
     #[test]
@@ -697,10 +679,7 @@ mod tests {
         let alice = UserId::platform("alice");
         let ctx = EvalContext::default();
         let dec = gate.check_write(&store, &alice, &ctx, "red.config.audit.enabled");
-        assert!(
-            matches!(dec, ManagedConfigDecision::PassThrough { .. }),
-            "got {dec:?}"
-        );
+        assert!(matches!(dec, ManagedConfigDecision::PassThrough { .. }));
     }
 
     #[test]

@@ -14,16 +14,15 @@ fn values(db: &RedDBRuntime, table: &str, column: &str) -> Vec<Value> {
         .result
         .records
         .iter()
-        .map(|r| r.get(column).expect("selected column").clone())
+        .map(|r| r.get(column).expect("").clone())
         .collect()
 }
 
 #[test]
 fn decimal_columns_keep_their_value_after_reopen() {
-    let dir = tempfile::tempdir().expect("database directory");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("decimal.rdb");
-    let open =
-        || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open database");
+    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     let db = open();
     run(&db, "CREATE TABLE src (id INT, d DECIMAL, v FLOAT)");
     run(
@@ -36,13 +35,13 @@ fn decimal_columns_keep_their_value_after_reopen() {
         "INSERT INTO dst (id, v, t) SELECT id, d AS v, d AS t FROM src",
     );
     run(&db, "UPDATE src SET v = d");
-    db.checkpoint().expect("checkpoint");
+    db.checkpoint().expect("");
     drop(db);
 
     let db = open();
     let expected = [1.5, -0.0001, 0.0, 20.0].map(Value::Float);
-    assert_eq!(values(&db, "dst", "v"), expected, "INSERT SELECT");
-    assert_eq!(values(&db, "src", "v"), expected, "UPDATE");
+    assert_eq!(values(&db, "dst", "v"), expected);
+    assert_eq!(values(&db, "src", "v"), expected);
     assert_eq!(
         values(&db, "dst", "t"),
         ["1.5000", "-0.0001", "0.0000", "20.0000"].map(Value::text)
@@ -55,7 +54,7 @@ fn decimal_columns_keep_their_value_after_reopen() {
 
 #[test]
 fn typed_parameters_and_float_literals_agree() {
-    let db = RedDBRuntime::in_memory().expect("runtime");
+    let db = RedDBRuntime::in_memory().expect("");
     run(&db, "CREATE TABLE dst (id INT, v FLOAT)");
     run(&db, "INSERT INTO dst (id, v) VALUES (1, 1.5), (2, 0)");
     db.exec_params(
@@ -77,7 +76,7 @@ fn typed_parameters_and_float_literals_agree() {
 
 #[test]
 fn only_whole_decimals_fit_an_integer_column() {
-    let db = RedDBRuntime::in_memory().expect("runtime");
+    let db = RedDBRuntime::in_memory().expect("");
     run(&db, "CREATE TABLE src (id INT, d DECIMAL)");
     run(&db, "CREATE TABLE dst (id INT, v INT)");
     run(&db, "INSERT INTO src (id, d) VALUES (1, '1.5')");

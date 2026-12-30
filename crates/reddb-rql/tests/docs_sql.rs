@@ -39,9 +39,7 @@ fn check_articles() {
             }
             let mut sql = String::new();
             loop {
-                let (_, text) = lines
-                    .next()
-                    .unwrap_or_else(|| panic!("{article}: unclosed SQL fence"));
+                let (_, text) = lines.next().unwrap_or_else(|| panic!("{article}"));
                 if text == "```" {
                     break;
                 }
@@ -64,7 +62,7 @@ fn check_articles() {
                 }
             }
         }
-        assert!(total > before, "{article} has no SQL examples");
+        assert!(total > before);
     }
     println!("Parsed {total} documented statements");
 }

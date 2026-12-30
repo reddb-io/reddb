@@ -130,7 +130,7 @@ fn run(host: &Host, rows: &mut [UnifiedRecord], projections: &[Projection]) -> R
 }
 fn values(rows: &[UnifiedRecord], label: &str) -> Vec<Value> {
     rows.iter()
-        .map(|row| row.get(label).expect("window output").clone())
+        .map(|row| row.get(label).expect("").clone())
         .collect()
 }
 fn integers(values: &[i64]) -> Vec<Value> {
@@ -152,7 +152,7 @@ fn ranks() {
             window("DENSE_RANK", vec![], spec(true), "dense"),
         ],
     )
-    .expect("rank windows");
+    .expect("");
     assert_eq!(values(&rows, "rn"), integers(&[3, 1, 1, 2]));
     assert_eq!(values(&rows, "rank"), integers(&[3, 1, 1, 1]));
     assert_eq!(values(&rows, "dense"), integers(&[2, 1, 1, 1]));
@@ -163,7 +163,7 @@ fn ranks() {
         &mut rows,
         &[window("ROW_NUMBER", vec![], descending, "desc")],
     )
-    .expect("descending");
+    .expect("");
     assert_eq!(values(&rows, "desc"), integers(&[2, 1, 3, 4]));
     rows[0].set("key", Value::Null);
     let mut nulls = spec(false);
@@ -173,7 +173,7 @@ fn ranks() {
         &mut rows,
         &[window("ROW_NUMBER", vec![], nulls, "null_first")],
     )
-    .expect("null order");
+    .expect("");
     assert_eq!(values(&rows, "null_first"), integers(&[1, 4, 2, 3]));
 }
 fn lag_lead() {
@@ -196,7 +196,7 @@ fn lag_lead() {
             window("LAG", vec![column(), literal(0)], spec(true), "self"),
         ],
     )
-    .expect("lag/lead");
+    .expect("");
     assert_eq!(
         values(&rows, "lag"),
         vec![
@@ -224,7 +224,7 @@ fn aggregates() {
     ];
     let projections = ["SUM", "COUNT", "AVG", "MIN", "MAX"]
         .map(|name| window(name, vec![column()], spec(true), name));
-    run(&Host::default(), &mut rows, &projections).expect("aggregate peers");
+    run(&Host::default(), &mut rows, &projections).expect("");
     assert_eq!(values(&rows, "SUM"), integers(&[10, 10, 40, 90]));
     assert_eq!(values(&rows, "COUNT"), integers(&[1, 1, 2, 1]));
     assert_eq!(
@@ -262,13 +262,13 @@ fn aggregates() {
             window("COUNT", vec![Projection::All], cumulative, "cumulative"),
         ],
     )
-    .expect("frame modes");
+    .expect("");
     assert_eq!(values(&rows, "all"), integers(&[2, 2, 3, 1]));
     assert_eq!(values(&rows, "whole"), integers(&[40, 40, 40, 90]));
     assert_eq!(values(&rows, "sliding"), integers(&[10, 10, 30, 90]));
     assert_eq!(values(&rows, "cumulative"), integers(&[1, 2, 3, 1]));
     let mut null_rows = vec![row("a", 1, Value::Null)];
-    run(&Host::default(), &mut null_rows, &projections).expect("all null frame");
+    run(&Host::default(), &mut null_rows, &projections).expect("");
     for name in ["SUM", "AVG", "MIN", "MAX"] {
         assert_eq!(values(&null_rows, name), vec![Value::Null]);
     }
@@ -279,7 +279,7 @@ fn aggregates() {
         row("a", 3, Value::Integer(-1)),
     ];
     let whole = [window("SUM", vec![column()], unordered, "whole")];
-    run(&Host::default(), &mut large, &whole).expect("large sums");
+    run(&Host::default(), &mut large, &whole).expect("");
     let sum = (i64::MAX as i128 + u64::MAX as i128 - 1) as f64;
     assert_eq!(values(&large, "whole"), vec![Value::Float(sum); 3]);
 }
@@ -308,7 +308,7 @@ fn wide_offsets() {
                     name,
                 )],
             )
-            .expect("wide lag/lead");
+            .expect("");
             assert_eq!(values(&rows, name), integers(&[-1, -1]));
         }
         let mut frame = spec(false);
@@ -322,7 +322,7 @@ fn wide_offsets() {
             &mut rows,
             &[window("SUM", vec![column()], frame, "sum")],
         )
-        .expect("wide preceding");
+        .expect("");
         assert_eq!(values(&rows, "sum"), integers(&[10, 30]));
     }
 }
@@ -348,7 +348,7 @@ fn errors() {
             &[window(name, args, spec(false), "bad")],
         )
         .expect_err("invalid window");
-        assert!(error.contains(diagnostic), "{error}");
+        assert!(error.contains(diagnostic));
         assert!(rows[0].get("bad").is_none());
     }
     let mut unsupported = spec(false);
@@ -368,7 +368,7 @@ fn errors() {
     .expect_err("unsupported frame");
     assert!(error.contains("window frame variant not supported"));
     assert_eq!(rows[0].get("good"), Some(&Value::Integer(1)));
-    assert!(rows[0].get("bad").is_none(), "failed column not published");
+    assert!(rows[0].get("bad").is_none());
 }
 fn admission() {
     let host = Host {
@@ -376,9 +376,9 @@ fn admission() {
         ..Host::default()
     };
     let projection = window("ROW_NUMBER", vec![], spec(false), "rn");
-    run(&host, &mut [], std::slice::from_ref(&projection)).expect("empty bypass");
+    run(&host, &mut [], std::slice::from_ref(&projection)).expect("");
     let mut rows = vec![row("a", 1, Value::Null)];
-    run(&host, &mut rows, &[column()]).expect("plain projection bypass");
+    run(&host, &mut rows, &[column()]).expect("");
     assert_eq!(host.guards.get(), 0);
     assert_eq!(
         run(&host, &mut rows, &[projection]),
@@ -396,16 +396,12 @@ fn secrets() {
     ];
     let host = Host::default();
     let mut rows = source.clone();
-    run(&host, &mut rows, &projections).expect("secret output policy");
+    run(&host, &mut rows, &projections).expect("");
     assert_eq!(
         values(&rows, "previous"),
         vec![Value::Null, Value::Integer(7)]
     );
-    assert_eq!(
-        host.outputs.get(),
-        2,
-        "all destination rows remain sensitive"
-    );
+    assert_eq!(host.outputs.get(), 2);
     let host = Host {
         deny_output: true,
         ..Host::default()
@@ -415,7 +411,7 @@ fn secrets() {
         Err("secret output denied".into())
     );
     let mut public = vec![row("a", 1, Value::Integer(3))];
-    run(&host, &mut public, &projections).expect("public window bypasses output policy");
+    run(&host, &mut public, &projections).expect("");
     assert_eq!(host.outputs.get(), 1);
 }
 fn depth_and_subtraction() {
@@ -440,7 +436,7 @@ fn depth_and_subtraction() {
             ),
         ],
     )
-    .expect("checked defaults");
+    .expect("");
     assert_eq!(values(&rows, "negative"), integers(&[-1]));
     assert_eq!(values(&rows, "overflow"), vec![Value::Null]);
     let mut nested = literal(1);
@@ -495,7 +491,7 @@ fn fallible_inputs_and_retry() {
             assert_eq!(host.outputs.get(), 0);
             host.failure_at.set(None);
             host.evaluations.set(0);
-            run(&host, &mut rows, std::slice::from_ref(&projection)).expect("retry window reads");
+            run(&host, &mut rows, std::slice::from_ref(&projection)).expect("");
             let expected = if function == "SUM" {
                 [3, 7, 12]
             } else {

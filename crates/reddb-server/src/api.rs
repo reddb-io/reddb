@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::{fmt, io};
 
 use crate::auth::AuthConfig;
 use crate::replication::ReplicationConfig;
@@ -1025,7 +1024,7 @@ mod client_facing_message_tests {
         struct Log(Arc<Mutex<Vec<u8>>>);
         impl std::io::Write for Log {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().expect("log").write(bytes)
+                self.0.lock().expect("").write(bytes)
             }
             fn flush(&mut self) -> std::io::Result<()> {
                 Ok(())
@@ -1041,8 +1040,8 @@ mod client_facing_message_tests {
         let _keep_multiple_dispatches =
             tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         tracing::subscriber::with_default(subscriber, run);
-        let bytes = log.0.lock().expect("log").clone();
-        String::from_utf8(bytes).expect("text")
+        let bytes = log.0.lock().expect("").clone();
+        String::from_utf8(bytes).expect("")
     }
 
     fn check_error_log(target: &str, other: &str, show: impl Fn(RedDBError) -> String) {
@@ -1064,12 +1063,12 @@ mod client_facing_message_tests {
             "off,reddb::grpc=error,reddb::wire=error".to_string(),
         ] {
             let text = capture_log(&filter, respond);
-            assert_eq!(text.lines().count(), 2, "{filter}: {text}");
-            assert!(text.contains("broken at /srv/db.wal"), "{text}");
-            assert!(text.contains("bad disk"), "{text}");
+            assert_eq!(text.lines().count(), 2);
+            assert!(text.contains("broken at /srv/db.wal"));
+            assert!(text.contains("bad disk"));
         }
         let other_only = capture_log(&format!("off,{other}=error"), respond);
-        assert!(other_only.is_empty(), "{other_only}");
+        assert!(other_only.is_empty());
     }
 
     #[test]

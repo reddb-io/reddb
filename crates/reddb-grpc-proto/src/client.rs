@@ -264,9 +264,9 @@ mod tests {
             let mut connect = Box::pin(RedDBClient::connect(address, Some("token".into())));
             let mut context = std::task::Context::from_waker(std::task::Waker::noop());
             let std::task::Poll::Ready(result) = connect.as_mut().poll(&mut context) else {
-                panic!("{address}: tries to connect");
+                panic!("{address}");
             };
-            assert!(result.is_err(), "{address}");
+            assert!(result.is_err());
         }
     }
 }

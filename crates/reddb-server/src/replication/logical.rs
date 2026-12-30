@@ -2409,15 +2409,13 @@ mod tests {
         let apply = |lsn: u64, metadata: Option<serde_json::Value>| {
             let mut refresh = ChangeRecord::for_refresh(lsn, 1, "b196_mv", Vec::new());
             refresh.metadata = metadata;
-            let refresh = ChangeRecord::decode(&refresh.encode()).expect("round trip");
-            applier
-                .apply(&db, &refresh, ApplyMode::Replica)
-                .expect("apply");
+            let refresh = ChangeRecord::decode(&refresh.encode()).expect("");
+            applier.apply(&db, &refresh, ApplyMode::Replica).expect("");
         };
         let store = db.store();
         let owners = || {
             view_ownership(&store, Some(&["b196_mv"]))
-                .expect("owners")
+                .expect("")
                 .into_iter()
                 .map(|view| view.tenant)
                 .collect::<Vec<_>>()
@@ -2441,14 +2439,14 @@ mod tests {
     #[test]
     fn a_table_with_a_primary_key_can_arrive_twice() {
         let primary =
-            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("primary");
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         let replica = RedDB::new();
         for turn in 0..20 {
             let name = format!("made{turn}");
             primary.exec(&format!(
                 "CREATE TABLE {name} (id INTEGER PRIMARY KEY, note TEXT)"
             ));
-            let contract = primary.db().collection_contract(&name).expect("contract");
+            let contract = primary.db().collection_contract(&name).expect("");
             let record = |contract: crate::physical::CollectionContract| {
                 let mut record = record(1, b"");
                 record.operation = ChangeOperation::CreateTable;
@@ -2460,19 +2458,19 @@ mod tests {
                 record
             };
             for _ in 0..2 {
-                apply_catalog_create(&replica, &record(contract.clone())).expect("same table");
+                apply_catalog_create(&replica, &record(contract.clone())).expect("");
             }
             let mut other = contract;
             other.append_only = !other.append_only;
             let refused = apply_catalog_create(&replica, &record(other)).expect_err("another one");
-            assert!(refused.to_string().contains("conflicts with"), "{refused}");
+            assert!(refused.to_string().contains("conflicts with"));
         }
     }
 
     #[test]
     fn transaction_members_become_visible_together() {
         let replica =
-            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("replica");
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         replica.exec("CREATE TABLE users (id INT, payload BLOB)");
         assert!(replica
             .exec("SELECT id FROM users")
@@ -2485,7 +2483,7 @@ mod tests {
             .metrics()
             .transaction_member_barrier
             .lock()
-            .expect("barrier mutex") = Some(barrier.clone());
+            .expect("") = Some(barrier.clone());
         let transaction =
             ChangeRecord::for_transaction(1, 1, vec![record(1, b"a"), record(2, b"b")]);
         let writer = replica.clone();
@@ -2495,18 +2493,15 @@ mod tests {
         barrier.wait();
         let during = replica.execute_query("SELECT id FROM users");
         barrier.wait();
-        worker
-            .join()
-            .expect("apply worker")
-            .expect("apply transaction");
-        assert!(during.expect("concurrent query").result.records.is_empty());
+        worker.join().expect("").expect("");
+        assert!(during.expect("").result.records.is_empty());
         assert_eq!(replica.exec("SELECT id FROM users").result.records.len(), 2);
     }
 
     #[test]
     fn a_large_row_can_be_replaced_in_one_transaction() {
         let replica =
-            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("replica");
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         let applier = LogicalChangeApplier::new(0);
         let large = vec![7; 17 * 1024 * 1024];
         let replace = |lsn: u64| {
@@ -2519,14 +2514,14 @@ mod tests {
         let db = replica.db();
         applier
             .apply(db.as_ref(), &record(1, b"small"), ApplyMode::Replica)
-            .expect("row");
+            .expect("");
         applier
             .apply(db.as_ref(), &replace(2), ApplyMode::Replica)
-            .expect("replacement alone");
+            .expect("");
         applier
             .apply_replica_batch(db.as_ref(), &[replace(3), record(4, b"small")], None)
-            .expect("replacement in a batch");
-        let rows = db.store().get_collection("users").expect("rows");
+            .expect("");
+        let rows = db.store().get_collection("users").expect("");
         let live = rows.query_all(|row| row.xmax == 0);
         let mut ids: Vec<_> = live.iter().map(|row| row.id.raw()).collect();
         ids.sort_unstable();
@@ -2535,8 +2530,8 @@ mod tests {
 
     #[test]
     fn transaction_retry_supersedes_versions_from_aborted_apply() {
-        let replica = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-            .expect("in-memory replica should open");
+        let replica =
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         replica.exec("CREATE TABLE users (id INT, payload BLOB)");
         let applier = LogicalChangeApplier::new(0);
         applier
@@ -2545,16 +2540,13 @@ mod tests {
                 &record(1, b"old"),
                 ApplyMode::Replica,
             )
-            .expect("initial record should apply");
+            .expect("");
         let mut update = record(2, b"new");
         let mut entity = UnifiedStore::deserialize_entity(
-            update
-                .entity_bytes
-                .as_ref()
-                .expect("update record should contain an entity"),
+            update.entity_bytes.as_ref().expect(""),
             crate::api::REDDB_FORMAT_VERSION,
         )
-        .expect("update entity should deserialize");
+        .expect("");
         entity.set_logical_id(EntityId::new(1));
         update.entity_bytes = Some(UnifiedStore::serialize_entity(
             &entity,
@@ -2573,12 +2565,12 @@ mod tests {
         assert_eq!(replica.exec("SELECT * FROM users").result.records.len(), 1);
         applier
             .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
-            .expect("transaction retry should apply");
+            .expect("");
         let versions = replica
             .db()
             .store()
             .get_collection("users")
-            .expect("users collection should exist")
+            .expect("")
             .query_all(|_| true);
         assert_eq!(
             replica.exec("SELECT * FROM users").result.records.len(),
@@ -2624,21 +2616,21 @@ mod tests {
             let mut rows = Vec::new();
             db.store()
                 .get_collection("users")
-                .expect("users")
+                .expect("")
                 .try_for_each_entity(usize::MAX, |row| {
                     if row.xmax == 0 {
                         rows.push((row.logical_id().raw(), row.id.raw()));
                     }
                     true
                 })
-                .expect("read");
+                .expect("");
             rows.sort_unstable();
             rows
         };
         let apply = |db: &RedDB, applier: &LogicalChangeApplier, lsn: u64, id: u64, row: u64| {
             applier
                 .apply(db, &version(db, lsn, id, row), ApplyMode::Replica)
-                .expect("apply");
+                .expect("");
         };
         let applier = LogicalChangeApplier::new(0);
         for row in 1..=ROWS {
@@ -2656,9 +2648,9 @@ mod tests {
         let expected: Vec<_> = (1..=ROWS).map(|row| (row, 3000 + row)).collect();
         assert_eq!(live(&db), expected);
         ROW_VERSION_WALKS.with(|walks| walks.set(0));
-        db.flush().expect("flush");
+        db.flush().expect("");
         drop(db);
-        let db = RedDB::open(&path).expect("reopen");
+        let db = RedDB::open(&path).expect("");
         let applier = LogicalChangeApplier::new(lsn);
         for row in 1..=ROWS {
             lsn += 1;
@@ -2667,9 +2659,9 @@ mod tests {
         assert_eq!(ROW_VERSION_WALKS.with(|walks| walks.get()), 1);
         let expected: Vec<_> = (1..=ROWS).map(|row| (row, 4000 + row)).collect();
         assert_eq!(live(&db), expected);
-        db.flush().expect("flush");
+        db.flush().expect("");
         drop(db);
-        let db = RedDB::open(&path).expect("reopen");
+        let db = RedDB::open(&path).expect("");
         assert_eq!(live(&db), expected);
         ROW_VERSION_WALKS.with(|walks| walks.set(0));
         let applier = LogicalChangeApplier::new(lsn);
@@ -2687,12 +2679,12 @@ mod tests {
         }
         assert_eq!(live(&db), expected);
         drop(db);
-        let _ = std::fs::remove_dir_all(path.parent().expect("folder"));
+        let _ = std::fs::remove_dir_all(path.parent().expect(""));
     }
 
     #[test]
     fn failed_same_id_replay_restores_the_secondary_index() {
-        let receiver = crate::RedDBRuntime::in_memory().expect("receiver");
+        let receiver = crate::RedDBRuntime::in_memory().expect("");
         receiver.exec("CREATE TABLE users (balance INT)");
         receiver.exec("CREATE INDEX by_balance ON users (balance) USING BTREE");
         let db = receiver.db();
@@ -2736,7 +2728,7 @@ mod tests {
                 &change(1, ChangeOperation::Insert, 10),
                 ApplyMode::Replica,
             )
-            .expect("original row");
+            .expect("");
         check([1, 0]);
         let tx =
             ChangeRecord::for_transaction(2, 102, vec![change(2, ChangeOperation::Update, 17)]);
@@ -2749,7 +2741,7 @@ mod tests {
         check([1, 0]);
         LogicalChangeApplier::new(1)
             .apply(&db, &tx, ApplyMode::Replica)
-            .expect("retry");
+            .expect("");
         check([0, 1]);
     }
 
@@ -2760,34 +2752,34 @@ mod tests {
         use crate::{RedDBOptions, RedDBRuntime};
 
         for (batch, progress) in [(false, false), (true, false), (true, true)] {
-            let dir = tempfile::tempdir().expect("directory");
+            let dir = tempfile::tempdir().expect("");
             let options = RedDBOptions::persistent(dir.path().join("receiver.rdb"))
                 .with_storage_profile(
                     crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection(),
                 )
-                .expect("replication profile")
+                .expect("")
                 .with_background_work(false)
                 .with_replica_loop_enabled(false)
                 .with_auto_checkpoint(0);
             let config = EcFieldConfig::new("wallets", "balance");
             let log = config.tx_collection_name();
-            let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+            let seed = RedDBRuntime::with_options(options.clone()).expect("");
             let id = seed
                 .db()
                 .row("wallets", vec![("balance", Value::Float(10.0))])
                 .save()
-                .expect("wallet");
+                .expect("");
             let tx = seed
                 .ec_add("wallets", "balance", id.raw(), 7.0, None)
-                .expect("add");
+                .expect("");
             let store = seed.db().store();
             store
                 .set_metadata(
                     "wallets",
                     id,
-                    metadata_from_json(&crate::json!({"source":"before"})).expect("metadata"),
+                    metadata_from_json(&crate::json!({"source":"before"})).expect(""),
                 )
-                .expect("old metadata");
+                .expect("");
             let mut members = Vec::new();
             let prepared =
                 consolidation::consolidate_with(&store, &config, Some(id.raw()), |rows| {
@@ -2805,18 +2797,18 @@ mod tests {
                     }
                     Ok(())
                 })
-                .expect("prepare changes");
+                .expect("");
             assert_eq!(prepared.errors, 0);
             assert_eq!(members.len(), 2);
             let first = ChangeRecord::for_transaction(2, 102, members.clone());
             let second = ChangeRecord::for_transaction(3, 103, members);
             let wave = [first, second];
-            seed.checkpoint().expect("save pending amount");
+            seed.checkpoint().expect("");
             drop(store);
             drop(seed);
 
             let options = options.with_replication(ReplicationConfig::replica("127.0.0.1:1"));
-            let open = || RedDBRuntime::with_options(options.clone()).expect("receiver");
+            let open = || RedDBRuntime::with_options(options.clone()).expect("");
             let check = |receiver: &RedDBRuntime, applied: bool| {
                 let status = receiver.ec_status("wallets", "balance", id.raw());
                 assert_eq!(
@@ -2826,10 +2818,10 @@ mod tests {
                 let store = receiver.db().store();
                 let (marker, metadata) = store
                     .try_get_with_metadata(&log, EntityId::new(tx), usize::MAX)
-                    .expect("read amount")
-                    .expect("amount");
+                    .expect("")
+                    .expect("");
                 assert_eq!(
-                    marker.data.as_row().expect("row").get_field("applied"),
+                    marker.data.as_row().expect("").get_field("applied"),
                     Some(&Value::Boolean(applied))
                 );
                 let expected = if applied {
@@ -2839,13 +2831,12 @@ mod tests {
                 };
                 assert_eq!(
                     crate::application::entity::metadata_to_json(&metadata.unwrap_or_default()),
-                    expected,
-                    "marker metadata: batch={batch}, progress={progress}, applied={applied}"
+                    expected
                 );
                 let metadata = store
                     .try_get_metadata("wallets", id, usize::MAX)
-                    .expect("read metadata")
-                    .expect("wallet metadata");
+                    .expect("")
+                    .expect("");
                 let source = if applied { "after" } else { "before" };
                 assert_eq!(
                     crate::application::entity::metadata_to_json(&metadata),
@@ -2890,14 +2881,14 @@ mod tests {
             assert_eq!(applier.last_applied_lsn(), 1);
             assert_eq!(receiver.current_durable_logical_lsn(), prior);
             check(&receiver, false);
-            receiver.checkpoint().expect("save after failed replay");
+            receiver.checkpoint().expect("");
             drop(receiver);
             let receiver = open();
             check(&receiver, false);
             assert_eq!(receiver.current_durable_logical_lsn(), prior);
             for _ in 0..2 {
                 let applier = LogicalChangeApplier::new(1);
-                replay(&receiver, &applier).expect("retry with a fresh applier");
+                replay(&receiver, &applier).expect("");
                 assert_eq!(applier.last_applied_lsn(), if batch { 3 } else { 2 });
                 check(&receiver, true);
             }
@@ -2912,7 +2903,7 @@ mod tests {
 
     #[test]
     fn failed_mixed_replay_restores_the_predecessor_of_a_new_version() {
-        let receiver = crate::RedDBRuntime::in_memory().expect("receiver");
+        let receiver = crate::RedDBRuntime::in_memory().expect("");
         let db = receiver.db();
         let store = db.store();
         let change = |id, logical_id| {
@@ -2937,7 +2928,7 @@ mod tests {
         let applier = LogicalChangeApplier::new(0);
         applier
             .apply(&db, &change(1, 1), ApplyMode::Replica)
-            .expect("original");
+            .expect("");
         let wave = [
             change(2, 2),
             change(3, 1),
@@ -2955,13 +2946,13 @@ mod tests {
         assert_eq!(applier.last_applied_lsn(), 1);
         let original = store
             .try_get("users", EntityId::new(1), usize::MAX)
-            .expect("read")
-            .expect("original");
+            .expect("")
+            .expect("");
         assert_eq!(original.xmax, 0);
         for id in 2..=4 {
             assert!(store
                 .try_get("users", EntityId::new(id), usize::MAX)
-                .expect("read")
+                .expect("")
                 .is_none());
         }
     }
@@ -2983,21 +2974,21 @@ mod tests {
         use crate::storage::unified::store::RowPublication;
         use crate::{RedDBOptions, RedDBRuntime};
 
-        let dir = tempfile::tempdir().expect("directory");
+        let dir = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(dir.path().join("receiver.rdb"))
             .with_storage_profile(
                 crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("replication profile")
+            .expect("")
             .with_background_work(false)
             .with_replica_loop_enabled(false)
             .with_auto_checkpoint(0);
-        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("");
         let id = seed
             .db()
             .row("wallets", vec![("balance", Value::Float(10.0))])
             .save()
-            .expect("wallet");
+            .expect("");
         let store = seed.db().store();
         let config = EcFieldConfig::new("wallets", "balance");
         let log = config.tx_collection_name();
@@ -3012,16 +3003,15 @@ mod tests {
         );
         let wallet = store
             .try_get("wallets", id, usize::MAX)
-            .expect("read wallet")
-            .expect("wallet");
+            .expect("")
+            .expect("");
         let mut applied = marker.clone();
-        set_applied(&mut applied, true, true).expect("mark applied");
+        set_applied(&mut applied, true, true).expect("");
         let mut rows = RowPublication {
             replacements: vec![(log.clone(), applied, None)],
             ..Default::default()
         };
-        consolidation::set_counter_value(&mut rows, &store, &config, wallet, 17.0)
-            .expect("prepare consolidation");
+        consolidation::set_counter_value(&mut rows, &store, &config, wallet, 17.0).expect("");
         let change = |lsn, op, collection: &str, row: &UnifiedEntity| {
             change_record_from_entity(
                 lsn,
@@ -3044,12 +3034,12 @@ mod tests {
             ChangeRecord::for_transaction(3, 103, members),
         ];
         let batch = &wave[..batch_len];
-        seed.checkpoint().expect("save wallet");
+        seed.checkpoint().expect("");
         drop(store);
         drop(seed);
 
         let options = options.with_replication(ReplicationConfig::replica("127.0.0.1:1"));
-        let open = || RedDBRuntime::with_options(options.clone()).expect("receiver");
+        let open = || RedDBRuntime::with_options(options.clone()).expect("");
         let check = |receiver: &RedDBRuntime, balance: f64, pending: u64, applied: Option<bool>| {
             let status = receiver.ec_status("wallets", "balance", id.raw());
             assert_eq!(status.consolidated, balance);
@@ -3058,14 +3048,10 @@ mod tests {
                 .db()
                 .store()
                 .try_get(&log, marker.id, usize::MAX)
-                .expect("read marker");
+                .expect("");
             if let Some(applied) = applied {
                 assert_eq!(
-                    row.expect("marker")
-                        .data
-                        .as_row()
-                        .expect("row")
-                        .get_field("applied"),
+                    row.expect("").data.as_row().expect("").get_field("applied"),
                     Some(&Value::Boolean(applied))
                 );
             } else {
@@ -3075,7 +3061,7 @@ mod tests {
         let replay =
             |receiver: &RedDBRuntime, applier: &LogicalChangeApplier, records: &[ChangeRecord]| {
                 let db = receiver.db();
-                let last_lsn = records.last().expect("nonempty batch").lsn;
+                let last_lsn = records.last().expect("").lsn;
                 let mut publish = |actions| {
                     db.store()
                         .publish_replica_control_with_wal(
@@ -3103,25 +3089,17 @@ mod tests {
             assert_eq!(receiver.current_durable_logical_lsn(), prior);
             check(&receiver, 10.0, 0, None);
         }
-        receiver
-            .checkpoint()
-            .expect("save after refused publication");
+        receiver.checkpoint().expect("");
         drop(receiver);
         let receiver = open();
         assert_eq!(receiver.current_durable_logical_lsn(), prior);
         check(&receiver, 10.0, 0, None);
         let applier = LogicalChangeApplier::new(1);
-        assert_eq!(
-            replay(&receiver, &applier, batch).expect("retry"),
-            batch_len
-        );
+        assert_eq!(replay(&receiver, &applier, batch).expect(""), batch_len);
         if batch_len == 1 {
             assert_eq!(applier.last_applied_lsn(), 2);
             check(&receiver, 10.0, 1, Some(false));
-            assert_eq!(
-                replay(&receiver, &applier, &wave[1..]).expect("consolidate"),
-                1
-            );
+            assert_eq!(replay(&receiver, &applier, &wave[1..]).expect(""), 1);
         }
         assert_eq!(applier.last_applied_lsn(), 3);
         check(&receiver, 17.0, 0, Some(true));
@@ -3137,26 +3115,26 @@ mod tests {
         use crate::storage::unified::store::ROW_VERSION_WALKS;
         use crate::{RedDBOptions, RedDBRuntime};
 
-        let dir = tempfile::tempdir().expect("directory");
+        let dir = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(dir.path().join("receiver.rdb"))
             .with_background_work(false)
             .with_auto_checkpoint(0);
-        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("");
         let id = seed
             .db()
             .row("wallets", vec![("balance", Value::Float(10.0))])
             .save()
-            .expect("wallet");
+            .expect("");
         let add = || {
             for _ in 0..100 {
                 seed.ec_add("wallets", "balance", id.raw(), 1.0, None)
-                    .expect("add");
+                    .expect("");
             }
         };
         add();
         let history = seed
             .ec_consolidate("wallets", "balance", Some(id.raw()))
-            .expect("history");
+            .expect("");
         assert_eq!(history.transactions_applied, 100);
         add();
         let config = EcFieldConfig::new("wallets", "balance");
@@ -3177,20 +3155,20 @@ mod tests {
             }
             Ok(())
         })
-        .expect("prepare consolidation");
+        .expect("");
         assert_eq!(members.len(), 101);
         let tx = ChangeRecord::for_transaction(1, 101, members);
-        seed.checkpoint().expect("save history and pending markers");
+        seed.checkpoint().expect("");
         drop(store);
         drop(seed);
 
-        let receiver = RedDBRuntime::with_options(options).expect("receiver");
+        let receiver = RedDBRuntime::with_options(options).expect("");
         ROW_VERSION_WALKS.with(|walks| walks.set(0));
         LogicalChangeApplier::new(0)
             .apply(&receiver.db(), &tx, ApplyMode::Replica)
-            .expect("apply consolidation");
+            .expect("");
         let walks = ROW_VERSION_WALKS.with(|walks| walks.get());
-        assert!(walks <= 2, "{walks} walks for two collections");
+        assert!(walks <= 2);
         let status = receiver.ec_status("wallets", "balance", id.raw());
         assert_eq!(
             (status.consolidated, status.pending_transactions),
@@ -3200,14 +3178,14 @@ mod tests {
 
     #[test]
     fn failed_replay_cannot_hide_an_already_committed_transaction() {
-        let replica = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-            .expect("in-memory replica should open");
+        let replica =
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         replica.exec("CREATE TABLE users (id INT, payload BLOB)");
         let transaction =
             ChangeRecord::for_transaction(1, 1, vec![record(1, b"a"), record(2, b"b")]);
         LogicalChangeApplier::new(0)
             .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
-            .expect("transaction should apply initially");
+            .expect("");
         replica
             .db()
             .store()
@@ -3233,9 +3211,9 @@ mod tests {
         assert_eq!(applier.last_applied_lsn(), 0);
         applier
             .apply(&db, &delete_record(1, "users", 50), ApplyMode::Replica)
-            .expect("the repaired record");
+            .expect("");
         assert_eq!(applier.last_applied_lsn(), 1);
-        let _ = std::fs::remove_dir_all(path.parent().expect("folder"));
+        let _ = std::fs::remove_dir_all(path.parent().expect(""));
     }
 
     fn open_db() -> (RedDB, std::path::PathBuf) {
@@ -3327,13 +3305,9 @@ mod tests {
             ApplyMode::Replica,
             &metrics,
         )
-        .expect("missing-target delete is non-fatal");
+        .expect("");
 
-        assert_eq!(
-            metrics.apply_miss_total.load(Ordering::Relaxed),
-            before + 1,
-            "delete against a missing collection must bump the apply-miss signal"
-        );
+        assert_eq!(metrics.apply_miss_total.load(Ordering::Relaxed), before + 1);
         let _ = std::fs::remove_file(path);
     }
 
@@ -3349,13 +3323,9 @@ mod tests {
             ApplyMode::Replica,
             &metrics,
         )
-        .expect("missing-entity delete is non-fatal");
+        .expect("");
 
-        assert_eq!(
-            metrics.apply_miss_total.load(Ordering::Relaxed),
-            1,
-            "delete of an absent entity must bump the apply-miss signal"
-        );
+        assert_eq!(metrics.apply_miss_total.load(Ordering::Relaxed), 1);
         let _ = std::fs::remove_file(path);
     }
 
@@ -3364,9 +3334,7 @@ mod tests {
         let (db, path) = open_db();
         let store = db.store();
         let _ = store.get_or_create_collection("users");
-        let id = store
-            .insert_auto("users", table_row_entity(1))
-            .expect("insert entity");
+        let id = store.insert_auto("users", table_row_entity(1)).expect("");
         let metrics = ReplicaApplyMetrics::default();
 
         LogicalChangeApplier::apply_record_with_metrics(
@@ -3375,17 +3343,10 @@ mod tests {
             ApplyMode::Replica,
             &metrics,
         )
-        .expect("present-target delete applies");
+        .expect("");
 
-        assert_eq!(
-            metrics.apply_miss_total.load(Ordering::Relaxed),
-            0,
-            "deleting a present target must not fire the apply-miss signal"
-        );
-        assert!(
-            store.get("users", id).is_none(),
-            "the entity must actually be removed on the normal path"
-        );
+        assert_eq!(metrics.apply_miss_total.load(Ordering::Relaxed), 0);
+        assert!(store.get("users", id).is_none());
         let _ = std::fs::remove_file(path);
     }
 
@@ -3397,18 +3358,13 @@ mod tests {
 
         applier
             .apply(&db, &delete_record(1, "ghost", 7), ApplyMode::Replica)
-            .expect("missing-target delete advances the chain");
+            .expect("");
 
         assert_eq!(
             applier.metrics().apply_miss_total.load(Ordering::Relaxed),
-            1,
-            "the applier's shared metrics handle must record the miss"
+            1
         );
-        assert_eq!(
-            applier.last_applied_lsn(),
-            1,
-            "a non-fatal miss still advances the LSN chain"
-        );
+        assert_eq!(applier.last_applied_lsn(), 1);
         let _ = std::fs::remove_file(path);
     }
 
@@ -3424,7 +3380,7 @@ mod tests {
             .iter()
             .map(|r| r.entity_bytes.as_ref().map(|b| b.len() as u64).unwrap_or(0))
             .sum();
-        assert!(expected_bytes > 0, "test records must carry entity payload");
+        assert!(expected_bytes > 0);
 
         for r in [&r1, &r2, &r3] {
             assert_eq!(
@@ -3433,43 +3389,26 @@ mod tests {
             );
         }
 
-        assert_eq!(
-            metrics.records_applied_total.load(Ordering::Relaxed),
-            3,
-            "three applied records must increment records counter by 3"
-        );
+        assert_eq!(metrics.records_applied_total.load(Ordering::Relaxed), 3);
         assert_eq!(
             metrics.bytes_applied_total.load(Ordering::Relaxed),
-            expected_bytes,
-            "bytes counter must match the sum of entity_bytes across applied records"
+            expected_bytes
         );
         assert_eq!(
             applier.apply(&db, &r3, ApplyMode::Replica).unwrap(),
             ApplyOutcome::Idempotent
         );
-        assert_eq!(
-            metrics.records_applied_total.load(Ordering::Relaxed),
-            3,
-            "idempotent replay must not increment the records counter"
-        );
+        assert_eq!(metrics.records_applied_total.load(Ordering::Relaxed), 3);
         assert_eq!(
             metrics.bytes_applied_total.load(Ordering::Relaxed),
-            expected_bytes,
-            "idempotent replay must not increment the bytes counter"
+            expected_bytes
         );
         let del = delete_record(4, "ghost_collection", 999);
-        applier
-            .apply(&db, &del, ApplyMode::Replica)
-            .expect("delete miss is non-fatal and still advances the chain");
-        assert_eq!(
-            metrics.records_applied_total.load(Ordering::Relaxed),
-            4,
-            "a delete (including a miss) must increment the records counter"
-        );
+        applier.apply(&db, &del, ApplyMode::Replica).expect("");
+        assert_eq!(metrics.records_applied_total.load(Ordering::Relaxed), 4);
         assert_eq!(
             metrics.bytes_applied_total.load(Ordering::Relaxed),
-            expected_bytes,
-            "a delete contributes 0 bytes to the bytes counter"
+            expected_bytes
         );
 
         let _ = std::fs::remove_file(path);
@@ -3498,15 +3437,13 @@ mod tests {
 
     #[test]
     fn replay_publication_error_discards_the_prepared_insert_for_retry() {
-        let directory = tempfile::tempdir().expect("temporary replica directory");
+        let directory = tempfile::tempdir().expect("");
         let db = RedDB::open_with_options(&crate::RedDBOptions::persistent(
             directory.path().join("replica.rdb"),
         ))
-        .expect("open native replica");
+        .expect("");
         let store = db.store();
-        store
-            .create_collection("users")
-            .expect("create target table");
+        store.create_collection("users").expect("");
         let applier = LogicalChangeApplier::new(0);
         let mut change = record(1, b"row for retry");
         change.metadata = Some(crate::replication::cdc::server_json_to_wire_json(
@@ -3541,12 +3478,12 @@ mod tests {
                     None,
                     Some(&mut publish)
                 )
-                .expect("retry the same WAL record"),
+                .expect(""),
             ApplyOutcome::Applied
         );
         assert_eq!(applier.last_applied_lsn(), 1);
         assert!(store.try_get("users", id, usize::MAX).unwrap().is_some());
-        let metadata = store.get_metadata("users", id).expect("replayed metadata");
+        let metadata = store.get_metadata("users", id).expect("");
         assert_eq!(
             crate::application::entity::metadata_to_json(&metadata),
             crate::json!({"source": "primary"})
@@ -3556,7 +3493,7 @@ mod tests {
     #[test]
     fn bookmark_timeout_does_not_wait_for_inflight_apply_lock() {
         let applier = std::sync::Arc::new(LogicalChangeApplier::new(0));
-        let apply = applier.apply_lock.lock().expect("inflight apply");
+        let apply = applier.apply_lock.lock().expect("");
         let reader = std::sync::Arc::clone(&applier);
         let (send, receive) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
@@ -3564,13 +3501,13 @@ mod tests {
                 &crate::replication::CausalBookmark::new(1, 1),
                 std::time::Duration::from_millis(20),
             ))
-            .expect("send result");
+            .expect("");
         });
         let result = receive.recv_timeout(std::time::Duration::from_secs(2));
         drop(apply);
-        thread.join().expect("waiter");
+        thread.join().expect("");
         assert!(matches!(
-            result.expect("bookmark respects its deadline during apply"),
+            result.expect(""),
             Err(BookmarkWaitError::Timeout { .. })
         ));
     }
@@ -3599,10 +3536,7 @@ mod tests {
         let err = applier
             .apply(&db, &record(7, b"different"), ApplyMode::Replica)
             .unwrap_err();
-        assert!(
-            matches!(err, LogicalApplyError::Divergence { lsn: 7, .. }),
-            "got {err:?}"
-        );
+        assert!(matches!(err, LogicalApplyError::Divergence { lsn: 7, .. }));
         let _ = std::fs::remove_file(path);
     }
 
@@ -3616,18 +3550,15 @@ mod tests {
         let err = applier
             .apply(&db, &record(7, b"same").with_term(2), ApplyMode::Replica)
             .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                LogicalApplyError::Divergence {
-                    lsn: 7,
-                    expected_term: 1,
-                    got_term: 2,
-                    ..
-                }
-            ),
-            "got {err:?}"
-        );
+        assert!(matches!(
+            err,
+            LogicalApplyError::Divergence {
+                lsn: 7,
+                expected_term: 1,
+                got_term: 2,
+                ..
+            }
+        ));
         assert_eq!(applier.last_applied_term(), 1);
         assert_eq!(applier.last_applied_lsn(), 7);
         let _ = std::fs::remove_file(path);
@@ -3646,30 +3577,22 @@ mod tests {
         let err = applier
             .apply(&db, &record(2, b"b").with_term(4), ApplyMode::Replica)
             .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                LogicalApplyError::StaleTermFenced {
-                    record_term: 4,
-                    current_term: 5,
-                    lsn: 2,
-                }
-            ),
-            "got {err:?}"
-        );
+        assert!(matches!(
+            err,
+            LogicalApplyError::StaleTermFenced {
+                record_term: 4,
+                current_term: 5,
+                lsn: 2,
+            }
+        ));
         assert_eq!(err.kind(), ApplyErrorKind::Fenced);
         assert_eq!(
             applier.metrics().fenced_total.load(Ordering::Relaxed),
-            before + 1,
-            "the fence must leave a metrics trail"
+            before + 1
         );
-        assert_eq!(applier.last_applied_lsn(), 1, "watermark must not advance");
+        assert_eq!(applier.last_applied_lsn(), 1);
         assert_eq!(applier.last_applied_term(), 5);
-        assert_eq!(
-            applier.received_frontier_lsn(),
-            1,
-            "a fenced record must not even advance the received frontier"
-        );
+        assert_eq!(applier.received_frontier_lsn(), 1);
         let _ = std::fs::remove_file(path);
     }
 
@@ -3692,10 +3615,7 @@ mod tests {
         let err = applier
             .apply(&db, &record(4, b"d").with_term(3), ApplyMode::Replica)
             .unwrap_err();
-        assert!(
-            matches!(err, LogicalApplyError::StaleTermFenced { .. }),
-            "got {err:?}"
-        );
+        assert!(matches!(err, LogicalApplyError::StaleTermFenced { .. }));
         let _ = std::fs::remove_file(path);
     }
 
@@ -3714,31 +3634,24 @@ mod tests {
         let err = applier
             .apply_fenced(&db, &stale, ApplyMode::Replica, Some(&fence))
             .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                LogicalApplyError::RangeFenced {
-                    range_id: 7,
-                    lsn: 1,
-                    reason: RangeAdmitError::StaleOwnershipEpoch {
-                        record_epoch: 4,
-                        accepted_epoch: 5,
-                    },
-                }
-            ),
-            "got {err:?}"
-        );
+        assert!(matches!(
+            err,
+            LogicalApplyError::RangeFenced {
+                range_id: 7,
+                lsn: 1,
+                reason: RangeAdmitError::StaleOwnershipEpoch {
+                    record_epoch: 4,
+                    accepted_epoch: 5,
+                },
+            }
+        ));
         assert_eq!(err.kind(), ApplyErrorKind::Fenced);
         assert_eq!(
             applier.metrics().fenced_total.load(Ordering::Relaxed),
             before + 1
         );
-        assert_eq!(applier.last_applied_lsn(), 0, "watermark must not advance");
-        assert_eq!(
-            applier.received_frontier_lsn(),
-            0,
-            "a range-fenced record must not advance the received frontier"
-        );
+        assert_eq!(applier.last_applied_lsn(), 0);
+        assert_eq!(applier.received_frontier_lsn(), 0);
         let _ = std::fs::remove_file(path);
     }
 
@@ -3756,20 +3669,17 @@ mod tests {
         let err = applier
             .apply_fenced(&db, &stale, ApplyMode::Restore, Some(&fence))
             .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                LogicalApplyError::RangeFenced {
-                    range_id: 3,
-                    reason: RangeAdmitError::StaleTerm {
-                        record_term: 4,
-                        accepted_term: 6,
-                    },
-                    ..
-                }
-            ),
-            "got {err:?}"
-        );
+        assert!(matches!(
+            err,
+            LogicalApplyError::RangeFenced {
+                range_id: 3,
+                reason: RangeAdmitError::StaleTerm {
+                    record_term: 4,
+                    accepted_term: 6,
+                },
+                ..
+            }
+        ));
         let _ = std::fs::remove_file(path);
     }
 
@@ -3789,7 +3699,7 @@ mod tests {
                 ApplyMode::Replica,
                 Some(&fence),
             )
-            .expect("current record applies");
+            .expect("");
         assert_eq!(applier.last_applied_lsn(), 1);
         applier
             .apply_fenced(
@@ -3798,7 +3708,7 @@ mod tests {
                 ApplyMode::Replica,
                 Some(&fence),
             )
-            .expect("other-range record bypasses this fence");
+            .expect("");
         assert_eq!(applier.last_applied_lsn(), 2);
         let _ = std::fs::remove_file(path);
     }
@@ -3835,22 +3745,18 @@ mod tests {
         for index in &plan.apply {
             applier
                 .apply_fenced(&db, &stream[*index], ApplyMode::Replica, Some(&fence))
-                .expect("planned record applies through the fence");
+                .expect("");
         }
         assert_eq!(applier.last_applied_lsn(), 3);
         let stale = &stream[5];
         let err = applier
             .apply_fenced(&db, stale, ApplyMode::Replica, Some(&fence))
             .unwrap_err();
-        assert!(
-            matches!(err, LogicalApplyError::RangeFenced { range_id: 7, .. }),
-            "got {err:?}"
-        );
-        assert_eq!(
-            applier.last_applied_lsn(),
-            3,
-            "stale write must not advance"
-        );
+        assert!(matches!(
+            err,
+            LogicalApplyError::RangeFenced { range_id: 7, .. }
+        ));
+        assert_eq!(applier.last_applied_lsn(), 3);
         let _ = std::fs::remove_file(path);
     }
 
@@ -3884,19 +3790,16 @@ mod tests {
         let err = applier
             .apply(&db, &record(5, b"e"), ApplyMode::Replica)
             .unwrap_err();
-        assert!(
-            matches!(err, LogicalApplyError::Gap { last: 1, next: 5 }),
-            "got {err:?}"
-        );
+        assert!(matches!(err, LogicalApplyError::Gap { last: 1, next: 5 }));
         assert_eq!(applier.last_applied_lsn(), 1);
         let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn apply_fenced_batch_commits_atomically_and_enforces_fencing_and_gaps() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("batch.rdb");
-        let db = RedDB::open(&path).expect("open db");
+        let db = RedDB::open(&path).expect("");
         let applier = LogicalChangeApplier::new(0);
         let fence = RangeAuthority {
             range_id: 4,
@@ -3919,12 +3822,12 @@ mod tests {
         ];
         let applied = applier
             .apply_fenced_batch(&db, &batch, ApplyMode::Replica, Some(&fence))
-            .expect("valid batch applies");
+            .expect("");
         assert_eq!(applied, 5);
         assert_eq!(applier.last_applied_lsn(), 5);
         let replayed = applier
             .apply_fenced_batch(&db, &batch, ApplyMode::Replica, Some(&fence))
-            .expect("idempotent batch replay");
+            .expect("");
         assert_eq!(replayed, 0);
         assert_eq!(applier.last_applied_lsn(), 5);
         let poisoned = vec![stamped(6, 2, 3, b"r6"), stamped(7, 2, 2, b"stale")];
@@ -4064,13 +3967,13 @@ mod tests {
                 let sql = format!("SELECT metric FROM samples WHERE {condition}");
                 replica.exec(&sql).result.records.len()
             });
-            assert_eq!(found, [2, 2, 1], "index ({index}");
+            assert_eq!(found, [2, 2, 1]);
         }
     }
 
     #[test]
     fn range_batch_position_survives_a_reopen_and_never_passes_its_rows() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("range.rdb");
         let fence = RangeAuthority {
             range_id: 4,
@@ -4084,22 +3987,22 @@ mod tests {
             rec.ownership_epoch = Some(3);
             rec
         };
-        let position = |db: &RedDB| db.store().range_cursor("users", 4).expect("position");
+        let position = |db: &RedDB| db.store().range_cursor("users", 4).expect("");
         let rows = |db: &RedDB| {
             (1..=5)
                 .take_while(|lsn| db.store().get("users", EntityId::new(*lsn)).is_some())
                 .count() as u64
         };
         {
-            let db = RedDB::open(&path).expect("open db");
+            let db = RedDB::open(&path).expect("");
             let applier = LogicalChangeApplier::new(0);
             assert_eq!(position(&db), None);
             applier
                 .apply_range_batch(&db, &[stamped(1), stamped(2)], &fence)
-                .expect("batch applies");
+                .expect("");
             applier
                 .apply_range_batch(&db, &[stamped(3)], &fence)
-                .expect("single record applies");
+                .expect("");
             let reached = RangeCursor {
                 epoch: 3,
                 term: 2,
@@ -4114,18 +4017,18 @@ mod tests {
                 .apply_range_batch(&db, &[stamped(4), stamped(5)], &fence)
                 .expect_err("injected WAL failure");
         }
-        let db = RedDB::open(&path).expect("reopen db");
-        let reached = position(&db).expect("durable position");
+        let db = RedDB::open(&path).expect("");
+        let reached = position(&db).expect("");
         assert_eq!((reached.epoch, reached.term), (3, 2));
         assert_eq!(reached.lsn, rows(&db));
-        assert!(reached.lsn >= 3, "acknowledged batches must survive");
+        assert!(reached.lsn >= 3);
     }
 
     #[test]
     fn apply_fenced_batch_fresh_inserts_skip_mvcc_scan_updates_supersede_and_lazy_hash_catches_divergence(
     ) {
-        let replica = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-            .expect("in-memory replica");
+        let replica =
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         replica.exec("CREATE TABLE metrics (id INT, val INT)");
         let db = replica.db();
         let format_version = db.store().format_version();
@@ -4170,7 +4073,7 @@ mod tests {
             .collect();
         let applied = applier
             .apply_fenced_batch(db.as_ref(), &inserts, ApplyMode::Replica, Some(&fence))
-            .expect("fresh insert batch applies");
+            .expect("");
         assert_eq!(applied, 64);
         assert_eq!(applier.last_applied_lsn(), 64);
         assert_eq!(
@@ -4192,10 +4095,7 @@ mod tests {
                 Some(&fence),
             )
             .unwrap_err();
-        assert!(
-            matches!(err, LogicalApplyError::Divergence { lsn: 64, .. }),
-            "expected cross-batch divergence at LSN 64, got {err:?}"
-        );
+        assert!(matches!(err, LogicalApplyError::Divergence { lsn: 64, .. }));
         let divergent_in_batch = vec![
             make_row_record(65, ChangeOperation::Insert, 65, 65, 650),
             make_row_record(65, ChangeOperation::Insert, 65, 65, 651),
@@ -4208,10 +4108,7 @@ mod tests {
                 Some(&fence),
             )
             .unwrap_err();
-        assert!(
-            matches!(err, LogicalApplyError::Divergence { lsn: 65, .. }),
-            "expected in-batch divergence at LSN 65, got {err:?}"
-        );
+        assert!(matches!(err, LogicalApplyError::Divergence { lsn: 65, .. }));
         assert_eq!(applier.last_applied_lsn(), 64);
         let update_batch = vec![make_row_record(
             65,
@@ -4222,18 +4119,14 @@ mod tests {
         )];
         let applied_upd = applier
             .apply_fenced_batch(db.as_ref(), &update_batch, ApplyMode::Replica, Some(&fence))
-            .expect("mvcc update applies");
+            .expect("");
         assert_eq!(applied_upd, 1);
         assert_eq!(applier.last_applied_lsn(), 65);
         let live_after = replica
             .exec("SELECT id, val FROM metrics WHERE id = 1")
             .result
             .records;
-        assert_eq!(
-            live_after.len(),
-            1,
-            "MVCC update must supersede old physical version, leaving exactly 1 live row for id=1"
-        );
+        assert_eq!(live_after.len(), 1);
         assert_eq!(
             replica.exec("SELECT id FROM metrics").result.records.len(),
             64
@@ -4243,7 +4136,7 @@ mod tests {
     #[test]
     fn a_checkpoint_saves_a_logged_transaction_of_a_replica() {
         use crate::runtime::MutationTestPhase;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let open = |path: &std::path::Path| {
             crate::RedDBRuntime::with_options(
                 crate::RedDBOptions::persistent(path)
@@ -4254,7 +4147,7 @@ mod tests {
                     ))
                     .with_replica_loop_enabled(false),
             )
-            .expect("replica")
+            .expect("")
         };
         let replica = open(&dir.path().join("replica.rdb"));
         let insert = |lsn: u64, id: u64, key: &str, value: &str| {
@@ -4290,8 +4183,8 @@ mod tests {
                 &insert(1, 400, "alpha", "old"),
                 ApplyMode::Replica,
             )
-            .expect("first value");
-        replica.checkpoint().expect("save the first value");
+            .expect("");
+        replica.checkpoint().expect("");
         let mut replace = ChangeRecord::for_refresh(
             2,
             102,
@@ -4312,22 +4205,22 @@ mod tests {
             .index_store_ref()
             .set_mutation_test_hook(Some(Arc::new(move |_, phase| {
                 if phase == MutationTestPhase::LoggedBeforeCommit {
-                    logged.send(()).expect("test waits");
+                    logged.send(()).expect("");
                     let wait = std::time::Duration::from_secs(60);
-                    let _ = may_go_on.lock().expect("receiver").recv_timeout(wait);
+                    let _ = may_go_on.lock().expect("").recv_timeout(wait);
                 }
             })));
-        let copy = tempfile::tempdir().expect("copy directory");
+        let copy = tempfile::tempdir().expect("");
         std::thread::scope(|scope| {
             let writer =
                 scope.spawn(|| applier.apply_replica_batch(replica.db().as_ref(), &batch, None));
             is_logged
                 .recv_timeout(std::time::Duration::from_secs(60))
-                .expect("the transaction is logged");
-            replica.checkpoint().expect("checkpoint in between");
+                .expect("");
+            replica.checkpoint().expect("");
             copy_files(dir.path(), copy.path());
-            go_on.send(()).expect("writer waits");
-            writer.join().expect("writer").expect("transaction");
+            go_on.send(()).expect("");
+            writer.join().expect("").expect("");
         });
         replica.index_store_ref().set_mutation_test_hook(None);
         for runtime in [&replica, &open(&copy.path().join("replica.rdb"))] {
@@ -4344,10 +4237,10 @@ mod tests {
     }
 
     fn copy_files(from: &std::path::Path, to: &std::path::Path) {
-        for file in std::fs::read_dir(from).expect("list files") {
-            let file = file.expect("file");
-            if file.file_type().expect("file type").is_file() {
-                std::fs::copy(file.path(), to.join(file.file_name())).expect("copy");
+        for file in std::fs::read_dir(from).expect("") {
+            let file = file.expect("");
+            if file.file_type().expect("").is_file() {
+                std::fs::copy(file.path(), to.join(file.file_name())).expect("");
             }
         }
     }
@@ -4361,7 +4254,7 @@ mod tests {
                 ))
                 .with_replica_loop_enabled(false),
         )
-        .expect("replica");
+        .expect("");
 
         let make_kv_insert = |lsn: u64, entity_id: u64, key: &str, val: &str| {
             let mut entity = UnifiedEntity::new(
@@ -4410,7 +4303,7 @@ mod tests {
                 &make_kv_insert(1, seed_id, "alpha", "v0"),
                 ApplyMode::Replica,
             )
-            .expect("seed insert applies");
+            .expect("");
         assert_eq!(
             replica.exec("KV GET cache.alpha").result.records[0].get("value"),
             Some(&Value::text("v0"))
@@ -4433,8 +4326,7 @@ mod tests {
         assert_eq!(applier.last_applied_lsn(), 1);
         assert_eq!(
             replica.exec("KV GET cache.alpha").result.records[0].get("value"),
-            Some(&Value::text("v0")),
-            "failed wave must roll back transaction XIDs and preserve prior live value"
+            Some(&Value::text("v0"))
         );
         let mut publish_calls = 0usize;
         let mut ok_progress = |actions: crate::storage::unified::DeferredStoreWalActions| {
@@ -4452,12 +4344,9 @@ mod tests {
                 None,
                 Some(&mut ok_progress as &mut ReplicaProgressPublisher<'_>),
             )
-            .expect("retry wave succeeds");
+            .expect("");
         assert_eq!(applied, 3);
-        assert_eq!(
-            publish_calls, 1,
-            "plain DML transactions must share ONE progress publication per wave"
-        );
+        assert_eq!(publish_calls, 1);
         assert_eq!(applier.last_applied_lsn(), 4);
         assert_eq!(
             replica.exec("KV GET cache.alpha").result.records[0].get("value"),
@@ -4484,7 +4373,7 @@ mod tests {
             OperationId,
         };
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("mirror_op_dedup.rdb");
         let fence = RangeAuthority {
             range_id: 4,
@@ -4499,9 +4388,7 @@ mod tests {
                     row_id: entity_id,
                 },
                 EntityData::Row(RowData::with_names(
-                    vec![Value::Integer(
-                        i64::try_from(entity_id).expect("test id fits i64"),
-                    )],
+                    vec![Value::Integer(i64::try_from(entity_id).expect(""))],
                     vec!["id".to_string()],
                 )),
             );
@@ -4520,7 +4407,7 @@ mod tests {
             .with_term(2)
         };
         let make_op_dedup = |op_id: &str, lsn: u64, payload: &[u8]| OpDedupRecord {
-            operation_id: OperationId::new(op_id, 10_000 + lsn).expect("valid test op"),
+            operation_id: OperationId::new(op_id, 10_000 + lsn).expect(""),
             request_fingerprint_blake3: compute_request_fingerprint("users", 4, payload),
             outcome: OpOutcomeSummary {
                 applied_lsn: lsn,
@@ -4535,7 +4422,7 @@ mod tests {
         let op3_bad = make_op_dedup("op-tampered", 5, b"row3");
 
         {
-            let db = RedDB::open(&path).expect("open db");
+            let db = RedDB::open(&path).expect("");
             let fv = db.store().format_version();
             let applier = LogicalChangeApplier::new(0);
             let row1 = make_user_row(1, 101, fv);
@@ -4545,27 +4432,27 @@ mod tests {
                 "users",
                 4,
                 "op-top-level",
-                encode_record(&op1).expect("encode op1"),
+                encode_record(&op1).expect(""),
             )
             .with_range_authority(4, 3)
             .with_term(2);
             let applied = applier
                 .apply_range_batch(&db, &[row1, dedup1], &fence)
-                .expect("top-level user_row + op_dedup batch applies");
+                .expect("");
             assert_eq!(applied, 2);
             assert_eq!(applier.last_applied_lsn(), 2);
             assert!(db.store().get("users", EntityId::new(101)).is_some());
             assert_eq!(
                 db.store()
                     .load_range_op_dedup_table("users", 4)
-                    .expect("load op dedup")
+                    .expect("")
                     .get("op-top-level"),
                 Some(&op1)
             );
             assert_eq!(
                 db.store()
                     .stage_range_committed_lsn("users", 4, 2)
-                    .expect("advance committed_lsn"),
+                    .expect(""),
                 2
             );
             let row2 = make_user_row(3, 102, fv);
@@ -4575,28 +4462,26 @@ mod tests {
                 "users",
                 4,
                 "op-tx-envelope",
-                encode_record(&op2).expect("encode op2"),
+                encode_record(&op2).expect(""),
             )
             .with_range_authority(4, 3)
             .with_term(2);
             let tx_env = ChangeRecord::for_transaction(3, 10_003, vec![row2, dedup2])
                 .with_range_authority(4, 3)
                 .with_term(2);
-            let applied_tx = applier
-                .apply_range_batch(&db, &[tx_env], &fence)
-                .expect("transaction envelope with op_dedup applies");
+            let applied_tx = applier.apply_range_batch(&db, &[tx_env], &fence).expect("");
             assert_eq!(applied_tx, 1);
             assert_eq!(applier.last_applied_lsn(), 3);
             assert!(db.store().get("users", EntityId::new(102)).is_some());
             assert_eq!(
                 db.store()
                     .range_cursor_with_committed_lsn("users", 4)
-                    .expect("read v2 cursor")
+                    .expect("")
                     .map(|(cursor, committed)| (cursor.lsn, committed)),
                 Some((3, 2))
             );
             let row3 = make_user_row(4, 103, fv);
-            let mut tampered_bytes = encode_record(&op3_bad).expect("encode op3");
+            let mut tampered_bytes = encode_record(&op3_bad).expect("");
             let last_idx = tampered_bytes.len() - 1;
             tampered_bytes[last_idx] ^= 0x01;
             let tampered_top = ChangeRecord::for_op_dedup(
@@ -4609,17 +4494,11 @@ mod tests {
             )
             .with_range_authority(4, 3)
             .with_term(2);
-            assert!(
-                applier
-                    .apply_range_batch(&db, &[row3.clone(), tampered_top], &fence)
-                    .is_err(),
-                "tampered top-level op_dedup must fail closed"
-            );
+            assert!(applier
+                .apply_range_batch(&db, &[row3.clone(), tampered_top], &fence)
+                .is_err());
             assert_eq!(applier.last_applied_lsn(), 3);
-            assert!(
-                db.store().get("users", EntityId::new(103)).is_none(),
-                "failed batch must not apply accompanying user row"
-            );
+            assert!(db.store().get("users", EntityId::new(103)).is_none());
 
             let tampered_member =
                 ChangeRecord::for_op_dedup(4, 10_004, "users", 4, "op-tampered", tampered_bytes)
@@ -4628,23 +4507,20 @@ mod tests {
             let tampered_tx = ChangeRecord::for_transaction(4, 10_004, vec![row3, tampered_member])
                 .with_range_authority(4, 3)
                 .with_term(2);
-            assert!(
-                applier
-                    .apply_range_batch(&db, &[tampered_tx], &fence)
-                    .is_err(),
-                "tampered op_dedup inside Transaction envelope must fail closed"
-            );
+            assert!(applier
+                .apply_range_batch(&db, &[tampered_tx], &fence)
+                .is_err());
             assert_eq!(applier.last_applied_lsn(), 3);
             assert!(db.store().get("users", EntityId::new(103)).is_none());
         }
-        let reopened = RedDB::open(&path).expect("reopen db");
+        let reopened = RedDB::open(&path).expect("");
         assert!(reopened.store().get("users", EntityId::new(101)).is_some());
         assert!(reopened.store().get("users", EntityId::new(102)).is_some());
         assert!(reopened.store().get("users", EntityId::new(103)).is_none());
         let table = reopened
             .store()
             .load_range_op_dedup_table("users", 4)
-            .expect("reload op dedup table");
+            .expect("");
         assert_eq!(table.len(), 2);
         assert_eq!(table.get("op-top-level"), Some(&op1));
         assert_eq!(table.get("op-tx-envelope"), Some(&op2));
@@ -4652,7 +4528,7 @@ mod tests {
             reopened
                 .store()
                 .range_cursor_with_committed_lsn("users", 4)
-                .expect("read reopened cursor")
+                .expect("")
                 .map(|(cursor, committed)| (cursor.lsn, committed)),
             Some((3, 2))
         );

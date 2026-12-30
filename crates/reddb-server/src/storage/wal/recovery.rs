@@ -803,7 +803,7 @@ mod tests {
                 prev.clone(),
             )
             .unwrap()
-            .expect("archived");
+            .expect("");
             prev = m.sha256.clone();
             metas.push(m);
         }
@@ -878,13 +878,13 @@ mod tests {
     #[test]
     fn restore_succeeds_with_intact_chain() {
         let result = run_chain_restore("intact", 0, 0, |_, _| {});
-        let r = result.expect("intact chain restore must succeed");
+        let r = result.expect("");
         assert_eq!(r.wal_segments_replayed, 3);
     }
 
     #[test]
     fn restore_continues_from_a_snapshot_in_the_middle_of_the_chain() {
-        let r = run_chain_restore("middle", 2, 0, |_, _| {}).expect("restore");
+        let r = run_chain_restore("middle", 2, 0, |_, _| {}).expect("");
         assert_eq!((r.wal_segments_replayed, r.recovered_to_lsn), (1, 3));
     }
 
@@ -903,7 +903,7 @@ mod tests {
                 }
             });
             let message = result.expect_err("another chain").to_string();
-            assert!(message.contains("chain"), "{message}");
+            assert!(message.contains("chain"));
         }
     }
 
@@ -912,17 +912,17 @@ mod tests {
         for base_lsn in [0, 1] {
             let result = run_chain_restore("missing", base_lsn, 0, |backend, metas| {
                 let manifest = reddb_file::wal_segment_manifest_key(&metas[1].key);
-                backend.delete(&metas[1].key).expect("delete segment");
-                backend.delete(&manifest).expect("delete manifest");
+                backend.delete(&metas[1].key).expect("");
+                backend.delete(&manifest).expect("");
             });
             let message = result.expect_err("a missing segment").to_string();
-            assert!(message.contains("chain"), "{message}");
+            assert!(message.contains("chain"));
         }
     }
 
     #[test]
     fn restore_stops_at_the_first_change_after_the_target() {
-        let r = run_chain_restore("target", 0, 102, |_, _| {}).expect("restore");
+        let r = run_chain_restore("target", 0, 102, |_, _| {}).expect("");
         assert_eq!((r.records_applied, r.recovered_to_lsn), (1, 1));
     }
 
@@ -937,10 +937,7 @@ mod tests {
         });
         let err = result.expect_err("chain break must fail closed");
         let msg = err.to_string();
-        assert!(
-            msg.contains("chain"),
-            "error must mention chain; got: {msg}"
-        );
+        assert!(msg.contains("chain"));
     }
 
     #[test]
@@ -954,9 +951,6 @@ mod tests {
         });
         let err = result.expect_err("sha mismatch must fail closed");
         let msg = err.to_string();
-        assert!(
-            msg.contains("integrity") || msg.contains("sha256"),
-            "error must mention integrity/sha256; got: {msg}"
-        );
+        assert!(msg.contains("integrity") || msg.contains("sha256"));
     }
 }

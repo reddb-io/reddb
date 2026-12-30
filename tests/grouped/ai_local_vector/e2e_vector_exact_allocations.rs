@@ -45,7 +45,7 @@ static QUERY_ALLOCATOR: QueryAllocator = QueryAllocator;
 
 #[test]
 fn exact_search_does_not_clone_catalog_payloads() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     runtime.exec("CREATE VECTOR bounded_vectors DIM 2 METRIC cosine");
     let store = runtime.db().store();
     for _ in 0..16_384 {
@@ -55,7 +55,7 @@ fn exact_search_does_not_clone_catalog_payloads() {
                 "bounded_vectors",
                 UnifiedEntity::vector(id, "bounded_vectors", vec![1.0, 0.0]),
             )
-            .expect("fixture vector");
+            .expect("");
     }
     let sql = "VECTOR SEARCH bounded_vectors SIMILAR TO [1,0] MODE EXACT LIMIT 3";
     runtime.exec("VECTOR SEARCH bounded_vectors SIMILAR TO [1,0] MODE EXACT LIMIT 4");
@@ -65,15 +65,12 @@ fn exact_search_does_not_clone_catalog_payloads() {
     TRACK_ALLOCATIONS.with(|enabled| enabled.set(false));
     let largest = LARGEST_ALLOCATION.with(Cell::get);
     println!("largest exact-query allocation: {largest} bytes");
-    let result = result.expect("exact search");
+    let result = result.expect("");
     assert_eq!(result.result.records.len(), 3);
-    let stats = result.result.stats.vector.expect("vector stats");
+    let stats = result.result.stats.vector.expect("");
     assert_eq!(stats.exact_distance_evaluations, 16_384);
     assert_eq!(stats.peak_topk_entries, 3);
-    assert!(
-        largest < 256 * 1024,
-        "largest query allocation: {largest} bytes"
-    );
+    assert!(largest < 256 * 1024);
 }
 
 fn measured_allocations<T>(run: impl FnOnce() -> T) -> (T, usize) {
@@ -96,7 +93,7 @@ fn context_expansion_does_not_copy_selected_vector_payloads_again() {
     use reddb::application::SearchContextInput;
     for sealed in [false, true] {
         for dimension in [128, 16_384] {
-            let runtime = RedDBRuntime::in_memory().expect("runtime");
+            let runtime = RedDBRuntime::in_memory().expect("");
             runtime.exec(&format!(
                 "CREATE VECTOR embeddings DIM {dimension} METRIC cosine"
             ));
@@ -108,23 +105,23 @@ fn context_expansion_does_not_copy_selected_vector_payloads_again() {
                         "embeddings",
                         UnifiedEntity::vector(store.next_entity_id(), "embeddings", vector.clone()),
                     )
-                    .expect("fixture vector");
+                    .expect("");
             }
             if sealed {
                 store
                     .get_collection("embeddings")
-                    .expect("collection")
+                    .expect("")
                     .force_seal()
-                    .expect("seal");
+                    .expect("");
             }
             for limit in [1, 4] {
                 runtime
                     .search_similar("embeddings", &vector, limit, 0.0)
-                    .expect("warm catalog");
+                    .expect("");
                 let (similar, similar_bytes) = measured_allocations(|| {
                     runtime.search_similar("embeddings", &vector, limit, 0.0)
                 });
-                let similar = similar.expect("similar");
+                let similar = similar.expect("");
                 assert_eq!(similar.len(), limit);
                 for _ in 0..2 {
                     let input = SearchContextInput {
@@ -144,7 +141,7 @@ fn context_expansion_does_not_copy_selected_vector_payloads_again() {
                     };
                     let (context, context_bytes) =
                         measured_allocations(|| runtime.search_context_input(input));
-                    let context = context.expect("context");
+                    let context = context.expect("");
                     assert_eq!(context.vectors.len(), limit);
                     for (actual, expected) in context.vectors.iter().zip(&similar) {
                         assert_eq!(actual.entity.id, expected.entity_id);
@@ -154,8 +151,7 @@ fn context_expansion_does_not_copy_selected_vector_payloads_again() {
                         assert_eq!(actual.score, expected.score * 0.9);
                     }
                     let overhead = context_bytes.saturating_sub(similar_bytes);
-                    assert!(overhead < 16 * 1024,
-                        "context recopied vector payloads: dimension={dimension}, limit={limit}, sealed={sealed}, overhead={overhead}");
+                    assert!(overhead < 16 * 1024);
                 }
             }
         }
@@ -184,7 +180,7 @@ fn exact_search_candidates_bulk_sealed() {
 
 fn assert_exact_search_candidate_allocations(bulk: bool, sealed: bool) {
     for count in [0, 1, 16_384] {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.exec("CREATE VECTOR cursor_vectors DIM 2 METRIC cosine");
         let store = runtime.db().store();
         let entities: Vec<_> = (0..count)
@@ -193,33 +189,28 @@ fn assert_exact_search_candidate_allocations(bulk: bool, sealed: bool) {
             })
             .collect();
         if bulk {
-            store
-                .bulk_insert("cursor_vectors", entities)
-                .expect("bulk vectors");
+            store.bulk_insert("cursor_vectors", entities).expect("");
         } else {
             for entity in entities {
-                store.insert("cursor_vectors", entity).expect("vector");
+                store.insert("cursor_vectors", entity).expect("");
             }
         }
         if sealed {
             store
                 .get_collection("cursor_vectors")
-                .expect("collection")
+                .expect("")
                 .force_seal()
-                .expect("seal");
+                .expect("");
         }
         runtime
             .search_similar("cursor_vectors", &[1.0, 0.0], 3, 0.0)
-            .expect("warm catalog");
+            .expect("");
         LARGEST_ALLOCATION.with(|largest| largest.set(0));
         let (result, _) =
             measured_allocations(|| runtime.search_similar("cursor_vectors", &[1.0, 0.0], 3, 0.0));
-        assert_eq!(result.expect("exact search").len(), count.min(3));
+        assert_eq!(result.expect("").len(), count.min(3));
         let largest = LARGEST_ALLOCATION.with(Cell::get);
         let bound = if count < 256 { 16 * 1024 } else { 128 * 1024 };
-        assert!(
-            largest < bound,
-            "candidate allocation={largest}, count={count}, bulk={bulk}, sealed={sealed}"
-        );
+        assert!(largest < bound);
     }
 }

@@ -1574,7 +1574,7 @@ mod tests {
         encode_entity_wire_value(
             &mut bytes,
             &entity,
-            entity.data.as_row().expect("row"),
+            entity.data.as_row().expect(""),
             &column,
         );
         assert_eq!(column.name.as_ref(), "chosen");
@@ -1585,7 +1585,7 @@ mod tests {
     }
 
     fn mk_runtime() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("runtime should open in-memory")
+        RedDBRuntime::in_memory().expect("")
     }
 
     fn decode_wire_header(bytes: &[u8]) -> (Vec<String>, u32, usize) {
@@ -1622,9 +1622,9 @@ mod tests {
         let scan = |sql: &str| {
             let expr = reddb_rql::modes::parse_multi(sql).expect(sql);
             let QueryExpr::Table(tq) = &expr else {
-                panic!("{sql}: not a table query");
+                panic!("{sql}");
             };
-            assert!(is_shape_direct_eligible(tq), "{sql}");
+            assert!(is_shape_direct_eligible(tq));
             execute_direct_scan(rt, tq).is_some()
         };
         [
@@ -1663,7 +1663,7 @@ mod tests {
         ] {
             rt.execute_query(sql).expect(sql);
         }
-        assert_eq!(scans_serve(&rt), [true; 6], "no login: nothing to check");
+        assert_eq!(scans_serve(&rt), [true; 6]);
 
         let caller = |user: Option<&str>, tenant: Option<&str>, anonymous| SnapshotBundle {
             anonymous,
@@ -1682,13 +1682,12 @@ mod tests {
         ] {
             assert_eq!(
                 with_snapshot_bundle(&bundle, || scans_serve(&rt)),
-                [false; 6],
-                "{who}"
+                [false; 6]
             );
         }
 
         rt.exec("ALTER TABLE scans ENABLE ROW LEVEL SECURITY");
-        assert_eq!(scans_serve(&rt), [false; 6], "a table with row policies");
+        assert_eq!(scans_serve(&rt), [false; 6]);
     }
 
     #[test]
@@ -1698,10 +1697,7 @@ mod tests {
         let rt = mk_runtime();
         seed_users(&rt);
         let sql = "SELECT * FROM users WHERE age BETWEEN 30 AND 40";
-        assert!(
-            try_handle_query_binary_direct(&rt, sql).is_some(),
-            "fixture uses direct path"
-        );
+        assert!(try_handle_query_binary_direct(&rt, sql).is_some());
         let (started_tx, started_rx) = mpsc::channel();
         let (published_tx, published_rx) = mpsc::channel();
         let published_rx = Mutex::new(published_rx);
@@ -1710,29 +1706,24 @@ mod tests {
                 if collection == "__direct_wire_query__"
                     && phase == crate::runtime::MutationTestPhase::DirectWireQueryStarted
                 {
-                    started_tx.send(()).expect("notify writer");
+                    started_tx.send(()).expect("");
                     published_rx
                         .lock()
                         .unwrap()
                         .recv_timeout(Duration::from_secs(10))
-                        .expect("writer published");
+                        .expect("");
                 }
             })));
         std::thread::scope(|scope| {
             let writer_rt = &rt;
             let writer = scope.spawn(move || {
-                started_rx
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("query started");
+                started_rx.recv_timeout(Duration::from_secs(10)).expect("");
                 writer_rt.exec("UPDATE users SET age = 26 WHERE id = 1");
-                published_tx.send(()).expect("release query");
+                published_tx.send(()).expect("");
             });
             let response = try_handle_query_binary_direct(&rt, sql);
-            writer.join().expect("writer thread");
-            assert!(
-                response.is_none(),
-                "racing index publication must use the standard query path"
-            );
+            writer.join().expect("");
+            assert!(response.is_none());
         });
         rt.index_store_ref().set_mutation_test_hook(None);
     }
@@ -1743,9 +1734,9 @@ mod tests {
         seed_users(&rt);
         let sql = "SELECT * FROM users WHERE age BETWEEN 30 AND 40";
         let resp = try_handle_query_binary_direct(&rt, sql);
-        assert!(resp.is_some(), "expected fast-path hit for indexed BETWEEN");
+        assert!(resp.is_some());
         let bytes = resp.unwrap();
-        assert!(bytes.len() > 5, "non-empty response");
+        assert!(bytes.len() > 5);
     }
 
     #[test]
@@ -1754,7 +1745,7 @@ mod tests {
         seed_users(&rt);
         let sql = "SELECT * FROM users u1 JOIN users u2 ON u1.id = u2.id";
         let resp = try_handle_query_binary_direct(&rt, sql);
-        assert!(resp.is_none(), "JOIN should miss fast path");
+        assert!(resp.is_none());
     }
 
     #[test]
@@ -1763,7 +1754,7 @@ mod tests {
         seed_users(&rt);
         let sql = "SELECT * FROM users WHERE age BETWEEN 30 AND 40 ORDER BY age";
         let resp = try_handle_query_binary_direct(&rt, sql);
-        assert!(resp.is_none(), "ORDER BY should miss fast path");
+        assert!(resp.is_none());
     }
 
     #[test]
@@ -1772,7 +1763,7 @@ mod tests {
         seed_users(&rt);
         let sql = "SELECT COUNT(*) FROM users";
         let resp = try_handle_query_binary_direct(&rt, sql);
-        assert!(resp.is_none(), "COUNT should miss fast path");
+        assert!(resp.is_none());
     }
 
     #[test]
@@ -1781,7 +1772,7 @@ mod tests {
         seed_users(&rt);
         let sql = "SELECT age FROM users GROUP BY age";
         let resp = try_handle_query_binary_direct(&rt, sql);
-        assert!(resp.is_none(), "GROUP BY should miss fast path");
+        assert!(resp.is_none());
     }
 
     #[test]
@@ -1790,10 +1781,7 @@ mod tests {
         seed_users(&rt);
         let sql = "SELECT * FROM users";
         let resp = try_handle_query_binary_direct(&rt, sql);
-        assert!(
-            resp.is_none(),
-            "full unbounded scan should defer to runtime path"
-        );
+        assert!(resp.is_none());
     }
 
     #[test]
@@ -1801,8 +1789,7 @@ mod tests {
         let rt = mk_runtime();
         seed_users(&rt);
         let sql = "SELECT * FROM users LIMIT 3";
-        let fast =
-            try_handle_query_binary_direct(&rt, sql).expect("fast path should hit LIMIT no-filter");
+        let fast = try_handle_query_binary_direct(&rt, sql).expect("");
         let body = &fast[5..];
         let ncols = u16::from_le_bytes([body[0], body[1]]);
         let mut pos = 2usize;
@@ -1811,7 +1798,7 @@ mod tests {
             pos += 2 + name_len;
         }
         let nrows = u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
-        assert_eq!(nrows, 3, "fast path should emit exactly LIMIT rows");
+        assert_eq!(nrows, 3);
     }
 
     #[test]
@@ -1824,7 +1811,7 @@ mod tests {
             "UPPER($secret.my.attack)",
         ] {
             let sql = format!("SELECT id FROM users WHERE age > 20 AND name = {value}");
-            assert!(try_handle_query_binary_direct(&rt, &sql).is_none(), "{sql}");
+            assert!(try_handle_query_binary_direct(&rt, &sql).is_none());
         }
     }
 
@@ -1834,14 +1821,14 @@ mod tests {
         seed_users(&rt);
         let sql = "SELECT * FROM users WHERE name = 'a'";
         let resp = try_handle_query_binary_direct(&rt, sql);
-        assert!(resp.is_none(), "unindexed filter should miss fast path");
+        assert!(resp.is_none());
     }
 
     #[test]
     fn parses_simple_hash_eq_select_shape_only() {
         let parsed =
             parse_simple_hash_eq_select("SELECT id, name, email, age FROM users WHERE id = 42;")
-                .expect("simple point select should parse");
+                .expect("");
 
         assert_eq!(parsed.table, "users");
         assert_eq!(parsed.columns, vec!["id", "name", "email", "age"]);
@@ -1860,7 +1847,7 @@ mod tests {
         let parsed = parse_simple_between_select(
             "SELECT id, name, email, age FROM users WHERE age BETWEEN -10 AND 42;",
         )
-        .expect("simple range select should parse");
+        .expect("");
 
         assert_eq!(parsed.table, "users");
         assert_eq!(parsed.columns, vec!["id", "name", "email", "age"]);
@@ -1882,7 +1869,7 @@ mod tests {
         let parsed = parse_simple_text_eq_int_gt_select(
             "SELECT id, name, city, age FROM users WHERE city = 'O''Hare' AND age > 30;",
         )
-        .expect("simple text-eq/int-gt select should parse");
+        .expect("");
 
         assert_eq!(parsed.table, "users");
         assert_eq!(parsed.columns, vec!["id", "name", "city", "age"]);
@@ -1907,7 +1894,7 @@ mod tests {
              WHERE city = 'NYC' AND age BETWEEN 20 AND 45 AND score > 50.5 \
              ORDER BY score DESC LIMIT 25;",
         )
-        .expect("simple ordered complex select should parse");
+        .expect("");
 
         assert_eq!(parsed.table, "users");
         assert_eq!(
@@ -1943,8 +1930,7 @@ mod tests {
         rt.exec("CREATE INDEX idx_id ON users (id) USING HASH");
 
         let sql = "SELECT id, name FROM users WHERE id = 3";
-        let resp = try_handle_query_binary_direct(&rt, sql)
-            .expect("hash equality index should hit fast path");
+        let resp = try_handle_query_binary_direct(&rt, sql).expect("");
         let (cols, nrows, mut pos) = decode_wire_header(&resp);
         let body = &resp[5..];
 
@@ -1961,8 +1947,7 @@ mod tests {
         rt.exec("CREATE INDEX idx_id ON users (id) USING HASH");
 
         let sql = "SELECT id, name FROM users WHERE id = 999";
-        let resp = try_handle_query_binary_direct(&rt, sql)
-            .expect("hash equality miss should return an empty fast-path response");
+        let resp = try_handle_query_binary_direct(&rt, sql).expect("");
         let (cols, nrows, _pos) = decode_wire_header(&resp);
 
         assert_eq!(cols, vec!["id", "name"]);
@@ -1997,7 +1982,7 @@ mod tests {
                 }
                 for tail in ["", " LIMIT 5"] {
                     let sql = format!("SELECT id FROM {table} WHERE c = 7{tail}");
-                    assert_eq!(answered_rows(&rt, &sql), 1, "{sql}");
+                    assert_eq!(answered_rows(&rt, &sql), 1);
                 }
             }
         }
@@ -2016,7 +2001,7 @@ mod tests {
         rt.exec("DELETE FROM jobs WHERE id < 50");
         for (condition, right) in [("n >= 0", 10), ("n BETWEEN 45 AND 52", 3)] {
             let sql = format!("SELECT id FROM jobs WHERE {condition} LIMIT 10");
-            assert_eq!(answered_rows(&rt, &sql), right, "{sql}");
+            assert_eq!(answered_rows(&rt, &sql), right);
         }
     }
 
@@ -2028,8 +2013,7 @@ mod tests {
         seed_users(&rt);
 
         let sql = "SELECT id, age FROM users WHERE age BETWEEN 30 AND 40";
-        let resp =
-            try_handle_query_binary_direct(&rt, sql).expect("simple BETWEEN should hit fast path");
+        let resp = try_handle_query_binary_direct(&rt, sql).expect("");
         let (cols, nrows, mut pos) = decode_wire_header(&resp);
         let body = &resp[5..];
 
@@ -2049,8 +2033,7 @@ mod tests {
         seed_users(&rt);
 
         let sql = "SELECT id, age FROM users WHERE age BETWEEN 1000 AND 1010";
-        let resp = try_handle_query_binary_direct(&rt, sql)
-            .expect("range miss should return an empty fast-path response");
+        let resp = try_handle_query_binary_direct(&rt, sql).expect("");
         let (cols, nrows, _pos) = decode_wire_header(&resp);
 
         assert_eq!(cols, vec!["id", "age"]);
@@ -2066,8 +2049,7 @@ mod tests {
         rt.exec("CREATE INDEX idx_city_age ON users (city, age) USING BTREE");
 
         let sql = "SELECT id, city, age FROM users WHERE city = 'NYC' AND age > 30";
-        let resp = try_handle_query_binary_direct(&rt, sql)
-            .expect("city/age composite should hit fast path");
+        let resp = try_handle_query_binary_direct(&rt, sql).expect("");
         let (cols, nrows, mut pos) = decode_wire_header(&resp);
         let body = &resp[5..];
 
@@ -2100,8 +2082,7 @@ mod tests {
 
         let sql = "SELECT id, score FROM users WHERE city = 'NYC' AND age BETWEEN 20 AND 45 \
                    AND score > 70 ORDER BY score DESC LIMIT 2";
-        let resp = try_handle_query_binary_direct(&rt, sql)
-            .expect("ordered complex composite select should hit fast path");
+        let resp = try_handle_query_binary_direct(&rt, sql).expect("");
         let (cols, nrows, mut pos) = decode_wire_header(&resp);
         let body = &resp[5..];
 
@@ -2119,10 +2100,7 @@ mod tests {
         seed_users(&rt);
         let sql = "SELECT * FROM users WHERE _entity_id = 1";
         let resp = try_handle_query_binary_direct(&rt, sql);
-        assert!(
-            resp.is_none(),
-            "entity-id lookup should defer to runtime path"
-        );
+        assert!(resp.is_none());
     }
 
     #[test]
@@ -2131,7 +2109,7 @@ mod tests {
         seed_users(&rt);
         let sql = "SELECT * FROM users WHERE age BETWEEN 30 AND 40 LIMIT 2 OFFSET 1";
         let resp = try_handle_query_binary_direct(&rt, sql);
-        assert!(resp.is_none(), "OFFSET should miss fast path");
+        assert!(resp.is_none());
     }
 
     #[test]
@@ -2145,7 +2123,7 @@ mod tests {
         }
         let sql = "SELECT * FROM t WHERE age BETWEEN 25 AND 45 LIMIT 100";
 
-        let fast = try_handle_query_binary_direct(&rt, sql).expect("fast path should hit");
+        let fast = try_handle_query_binary_direct(&rt, sql).expect("");
         let standard = rt.exec(sql);
         let standard_rows = standard.result.records.len() as u32;
         let body = &fast[5..];
@@ -2157,8 +2135,8 @@ mod tests {
         }
         let nrows = u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
 
-        assert_eq!(nrows, 100, "fast path should emit exactly LIMIT rows");
-        assert_eq!(nrows, standard_rows, "fast/standard row-count parity");
+        assert_eq!(nrows, 100);
+        assert_eq!(nrows, standard_rows);
     }
 
     #[test]
@@ -2177,7 +2155,7 @@ mod tests {
         }
 
         let sql = "SELECT * FROM u WHERE city = 'NYC' AND age > 20 LIMIT 100";
-        let fast = try_handle_query_binary_direct(&rt, sql).expect("fast path should hit");
+        let fast = try_handle_query_binary_direct(&rt, sql).expect("");
         let standard = rt.exec(sql);
         let standard_rows = standard.result.records.len() as u32;
         let body = &fast[5..];
@@ -2189,10 +2167,7 @@ mod tests {
         }
         let nrows = u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
 
-        assert_eq!(
-            nrows, standard_rows,
-            "fast path truncated rows early: got {nrows}, standard got {standard_rows}"
-        );
+        assert_eq!(nrows, standard_rows);
     }
 
     #[test]
@@ -2229,27 +2204,16 @@ mod tests {
             "SELECT id FROM fallback_rows \
                  WHERE id = 1 AND role = CONFIG(app.missing.role, guest)",
         );
-        assert!(
-            hash_scan.result.records.is_empty(),
-            "hash-index scan must reject a candidate that fails the fallback predicate"
-        );
+        assert!(hash_scan.result.records.is_empty());
 
-        let direct = try_handle_query_binary_direct(&rt, &select_sql)
-            .expect("direct indexed scan remains eligible");
+        let direct = try_handle_query_binary_direct(&rt, &select_sql).expect("");
         let (_, direct_rows, _) = decode_wire_header(&direct);
-        assert_eq!(
-            direct_rows, 1,
-            "direct indexed scan must apply the runtime fallback predicate"
-        );
+        assert_eq!(direct_rows, 1);
 
         let aggregate = rt.exec(&format!(
             "SELECT role, COUNT(*) FROM fallback_rows WHERE {predicate} GROUP BY role"
         ));
-        assert_eq!(
-            aggregate.result.records.len(),
-            1,
-            "aggregate pushdown must apply the same fallback predicate"
-        );
+        assert_eq!(aggregate.result.records.len(), 1);
         assert_eq!(
             aggregate.result.records[0].get("role"),
             Some(&Value::text("guest"))
@@ -2262,10 +2226,7 @@ mod tests {
         seed_users(&rt);
         let sql = "SELECT * FROM users WHERE city = 'NYC' AND age > 30";
         let resp = try_handle_query_binary_direct(&rt, sql);
-        assert!(
-            resp.is_some(),
-            "fast path should hit for compound AND when one side is indexed"
-        );
+        assert!(resp.is_some());
     }
 
     #[test]
@@ -2276,13 +2237,13 @@ mod tests {
         seed_users(&rt);
 
         let sql = "SELECT * FROM users WHERE age BETWEEN 30 AND 40";
-        let fast = try_handle_query_binary_direct(&rt, sql).expect("fast path should hit");
+        let fast = try_handle_query_binary_direct(&rt, sql).expect("");
         let standard_result = rt.exec(sql);
         let expected_rows = standard_result.result.records.len() as u32;
         assert!(fast.len() > 5);
         let body = &fast[5..];
         let ncols = u16::from_le_bytes([body[0], body[1]]);
-        assert!(ncols > 0, "expected non-zero column count");
+        assert!(ncols > 0);
         let mut pos = 2usize;
         for _ in 0..ncols {
             let name_len = u16::from_le_bytes([body[pos], body[pos + 1]]) as usize;
@@ -2290,13 +2251,13 @@ mod tests {
         }
         let nrows = u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
         pos += 4;
-        assert_eq!(nrows, expected_rows, "fast path row count mismatch");
+        assert_eq!(nrows, expected_rows);
         for _ in 0..nrows {
             for _ in 0..ncols {
                 let _ = decode_value(body, &mut pos);
             }
         }
-        assert_eq!(pos, body.len(), "decoder should consume entire body");
+        assert_eq!(pos, body.len());
     }
 
     #[test]
@@ -2310,7 +2271,7 @@ mod tests {
         rt.exec("INSERT INTO t (id, age) VALUES (1, 25), (2, 30), (3, 35)");
 
         let sql = "SELECT age AS years, id AS ident FROM t WHERE age BETWEEN 30 AND 30";
-        let fast = try_handle_query_binary_direct(&rt, sql).expect("fast path should hit");
+        let fast = try_handle_query_binary_direct(&rt, sql).expect("");
         let (cols, nrows, mut pos) = decode_wire_header(&fast);
         let body = &fast[5..];
 
@@ -2331,7 +2292,7 @@ mod tests {
         rt.exec("CREATE INDEX idx_age ON users (age) USING BTREE");
 
         let sql = "SELECT * FROM users WHERE age BETWEEN 0 AND 200";
-        let fast = try_handle_query_binary_direct(&rt, sql).expect("fast path should hit");
+        let fast = try_handle_query_binary_direct(&rt, sql).expect("");
         let standard = rt.exec(sql);
         let (_cols, nrows, _pos) = decode_wire_header(&fast);
 
@@ -2393,7 +2354,7 @@ mod tests {
                 .iter()
                 .map(|id| vec![Value::Integer(*id), Value::Integer(7)])
                 .collect();
-            assert_eq!(direct_values(&rt, sql), expected, "{sql}");
+            assert_eq!(direct_values(&rt, sql), expected);
         }
     }
 
@@ -2414,7 +2375,7 @@ mod tests {
         let has = |names: &[String], name: &str| names.iter().any(|column| column == name);
         let whole = ["SELECT * FROM t WHERE id = 2", "SELECT * FROM t LIMIT 5"];
         for sql in whole {
-            assert!(has(&columns(sql).expect(sql), "a"), "{sql}");
+            assert!(has(&columns(sql).expect(sql), "a"));
         }
         for sql in [
             "ALTER TABLE t ADD COLUMN later INT",
@@ -2423,10 +2384,7 @@ mod tests {
             rt.execute_query(sql).expect(sql);
         }
         for sql in whole {
-            assert!(
-                columns(sql).is_none_or(|names| has(&names, "later")),
-                "{sql}"
-            );
+            assert!(columns(sql).is_none_or(|names| has(&names, "later")));
         }
         let first = "SELECT * FROM t WHERE id = 1";
         assert!(has(&columns(first).expect(first), "a"));
@@ -2434,9 +2392,9 @@ mod tests {
 
     #[test]
     fn direct_reads_find_a_row_with_a_column_left_out_after_a_restart() {
-        let directory = tempfile::tempdir().expect("database directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("partial.rdb");
-        let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open");
+        let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         let rt = open();
         for sql in [
             "CREATE TABLE t (id INT PRIMARY KEY, active INT, email TEXT)",
@@ -2445,7 +2403,7 @@ mod tests {
         ] {
             rt.execute_query(sql).expect(sql);
         }
-        rt.checkpoint().expect("checkpoint");
+        rt.checkpoint().expect("");
         drop(rt);
         let rt = open();
         for (id, email) in [(1, "a"), (2, "b")] {

@@ -13,15 +13,14 @@ fn vector_encoding_retains_prefix_and_ieee754_bits_at_an_unaligned_offset() {
     ];
     let value = ParamValue::Vector(bits.map(f32::from_bits).to_vec());
     let mut bytes = vec![0xaa, 0xbb, 0xcc];
-    encode_value(&value, &mut bytes).expect("vector encoding");
+    encode_value(&value, &mut bytes).expect("");
     assert_eq!(&bytes[..8], &[0xaa, 0xbb, 0xcc, 6, 7, 0, 0, 0]);
     for (encoded, expected) in bytes[8..].chunks_exact(4).zip(bits) {
         assert_eq!(encoded, expected.to_le_bytes());
     }
     let mut position = 3;
-    let ParamValue::Vector(decoded) = decode_value(&bytes, &mut position).expect("vector decoding")
-    else {
-        panic!("vector value");
+    let ParamValue::Vector(decoded) = decode_value(&bytes, &mut position).expect("") else {
+        panic!();
     };
     assert_eq!(
         decoded.into_iter().map(f32::to_bits).collect::<Vec<_>>(),

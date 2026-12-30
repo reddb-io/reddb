@@ -948,7 +948,7 @@ mod tests {
     }
 
     fn assert_batches_identical(expected: &ColumnBatch, actual: &ColumnBatch) {
-        assert_eq!(expected.len(), actual.len(), "row count mismatch");
+        assert_eq!(expected.len(), actual.len());
         assert_eq!(expected.columns.len(), actual.columns.len());
         for r in 0..expected.len() {
             for c in 0..expected.columns.len() {
@@ -957,12 +957,12 @@ mod tests {
                 match (&e, &a) {
                     (SortCell::Float64(ef), SortCell::Float64(af)) => {
                         if ef.is_nan() {
-                            assert!(af.is_nan(), "row {r} col {c} expected NaN got {af}");
+                            assert!(af.is_nan());
                         } else {
-                            assert_eq!(ef.to_bits(), af.to_bits(), "row {r} col {c}");
+                            assert_eq!(ef.to_bits(), af.to_bits());
                         }
                     }
-                    _ => assert_eq!(e, a, "row {r} col {c}"),
+                    _ => assert_eq!(e, a),
                 }
             }
         }
@@ -1157,10 +1157,7 @@ mod tests {
             batch_top_k_with_zones(std::slice::from_ref(&batch), None, None, &asc_nulls_last);
         let expected = naive_top_k(std::slice::from_ref(&batch), None, &asc_nulls_last);
         assert_batches_identical(&expected, &actual);
-        assert!(
-            stats.chunks_occluded >= 1,
-            "all-NULL chunk must be occluded under ASC NULLS LAST when boundary is non-null"
-        );
+        assert!(stats.chunks_occluded >= 1);
         let asc_nulls_first = TopKSpec::new(
             vec![
                 SortKeySpec::asc(0).with_nulls(NullsOrder::NullsFirst),
@@ -1172,10 +1169,7 @@ mod tests {
             batch_top_k_with_zones(std::slice::from_ref(&batch), None, None, &asc_nulls_first);
         let nf_expected = naive_top_k(std::slice::from_ref(&batch), None, &asc_nulls_first);
         assert_batches_identical(&nf_expected, &nf_actual);
-        assert_eq!(
-            nf_stats.chunks_occluded, 2,
-            "both zero-NULL chunks (0 and 2) must be occluded under NULLS FIRST"
-        );
+        assert_eq!(nf_stats.chunks_occluded, 2);
     }
 
     #[test]

@@ -79,8 +79,7 @@ mod tests {
         assert_eq!(encoded[1], 0);
         assert_eq!(&encoded[2..6], &42u32.to_be_bytes());
 
-        let (inserted, decoded_blob, consumed) =
-            decode_bloom_segment_frame(&encoded).expect("decode frame");
+        let (inserted, decoded_blob, consumed) = decode_bloom_segment_frame(&encoded).expect("");
         assert_eq!(inserted, 42);
         assert_eq!(decoded_blob, bloom_blob);
         assert_eq!(consumed, encoded.len());

@@ -5,11 +5,11 @@ fn execute(runtime: &RedDBRuntime, connection: u64, sql: &str) -> RuntimeQueryRe
     set_current_connection_id(connection);
     let result = runtime.execute_query(sql);
     clear_current_connection_id();
-    result.expect("valid fixture statement")
+    result.expect("")
 }
 
 fn fixture() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("in-memory runtime opens");
+    let runtime = RedDBRuntime::in_memory().expect("");
     execute(
         &runtime,
         1,
@@ -25,16 +25,9 @@ fn fixture() -> RedDBRuntime {
 
 fn assert_old_row(runtime: &RedDBRuntime) {
     let result = execute(runtime, 3, "SELECT id, n FROM snapshot_rows");
+    assert_eq!(result.result.records.len(), 1);
     assert_eq!(
-        result.result.records.len(),
-        1,
-        "reader lost its visible row"
-    );
-    assert_eq!(
-        result.result.records[0]
-            .get("n")
-            .expect("selected column exists")
-            .to_string(),
+        result.result.records[0].get("n").expect("").to_string(),
         "1"
     );
 }
@@ -44,7 +37,7 @@ fn physical_rows(runtime: &RedDBRuntime) -> usize {
         .db()
         .store()
         .get_collection("snapshot_rows")
-        .expect("fixture collection exists")
+        .expect("")
         .query_all(|_| true)
         .len()
 }
@@ -65,11 +58,7 @@ fn vacuum_retains_update_excluded_by_a_newer_snapshot() {
     assert_old_row(&runtime);
     execute(&runtime, 3, "COMMIT");
     execute(&runtime, 1, "VACUUM snapshot_rows");
-    assert_eq!(
-        physical_rows(&runtime),
-        1,
-        "completed reader retained history"
-    );
+    assert_eq!(physical_rows(&runtime), 1);
 }
 
 #[test]
@@ -84,11 +73,7 @@ fn vacuum_retains_delete_excluded_by_a_newer_snapshot() {
     assert_old_row(&runtime);
     execute(&runtime, 3, "ROLLBACK");
     execute(&runtime, 1, "VACUUM snapshot_rows");
-    assert_eq!(
-        physical_rows(&runtime),
-        0,
-        "rolled-back reader retained tombstone"
-    );
+    assert_eq!(physical_rows(&runtime), 0);
 }
 
 #[test]

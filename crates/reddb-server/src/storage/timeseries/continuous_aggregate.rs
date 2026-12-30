@@ -929,7 +929,7 @@ mod tests {
             });
             (t1.join().unwrap(), t2.join().unwrap())
         });
-        assert_eq!(a1 + a2, 1, "expected 1 total absorbed, got a1={a1} a2={a2}");
+        assert_eq!(a1 + a2, 1);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(engine.query_bucket("p", 0, "v"), Some(10.0));
         assert_eq!(
@@ -1032,10 +1032,7 @@ mod tests {
             worker.join().unwrap()
         });
 
-        assert_eq!(
-            stale_absorbed, 0,
-            "stale incarnation worker must be discarded"
-        );
+        assert_eq!(stale_absorbed, 0);
         assert_eq!(engine.summary("p"), Some((0, 0)));
         assert_eq!(engine.spec("p").unwrap().source, "s_new");
         assert_eq!(engine.spec("p").unwrap().bucket_size_ns, 120);
@@ -1056,17 +1053,12 @@ mod tests {
         let engine = ContinuousAggregateEngine::new();
         engine.register(b77_sum_spec("p", "s", 60));
 
-        let panicking_source: ContinuousAggregateSource =
-            Arc::new(|_, _, _| panic!("simulated source failure"));
+        let panicking_source: ContinuousAggregateSource = Arc::new(|_, _, _| panic!());
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             engine.refresh("p", 120, &panicking_source)
         }));
-        assert!(res.is_err(), "panic must propagate");
-        assert_eq!(
-            engine.summary("p"),
-            Some((0, 0)),
-            "panicking refresh must not advance watermark"
-        );
+        assert!(res.is_err());
+        assert_eq!(engine.summary("p"), Some((0, 0)));
         assert!(!engine.state("p").unwrap().is_initialized());
         let err: Result<u64, &str> = engine.try_refresh("p", 120, |_, _, _| Err("io_error"));
         assert_eq!(err, Err("io_error"));

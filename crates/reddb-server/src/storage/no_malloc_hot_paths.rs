@@ -287,14 +287,8 @@ fn counting_allocator_measures_a_known_allocating_fixture() {
         assert_eq!(*value, 7);
     });
 
-    assert_eq!(
-        count.allocs, 1,
-        "Box::new should register exactly one allocation"
-    );
-    assert_eq!(
-        count.deallocs, 1,
-        "dropping the Box inside the measured closure should register exactly one deallocation"
-    );
+    assert_eq!(count.allocs, 1);
+    assert_eq!(count.deallocs, 1);
     assert_eq!(count.allocated_bytes, count.deallocated_bytes);
     assert_eq!(count.peak_live_bytes, 8);
 }
@@ -316,28 +310,16 @@ fn counting_allocator_accounts_for_released_bytes_during_resize() {
 fn covered_storage_hot_paths_do_not_exceed_the_manifest_floor() {
     for op in COVERED_OPERATIONS {
         if op.allowed_allocs == 0 {
-            assert!(
-                op.exception.is_none(),
-                "{} has a zero floor and must not carry an exception",
-                op.name
-            );
+            assert!(op.exception.is_none());
         } else {
             let exception = op
                 .exception
                 .as_ref()
-                .unwrap_or_else(|| panic!("{} has a nonzero floor without an exception", op.name));
-            assert!(
-                !exception.reason.is_empty() && exception.follow_up_issue > 0,
-                "{} has an incomplete allocation-floor exception",
-                op.name
-            );
+                .unwrap_or_else(|| panic!("{}", op.name));
+            assert!(!exception.reason.is_empty() && exception.follow_up_issue > 0);
         }
         let count = (op.measure)();
-        assert_eq!(
-            count.allocs, op.allowed_allocs,
-            "{} allocated {} times; manifest floor is {}",
-            op.name, count.allocs, op.allowed_allocs
-        );
+        assert_eq!(count.allocs, op.allowed_allocs);
     }
 }
 
@@ -456,16 +438,10 @@ fn rql_get_projection_does_not_clone_unreturned_fields() {
     use crate::catalog::CollectionModel;
     use reddb_rql::ast::KvCommand;
     use reddb_types::Value;
-    let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
-    runtime
-        .execute_query("KV PUT projected.item = 'payload'")
-        .expect("seed");
-    let manager = runtime
-        .db()
-        .store()
-        .get_collection("projected")
-        .expect("collection");
-    let original = manager.query_all(|_| true).pop().expect("row");
+    let runtime = crate::RedDBRuntime::in_memory().expect("");
+    runtime.exec("KV PUT projected.item = 'payload'");
+    let manager = runtime.db().store().get_collection("projected").expect("");
+    let original = manager.query_all(|_| true).pop().expect("");
     let command = KvCommand::Get {
         model: CollectionModel::KV,
         collection: "projected".into(),
@@ -475,7 +451,7 @@ fn rql_get_projection_does_not_clone_unreturned_fields() {
     for extra_values in [0, 128] {
         let mut entity = original.clone();
         let crate::storage::EntityData::Row(row) = &mut entity.data else {
-            panic!("row");
+            panic!();
         };
         let extra = Value::Array(
             (0..extra_values)
@@ -485,12 +461,12 @@ fn rql_get_projection_does_not_clone_unreturned_fields() {
         if let Some(named) = &mut row.named {
             named.insert("not_returned".into(), extra);
         } else {
-            let schema = row.schema.as_mut().expect("keyed row schema");
+            let schema = row.schema.as_mut().expect("");
             std::sync::Arc::make_mut(schema).push("not_returned".into());
             row.columns.push(extra);
         }
-        manager.update(entity).expect("update");
-        let stored = manager.query_all(|_| true).pop().expect("updated row");
+        manager.update(entity).expect("");
+        let stored = manager.query_all(|_| true).pop().expect("");
         assert!(matches!(
             stored.data.as_row().unwrap().get_field("not_returned"),
             Some(Value::Array(values)) if values.len() == extra_values
@@ -498,14 +474,11 @@ fn rql_get_projection_does_not_clone_unreturned_fields() {
         let (result, count) =
             measure_allocations(|| runtime.execute_kv_command("KV GET projected.item", &command));
         assert_eq!(
-            result.expect("GET").result.records[0].get("value"),
+            result.expect("").result.records[0].get("value"),
             Some(&Value::text("payload"))
         );
         if let Some(expected) = baseline {
-            assert_eq!(
-                count.allocs, expected,
-                "unprojected data must not allocate on GET"
-            );
+            assert_eq!(count.allocs, expected);
         } else {
             baseline = Some(count.allocs);
         }
@@ -917,20 +890,16 @@ fn structural_hot_path_report() {
 #[test]
 fn row_index_growth_estimation_does_not_allocate_for_stored_fields() {
     use reddb_types::Value;
-    let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
-    runtime
-        .execute_query("CREATE TABLE estimate_rows (id INT, payload BLOB)")
-        .expect("table");
+    let runtime = crate::RedDBRuntime::in_memory().expect("");
+    runtime.exec("CREATE TABLE estimate_rows (id INT, payload BLOB)");
     for (name, method) in [
         ("estimate_hash", "HASH"),
         ("estimate_sorted", "BTREE"),
         ("estimate_bitmap", "BITMAP"),
     ] {
-        runtime
-            .execute_query(&format!(
-                "CREATE INDEX {name} ON estimate_rows (payload) USING {method}"
-            ))
-            .expect("index");
+        runtime.exec(&format!(
+            "CREATE INDEX {name} ON estimate_rows (payload) USING {method}"
+        ));
     }
     let store = runtime.index_store_ref();
     let fields = vec![
@@ -941,10 +910,7 @@ fn row_index_growth_estimation_does_not_allocate_for_stored_fields() {
         store.estimate_insert_growth("estimate_rows", std::iter::once(fields.as_slice()), true)
     });
     assert!(estimate > 3 * 1024);
-    assert_eq!(
-        count.allocs, 0,
-        "sizing keys must not allocate encoded copies"
-    );
+    assert_eq!(count.allocs, 0);
     assert_eq!(count.deallocs, 0);
 }
 
@@ -968,13 +934,11 @@ fn row_topology_lock_reuse_does_not_allocate() {
 
 #[test]
 fn catalog_snapshot_allocations_do_not_scale_with_collection_rows() {
-    let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+    let runtime = crate::RedDBRuntime::in_memory().expect("");
     let db = runtime.db();
     let store = db.store();
-    store
-        .create_collection("catalog_payloads")
-        .expect("collection");
-    let manager = store.get_collection("catalog_payloads").expect("manager");
+    store.create_collection("catalog_payloads").expect("");
+    let manager = store.get_collection("catalog_payloads").expect("");
     let insert = |id: u64| {
         manager
             .insert(UnifiedEntity::table_row(
@@ -983,7 +947,7 @@ fn catalog_snapshot_allocations_do_not_scale_with_collection_rows() {
                 id,
                 (0..64).map(reddb_types::Value::Integer).collect(),
             ))
-            .expect("row");
+            .expect("");
     };
     for id in 0..100 {
         insert(id);
@@ -999,10 +963,7 @@ fn catalog_snapshot_allocations_do_not_scale_with_collection_rows() {
         2_000
     );
     assert_eq!(large.stats_by_collection["catalog_payloads"].cross_refs, 0);
-    assert!(
-        measured.allocs <= baseline.allocs + 128,
-        "catalog observation must allocate by collection count, not payload rows: {baseline:?} -> {measured:?}"
-    );
+    assert!(measured.allocs <= baseline.allocs + 128);
 }
 
 #[test]

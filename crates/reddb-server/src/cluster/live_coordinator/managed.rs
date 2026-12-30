@@ -362,7 +362,7 @@ mod tests {
         let _pass = peer.rebalance_pass.lock().await;
         tokio::select! {
             biased;
-            result = peer.prepare_joined_member(&joining, true) => panic!("unexpected join: {result:?}"),
+            result = peer.prepare_joined_member(&joining, true) => panic!("{result:?}"),
             _ = tokio::task::yield_now() => {}
         }
         assert_eq!(

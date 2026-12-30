@@ -286,21 +286,18 @@ mod tests {
                     }
                     std::hint::spin_loop();
                 }
-                assert!(s.has_rules(), "reader must observe active rule immediately");
+                assert!(s.has_rules());
                 assert!(s.is_enabled());
             }));
         }
 
         std::thread::sleep(std::time::Duration::from_millis(5));
-        assert!(
-            !saw_rule.load(Ordering::Acquire),
-            "no reader may observe has_rules=true before add_rule"
-        );
+        assert!(!saw_rule.load(Ordering::Acquire));
         stream.add_rule(QueryAuditRule::new().collection("orders"));
         assert!(stream.has_rules());
         stop.store(true, Ordering::Release);
         for r in readers {
-            r.join().expect("reader thread");
+            r.join().expect("");
         }
         let pre = QueryAuditStream::new(
             store,

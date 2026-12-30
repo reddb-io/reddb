@@ -10,10 +10,10 @@ use reddb_types::Value;
 fn kv_rmw_and_tag_invalidation_preserve_branch_history() {
     use reddb::catalog::CollectionModel;
     use reddb::runtime::impl_kv::KvAtomicOps;
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     set_current_connection_id(9002);
     runtime.exec("CREATE KV items");
-    runtime.vcs_set_versioned("items", true).expect("versioned");
+    runtime.vcs_set_versioned("items", true).expect("");
     let operations = KvAtomicOps::new(&runtime);
     operations
         .set_with_tags(
@@ -24,7 +24,7 @@ fn kv_rmw_and_tag_invalidation_preserve_branch_history() {
             &["scope:counter".into()],
             false,
         )
-        .expect("base");
+        .expect("");
     let base = runtime
         .vcs_commit(CreateCommitInput {
             connection_id: 9002,
@@ -36,14 +36,14 @@ fn kv_rmw_and_tag_invalidation_preserve_branch_history() {
             allow_empty: true,
             ..Default::default()
         })
-        .expect("commit");
+        .expect("");
     runtime
         .vcs_branch_create(CreateBranchInput {
             connection_id: 9002,
             name: "source".into(),
             from: None,
         })
-        .expect("branch");
+        .expect("");
     let checkout = |branch: &str| {
         runtime
             .vcs_checkout(CheckoutInput {
@@ -51,13 +51,13 @@ fn kv_rmw_and_tag_invalidation_preserve_branch_history() {
                 target: CheckoutTarget::Branch(branch.into()),
                 force: false,
             })
-            .expect("checkout")
+            .expect("")
     };
     checkout("source");
     assert_eq!(
         operations
             .incr(CollectionModel::KV, "items", "count", 2, None)
-            .expect("increment"),
+            .expect(""),
         3
     );
     assert!(
@@ -70,13 +70,13 @@ fn kv_rmw_and_tag_invalidation_preserve_branch_history() {
                 Value::Integer(5),
                 None
             )
-            .expect("cas")
+            .expect("")
             .0
     );
     assert_eq!(
         operations
             .get(CollectionModel::KV, "items", "count")
-            .expect("source"),
+            .expect(""),
         Some(Value::Integer(5))
     );
     assert_eq!(
@@ -87,27 +87,27 @@ fn kv_rmw_and_tag_invalidation_preserve_branch_history() {
     assert_eq!(
         operations
             .get(CollectionModel::KV, "items", "count")
-            .expect("base branch"),
+            .expect(""),
         Some(Value::Integer(1))
     );
     checkout("source");
     assert_eq!(
         operations
             .invalidate_tags("items", &["scope:counter".into()])
-            .expect("invalidate"),
+            .expect(""),
         1
     );
     assert_eq!(
         operations
             .get(CollectionModel::KV, "items", "count")
-            .expect("deleted source"),
+            .expect(""),
         None
     );
     checkout("main");
     assert_eq!(
         operations
             .get(CollectionModel::KV, "items", "count")
-            .expect("unaffected main"),
+            .expect(""),
         Some(Value::Integer(1))
     );
     let history = runtime.exec(&format!(
@@ -126,14 +126,14 @@ fn kv_rmw_and_tag_invalidation_preserve_branch_history() {
 fn timeseries_branch_merges_preserve_history_after_recovery() {
     use reddb::application::{MergeInput, MergeOpts};
     for paged in [false, true] {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("branches.rdb");
         let options = || {
             let options = RedDBOptions::persistent(&path);
             if paged {
                 options
                     .with_storage_profile(reddb::StorageDeployPreset::Serverless.selection())
-                    .expect("profile")
+                    .expect("")
             } else {
                 options
             }
@@ -150,7 +150,7 @@ fn timeseries_branch_merges_preserve_history_after_recovery() {
                 allow_empty: true,
                 ..Default::default()
             })
-            .expect("commit")
+            .expect("")
             .hash
         };
         let checkout = |rt: &RedDBRuntime, branch: &str| {
@@ -159,19 +159,15 @@ fn timeseries_branch_merges_preserve_history_after_recovery() {
                 target: CheckoutTarget::Branch(branch.into()),
                 force: false,
             })
-            .expect("checkout")
+            .expect("")
         };
-        let count = |rt: &RedDBRuntime| {
-            rt.scan_collection("items", None, 20)
-                .expect("native scan")
-                .total
-        };
+        let count = |rt: &RedDBRuntime| rt.scan_collection("items", None, 20).expect("").total;
         set_current_connection_id(9003);
         let (base, source, target, merged);
         {
-            let rt = RedDBRuntime::with_options(options()).expect("runtime");
+            let rt = RedDBRuntime::with_options(options()).expect("");
             rt.exec("CREATE TIMESERIES items");
-            rt.vcs_set_versioned("items", true).expect("versioned");
+            rt.vcs_set_versioned("items", true).expect("");
             rt.exec(
                 "INSERT INTO items (metric,value,timestamp) VALUES ('requests',1.0,1704067200000000000)",
             );
@@ -182,7 +178,7 @@ fn timeseries_branch_merges_preserve_history_after_recovery() {
                 name: "source".into(),
                 from: None,
             })
-            .expect("fork");
+            .expect("");
             checkout(&rt, "source");
             rt.exec(
                 "INSERT INTO items (metric,value,timestamp) VALUES ('requests',2.0,1704067200000000001)",
@@ -206,18 +202,18 @@ fn timeseries_branch_merges_preserve_history_after_recovery() {
                     opts: MergeOpts::default(),
                     author: author(),
                 })
-                .expect("merge actual data")
+                .expect("")
                 .merge_commit
-                .expect("merge commit")
+                .expect("")
                 .hash;
             assert_eq!(count(&rt), 3);
             assert!(rt
                 .get_collection_entity("items", base_id)
-                .expect("base visibility")
+                .expect("")
                 .is_some());
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().expect("");
         }
-        let rt = RedDBRuntime::with_options(options()).expect("reopen");
+        let rt = RedDBRuntime::with_options(options()).expect("");
         checkout(&rt, "source");
         assert_eq!(count(&rt), 2);
         checkout(&rt, "main");
@@ -250,14 +246,14 @@ fn check_branch_history_profile(
     field: &str,
     paged: bool,
 ) {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("branches.rdb");
     let options = || {
         let options = RedDBOptions::persistent(&path);
         if paged {
             options
                 .with_storage_profile(reddb::StorageDeployPreset::Serverless.selection())
-                .expect("paged profile")
+                .expect("")
         } else {
             options
         }
@@ -270,7 +266,7 @@ fn check_branch_history_profile(
                 target: CheckoutTarget::Branch(branch.into()),
                 force: false,
             })
-            .expect("checkout");
+            .expect("");
     };
     let commit = |runtime: &RedDBRuntime, connection, message: &str| {
         runtime
@@ -284,7 +280,7 @@ fn check_branch_history_profile(
                 allow_empty: true,
                 ..Default::default()
             })
-            .expect("commit")
+            .expect("")
             .hash
     };
     let read = |runtime: &RedDBRuntime, expected: &str| {
@@ -292,30 +288,27 @@ fn check_branch_history_profile(
         assert_eq!(
             result.result.records.len(),
             1,
-            "{create}, expected {expected}: {result:?}; physical={:?}",
+            "{create} {expected} {result:?} {:?}",
             runtime
                 .db()
                 .store()
                 .get_collection("items")
-                .expect("items")
+                .expect("")
                 .query_all(|_| true)
         );
         assert_eq!(
             result.result.records[0].get(field),
-            Some(&Value::text(expected)),
-            "{create}"
+            Some(&Value::text(expected))
         );
-        let page = runtime
-            .scan_collection("items", None, 10)
-            .expect("native scan");
-        assert_eq!(page.total, 1, "{create}");
-        assert_eq!(page.items.len(), 1, "{create}");
+        let page = runtime.scan_collection("items", None, 10).expect("");
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items.len(), 1);
         if field == "value" {
             use reddb::application::RuntimeEntityPort;
             assert_eq!(
                 runtime
                     .get_kv("items", "key")
-                    .expect("native key")
+                    .expect("")
                     .map(|(value, _)| value),
                 Some(Value::text(expected))
             );
@@ -332,10 +325,10 @@ fn check_branch_history_profile(
     };
     let (base, main, agent);
     {
-        let runtime = RedDBRuntime::with_options(options()).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options()).expect("");
         set_current_connection_id(8301);
         runtime.exec(create);
-        runtime.vcs_set_versioned("items", true).expect("versioned");
+        runtime.vcs_set_versioned("items", true).expect("");
         runtime.exec(insert);
         base = commit(&runtime, 8301, "base");
         runtime
@@ -344,7 +337,7 @@ fn check_branch_history_profile(
                 from: None,
                 connection_id: 8301,
             })
-            .expect("branch");
+            .expect("");
         mutate(&runtime, update_main, "main");
         main = commit(&runtime, 8301, "main");
         read(&runtime, "main");
@@ -362,26 +355,21 @@ fn check_branch_history_profile(
                 collection: Some("items".into()),
                 summary_only: false,
             })
-            .expect("diff");
-        assert_eq!(
-            (diff.added, diff.removed, diff.modified),
-            (0, 0, 1),
-            "{create}"
-        );
-        runtime.checkpoint().expect("checkpoint");
+            .expect("");
+        assert_eq!((diff.added, diff.removed, diff.modified), (0, 0, 1));
+        runtime.checkpoint().expect("");
     }
-    let runtime = RedDBRuntime::with_options(options()).expect("reopen");
+    let runtime = RedDBRuntime::with_options(options()).expect("");
     checkout(&runtime, 8301, "main");
     read(&runtime, "main");
     checkout(&runtime, 8302, "agent");
     read(&runtime, "agent");
     for (hash, value) in [(base, "base"), (main, "main"), (agent, "agent")] {
         let result = runtime.exec(&format!("SELECT {field} FROM items AS OF COMMIT '{hash}'"));
-        assert_eq!(result.result.records.len(), 1, "{create}");
+        assert_eq!(result.result.records.len(), 1);
         assert_eq!(
             result.result.records[0].get(field),
-            Some(&Value::text(value)),
-            "{create}"
+            Some(&Value::text(value))
         );
     }
     clear_current_connection_id();
@@ -392,11 +380,7 @@ fn mutate(runtime: &RedDBRuntime, sql: &str, value: &str) {
         use reddb::application::{
             PatchEntityInput, PatchEntityOperation, PatchEntityOperationType, RuntimeEntityPort,
         };
-        let id = runtime
-            .scan_collection("items", None, 10)
-            .expect("vector scan")
-            .items[0]
-            .logical_id();
+        let id = runtime.scan_collection("items", None, 10).expect("").items[0].logical_id();
         runtime
             .patch_entity(PatchEntityInput {
                 collection: "items".into(),
@@ -408,7 +392,7 @@ fn mutate(runtime: &RedDBRuntime, sql: &str, value: &str) {
                     value: Some(reddb::json::Value::String(value.into())),
                 }],
             })
-            .expect("vector patch");
+            .expect("");
     } else {
         runtime.exec(sql);
     }
@@ -473,14 +457,14 @@ fn turbo_vector_branch_history() {
 fn vcs_typed_divergent_merge_delete_and_recovery() {
     use reddb::application::{MergeInput, MergeOpts};
     for paged in [false, true] {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("merge.rdb");
         let options = || {
             let options = RedDBOptions::persistent(&path);
             if paged {
                 options
                     .with_storage_profile(reddb::StorageDeployPreset::Serverless.selection())
-                    .expect("profile")
+                    .expect("")
             } else {
                 options
             }
@@ -497,7 +481,7 @@ fn vcs_typed_divergent_merge_delete_and_recovery() {
                 allow_empty: true,
                 ..Default::default()
             })
-            .expect("commit")
+            .expect("")
             .hash
         };
         let checkout = |rt: &RedDBRuntime, branch: &str| {
@@ -506,16 +490,16 @@ fn vcs_typed_divergent_merge_delete_and_recovery() {
                 target: CheckoutTarget::Branch(branch.into()),
                 force: false,
             })
-            .expect("checkout")
+            .expect("")
         };
         let read = |rt: &RedDBRuntime, sql: &str| rt.exec(sql).result.records;
         set_current_connection_id(9001);
         let (base, source, target, merged);
         {
-            let rt = RedDBRuntime::with_options(options()).expect("runtime");
+            let rt = RedDBRuntime::with_options(options()).expect("");
             rt.exec("CREATE TABLE items (id INT, a BIGINT, b BIGINT)");
             rt.exec("CREATE INDEX merge_a ON items (a) USING HASH");
-            rt.vcs_set_versioned("items", true).expect("versioned");
+            rt.vcs_set_versioned("items", true).expect("");
             rt.exec("INSERT INTO items (id,a,b) VALUES (1,1,1),(3,3,3)");
             base = commit(&rt);
             rt.vcs_branch_create(CreateBranchInput {
@@ -523,7 +507,7 @@ fn vcs_typed_divergent_merge_delete_and_recovery() {
                 name: "source".into(),
                 from: None,
             })
-            .expect("fork");
+            .expect("");
             checkout(&rt, "source");
             rt.exec("UPDATE items SET a = 9007199254740993 WHERE id = 1");
             rt.exec("INSERT INTO items (id,a,b) VALUES (2,2,2)");
@@ -539,18 +523,18 @@ fn vcs_typed_divergent_merge_delete_and_recovery() {
                     opts: MergeOpts::default(),
                     author: author(),
                 })
-                .expect("merge")
+                .expect("")
                 .merge_commit
-                .expect("merged commit")
+                .expect("")
                 .hash;
             let result = read(&rt, "SELECT a,b FROM items WHERE a = 9007199254740993");
             assert_eq!(result.len(), 1);
             assert_eq!(result[0].get("a"), Some(&Value::BigInt(9007199254740993)));
             assert_eq!(result[0].get("b"), Some(&Value::BigInt(42)));
             assert_eq!(read(&rt, "SELECT id FROM items").len(), 2);
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().expect("");
         }
-        let rt = RedDBRuntime::with_options(options()).expect("reopen");
+        let rt = RedDBRuntime::with_options(options()).expect("");
         for (hash, a, b) in [
             (base, 1, 1),
             (source, 9007199254740993, 1),
@@ -577,7 +561,7 @@ fn vcs_typed_divergent_merge_delete_and_recovery() {
 fn timeseries_read_bridge_ignores_shared_chunks_after_branching() {
     use reddb::application::{MergeInput, MergeOpts};
     for paged in [false, true] {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("chunk-branches.rdb");
         let options = || {
             let options =
@@ -585,7 +569,7 @@ fn timeseries_read_bridge_ignores_shared_chunks_after_branching() {
             if paged {
                 options
                     .with_storage_profile(reddb::StorageDeployPreset::Serverless.selection())
-                    .expect("paged profile")
+                    .expect("")
             } else {
                 options
             }
@@ -603,7 +587,7 @@ fn timeseries_read_bridge_ignores_shared_chunks_after_branching() {
                     target: CheckoutTarget::Branch(branch.into()),
                     force: false,
                 })
-                .expect("checkout");
+                .expect("");
         };
         let commit = |runtime: &RedDBRuntime| {
             runtime
@@ -614,31 +598,23 @@ fn timeseries_read_bridge_ignores_shared_chunks_after_branching() {
                     allow_empty: true,
                     ..Default::default()
                 })
-                .expect("commit")
+                .expect("")
         };
-        let points = |runtime: &RedDBRuntime| {
-            runtime
-                .read_bridge_points("cpu", 0, u64::MAX)
-                .expect("snapshot points")
-        };
+        let points =
+            |runtime: &RedDBRuntime| runtime.read_bridge_points("cpu", 0, u64::MAX).expect("");
         {
-            let runtime = RedDBRuntime::with_options(options()).expect("runtime");
+            let runtime = RedDBRuntime::with_options(options()).expect("");
             set_current_connection_id(connection);
             runtime.exec("CREATE TIMESERIES cpu");
             runtime.exec("INSERT INTO cpu (metric, value, timestamp) VALUES ('load', 10.0, 1)");
-            assert_eq!(
-                runtime
-                    .seal_hypertable_chunks("cpu")
-                    .expect("seal before opt-in"),
-                1
-            );
+            assert_eq!(runtime.seal_hypertable_chunks("cpu").expect(""), 1);
             assert_eq!(
                 runtime
                     .columnar_chunk_points("cpu", 0, 0, u64::MAX)
-                    .expect("legacy column block"),
+                    .expect(""),
                 [(1, 10.0)]
             );
-            runtime.vcs_set_versioned("cpu", true).expect("versioned");
+            runtime.vcs_set_versioned("cpu", true).expect("");
             commit(&runtime);
             runtime
                 .vcs_branch_create(CreateBranchInput {
@@ -646,17 +622,12 @@ fn timeseries_read_bridge_ignores_shared_chunks_after_branching() {
                     name: "agent".into(),
                     from: None,
                 })
-                .expect("branch");
+                .expect("");
             checkout(&runtime, "agent");
             runtime.exec("INSERT INTO cpu (metric, value, timestamp) VALUES ('load', 30.0, 2)");
             commit(&runtime);
             assert_eq!(points(&runtime), [(1, 10.0), (2, 30.0)]);
-            assert_eq!(
-                runtime
-                    .seal_hypertable_chunks("cpu")
-                    .expect("versioned seal"),
-                0
-            );
+            assert_eq!(runtime.seal_hypertable_chunks("cpu").expect(""), 0);
             assert!(runtime
                 .columnar_chunk_points("cpu", 0, 0, u64::MAX)
                 .is_none());
@@ -678,16 +649,16 @@ fn timeseries_read_bridge_ignores_shared_chunks_after_branching() {
                     author: author(),
                     opts: MergeOpts::default(),
                 })
-                .expect("merge points");
+                .expect("");
             assert_eq!(points(&runtime), [(1, 10.0), (2, 30.0), (3, 20.0)]);
             runtime.exec("BEGIN");
             runtime.exec("INSERT INTO cpu (metric, value, timestamp) VALUES ('load', 40.0, 4)");
             assert_eq!(points(&runtime).len(), 4);
             runtime.exec("ROLLBACK");
             assert_eq!(points(&runtime).len(), 3);
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
         }
-        let runtime = RedDBRuntime::with_options(options()).expect("reopen");
+        let runtime = RedDBRuntime::with_options(options()).expect("");
         checkout(&runtime, "main");
         assert_eq!(points(&runtime), [(1, 10.0), (2, 30.0), (3, 20.0)]);
         checkout(&runtime, "agent");

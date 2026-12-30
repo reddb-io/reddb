@@ -358,7 +358,7 @@ mod tests {
                 ..Default::default()
             },
         )
-        .expect("runtime");
+        .expect("");
         runtime.exec("CREATE TABLE budget_reads (id INTEGER)");
         runtime.exec("INSERT INTO budget_reads (id) VALUES (1)");
         runtime.inner.query_budget_slots.store(1, Ordering::Relaxed);
@@ -374,7 +374,7 @@ mod tests {
             ),
             Err(RedDBError::QuotaExceeded(_))
         ));
-        let expr = reddb_rql::modes::parse_multi(sql).expect("read AST");
+        let expr = reddb_rql::modes::parse_multi(sql).expect("");
         assert!(matches!(
             runtime.execute_prepared_query(sql, expr),
             Err(RedDBError::QuotaExceeded(_))
@@ -438,19 +438,16 @@ mod tests {
             ..Default::default()
         };
         let slots = AtomicU64::new(0);
-        let scope = Scope::enter(&limits, &slots).expect("read budget");
+        let scope = Scope::enter(&limits, &slots).expect("");
         CURRENT.with(|slot| {
-            let mut budget = slot.get().expect("installed budget");
+            let mut budget = slot.get().expect("");
             budget.started = Instant::now() - Duration::from_secs(1);
             budget.work = 255;
             slot.set(Some(budget));
         });
         assert!(charge(1).is_err());
         assert!(charge(0).is_err());
-        assert!(std::thread::spawn(|| charge(0))
-            .join()
-            .expect("other thread")
-            .is_ok());
+        assert!(std::thread::spawn(|| charge(0)).join().expect("").is_ok());
         drop(scope);
         assert!(charge(0).is_ok());
         assert!(!active());
@@ -463,8 +460,8 @@ mod tests {
             ..Default::default()
         };
         let slots = AtomicU64::new(0);
-        let outer = Scope::enter(&limits, &slots).expect("first read");
-        let nested = Scope::enter(&limits, &slots).expect("nested read");
+        let outer = Scope::enter(&limits, &slots).expect("");
+        let nested = Scope::enter(&limits, &slots).expect("");
         assert_eq!(slots.load(Ordering::Relaxed), 1);
         std::thread::scope(|threads| {
             threads.spawn(|| assert!(Scope::enter(&limits, &slots).is_err()));
@@ -483,7 +480,7 @@ mod tests {
             ..Default::default()
         };
         let slots = AtomicU64::new(0);
-        let scope = Scope::enter(&limits, &slots).expect("stream budget");
+        let scope = Scope::enter(&limits, &slots).expect("");
         assert!(charge_output(32).is_ok());
         assert!(charge_output(32).is_ok());
         assert!(charge_output(1).is_err());
@@ -501,7 +498,7 @@ mod tests {
             ..Default::default()
         };
         let slots = AtomicU64::new(0);
-        let _scope = Scope::enter(&limits, &slots).expect("unbounded settings");
+        let _scope = Scope::enter(&limits, &slots).expect("");
         assert!(!active());
         assert!(charge_output(usize::MAX).is_ok());
         assert_eq!(slots.load(Ordering::Relaxed), 0);
@@ -521,7 +518,7 @@ mod tests {
             let worker_slots = &slots;
             let worker = threads.spawn(move || {
                 let _request = worker_cancellation.install();
-                let _query = Scope::enter(worker_limits, worker_slots).expect("query admitted");
+                let _query = Scope::enter(worker_limits, worker_slots).expect("");
                 while charge(1).is_ok() {
                     std::thread::yield_now();
                 }
@@ -530,7 +527,7 @@ mod tests {
                 std::thread::yield_now();
             }
             cancellation.cancel();
-            worker.join().expect("cancelled worker exits");
+            worker.join().expect("");
         });
         assert_eq!(slots.load(Ordering::Acquire), 0);
         assert!(Scope::enter(&limits, &slots).is_ok());
@@ -556,7 +553,7 @@ mod tests {
     ) {
         use std::sync::mpsc;
 
-        let runtime = super::super::RedDBRuntime::in_memory().expect("runtime");
+        let runtime = super::super::RedDBRuntime::in_memory().expect("");
         runtime.exec("CREATE TABLE cancellation_rows (id INTEGER, state TEXT)");
         runtime.exec(
             "INSERT INTO cancellation_rows (id, state) VALUES (1, 'original'), (2, 'original')",
@@ -573,12 +570,8 @@ mod tests {
                     && phase == pause_phase
                     && hook_first_candidate.swap(false, Ordering::AcqRel)
                 {
-                    candidate_send.send(()).expect("candidate reached");
-                    resume_receive
-                        .lock()
-                        .expect("resume receiver")
-                        .recv()
-                        .expect("resume scan");
+                    candidate_send.send(()).expect("");
+                    resume_receive.lock().expect("").recv().expect("");
                 }
             }));
 
@@ -592,18 +585,15 @@ mod tests {
             });
             if let Err(error) = candidate_receive.recv_timeout(Duration::from_secs(2)) {
                 let _ = resume_send.send(());
-                panic!("mutation did not reach cancellation checkpoint: {error}");
+                panic!("{error}");
             }
             cancellation.cancel();
-            resume_send.send(()).expect("resume cancelled scan");
+            resume_send.send(()).expect("");
             let error = worker
                 .join()
-                .expect("mutation worker")
+                .expect("")
                 .expect_err("cancelled mutation must not succeed");
-            assert!(
-                error.to_string().contains("query_cancelled"),
-                "unexpected cancellation error: {error}"
-            );
+            assert!(error.to_string().contains("query_cancelled"));
         });
 
         let result = runtime.exec("SELECT state FROM cancellation_rows ORDER BY id");
@@ -644,7 +634,7 @@ mod tests {
         let runtime = super::super::RedDBRuntime::with_options(
             crate::RedDBOptions::in_memory().with_memory_budget(128 * 1024 * 1024),
         )
-        .expect("runtime");
+        .expect("");
         runtime.exec("CREATE TABLE cancellation_rows (id INTEGER)");
         let count = super::super::impl_dml::UPDATE_APPLY_CHUNK_SIZE + 16;
         for batch in (0..count).collect::<Vec<_>>().chunks(512) {
@@ -675,29 +665,20 @@ mod tests {
         let result = {
             let _request = cancellation.install();
             let result = runtime.exec("DELETE FROM cancellation_rows");
-            assert!(
-                charge(0).is_err(),
-                "cancellation must resume after durable publication"
-            );
+            assert!(charge(0).is_err());
             result
         };
-        assert_eq!(
-            result.affected_rows,
-            u64::try_from(count).expect("small fixture")
-        );
-        assert!(
-            runtime
-                .exec("SELECT id FROM cancellation_rows")
-                .result
-                .records
-                .is_empty(),
-            "deadline after publication must not leave a deleted prefix"
-        );
+        assert_eq!(result.affected_rows, u64::try_from(count).expect(""));
+        assert!(runtime
+            .exec("SELECT id FROM cancellation_rows")
+            .result
+            .records
+            .is_empty());
     }
 
     #[test]
     fn request_deadline_after_durable_update_publication_finishes_maintenance() {
-        let runtime = super::super::RedDBRuntime::in_memory().expect("runtime");
+        let runtime = super::super::RedDBRuntime::in_memory().expect("");
         runtime.exec("CREATE TABLE cancellation_rows (id INTEGER, state TEXT)");
         runtime.exec("INSERT INTO cancellation_rows (id, state) VALUES (1, 'original')");
 
@@ -712,10 +693,7 @@ mod tests {
                     hook_cancellation.cancel();
                 }
                 if phase == MutationTestPhase::BeforeEvents {
-                    assert!(
-                        charge(0).is_ok(),
-                        "index and event maintenance must remain inside durable publication"
-                    );
+                    assert!(charge(0).is_ok());
                 }
             }));
 
@@ -723,10 +701,7 @@ mod tests {
             let _request = cancellation.install();
             let result = runtime.exec("UPDATE cancellation_rows SET state = 'changed'");
             assert_eq!(result.affected_rows, 1);
-            assert!(
-                charge(0).is_err(),
-                "cancellation must resume after durable publication"
-            );
+            assert!(charge(0).is_err());
         }
         let result = runtime.exec("SELECT state FROM cancellation_rows");
         assert_eq!(result.result.records.len(), 1);
@@ -738,8 +713,8 @@ mod tests {
 
     #[test]
     fn direct_join_aggregate_and_parallel_group_by_honor_request_cancellation() {
-        let runtime = super::super::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-            .expect("runtime");
+        let runtime =
+            super::super::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         runtime.exec("CREATE TABLE j_orgs (id BIGINT PRIMARY KEY, plan TEXT NOT NULL)");
         runtime
             .exec(
@@ -825,14 +800,12 @@ mod tests {
                                       WHERE i.score > 49.0 GROUP BY o.plan ORDER BY o.plan";
             let join_err = runtime.exec_err(cancelled_join_sql);
             assert!(
-                matches!(join_err, RedDBError::QuotaExceeded(ref msg) if msg.contains("query_cancelled")),
-                "unexpected join error: {join_err}"
+                matches!(join_err, RedDBError::QuotaExceeded(ref msg) if msg.contains("query_cancelled"))
             );
             let gb_err = runtime
                 .exec_err("SELECT org_id, COUNT(*), AVG(score) FROM j_items GROUP BY org_id");
             assert!(
-                matches!(gb_err, RedDBError::QuotaExceeded(ref msg) if msg.contains("query_cancelled")),
-                "unexpected group by error: {gb_err}"
+                matches!(gb_err, RedDBError::QuotaExceeded(ref msg) if msg.contains("query_cancelled"))
             );
         }
     }

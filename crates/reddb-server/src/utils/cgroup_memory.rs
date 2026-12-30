@@ -73,21 +73,20 @@ mod tests {
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
-            std::fs::create_dir(&path).expect("new isolated controller fixture");
+            std::fs::create_dir(&path).expect("");
             Self(path)
         }
 
         fn write(&self, path: &str, value: &str) {
             let path = self.0.join(path);
-            std::fs::create_dir_all(path.parent().expect("fixture parent"))
-                .expect("controller directories");
-            std::fs::write(path, value).expect("controller value");
+            std::fs::create_dir_all(path.parent().expect("")).expect("");
+            std::fs::write(path, value).expect("");
         }
     }
 
     impl Drop for Fixture {
         fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).expect("remove this test's fixture");
+            std::fs::remove_dir_all(&self.0).expect("");
         }
     }
 

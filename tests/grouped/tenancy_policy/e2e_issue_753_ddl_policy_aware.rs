@@ -10,8 +10,7 @@ use reddb::{RedDBOptions, RedDBRuntime};
 
 fn runtime_with_auth() -> (RedDBRuntime, Arc<AuthStore>, support::TempDataDir) {
     let dir = support::temp_data_dir("e2e-issue-753");
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.join("data.rdb")))
-        .expect("runtime");
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.join("data.rdb"))).expect("");
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     store.set_enforcement_mode(reddb::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
     store.create_user("admin", "p", Role::Admin).unwrap();
@@ -41,11 +40,11 @@ fn err_of<T: std::fmt::Debug>(r: Result<T, reddb::RedDBError>) -> String {
 fn ddl_action_names_are_advertised_in_the_action_catalog() {
     use reddb::auth::action_catalog::{is_valid_action, lookup, ActionCategory};
     for name in &["create", "alter", "drop", "truncate"] {
-        assert!(is_valid_action(name), "{name} must be a known action");
+        assert!(is_valid_action(name));
     }
-    let schema_write = lookup("schema:write").expect("schema:write must exist");
+    let schema_write = lookup("schema:write").expect("");
     assert_eq!(schema_write.category, ActionCategory::Schema);
-    let schema_admin = lookup("schema:admin").expect("schema:admin must exist");
+    let schema_admin = lookup("schema:admin").expect("");
     assert_eq!(schema_admin.category, ActionCategory::Admin);
 }
 
@@ -63,7 +62,7 @@ fn allowed_create_table_proceeds_with_grant() {
     let result = as_user("alice", Role::Write, || {
         rt.execute_query("CREATE TABLE users (id INT, name TEXT)")
     });
-    assert!(result.is_ok(), "CREATE TABLE should succeed: {result:?}");
+    assert!(result.is_ok());
     assert!(rt.db().collection_contract("users").is_some());
 }
 
@@ -79,13 +78,10 @@ fn denied_create_table_returns_structured_ui_safe_reason() {
     let err = err_of(as_user("alice", Role::Write, || {
         rt.execute_query("CREATE TABLE accounts (id INT)")
     }));
-    assert!(err.contains("action=`create`"), "got {err}");
-    assert!(err.contains("resource=`collection:accounts`"), "got {err}");
-    assert!(err.contains("denied by IAM policy"), "got {err}");
-    assert!(
-        rt.db().collection_contract("accounts").is_none(),
-        "denied DDL must not create the collection"
-    );
+    assert!(err.contains("action=`create`"));
+    assert!(err.contains("resource=`collection:accounts`"));
+    assert!(err.contains("denied by IAM policy"));
+    assert!(rt.db().collection_contract("accounts").is_none());
 }
 
 #[test]
@@ -103,8 +99,8 @@ fn allowed_alter_proceeds_and_explicit_deny_is_structured() {
     let err = err_of(as_user("alice", Role::Write, || {
         rt.execute_query("ALTER TABLE accounts ADD COLUMN status TEXT")
     }));
-    assert!(err.contains("action=`alter`"), "got {err}");
-    assert!(err.contains("resource=`collection:accounts`"), "got {err}");
+    assert!(err.contains("action=`alter`"));
+    assert!(err.contains("resource=`collection:accounts`"));
     attach(
         &store,
         "alice-alter-only",
@@ -115,7 +111,7 @@ fn allowed_alter_proceeds_and_explicit_deny_is_structured() {
     as_user("alice", Role::Write, || {
         rt.execute_query("ALTER TABLE accounts ADD COLUMN status TEXT")
     })
-    .expect("alter with grant should succeed");
+    .expect("");
 }
 
 #[test]
@@ -132,8 +128,8 @@ fn denied_create_index_returns_structured_reason_on_the_indexed_table() {
     let err = err_of(as_user("alice", Role::Write, || {
         rt.execute_query("CREATE INDEX orders_status_idx ON orders (status)")
     }));
-    assert!(err.contains("action=`create`"), "got {err}");
-    assert!(err.contains("resource=`collection:orders`"), "got {err}");
+    assert!(err.contains("action=`create`"));
+    assert!(err.contains("resource=`collection:orders`"));
 }
 
 #[test]
@@ -148,9 +144,9 @@ fn schema_admin_fallback_gates_create_schema() {
     let err = err_of(as_user("alice", Role::Admin, || {
         rt.execute_query("CREATE SCHEMA reporting")
     }));
-    assert!(err.contains("action=`schema:admin`"), "got {err}");
-    assert!(err.contains("resource=`schema:reporting`"), "got {err}");
-    assert!(err.contains("denied by IAM policy"), "got {err}");
+    assert!(err.contains("action=`schema:admin`"));
+    assert!(err.contains("resource=`schema:reporting`"));
+    assert!(err.contains("denied by IAM policy"));
 }
 
 #[test]
@@ -165,8 +161,5 @@ fn schema_admin_grant_allows_create_schema() {
     let result = as_user("alice", Role::Admin, || {
         rt.execute_query("CREATE SCHEMA reporting")
     });
-    assert!(
-        result.is_ok(),
-        "CREATE SCHEMA with schema:admin grant should succeed: {result:?}"
-    );
+    assert!(result.is_ok());
 }

@@ -518,9 +518,7 @@ mod tests {
     use super::*;
 
     fn json(s: &str) -> Value {
-        crate::utils::json::parse_json(s)
-            .expect("valid test json")
-            .into()
+        crate::utils::json::parse_json(s).expect("").into()
     }
 
     #[test]
@@ -548,9 +546,9 @@ mod tests {
             .and_then(|v| v.as_str())
             .unwrap()
             .to_string();
-        assert!(desc.contains("citation"), "description: {desc}");
-        assert!(desc.contains("sources_flat"), "description: {desc}");
-        assert!(desc.contains("URN"), "description: {desc}");
+        assert!(desc.contains("citation"));
+        assert!(desc.contains("sources_flat"));
+        assert!(desc.contains("URN"));
     }
 
     #[test]
@@ -760,7 +758,7 @@ mod tests {
                 assert_eq!(path, "options");
                 assert_eq!(expected, "object");
             }
-            _ => panic!("wrong variant"),
+            _ => panic!(),
         }
     }
 
@@ -769,7 +767,7 @@ mod tests {
         let err = parse(&json(r#"{"question":"q","options":{"limit":201}}"#)).unwrap_err();
         match err {
             ParseError::OutOfRange { path, .. } => assert_eq!(path, "options.limit"),
-            _ => panic!("wrong variant: {err:?}"),
+            _ => panic!("{err:?}"),
         }
     }
 
@@ -778,7 +776,7 @@ mod tests {
         let err = parse(&json(r#"{"question":"q","options":{"limit":0}}"#)).unwrap_err();
         match err {
             ParseError::OutOfRange { path, .. } => assert_eq!(path, "options.limit"),
-            _ => panic!("wrong variant: {err:?}"),
+            _ => panic!("{err:?}"),
         }
     }
 
@@ -787,7 +785,7 @@ mod tests {
         let err = parse(&json(r#"{"question":"q","options":{"min_score":1.5}}"#)).unwrap_err();
         match err {
             ParseError::OutOfRange { path, .. } => assert_eq!(path, "options.min_score"),
-            _ => panic!("wrong variant"),
+            _ => panic!(),
         }
     }
 
@@ -796,7 +794,7 @@ mod tests {
         let err = parse(&json(r#"{"question":"q","options":{"temperature":-0.1}}"#)).unwrap_err();
         match err {
             ParseError::OutOfRange { path, .. } => assert_eq!(path, "options.temperature"),
-            _ => panic!("wrong variant"),
+            _ => panic!(),
         }
     }
 
@@ -808,7 +806,7 @@ mod tests {
                 assert_eq!(path, "options.seed");
                 assert_eq!(expected, "integer");
             }
-            _ => panic!("wrong variant"),
+            _ => panic!(),
         }
     }
 
@@ -817,7 +815,7 @@ mod tests {
         let err = parse(&json(r#"{"question":"q","options":{"seed":-1}}"#)).unwrap_err();
         match err {
             ParseError::OutOfRange { path, .. } => assert_eq!(path, "options.seed"),
-            _ => panic!("wrong variant"),
+            _ => panic!(),
         }
     }
 
@@ -829,7 +827,7 @@ mod tests {
                 assert_eq!(path, "options.cache.ttl");
                 assert_eq!(expected, "string");
             }
-            _ => panic!("wrong variant"),
+            _ => panic!(),
         }
     }
 
@@ -841,7 +839,7 @@ mod tests {
         .unwrap_err();
         match err {
             ParseError::UnknownOption { path } => assert_eq!(path, "options.cache.mode"),
-            _ => panic!("wrong variant"),
+            _ => panic!(),
         }
     }
 
@@ -869,7 +867,7 @@ mod tests {
         let err = parse(&json(r#"{"question":"q","options":{"using":""}}"#)).unwrap_err();
         match err {
             ParseError::OutOfRange { path, .. } => assert_eq!(path, "options.using"),
-            _ => panic!("wrong variant"),
+            _ => panic!(),
         }
     }
 
@@ -881,7 +879,7 @@ mod tests {
                 assert_eq!(path, "options.using");
                 assert_eq!(expected, "string");
             }
-            _ => panic!("wrong variant"),
+            _ => panic!(),
         }
     }
 
@@ -909,7 +907,7 @@ mod tests {
               }
             }"#,
         ))
-        .expect("valid MCP ASK invocation");
+        .expect("");
 
         let rql = invocation.to_rql();
         assert_eq!(
@@ -918,7 +916,7 @@ mod tests {
              'vendor''s-model' LIMIT 7 MIN_SCORE 0.75 DEPTH 2 TEMPERATURE 0 SEED 42 \
              STRICT ON CACHE TTL '5m'"
         );
-        reddb_rql::modes::parse_multi(&rql).expect("rendered ASK must parse as production RQL");
+        reddb_rql::modes::parse_multi(&rql).expect("");
     }
 
     #[test]
@@ -926,7 +924,7 @@ mod tests {
         let invocation = parse(&json(
             r#"{"question":"summarize incidents","options":{"strict":false,"nocache":true}}"#,
         ))
-        .expect("valid MCP ASK invocation");
+        .expect("");
 
         assert_eq!(
             invocation.to_rql(),

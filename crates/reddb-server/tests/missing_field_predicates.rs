@@ -7,7 +7,7 @@ use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn open(path: &Path) -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("runtime opens")
+    RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("")
 }
 
 fn matching_ids(runtime: &RedDBRuntime, predicate: &str) -> Vec<String> {
@@ -18,7 +18,7 @@ fn matching_ids(runtime: &RedDBRuntime, predicate: &str) -> Vec<String> {
         .result
         .records
         .iter()
-        .map(|row| row.get("id").expect("id").plain_text())
+        .map(|row| row.get("id").expect("").plain_text())
         .collect()
 }
 
@@ -26,15 +26,12 @@ fn assert_updated_row_is_queryable(runtime: &RedDBRuntime) {
     assert_eq!(matching_ids(runtime, "marker = 'set-later'"), ["omitted"]);
 
     let count = runtime.exec("SELECT COUNT(*) AS n FROM probes WHERE marker = 'set-later'");
-    assert_eq!(
-        count.result.records[0].get("n").expect("count").to_string(),
-        "1"
-    );
+    assert_eq!(count.result.records[0].get("n").expect("").to_string(), "1");
 }
 
 #[test]
 fn omitted_nullable_field_and_later_update_survive_index_and_reopen() {
-    let directory = tempfile::tempdir().expect("fixture directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("missing-field.rdb");
 
     {
@@ -59,7 +56,7 @@ fn omitted_nullable_field_and_later_update_survive_index_and_reopen() {
         let updated = runtime.exec("UPDATE probes SET marker = 'set-later' WHERE id = 'omitted'");
         assert_eq!(updated.affected_rows, 1);
         assert_updated_row_is_queryable(&runtime);
-        runtime.checkpoint().expect("checkpoint updated row");
+        runtime.checkpoint().expect("");
     }
 
     let reopened = open(&path);

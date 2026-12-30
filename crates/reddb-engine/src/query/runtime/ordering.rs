@@ -238,7 +238,7 @@ fn take_ordered_records(records: &mut Vec<UnifiedRecord>, indices: Vec<usize>) {
 fn ordered_records_move_selected_payloads_without_cloning() {
     let payload = |row: &UnifiedRecord| match row.get("payload") {
         Some(Value::Blob(bytes)) => bytes.as_ptr(),
-        _ => panic!("missing payload"),
+        _ => panic!(),
     };
     for order in [vec![2, 0, 3, 1], vec![1, 3], vec![0, 1]] {
         let mut rows = (0..4)

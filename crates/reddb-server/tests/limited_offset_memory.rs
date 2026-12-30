@@ -14,7 +14,7 @@ static ALLOCATOR: TrackedAllocator = TrackedAllocator;
 
 #[test]
 fn limited_offset_scan_keeps_materialization_bounded() {
-    let runtime = RedDBRuntime::in_memory().expect("in-memory fixture opens");
+    let runtime = RedDBRuntime::in_memory().expect("");
     runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
     runtime.exec("CREATE TABLE wide_rows (id INTEGER, payload JSON)");
     let payload = format!("{{\"value\":\"{}\"}}", "x".repeat(16 * 1024)).into_bytes();
@@ -39,10 +39,7 @@ fn limited_offset_scan_keeps_materialization_bounded() {
     }
     let all = runtime.exec("SELECT id FROM wide_rows");
     assert_eq!(all.result.records.len(), 5_000);
-    let expected = all.result.records[4_095]
-        .get("id")
-        .expect("selected identifier exists")
-        .clone();
+    let expected = all.result.records[4_095].get("id").expect("").clone();
     drop(all);
 
     let baseline = LIVE_BYTES.load(Ordering::Relaxed);
@@ -52,8 +49,5 @@ fn limited_offset_scan_keeps_materialization_bounded() {
     eprintln!("limited_offset_extra_peak_bytes={extra_peak}");
     assert_eq!(page.result.records.len(), 1);
     assert_eq!(page.result.records[0].get("id"), Some(&expected));
-    assert!(
-        extra_peak < 16 * 1024 * 1024,
-        "one-row OFFSET query allocated {extra_peak} extra bytes"
-    );
+    assert!(extra_peak < 16 * 1024 * 1024);
 }

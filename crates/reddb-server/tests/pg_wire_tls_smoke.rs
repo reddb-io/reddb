@@ -43,7 +43,7 @@ async fn start_server(with_tls: bool) -> TlsServer {
     let join = tokio::spawn(async move {
         start_pg_wire_listener_on(listener, cfg, runtime)
             .await
-            .expect("PG wire server");
+            .expect("");
     });
 
     TlsServer {
@@ -162,7 +162,7 @@ where
     let frames = read_until_ready(stream).await;
     assert!(
         error_message(&frames).is_none(),
-        "CREATE failed: {:?}",
+        "{:?}",
         error_message(&frames)
     );
 
@@ -170,7 +170,7 @@ where
     let frames = read_until_ready(stream).await;
     assert!(
         error_message(&frames).is_none(),
-        "INSERT failed: {:?}",
+        "{:?}",
         error_message(&frames)
     );
 
@@ -178,16 +178,11 @@ where
     let frames = read_until_ready(stream).await;
     assert!(
         error_message(&frames).is_none(),
-        "SELECT failed: {:?}",
+        "{:?}",
         error_message(&frames)
     );
     let data_rows = frames.iter().filter(|(tag, _)| *tag == b'D').count();
-    assert_eq!(
-        data_rows,
-        3,
-        "SELECT should stream 3 rows over the transport, frames={:?}",
-        frame_tags(&frames)
-    );
+    assert_eq!(data_rows, 3, "{:?}", frame_tags(&frames));
     assert_eq!(command_tag(&frames).as_deref(), Some("SELECT 3"));
 }
 
@@ -197,23 +192,17 @@ async fn sslmode_require_negotiates_tls_and_runs_full_session() {
     let mut tcp = TcpStream::connect(server.addr).await.unwrap();
 
     let verdict = send_ssl_request(&mut tcp).await;
-    assert_eq!(
-        verdict, b'S',
-        "TLS listener must accept SSLRequest with 'S'"
-    );
+    assert_eq!(verdict, b'S');
 
     let connector = client_connector(&server.cert_pem);
     let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-    let mut tls = connector
-        .connect(server_name, tcp)
-        .await
-        .expect("tls handshake");
+    let mut tls = connector.connect(server_name, tcp).await.expect("");
 
     write_startup(&mut tls).await;
     let ready = read_until_ready(&mut tls).await;
     assert!(
         ready.iter().any(|(tag, _)| *tag == b'Z'),
-        "startup should reach ReadyForQuery over TLS, frames={:?}",
+        "{:?}",
         frame_tags(&ready)
     );
 
@@ -228,7 +217,7 @@ async fn plaintext_still_works_on_loopback_when_tls_configured() {
     let ready = read_until_ready(&mut tcp).await;
     assert!(
         ready.iter().any(|(tag, _)| *tag == b'Z'),
-        "loopback plaintext startup should reach ReadyForQuery, frames={:?}",
+        "{:?}",
         frame_tags(&ready)
     );
 
@@ -241,15 +230,12 @@ async fn ssl_request_declined_when_no_tls_configured() {
     let mut tcp = TcpStream::connect(server.addr).await.unwrap();
 
     let verdict = send_ssl_request(&mut tcp).await;
-    assert_eq!(
-        verdict, b'N',
-        "listener without TLS must decline SSLRequest with 'N'"
-    );
+    assert_eq!(verdict, b'N');
     write_startup(&mut tcp).await;
     let ready = read_until_ready(&mut tcp).await;
     assert!(
         ready.iter().any(|(tag, _)| *tag == b'Z'),
-        "plaintext startup after 'N' should reach ReadyForQuery, frames={:?}",
+        "{:?}",
         frame_tags(&ready)
     );
     assert_full_session(&mut tcp).await;

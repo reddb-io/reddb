@@ -1328,7 +1328,7 @@ mod controller_tests {
                 &region_set(&["region-a"]),
                 &client,
             )
-            .expect("voting quorum exists so controller emits explicit Halt plan");
+            .expect("");
         assert_eq!(
             plan_a_lost.decision,
             FailoverDecision::Halt {
@@ -1354,7 +1354,7 @@ mod controller_tests {
                 &region_set(&["region-b"]),
                 &client,
             )
-            .expect("voting quorum exists so controller emits explicit Halt plan");
+            .expect("");
         assert_eq!(
             plan_b_lost.decision,
             FailoverDecision::Halt {
@@ -1388,7 +1388,7 @@ mod controller_tests {
                 &removed,
                 &client,
             )
-            .expect("3-region RF=3 with B=42, C=41 plans promotion with sibling tail-fetch");
+            .expect("");
         assert_eq!(
             plan_c.decision,
             FailoverDecision::Promote {
@@ -1402,10 +1402,7 @@ mod controller_tests {
             plan_c.surviving_data_regions,
             region_set(&["region-b", "region-c"])
         );
-        let recovery = plan_c
-            .recovery_plan
-            .as_ref()
-            .expect("promotion plan carries recovery proof");
+        let recovery = plan_c.recovery_plan.as_ref().expect("");
         assert_eq!(recovery.epoch_seal.sealed_lsn, 42);
         assert_eq!(
             recovery.tail_copy_needed,
@@ -1428,7 +1425,7 @@ mod controller_tests {
                 &removed,
                 &client,
             )
-            .expect("policy-pinned C promotion flags B -> C tail-fetch");
+            .expect("");
         assert_eq!(
             plan_c_policy.decision,
             FailoverDecision::Promote {
@@ -1450,7 +1447,7 @@ mod controller_tests {
                 &removed,
                 &client,
             )
-            .expect("auto selection promotes leading sibling B=42 directly");
+            .expect("");
         assert_eq!(
             plan_b.decision,
             FailoverDecision::Promote {
@@ -1511,7 +1508,7 @@ mod controller_tests {
 
         let rejoin = controller
             .plan_returning_owner_rejoin(true, &returning_a, &active_b)
-            .expect("dead region A returning online plans fenced mirror rejoin");
+            .expect("");
         assert!(rejoin.stale_epoch_fenced);
         assert_eq!(rejoin.fenced_old_epoch, 3);
         assert_eq!(rejoin.adopted_epoch, 4);

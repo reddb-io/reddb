@@ -10,7 +10,7 @@ use reddb_types::Value;
 
 type Database = LocalDatabase<pager::MemoryFile>;
 fn create() -> Database {
-    Database::create(pager::MemoryFile::default(), "sql.rdb", 1000).expect("create local database")
+    Database::create(pager::MemoryFile::default(), "sql.rdb", 1000).expect("")
 }
 fn run(database: &mut Database, sql: &str) {
     database.query(sql, 2000).expect(sql);
@@ -45,7 +45,7 @@ fn successive_inserts_keep_only_current_rows_and_validate_parameters() {
             &[Value::text("c")],
             2000,
         )
-        .expect("shorter parameterized batch");
+        .expect("");
     assert!(database
         .query("INSERT INTO batches VALUES (4, $1)", 2000)
         .is_err());
@@ -90,7 +90,7 @@ fn inspection_filters_sources_before_caller_predicates_and_limits() {
         assert_eq!(
             database
                 .read_query(sql, &parameters, &scopes)
-                .expect("scoped read")
+                .expect("")
                 .rows,
             [vec![Value::text("clue")]]
         );
@@ -142,22 +142,19 @@ fn inspection_cannot_mutate_the_database_or_control_transactions() {
         "ROLLBACK",
         "SELECT * FROM people; DELETE FROM people",
     ] {
-        assert!(
-            database.read_query(sql, &[], &scopes).is_err(),
-            "must reject {sql}"
-        );
+        assert!(database.read_query(sql, &[], &scopes).is_err());
     }
     assert_eq!(
         rows(&mut database, "SELECT name FROM people ORDER BY id"),
         [vec![Value::text("Ana")], vec![Value::text("Bia")]]
     );
-    assert_eq!(database.catalog().expect("catalog").rows.len(), 3);
+    assert_eq!(database.catalog().expect("").rows.len(), 3);
 }
 
 #[test]
 fn catalog_tracks_real_contracts_and_transaction_rollback() {
     let mut database = seed();
-    let expected = database.catalog().expect("catalog");
+    let expected = database.catalog().expect("");
     assert_eq!(
         expected.columns,
         ["table_name", "column_name", "data_type", "nullable"]
@@ -171,15 +168,12 @@ fn catalog_tracks_real_contracts_and_transaction_rollback() {
         &mut database,
         "CREATE TABLE provisional (id INTEGER PRIMARY KEY)",
     );
-    assert_eq!(database.catalog().expect("staged catalog").rows.len(), 4);
+    assert_eq!(database.catalog().expect("").rows.len(), 4);
     assert!(database.query("SELECT missing FROM people", 2000).is_err());
     assert!(database.catalog().is_err());
     run(&mut database, "ROLLBACK");
-    let database = Database::open(database.into_inner(), "sql.rdb").expect("reopen");
-    assert_eq!(
-        database.catalog().expect("reopened catalog").rows,
-        expected.rows
-    );
+    let database = Database::open(database.into_inner(), "sql.rdb").expect("");
+    assert_eq!(database.catalog().expect("").rows, expected.rows);
 }
 
 #[test]
@@ -206,17 +200,15 @@ fn sql_crud_recovers_canonical_artifact() {
         rows(&mut database, "SELECT id, name, total FROM people"),
         expected
     );
-    let mut database =
-        Database::open(database.into_inner(), "sql.rdb").expect("reopen snapshot and WAL");
+    let mut database = Database::open(database.into_inner(), "sql.rdb").expect("");
     assert_eq!(
         rows(&mut database, "SELECT id, name, total FROM people"),
         expected
     );
-    let read = LocalReadDatabase::open(database.into_inner(), "sql.rdb")
-        .expect("canonical reader interoperability");
+    let read = LocalReadDatabase::open(database.into_inner(), "sql.rdb").expect("");
     assert_eq!(
         read.query("SELECT id, name, total FROM people")
-            .expect("shared SELECT")
+            .expect("")
             .rows,
         expected
     );
@@ -242,8 +234,7 @@ fn commit_rollback_and_close_have_real_transaction_boundaries() {
     run(&mut database, "COMMIT");
     run(&mut database, "BEGIN");
     run(&mut database, "UPDATE people SET total = 999");
-    let mut database =
-        Database::open(database.into_inner(), "sql.rdb").expect("close discards uncommitted state");
+    let mut database = Database::open(database.into_inner(), "sql.rdb").expect("");
     assert_eq!(
         rows(&mut database, "SELECT id, total FROM people"),
         [vec![Value::Integer(2), Value::Integer(22)]]
@@ -263,8 +254,7 @@ fn schema_and_rows_commit_or_rollback_together() {
     run(&mut database, "INSERT INTO extra VALUES (8)");
     run(&mut database, "UPDATE people SET total = 55");
     run(&mut database, "COMMIT");
-    let mut database = Database::open(database.into_inner(), "sql.rdb")
-        .expect("catalog + rows recovered together");
+    let mut database = Database::open(database.into_inner(), "sql.rdb").expect("");
     assert_eq!(
         rows(&mut database, "SELECT id FROM extra"),
         [vec![Value::Integer(8)]]
@@ -285,7 +275,7 @@ fn rejected_batches_are_atomic_and_abort_explicit_transactions() {
         "UPDATE people SET total = 1 / (id - 2)",
         "UPDATE people SET missing = 1",
     ] {
-        assert!(database.query(sql, 2000).is_err(), "{sql}");
+        assert!(database.query(sql, 2000).is_err());
     }
     assert_eq!(
         rows(&mut database, "SELECT id, total FROM people ORDER BY id"),
@@ -330,16 +320,16 @@ fn insert_checks_composite_keys_against_committed_and_staged_rows() {
         "INSERT INTO pairs VALUES (4, 'south', 'a'), (5, 'south', 'a')",
     ] {
         let error = database.query(sql, 2000).expect_err("reject duplicate key");
-        assert!(error.to_string().contains("pair_key"), "{error}");
+        assert!(error.to_string().contains("pair_key"));
     }
     run(&mut database, "BEGIN");
     run(&mut database, "INSERT INTO pairs VALUES (4, 'south', 'a')");
     let error = database
         .query("INSERT INTO pairs VALUES (5, 'south', 'a')", 2000)
         .expect_err("reject a key already staged in the transaction");
-    assert!(error.to_string().contains("pair_key"), "{error}");
+    assert!(error.to_string().contains("pair_key"));
     run(&mut database, "ROLLBACK");
-    let mut database = LocalDatabase::open(database.into_inner(), "sql.rdb").expect("reopen");
+    let mut database = LocalDatabase::open(database.into_inner(), "sql.rdb").expect("");
     assert_eq!(
         rows(&mut database, "SELECT id FROM pairs ORDER BY id"),
         [1, 2, 3].map(|id| vec![Value::Integer(id)])
@@ -380,7 +370,7 @@ fn catalog_transaction_survives_every_interrupted_publication_barrier() {
     let baseline = seed().into_inner().durable.into_inner();
     let file = pager::MemoryFile::from_bytes(baseline.clone());
     let operations = file.operations.clone();
-    let mut successful = Database::open(file, "sql.rdb").expect("baseline");
+    let mut successful = Database::open(file, "sql.rdb").expect("");
     stage_schema_transaction(&mut successful);
     operations.borrow_mut().clear();
     run(&mut successful, "COMMIT");
@@ -389,24 +379,15 @@ fn catalog_transaction_survives_every_interrupted_publication_barrier() {
     for fail_at in 1..=count {
         let mut file = pager::MemoryFile::from_bytes(baseline.clone());
         file.fail_at = Some(fail_at);
-        let mut database = Database::open(file, "sql.rdb").expect("open before failure");
+        let mut database = Database::open(file, "sql.rdb").expect("");
         stage_schema_transaction(&mut database);
-        assert!(
-            database.query("COMMIT", 2000).is_err(),
-            "failure at {fail_at}"
-        );
-        assert!(
-            database.query("SELECT * FROM people", 2000).is_err(),
-            "failed I/O must fence the handle"
-        );
-        assert!(
-            database.check_healthy().is_err(),
-            "host backup reads must honor the publication fence"
-        );
+        assert!(database.query("COMMIT", 2000).is_err());
+        assert!(database.query("SELECT * FROM people", 2000).is_err());
+        assert!(database.check_healthy().is_err());
         let file = database.into_inner();
         for bytes in [file.bytes.into_inner(), file.durable.into_inner()] {
-            let mut recovered = Database::open(pager::MemoryFile::from_bytes(bytes), "sql.rdb")
-                .expect("old or new root must recover");
+            let mut recovered =
+                Database::open(pager::MemoryFile::from_bytes(bytes), "sql.rdb").expect("");
             let totals = rows(&mut recovered, "SELECT total FROM people ORDER BY id");
             let extra = recovered.query("SELECT id FROM extra", 2000);
             match extra {
@@ -434,13 +415,13 @@ fn wal_transaction_never_recovers_a_partial_commit() {
     };
     let file = pager::MemoryFile::from_bytes(baseline.clone());
     let operations = file.operations.clone();
-    let mut database = Database::open(file, "sql.rdb").expect("baseline");
+    let mut database = Database::open(file, "sql.rdb").expect("");
     stage(&mut database);
     operations.borrow_mut().clear();
     run(&mut database, "COMMIT");
     let frame_len = match operations.borrow().as_slice() {
         [pager::Operation::Write(_, len), pager::Operation::Sync] => *len,
-        other => panic!("one frame and one barrier expected: {other:?}"),
+        other => panic!("{other:?}"),
     };
     let old = vec![
         vec![Value::Integer(1), Value::Integer(10)],
@@ -454,8 +435,7 @@ fn wal_transaction_never_recovers_a_partial_commit() {
         let mut file = pager::MemoryFile::from_bytes(baseline.clone());
         file.fail_at = Some(fail_at);
         file.fail_prefix = Some(written);
-        let mut database =
-            Database::open(file, "sql.rdb").expect("baseline before interrupted WAL");
+        let mut database = Database::open(file, "sql.rdb").expect("");
         stage(&mut database);
         assert!(database.query("COMMIT", 2000).is_err());
         assert!(database.query("SELECT * FROM people", 2000).is_err());
@@ -465,16 +445,16 @@ fn wal_transaction_never_recovers_a_partial_commit() {
         let select = "SELECT id, total FROM people ORDER BY id";
         let mut recovered = Database::open(pager::MemoryFile::from_bytes(bytes), "sql.rdb")
             .unwrap_or_else(|error| panic!("{context}: {error}"));
-        assert_eq!(rows(&mut recovered, select), expected, "{context}");
+        assert_eq!(rows(&mut recovered, select), expected);
         run(
             &mut recovered,
             "INSERT INTO people (id, name, total) VALUES (4, 'Dora', 5)",
         );
         let mut reopened = Database::open(recovered.into_inner(), "sql.rdb")
-            .unwrap_or_else(|error| panic!("reopen, {context}: {error}"));
+            .unwrap_or_else(|error| panic!("{context} {error}"));
         let mut expected = expected.to_vec();
         expected.push(vec![Value::Integer(4), Value::Integer(5)]);
-        assert_eq!(rows(&mut reopened, select), expected, "{context}");
+        assert_eq!(rows(&mut reopened, select), expected);
     };
     for written in 0..=frame_len {
         let file = interrupted(1, written);
@@ -504,7 +484,7 @@ fn unsupported_writes_fail_before_creating_catalog_or_rows() {
         "UPDATE people SET total = 12 LIMIT 1",
         "DELETE FROM people RETURNING id",
     ] {
-        assert!(database.query(sql, 2000).is_err(), "{sql}");
+        assert!(database.query(sql, 2000).is_err());
     }
     assert!(database.query("SELECT * FROM bad", 2000).is_err());
     assert_eq!(
@@ -523,23 +503,22 @@ fn positional_parameters_bind_crud_ast_and_recover_without_sql_interpolation() {
             &[Value::Integer(3), Value::text(text)],
             2000,
         )
-        .expect("bind values as literals");
+        .expect("");
     database
         .query_with_params(
             "UPDATE people SET total = total + $1 WHERE id = $2",
             &[Value::Integer(5), Value::Integer(3)],
             2000,
         )
-        .expect("bound assignment and predicate");
+        .expect("");
     database
         .query_with_params(
             "DELETE FROM people WHERE id = ?1",
             &[Value::Integer(2)],
             2000,
         )
-        .expect("numbered question placeholder");
-    let mut database =
-        Database::open(database.into_inner(), "sql.rdb").expect("recover bound writes");
+        .expect("");
+    let mut database = Database::open(database.into_inner(), "sql.rdb").expect("");
     assert_eq!(
         database
             .query_with_params(
@@ -547,7 +526,7 @@ fn positional_parameters_bind_crud_ast_and_recover_without_sql_interpolation() {
                 &[Value::Integer(3)],
                 2000,
             )
-            .expect("reused bound index")
+            .expect("")
             .rows,
         [vec![Value::text(text), Value::Integer(15)]]
     );
@@ -575,7 +554,7 @@ fn positional_parameters_preserve_scalar_types_and_bind_limit_offset() {
                     std::slice::from_ref(&value),
                     2000,
                 )
-                .expect("bound literal projection")
+                .expect("")
                 .rows,
             [vec![value]]
         );
@@ -587,7 +566,7 @@ fn positional_parameters_preserve_scalar_types_and_bind_limit_offset() {
                 &[Value::Integer(1), Value::Integer(1)],
                 2000,
             )
-            .expect("bind pagination, preserve quoted placeholder")
+            .expect("")
             .rows,
         [vec![Value::text("$1"), Value::Integer(2)]]
     );
@@ -639,52 +618,37 @@ fn binding_failures_do_not_mutate_rows_and_abort_explicit_transactions() {
 #[test]
 fn local_vault_reopen_rollback_and_locked_metadata() {
     let mut database = create();
-    let key = database
-        .vault_unlock("master password", true)
-        .expect("initialize");
+    let key = database.vault_unlock("master password", true).expect("");
     run(&mut database, "CREATE TABLE profiles (name TEXT)");
     database
         .vault_put(&key, "admin", Some("a secret with tabs\tand\nnewlines"))
-        .expect("put");
+        .expect("");
     run(&mut database, "BEGIN");
     run(&mut database, "INSERT INTO profiles VALUES ('pending')");
     database
         .vault_put(&key, "admin", Some("pending-secret"))
-        .expect("pending");
+        .expect("");
     assert_eq!(
-        database
-            .vault_reveal(&key, "admin")
-            .expect("read own write")
-            .as_deref(),
+        database.vault_reveal(&key, "admin").expect("").as_deref(),
         Some("pending-secret")
     );
     run(&mut database, "ROLLBACK");
     assert_eq!(
-        database
-            .vault_reveal(&key, "admin")
-            .expect("rollback")
-            .as_deref(),
+        database.vault_reveal(&key, "admin").expect("").as_deref(),
         Some("a secret with tabs\tand\nnewlines")
     );
     assert!(rows(&mut database, "SELECT * FROM profiles").is_empty());
-    let mut database = LocalDatabase::open(database.into_inner(), "sql.rdb").expect("reopen");
-    assert_eq!(
-        database
-            .vault_keys(&key)
-            .expect("session key survives file release"),
-        ["admin"]
-    );
+    let mut database = LocalDatabase::open(database.into_inner(), "sql.rdb").expect("");
+    assert_eq!(database.vault_keys(&key).expect(""), ["admin"]);
     assert!(database.vault_unlock("wrong password", true).is_err());
-    assert_eq!(database.catalog().expect("locked catalog").rows.len(), 1);
+    assert_eq!(database.catalog().expect("").rows.len(), 1);
     assert!(database.query("SELECT * FROM red.local.vault", 0).is_err());
-    let other = create()
-        .vault_unlock("master password", true)
-        .expect("other profile");
+    let other = create().vault_unlock("master password", true).expect("");
     assert!(database.vault_keys(&other).is_err());
     run(&mut database, "BEGIN");
     database
         .vault_put(&key, "admin", Some("abandoned plaintext"))
-        .expect("stage");
+        .expect("");
     let file = database.into_inner();
     for secret in [
         "master password",
@@ -698,12 +662,9 @@ fn local_vault_reopen_rollback_and_locked_metadata() {
             .windows(secret.len())
             .any(|bytes| bytes == secret.as_bytes()));
     }
-    let database = LocalDatabase::open(file, "sql.rdb").expect("drop discards transaction");
+    let database = LocalDatabase::open(file, "sql.rdb").expect("");
     assert_eq!(
-        database
-            .vault_reveal(&key, "admin")
-            .expect("prior committed secret")
-            .as_deref(),
+        database.vault_reveal(&key, "admin").expect("").as_deref(),
         Some("a secret with tabs\tand\nnewlines")
     );
 }
@@ -711,14 +672,14 @@ fn local_vault_reopen_rollback_and_locked_metadata() {
 #[test]
 fn local_vault_failure_boundaries_preserve_atomic_profile_and_secret() {
     let mut baseline = create();
-    let key = baseline.vault_unlock("password", true).expect("initialize");
+    let key = baseline.vault_unlock("password", true).expect("");
     run(&mut baseline, "CREATE TABLE profiles (name TEXT)");
     baseline
         .vault_put(&key, "admin", Some("old credential"))
-        .expect("seed");
+        .expect("");
     let image = baseline.into_inner().durable.into_inner();
     let mut successful =
-        LocalDatabase::open(pager::MemoryFile::from_bytes(image.clone()), "sql.rdb").expect("open");
+        LocalDatabase::open(pager::MemoryFile::from_bytes(image.clone()), "sql.rdb").expect("");
     run(&mut successful, "BEGIN");
     run(
         &mut successful,
@@ -726,7 +687,7 @@ fn local_vault_failure_boundaries_preserve_atomic_profile_and_secret() {
     );
     successful
         .vault_put(&key, "admin", Some("new credential"))
-        .expect("stage");
+        .expect("");
     run(&mut successful, "COMMIT");
     let count = successful.into_inner().operations.borrow().len();
     for boundary in 1..=count {
@@ -734,12 +695,12 @@ fn local_vault_failure_boundaries_preserve_atomic_profile_and_secret() {
             let mut file = pager::MemoryFile::from_bytes(image.clone());
             file.fail_at = Some(boundary);
             file.fail_prefix = Some(prefix);
-            let mut database = LocalDatabase::open(file, "sql.rdb").expect("open");
+            let mut database = LocalDatabase::open(file, "sql.rdb").expect("");
             run(&mut database, "BEGIN");
             run(&mut database, "INSERT INTO profiles VALUES ('new profile')");
             database
                 .vault_put(&key, "admin", Some("new credential"))
-                .expect("stage");
+                .expect("");
             let _ = database.query("COMMIT", 2000);
             let file = database.into_inner();
             for secret in ["old credential", "new credential", "password"] {
@@ -753,17 +714,16 @@ fn local_vault_failure_boundaries_preserve_atomic_profile_and_secret() {
                 pager::MemoryFile::from_bytes(file.durable.into_inner()),
                 "sql.rdb",
             )
-            .expect("recover");
+            .expect("");
             let profiles = rows(&mut recovered, "SELECT * FROM profiles");
-            let secret = recovered.vault_reveal(&key, "admin").expect("reveal");
+            let secret = recovered.vault_reveal(&key, "admin").expect("");
             assert_eq!(
                 secret.as_deref(),
                 Some(if profiles.is_empty() {
                     "old credential"
                 } else {
                     "new credential"
-                }),
-                "boundary {boundary}/{prefix}"
+                })
             );
         }
     }

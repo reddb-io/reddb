@@ -22,21 +22,18 @@ fn action(fields: Vec<(String, Value)>, metadata: Option<&Metadata>) -> StoreWal
 }
 
 fn verify<F: VfsFile>(store: &EmbeddedResidentStore<F>, total: i64) -> Vec<(String, Value)> {
-    let (entity, metadata) = store
-        .get("orders", EntityId::new(1))
-        .expect("healthy store")
-        .expect("row");
+    let (entity, metadata) = store.get("orders", EntityId::new(1)).expect("").expect("");
     assert_eq!(
-        metadata.expect("default TTL").get("_ttl_ms"),
+        metadata.expect("").get("_ttl_ms"),
         Some(&reddb_engine::storage::metadata::MetadataValue::Int(60_000))
     );
-    let record = reddb_engine::query::records::runtime_table_record_from_entity(entity.clone())
-        .expect("canonical query record");
+    let record =
+        reddb_engine::query::records::runtime_table_record_from_entity(entity.clone()).expect("");
     assert_eq!(record.get("total"), Some(&Value::Integer(total)));
     assert_eq!(record.get("final_total"), Some(&Value::Integer(total + 1)));
     let expression =
         reddb_rql::schema_expression::SchemaExpression::parse("total + final_total".into())
-            .expect("scalar expression");
+            .expect("");
     let result = reddb_engine::query::evaluator::evaluate(
         expression.expression(),
         &|field: &reddb_rql::ast::FieldRef| match field {
@@ -46,10 +43,10 @@ fn verify<F: VfsFile>(store: &EmbeddedResidentStore<F>, total: i64) -> Vec<(Stri
             _ => None,
         },
     )
-    .expect("canonical expression over persisted values");
+    .expect("");
     assert_eq!(result, Value::Integer(total * 2 + 1));
     let EntityData::Row(row) = entity.data else {
-        panic!("fixture is a table row")
+        panic!()
     };
     row.iter_fields()
         .map(|(name, value)| (name.to_string(), value.clone()))
@@ -68,7 +65,7 @@ pub fn run<F: VfsFile>(file: F, phase: u32) -> Result<u32, Box<dyn Error>> {
     } else {
         EmbeddedRdbFile::open(file, "contract-writes.rdb")?
     };
-    let snapshot = artifact.read_snapshot()?.expect("catalog snapshot");
+    let snapshot = artifact.read_snapshot()?.expect("");
     let (resident, _) =
         ResidentStore::from_snapshot(&snapshot, &ManagerConfig::default(), true, 1000)
             .map_err(std::io::Error::other)?;
@@ -92,10 +89,7 @@ pub fn run<F: VfsFile>(file: F, phase: u32) -> Result<u32, Box<dyn Error>> {
                 fields,
                 Some(&Metadata::with_fields(metadata.into_iter().collect())),
             )])?;
-            assert!(
-                store.state()?.manifest.wal_live_bytes > 0,
-                "recover rows from committed WAL"
-            );
+            assert!(store.state()?.manifest.wal_live_bytes > 0);
             15
         }
         1 => {
@@ -113,14 +107,13 @@ pub fn run<F: VfsFile>(file: F, phase: u32) -> Result<u32, Box<dyn Error>> {
                 .is_err());
             assert_eq!(
                 store.state()?.manifest.wal_live_bytes,
-                state.manifest.wal_live_bytes,
-                "rejected admission never appends WAL"
+                state.manifest.wal_live_bytes
             );
             let mut updated = fields;
             updated
                 .iter_mut()
                 .find(|(name, _)| name == "quantity")
-                .expect("quantity")
+                .expect("")
                 .1 = Value::Integer(4);
             let updated = enforcer.normalize_update_at(updated, 124)?;
             enforcer.enforce_uniqueness(&updated, &existing, Some(EntityId::new(1)))?;
@@ -134,15 +127,11 @@ pub fn run<F: VfsFile>(file: F, phase: u32) -> Result<u32, Box<dyn Error>> {
             20
         }
         2 => {
-            assert_eq!(
-                store.state()?.manifest.wal_live_bytes,
-                0,
-                "recover checkpointed fields"
-            );
+            assert_eq!(store.state()?.manifest.wal_live_bytes, 0);
             20
         }
         _ => return Err(std::io::Error::other("invalid contract-write fixture phase").into()),
     };
     verify(&store, expected);
-    Ok(u32::try_from(expected).expect("fixture total fits u32"))
+    Ok(u32::try_from(expected).expect(""))
 }

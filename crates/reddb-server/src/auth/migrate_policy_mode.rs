@@ -97,15 +97,9 @@ mod tests {
     fn write_role_without_policy_loses_writes() {
         let (store, uid) = store_with_user(Role::Write);
         let deltas = simulate_migration_delta(&store, &resources(), 0);
-        assert!(!deltas.is_empty(), "expected losses, got none");
-        assert!(
-            deltas.iter().all(|d| d.principal == uid),
-            "only alice should appear: {deltas:#?}"
-        );
-        assert!(
-            deltas.iter().any(|d| d.action == "select"),
-            "select should be among losses: {deltas:#?}"
-        );
+        assert!(!deltas.is_empty());
+        assert!(deltas.iter().all(|d| d.principal == uid));
+        assert!(deltas.iter().any(|d| d.action == "select"));
     }
 
     #[test]
@@ -121,10 +115,7 @@ mod tests {
             .attach_policy(PrincipalRef::User(uid.clone()), "p-bootstrap")
             .unwrap();
         let deltas = simulate_migration_delta(&store, &resources(), 0);
-        assert!(
-            deltas.is_empty(),
-            "admin with allow-all should have empty delta, got {deltas:#?}"
-        );
+        assert!(deltas.is_empty());
     }
 
     #[test]
@@ -149,10 +140,7 @@ mod tests {
             .attach_policy(PrincipalRef::User(uid.clone()), "p-select-orders")
             .unwrap();
         let deltas = simulate_migration_delta(&store, &resources(), 0);
-        assert!(
-            deltas.iter().all(|d| d.action != "select"),
-            "select on table:orders is covered: {deltas:#?}"
-        );
+        assert!(deltas.iter().all(|d| d.action != "select"));
     }
 
     #[test]
@@ -160,16 +148,9 @@ mod tests {
         let (store, _uid) = store_with_user(Role::Read);
         let deltas = simulate_migration_delta(&store, &resources(), 0);
         for d in &deltas {
+            assert!(legacy_rbac_decision(Role::Read, &d.action));
             assert!(
-                legacy_rbac_decision(Role::Read, &d.action),
-                "Read role would never have access to `{}` under legacy_rbac, \
-                 so it should not appear in the delta: {d:?}",
-                d.action
-            );
-            assert!(
-                !["insert", "update", "delete", "write", "truncate"].contains(&d.action.as_str()),
-                "write-tier action {} leaked into Read principal delta",
-                d.action
+                !["insert", "update", "delete", "write", "truncate"].contains(&d.action.as_str())
             );
         }
     }

@@ -37,14 +37,14 @@ fn native_patch_and_delete_resolve_branch_versions_and_preserve_history() {
         ),
     ];
     for (create, insert, patch) in fixtures {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         set_current_connection_id(9401);
         runtime.exec(create);
-        runtime.vcs_set_versioned("items", true).expect("versioned");
+        runtime.vcs_set_versioned("items", true).expect("");
         runtime.exec(insert);
         let base = runtime
             .scan_collection("items", None, 10)
-            .expect("scan")
+            .expect("")
             .items
             .remove(0);
         let id = base.logical_id();
@@ -59,14 +59,14 @@ fn native_patch_and_delete_resolve_branch_versions_and_preserve_history() {
                 allow_empty: true,
                 ..Default::default()
             })
-            .expect("checkpoint");
+            .expect("");
         runtime
             .vcs_branch_create(CreateBranchInput {
                 connection_id: 9401,
                 name: "agent".into(),
                 from: None,
             })
-            .expect("fork");
+            .expect("");
         let checkout = |name: &str| {
             runtime
                 .vcs_checkout(CheckoutInput {
@@ -74,7 +74,7 @@ fn native_patch_and_delete_resolve_branch_versions_and_preserve_history() {
                     target: CheckoutTarget::Branch(name.into()),
                     force: false,
                 })
-                .expect("checkout")
+                .expect("")
         };
         checkout("agent");
         for _ in 0..2 {
@@ -82,17 +82,17 @@ fn native_patch_and_delete_resolve_branch_versions_and_preserve_history() {
                 .patch_entity(PatchEntityInput {
                     collection: "items".into(),
                     id,
-                    payload: reddb::json::from_str(patch).expect("patch"),
+                    payload: reddb::json::from_str(patch).expect(""),
                     operations: Vec::new(),
                 })
-                .expect("native patch uses stable logical identity");
+                .expect("");
             assert_eq!(result.id, id);
         }
         assert_ne!(
             runtime
                 .get_collection_entity("items", id)
-                .expect("updated")
-                .expect("row")
+                .expect("")
+                .expect("")
                 .data,
             base.data
         );
@@ -103,17 +103,17 @@ fn native_patch_and_delete_resolve_branch_versions_and_preserve_history() {
                     collection: "items".into(),
                     id
                 })
-                .expect("delete")
+                .expect("")
                 .deleted
         );
         assert!(runtime
             .get_collection_entity("items", id)
-            .expect("own delete")
+            .expect("")
             .is_none());
         runtime.exec("ROLLBACK");
         assert!(runtime
             .get_collection_entity("items", id)
-            .expect("revived")
+            .expect("")
             .is_some());
         assert!(
             runtime
@@ -121,7 +121,7 @@ fn native_patch_and_delete_resolve_branch_versions_and_preserve_history() {
                     collection: "items".into(),
                     id
                 })
-                .expect("delete")
+                .expect("")
                 .deleted
         );
         assert!(
@@ -130,15 +130,15 @@ fn native_patch_and_delete_resolve_branch_versions_and_preserve_history() {
                     collection: "items".into(),
                     id
                 })
-                .expect("repeat")
+                .expect("")
                 .deleted
         );
         checkout("main");
         assert_eq!(
             runtime
                 .get_collection_entity("items", id)
-                .expect("main")
-                .expect("row")
+                .expect("")
+                .expect("")
                 .data,
             base.data
         );

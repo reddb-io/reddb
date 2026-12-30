@@ -33,8 +33,7 @@ fn subscription_events_are_observable_only_after_commit() {
             &rt,
             "QUEUE READ users_events GROUP readers CONSUMER c1 COUNT 1"
         ),
-        0,
-        "subscription event must not be observable before commit"
+        0
     );
 
     set_current_connection_id(179001);
@@ -46,8 +45,7 @@ fn subscription_events_are_observable_only_after_commit() {
             &rt,
             "QUEUE READ users_events GROUP readers CONSUMER c1 COUNT 1"
         ),
-        0,
-        "aborted subscription event must not be observable"
+        0
     );
 
     set_current_connection_id(179001);
@@ -64,8 +62,7 @@ fn subscription_events_are_observable_only_after_commit() {
             &rt,
             "QUEUE READ users_events GROUP readers CONSUMER c1 COUNT 1"
         ),
-        1,
-        "committed subscription event must be observable"
+        1
     );
 
     clear_current_connection_id();
@@ -84,8 +81,7 @@ fn queue_messages_are_observable_only_after_commit() {
     set_current_connection_id(179012);
     assert_eq!(
         read_count(&rt, "QUEUE READ jobs GROUP workers CONSUMER c1 COUNT 1"),
-        0,
-        "queue message must not be observable before commit"
+        0
     );
 
     set_current_connection_id(179011);
@@ -94,8 +90,7 @@ fn queue_messages_are_observable_only_after_commit() {
     set_current_connection_id(179012);
     assert_eq!(
         read_count(&rt, "QUEUE READ jobs GROUP workers CONSUMER c1 COUNT 1"),
-        0,
-        "aborted queue message must not be observable"
+        0
     );
 
     set_current_connection_id(179011);
@@ -106,8 +101,7 @@ fn queue_messages_are_observable_only_after_commit() {
     set_current_connection_id(179012);
     assert_eq!(
         read_count(&rt, "QUEUE READ jobs GROUP workers CONSUMER c1 COUNT 1"),
-        1,
-        "committed queue message must be observable"
+        1
     );
 
     clear_current_connection_id();
@@ -133,16 +127,10 @@ fn queue_wait_notifications_fire_only_after_commit() {
     let started = Instant::now();
     let rolled_back = rt.exec("QUEUE READ wakeups GROUP workers CONSUMER c1 COUNT 1 WAIT 350ms");
     let elapsed = started.elapsed();
-    producer.join().expect("rollback producer joined");
+    producer.join().expect("");
 
-    assert!(
-        rolled_back.result.records.is_empty(),
-        "rolled-back enqueue must not deliver through a wait notification"
-    );
-    assert!(
-        elapsed >= Duration::from_millis(300),
-        "rollback must not notify the waiter early (elapsed={elapsed:?})"
-    );
+    assert!(rolled_back.result.records.is_empty());
+    assert!(elapsed >= Duration::from_millis(300));
 
     let producer_rt = Arc::clone(&rt);
     let producer = thread::spawn(move || {
@@ -157,17 +145,10 @@ fn queue_wait_notifications_fire_only_after_commit() {
     let started = Instant::now();
     let committed = rt.exec("QUEUE READ wakeups GROUP workers CONSUMER c1 COUNT 1 WAIT 5s");
     let elapsed = started.elapsed();
-    producer.join().expect("commit producer joined");
+    producer.join().expect("");
 
-    assert_eq!(
-        committed.result.records.len(),
-        1,
-        "committed enqueue must notify the waiter and deliver"
-    );
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "commit notification should wake before the WAIT budget (elapsed={elapsed:?})"
-    );
+    assert_eq!(committed.result.records.len(), 1);
+    assert!(elapsed < Duration::from_secs(2));
 
     clear_current_connection_id();
 }

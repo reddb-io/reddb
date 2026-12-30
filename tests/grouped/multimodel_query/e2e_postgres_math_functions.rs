@@ -6,27 +6,21 @@ use reddb_types::Value;
 fn float_value(row: &UnifiedRecord, column: &str) -> f64 {
     match row.get(column) {
         Some(Value::Float(value)) => *value,
-        other => panic!("expected float column {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
 fn assert_close(actual: f64, expected: f64) {
-    assert!(
-        (actual - expected).abs() < 1e-12,
-        "expected {expected}, got {actual}"
-    );
+    assert!((actual - expected).abs() < 1e-12);
 }
 
 fn assert_query_error_contains(rt: &RedDBRuntime, sql: &str, expected: &str) {
     let err = match rt.execute_query(sql) {
-        Ok(_) => panic!("query should fail: {sql}"),
+        Ok(_) => panic!("{sql}"),
         Err(err) => err,
     };
     let message = err.to_string();
-    assert!(
-        message.contains(expected),
-        "expected error containing `{expected}` for `{sql}`, got `{message}`"
-    );
+    assert!(message.contains(expected));
 }
 
 #[test]

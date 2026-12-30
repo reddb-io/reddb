@@ -20,11 +20,11 @@ const DEFAULT_STACK_BYTES: usize = 512 * 1024;
 fn boot(dir: &Path, remote_key: &str) -> (RedDBRuntime, Option<LeaseBootPlan>) {
     let mut options = RedDBOptions::persistent(dir.join("data.rdb"))
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
-        .expect("serverless preset")
+        .expect("")
         .with_remote_backend(Arc::new(LocalBackend), remote_key)
         .with_atomic_remote_backend(Arc::new(LocalBackend));
-    let plan = prepare_lease_loop_if_required(&mut options).expect("prepare the lease");
-    let runtime = RedDBRuntime::with_options(options).expect("open the store");
+    let plan = prepare_lease_loop_if_required(&mut options).expect("");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     (runtime, plan)
 }
 
@@ -32,13 +32,10 @@ fn publish_and_restore(root: &Path) {
     let remote_key = root.join("remote").join("main.rdb");
     let remote_key = remote_key.to_string_lossy().to_string();
     let (writer, plan) = boot(&root.join("a"), &remote_key);
-    start_prepared_lease_loop(&writer, plan).expect("claim the lease");
+    start_prepared_lease_loop(&writer, plan).expect("");
     writer.exec("CREATE TABLE generation_rows (id INT, note TEXT)");
 
-    let archive = writer
-        .serverless_wal_archive()
-        .expect("generation mode")
-        .clone();
+    let archive = writer.serverless_wal_archive().expect("").clone();
     let published = || {
         archive
             .metrics
@@ -50,22 +47,22 @@ fn publish_and_restore(root: &Path) {
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut written = 0;
     while published() < target {
-        assert!(Instant::now() < deadline, "no generation was published");
+        assert!(Instant::now() < deadline);
         writer.exec(&format!(
             "INSERT INTO generation_rows (id, note) VALUES ({written}, '{note}')"
         ));
         written += 1;
         std::thread::sleep(Duration::from_millis(5));
     }
-    writer.graceful_shutdown(false).expect("shut down");
+    writer.graceful_shutdown(false).expect("");
     drop(archive);
     drop(writer);
 
     let (restored, plan) = boot(&root.join("b"), &remote_key);
-    start_prepared_lease_loop(&restored, plan).expect("claim after the restore");
+    start_prepared_lease_loop(&restored, plan).expect("");
     let rows = restored.exec("SELECT id FROM generation_rows").result.len();
-    assert_eq!(rows, written, "every confirmed row is restored");
-    restored.graceful_shutdown(false).expect("shut down");
+    assert_eq!(rows, written);
+    restored.graceful_shutdown(false).expect("");
 }
 
 #[test]
@@ -74,14 +71,14 @@ fn a_generation_does_not_depend_on_the_default_thread_stack() {
         std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
             .spawn(move || publish_and_restore(Path::new(&root)))
-            .expect("start the test body")
+            .expect("")
             .join()
-            .expect("publish and restore");
+            .expect("");
         return;
     }
-    let root = tempfile::tempdir_in(".").expect("root");
-    let name = Path::new(root.path().file_name().expect("temporary directory"));
-    let output = Command::new(std::env::current_exe().expect("test binary"))
+    let root = tempfile::tempdir_in(".").expect("");
+    let name = Path::new(root.path().file_name().expect(""));
+    let output = Command::new(std::env::current_exe().expect(""))
         .args([
             "--exact",
             "a_generation_does_not_depend_on_the_default_thread_stack",
@@ -96,12 +93,6 @@ fn a_generation_does_not_depend_on_the_default_thread_stack() {
         .env("RED_WAL_ARCHIVE_INTERVAL_MS", "200")
         .env("RED_SERVERLESS_GENERATION_WAL_BYTES", "65536")
         .output()
-        .expect("run the child");
-    assert!(
-        output.status.success(),
-        "{}\n{}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+        .expect("");
+    assert!(output.status.success());
 }

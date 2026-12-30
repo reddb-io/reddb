@@ -308,7 +308,7 @@ mod tests {
         let reply = build(&r);
         let pos_b = reply.sources_flat_json.find("urn:b").unwrap();
         let pos_a = reply.sources_flat_json.find("urn:a").unwrap();
-        assert!(pos_b < pos_a, "RRF order must be preserved");
+        assert!(pos_b < pos_a);
     }
 
     #[test]
@@ -335,7 +335,7 @@ mod tests {
         let json = build(&r).sources_flat_json;
         let pos_payload = json.find("\"payload\"").unwrap();
         let pos_urn = json.find("\"urn\"").unwrap();
-        assert!(pos_payload < pos_urn, "envelope parity: payload before urn");
+        assert!(pos_payload < pos_urn);
     }
 
     #[test]
@@ -476,7 +476,7 @@ mod tests {
         let mut sorted = tags.to_vec();
         sorted.sort();
         sorted.dedup();
-        assert_eq!(sorted.len(), tags.len(), "duplicate proto field tag");
+        assert_eq!(sorted.len(), tags.len());
         assert_eq!(sorted, (1u32..=tags.len() as u32).collect::<Vec<_>>());
     }
 
@@ -520,8 +520,8 @@ mod tests {
             "validation",
         ];
         for k in &expected {
-            assert!(keys.contains(k), "envelope missing key {k}");
+            assert!(keys.contains(k));
         }
-        assert_eq!(keys.len(), expected.len(), "envelope keys drift detected");
+        assert_eq!(keys.len(), expected.len());
     }
 }

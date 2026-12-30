@@ -9,58 +9,57 @@ use reddb_file::{
 
 #[test]
 fn portable_and_native_share_snapshots_and_wal_in_both_directions() {
-    let directory = tempfile::tempdir().expect("test directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("portable.rdb");
-    let file = std::fs::File::create(&path).expect("empty file");
+    let file = std::fs::File::create(&path).expect("");
     drop(file);
-    let file = StdVfs.open(&path, OpenMode::create_keep()).expect("file");
-    let mut portable = EmbeddedRdbFile::create(file, &path, b"RDSTfirst", 123).expect("create");
+    let file = StdVfs.open(&path, OpenMode::create_keep()).expect("");
+    let mut portable = EmbeddedRdbFile::create(file, &path, b"RDSTfirst", 123).expect("");
     portable
         .append_wal_payloads(&[
             b"first transaction".to_vec(),
             b"second transaction".to_vec(),
         ])
-        .expect("append");
+        .expect("");
     drop(portable);
 
-    let native = EmbeddedRdbArtifact::open(&path).expect("native open");
+    let native = EmbeddedRdbArtifact::open(&path).expect("");
     assert_eq!(
-        EmbeddedRdbArtifact::read_snapshot(&native).expect("snapshot"),
+        EmbeddedRdbArtifact::read_snapshot(&native).expect(""),
         Some(b"RDSTfirst".to_vec())
     );
     assert_eq!(
-        EmbeddedRdbArtifact::read_wal_payloads(&native).expect("WAL"),
+        EmbeddedRdbArtifact::read_wal_payloads(&native).expect(""),
         vec![
             b"first transaction".to_vec(),
             b"second transaction".to_vec()
         ]
     );
-    EmbeddedRdbArtifact::write_snapshot(&path, b"RDSTcheckpoint").expect("native checkpoint");
-    EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"native transaction".to_vec()])
-        .expect("native append");
+    EmbeddedRdbArtifact::write_snapshot(&path, b"RDSTcheckpoint").expect("");
+    EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"native transaction".to_vec()]).expect("");
 
-    let file = StdVfs.open(&path, OpenMode::create_keep()).expect("file");
-    let mut portable = EmbeddedRdbFile::open(file, &path).expect("portable reopen");
+    let file = StdVfs.open(&path, OpenMode::create_keep()).expect("");
+    let mut portable = EmbeddedRdbFile::open(file, &path).expect("");
     assert_eq!(
-        portable.read_snapshot().expect("snapshot"),
+        portable.read_snapshot().expect(""),
         Some(b"RDSTcheckpoint".to_vec())
     );
     assert_eq!(
-        portable.read_wal_payloads().expect("WAL"),
+        portable.read_wal_payloads().expect(""),
         vec![b"native transaction".to_vec()]
     );
     portable
         .write_snapshot(b"RDSTportable checkpoint", 128 * 1024)
-        .expect("portable checkpoint");
+        .expect("");
     drop(portable);
-    let native = EmbeddedRdbArtifact::open(&path).expect("native reopen");
+    let native = EmbeddedRdbArtifact::open(&path).expect("");
     assert_eq!(native.manifest.wal_region_bytes, 128 * 1024);
     assert_eq!(
-        EmbeddedRdbArtifact::read_snapshot(&native).expect("snapshot"),
+        EmbeddedRdbArtifact::read_snapshot(&native).expect(""),
         Some(b"RDSTportable checkpoint".to_vec())
     );
     assert!(EmbeddedRdbArtifact::read_wal_payloads(&native)
-        .expect("WAL")
+        .expect("")
         .is_empty());
 }
 
@@ -111,15 +110,13 @@ impl VfsFile for MemoryFile {
     fn set_len(&self, len: u64) -> io::Result<()> {
         let mut image = self.image.borrow_mut();
         image.operation()?;
-        image
-            .bytes
-            .resize(usize::try_from(len).expect("test file size"), 0);
+        image.bytes.resize(usize::try_from(len).expect(""), 0);
         Ok(())
     }
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         let mut image = self.image.borrow_mut();
         image.operation()?;
-        let start = usize::try_from(self.position).expect("test offset");
+        let start = usize::try_from(self.position).expect("");
         let end = start + bytes.len();
         if end > image.bytes.len() {
             image.bytes.resize(end, 0);
@@ -130,7 +127,7 @@ impl VfsFile for MemoryFile {
     }
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let image = self.image.borrow();
-        let start = usize::try_from(self.position).expect("test offset");
+        let start = usize::try_from(self.position).expect("");
         let count = bytes
             .len()
             .min(37)
@@ -165,10 +162,10 @@ impl VfsFile for MemoryFile {
 
 fn seeded_file() -> (Rc<RefCell<Image>>, EmbeddedRdbFile<MemoryFile>) {
     let image = Rc::new(RefCell::new(Image::default()));
-    let mut file = EmbeddedRdbFile::create(MemoryFile::new(&image), "memory.rdb", b"RDSTbase", 1)
-        .expect("create");
+    let mut file =
+        EmbeddedRdbFile::create(MemoryFile::new(&image), "memory.rdb", b"RDSTbase", 1).expect("");
     file.append_wal_payloads(&[b"acknowledged".to_vec()])
-        .expect("seed append");
+        .expect("");
     image.borrow_mut().operations = 0;
     (image, file)
 }
@@ -177,7 +174,7 @@ fn seeded_file() -> (Rc<RefCell<Image>>, EmbeddedRdbFile<MemoryFile>) {
 fn append_failure_at_each_write_or_barrier_preserves_acknowledged_data() {
     let (successful, mut file) = seeded_file();
     file.append_wal_payloads(&[b"pending A".to_vec(), b"pending B".to_vec()])
-        .expect("append");
+        .expect("");
     let operations = successful.borrow().operations;
     assert!(operations >= 2);
 
@@ -192,16 +189,14 @@ fn append_failure_at_each_write_or_barrier_preserves_acknowledged_data() {
             .is_err());
         drop(file);
         image.borrow_mut().crash();
-        let mut recovered =
-            EmbeddedRdbFile::open(MemoryFile::new(&image), "memory.rdb").expect("recover");
+        let mut recovered = EmbeddedRdbFile::open(MemoryFile::new(&image), "memory.rdb").expect("");
         assert_eq!(
-            recovered.read_snapshot().expect("snapshot"),
+            recovered.read_snapshot().expect(""),
             Some(b"RDSTbase".to_vec())
         );
         assert_eq!(
-            recovered.read_wal_payloads().expect("WAL"),
-            vec![b"acknowledged".to_vec()],
-            "failure {failure}"
+            recovered.read_wal_payloads().expect(""),
+            vec![b"acknowledged".to_vec()]
         );
     }
 }
@@ -209,8 +204,7 @@ fn append_failure_at_each_write_or_barrier_preserves_acknowledged_data() {
 #[test]
 fn checkpoint_failure_at_each_write_or_barrier_preserves_previous_root_and_wal() {
     let (successful, mut file) = seeded_file();
-    file.write_snapshot(b"RDSTnew image", 0)
-        .expect("checkpoint");
+    file.write_snapshot(b"RDSTnew image", 0).expect("");
     let operations = successful.borrow().operations;
     assert!(operations >= 6);
 
@@ -221,15 +215,13 @@ fn checkpoint_failure_at_each_write_or_barrier_preserves_previous_root_and_wal()
         assert!(file.read_snapshot().is_err());
         drop(file);
         image.borrow_mut().crash();
-        let mut recovered =
-            EmbeddedRdbFile::open(MemoryFile::new(&image), "memory.rdb").expect("recover");
+        let mut recovered = EmbeddedRdbFile::open(MemoryFile::new(&image), "memory.rdb").expect("");
         assert_eq!(
-            recovered.read_snapshot().expect("snapshot"),
-            Some(b"RDSTbase".to_vec()),
-            "failure {failure}"
+            recovered.read_snapshot().expect(""),
+            Some(b"RDSTbase".to_vec())
         );
         assert_eq!(
-            recovered.read_wal_payloads().expect("WAL"),
+            recovered.read_wal_payloads().expect(""),
             vec![b"acknowledged".to_vec()]
         );
     }
@@ -252,7 +244,7 @@ fn invalid_checkpoint_input_does_not_publish_or_invalidate_the_handle() {
         assert!(file.write_snapshot(invalid, 0).is_err());
         assert_eq!(image.borrow().bytes, before);
         assert_eq!(
-            file.read_wal_payloads().expect("unchanged WAL"),
+            file.read_wal_payloads().expect(""),
             vec![b"acknowledged".to_vec()]
         );
     }
@@ -269,11 +261,11 @@ fn value(len: usize) -> Vec<u8> {
 
 fn file_with(commits: &[Vec<u8>]) -> Vec<u8> {
     let image = Rc::new(RefCell::new(Image::default()));
-    let mut file = EmbeddedRdbFile::create(MemoryFile::new(&image), "memory.rdb", b"RDSTbase", 1)
-        .expect("create");
+    let mut file =
+        EmbeddedRdbFile::create(MemoryFile::new(&image), "memory.rdb", b"RDSTbase", 1).expect("");
     for commit in commits {
         file.append_wal_payloads(std::slice::from_ref(commit))
-            .expect("confirmed commit");
+            .expect("");
     }
     drop(file);
     let bytes = image.borrow().durable.clone();
@@ -289,23 +281,20 @@ fn open_bytes(bytes: Vec<u8>) -> Result<EmbeddedRdbFile<MemoryFile>, reddb_file:
 }
 
 fn wal_offset(bytes: &[u8]) -> usize {
-    let state = open_bytes(bytes.to_vec())
-        .expect("intact file")
-        .state()
-        .expect("state");
-    usize::try_from(state.manifest.wal_region_offset).expect("offset")
+    let state = open_bytes(bytes.to_vec()).expect("").state().expect("");
+    usize::try_from(state.manifest.wal_region_offset).expect("")
 }
 
 #[test]
 fn every_set_of_pages_left_by_an_interrupted_commit_recovers() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let after = b"after recovery".to_vec();
     for confirmed_len in [12, PAGE - 20 - FRAME_HEADER, PAGE - 30 - FRAME_HEADER] {
         let confirmed = value(confirmed_len);
         let interrupted = value(3 * PAGE + 100);
         let old = file_with(std::slice::from_ref(&confirmed));
         let new = file_with(&[confirmed.clone(), interrupted.clone()]);
-        assert_eq!(old.len(), new.len(), "the WAL region is preallocated");
+        assert_eq!(old.len(), new.len());
         let end = wal_offset(&old) + FRAME_HEADER + confirmed_len;
         let pages: Vec<usize> = (0..new.len())
             .step_by(PAGE)
@@ -313,7 +302,7 @@ fn every_set_of_pages_left_by_an_interrupted_commit_recovers() {
                 old[at..(at + PAGE).min(old.len())] != new[at..(at + PAGE).min(new.len())]
             })
             .collect();
-        assert!(pages.len() >= 4, "{pages:?}");
+        assert!(pages.len() >= 4);
 
         for written in 0..1_u32 << pages.len() {
             let mut bytes = old.clone();
@@ -337,51 +326,38 @@ fn every_set_of_pages_left_by_an_interrupted_commit_recovers() {
             }));
             let mut portable = EmbeddedRdbFile::open(MemoryFile::new(&image), "memory.rdb")
                 .unwrap_or_else(|error| panic!("{context}: {error}"));
-            let ignored = portable.state().expect("state").ignored_wal_tail;
-            assert_eq!(ignored.is_some(), recognizable && !complete, "{context}");
+            let ignored = portable.state().expect("").ignored_wal_tail;
+            assert_eq!(ignored.is_some(), recognizable && !complete);
             if let Some(tail) = ignored {
-                assert_eq!(
-                    (tail.file_offset, tail.sequence),
-                    (end as u64, 2),
-                    "{context}"
-                );
+                assert_eq!((tail.file_offset, tail.sequence), (end as u64, 2));
             }
-            assert_eq!(
-                portable.read_wal_payloads().expect("WAL"),
-                expected,
-                "{context}"
-            );
+            assert_eq!(portable.read_wal_payloads().expect(""), expected);
 
             let path = directory
                 .path()
                 .join(format!("{confirmed_len}-{written}.rdb"));
-            std::fs::write(&path, &bytes).expect("native copy");
-            let native = EmbeddedRdbArtifact::open(&path).expect("native open");
-            assert_eq!(native.ignored_wal_tail, ignored, "{context}");
+            std::fs::write(&path, &bytes).expect("");
+            let native = EmbeddedRdbArtifact::open(&path).expect("");
+            assert_eq!(native.ignored_wal_tail, ignored);
             let appended =
                 EmbeddedRdbArtifact::append_wal_payloads(&path, std::slice::from_ref(&after))
-                    .unwrap_or_else(|error| panic!("native append, {context}: {error}"));
-            assert_eq!(appended.ignored_wal_tail, None, "{context}");
+                    .unwrap_or_else(|error| panic!("{context} {error}"));
+            assert_eq!(appended.ignored_wal_tail, None);
 
             expected.push(after.clone());
             portable
                 .append_wal_payloads(std::slice::from_ref(&after))
-                .expect("portable append");
+                .expect("");
             drop(portable);
-            let mut portable = EmbeddedRdbFile::open(MemoryFile::new(&image), "memory.rdb")
-                .expect("portable reopen");
-            assert_eq!(portable.state().expect("state").ignored_wal_tail, None);
+            let mut portable =
+                EmbeddedRdbFile::open(MemoryFile::new(&image), "memory.rdb").expect("");
+            assert_eq!(portable.state().expect("").ignored_wal_tail, None);
+            assert_eq!(portable.read_wal_payloads().expect(""), expected);
+            let native = EmbeddedRdbArtifact::open(&path).expect("");
+            assert_eq!(native.ignored_wal_tail, None);
             assert_eq!(
-                portable.read_wal_payloads().expect("WAL"),
-                expected,
-                "{context}"
-            );
-            let native = EmbeddedRdbArtifact::open(&path).expect("native reopen");
-            assert_eq!(native.ignored_wal_tail, None, "{context}");
-            assert_eq!(
-                EmbeddedRdbArtifact::read_wal_payloads(&native).expect("WAL"),
-                expected,
-                "{context}"
+                EmbeddedRdbArtifact::read_wal_payloads(&native).expect(""),
+                expected
             );
         }
     }
@@ -389,7 +365,7 @@ fn every_set_of_pages_left_by_an_interrupted_commit_recovers() {
 
 #[test]
 fn damage_before_a_complete_commit_is_refused_without_changing_the_file() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("native.rdb");
     let commits = [value(500), value(700), value(900)];
     let intact = file_with(&commits);
@@ -405,23 +381,14 @@ fn damage_before_a_complete_commit_is_refused_without_changing_the_file() {
         bytes[at] ^= 0xFF;
         let error = open_bytes(bytes.clone())
             .err()
-            .unwrap_or_else(|| panic!("{name}: opened over damaged commits"))
+            .unwrap_or_else(|| panic!("{name}"))
             .to_string();
-        assert!(
-            error.contains("wal zone of memory.rdb failed validation"),
-            "{error}"
-        );
-        assert!(
-            error.contains("red salvage --source \"memory.rdb\" --destination recovered.rdb"),
-            "{error}"
-        );
+        assert!(error.contains("wal zone of memory.rdb failed validation"));
+        assert!(error.contains("red salvage --source \"memory.rdb\" --destination recovered.rdb"));
 
-        std::fs::write(&path, &bytes).expect("native copy");
-        assert!(
-            EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"new".to_vec()]).is_err(),
-            "{name}: an append would destroy the commits after the damage"
-        );
-        assert_eq!(std::fs::read(&path).expect("native copy"), bytes, "{name}");
+        std::fs::write(&path, &bytes).expect("");
+        assert!(EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"new".to_vec()]).is_err());
+        assert_eq!(std::fs::read(&path).expect(""), bytes);
     }
 }
 
@@ -431,33 +398,26 @@ fn damage_in_the_last_commit_is_reported_and_keeps_every_earlier_commit() {
     let mut bytes = file_with(&commits);
     let last = wal_offset(&bytes) + FRAME_HEADER + commits[0].len();
     bytes[last + FRAME_HEADER + 10] ^= 0xFF;
-    let mut file = open_bytes(bytes).expect("open");
+    let mut file = open_bytes(bytes).expect("");
     assert_eq!(
-        file.read_wal_payloads().expect("WAL"),
+        file.read_wal_payloads().expect(""),
         vec![commits[0].clone()]
     );
-    let tail = file
-        .state()
-        .expect("state")
-        .ignored_wal_tail
-        .expect("the ignored commit is reported");
+    let tail = file.state().expect("").ignored_wal_tail.expect("");
     assert_eq!((tail.file_offset, tail.sequence), (last as u64, 2));
     let message = tail.to_string();
-    assert!(
-        message.contains(&format!(
-            "the last commit (sequence 2) is damaged at file offset {last} and was dropped"
-        )),
-        "{message}"
-    );
+    assert!(message.contains(&format!(
+        "the last commit (sequence 2) is damaged at file offset {last} and was dropped"
+    )));
 }
 
 #[test]
 fn damage_inside_the_published_log_length_is_refused() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("published.rdb");
-    EmbeddedRdbArtifact::create(&path).expect("create");
+    EmbeddedRdbArtifact::create(&path).expect("");
     let commits = [value(500), value(700)];
-    let state = EmbeddedRdbArtifact::append_wal_payloads(&path, &commits).expect("commits");
+    let state = EmbeddedRdbArtifact::append_wal_payloads(&path, &commits).expect("");
     let mut superblock = state.selected_superblock;
     superblock.wal_live_bytes = state.manifest.wal_live_bytes;
     superblock.wal_recovery_boundary = state.manifest.wal_recovery_boundary;
@@ -465,25 +425,25 @@ fn damage_inside_the_published_log_length_is_refused() {
         .read(true)
         .write(true)
         .open(&path)
-        .expect("file");
-    EmbeddedRdbArtifact::write_superblock_copy(&mut file, &superblock).expect("superblock");
+        .expect("");
+    EmbeddedRdbArtifact::write_superblock_copy(&mut file, &superblock).expect("");
     drop(file);
-    let intact = std::fs::read(&path).expect("bytes");
-    let open = EmbeddedRdbArtifact::open(&path).expect("open");
-    open.check_wal().expect("intact log");
+    let intact = std::fs::read(&path).expect("");
+    let open = EmbeddedRdbArtifact::open(&path).expect("");
+    open.check_wal().expect("");
     assert_eq!(
-        EmbeddedRdbArtifact::read_wal_payloads(&open).expect("WAL"),
+        EmbeddedRdbArtifact::read_wal_payloads(&open).expect(""),
         commits
     );
 
-    let first = usize::try_from(state.manifest.wal_region_offset).expect("offset");
+    let first = usize::try_from(state.manifest.wal_region_offset).expect("");
     let second = first + FRAME_HEADER + commits[0].len();
     for frame in [first, second] {
         for at in [frame, frame + FRAME_HEADER + 10] {
             let mut bytes = intact.clone();
             bytes[at] ^= 0xFF;
-            std::fs::write(&path, &bytes).expect("damage");
-            let open = EmbeddedRdbArtifact::open(&path).expect("open");
+            std::fs::write(&path, &bytes).expect("");
+            let open = EmbeddedRdbArtifact::open(&path).expect("");
             assert_eq!(open.wal_damaged_at, Some(frame as u64));
             assert_eq!(open.ignored_wal_tail, None);
             assert!(open.check_wal().is_err());
@@ -495,41 +455,41 @@ fn damage_inside_the_published_log_length_is_refused() {
 #[test]
 fn damage_in_a_commit_this_handle_confirmed_is_refused() {
     let (image, mut file) = seeded_file();
-    let end = file.state().expect("state").manifest.wal_recovery_boundary;
-    image.borrow_mut().bytes[usize::try_from(end).expect("offset") - 1] ^= 0xFF;
+    let end = file.state().expect("").manifest.wal_recovery_boundary;
+    image.borrow_mut().bytes[usize::try_from(end).expect("") - 1] ^= 0xFF;
     let error = file
         .append_wal_payloads(&[b"next".to_vec()])
         .expect_err("the damaged commit was confirmed");
-    assert!(error.to_string().contains("wal zone"), "{error}");
+    assert!(error.to_string().contains("wal zone"));
 }
 
 #[test]
 fn an_append_never_overwrites_a_commit_this_process_confirmed() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("confirmed.rdb");
-    EmbeddedRdbArtifact::create(&path).expect("create");
+    EmbeddedRdbArtifact::create(&path).expect("");
     let commits = [value(500), value(700), value(900)];
     let mut starts = Vec::new();
     for commit in &commits {
         let state = EmbeddedRdbArtifact::append_wal_payloads(&path, std::slice::from_ref(commit))
-            .expect("confirmed commit");
-        let end = usize::try_from(state.manifest.wal_recovery_boundary).expect("offset");
+            .expect("");
+        let end = usize::try_from(state.manifest.wal_recovery_boundary).expect("");
         starts.push(end - commit.len() - FRAME_HEADER);
     }
-    let intact = std::fs::read(&path).expect("bytes");
+    let intact = std::fs::read(&path).expect("");
     for frame in starts {
         for at in [frame, frame + 12, frame + 20, frame + FRAME_HEADER + 10] {
             let mut bytes = intact.clone();
             bytes[at] ^= 0xFF;
-            std::fs::write(&path, &bytes).expect("damage");
+            std::fs::write(&path, &bytes).expect("");
             let error = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"next".to_vec()])
                 .expect_err("the append would replace a confirmed commit");
-            assert!(error.to_string().contains("wal zone"), "{error}");
-            assert_eq!(std::fs::read(&path).expect("bytes"), bytes);
+            assert!(error.to_string().contains("wal zone"));
+            assert_eq!(std::fs::read(&path).expect(""), bytes);
         }
     }
-    std::fs::write(&path, &intact).expect("repair");
-    EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"next".to_vec()]).expect("intact log");
+    std::fs::write(&path, &intact).expect("");
+    EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"next".to_vec()]).expect("");
 }
 
 #[test]
@@ -540,10 +500,8 @@ fn a_damaged_page_full_of_small_commits_is_refused() {
     for at in [28, 40, FRAME_HEADER] {
         let mut bytes = intact.clone();
         bytes[second + at..second + at + PAGE].fill(0);
-        let error = open_bytes(bytes)
-            .err()
-            .unwrap_or_else(|| panic!("{at}: opened over damaged commits"));
-        assert!(error.to_string().contains("wal zone"), "{error}");
+        let error = open_bytes(bytes).err().unwrap_or_else(|| panic!("{at}"));
+        assert!(error.to_string().contains("wal zone"));
     }
 }
 
@@ -559,22 +517,22 @@ fn a_stored_value_that_looks_like_a_later_commit_does_not_lock_the_file() {
     let start = wal_offset(&bytes) + FRAME_HEADER + b"confirmed".len();
     let missing = start + FRAME_HEADER + stored.len() - 100;
     bytes[missing..missing + 100].fill(0);
-    let mut file = open_bytes(bytes).expect("open");
+    let mut file = open_bytes(bytes).expect("");
     assert_eq!(
-        file.read_wal_payloads().expect("WAL"),
+        file.read_wal_payloads().expect(""),
         vec![b"confirmed".to_vec()]
     );
-    assert!(file.state().expect("state").ignored_wal_tail.is_some());
+    assert!(file.state().expect("").ignored_wal_tail.is_some());
 }
 
 #[test]
 fn an_older_value_that_looks_like_a_later_commit_does_not_lock_the_file() {
     let image = Rc::new(RefCell::new(Image::default()));
-    let mut file = EmbeddedRdbFile::create(MemoryFile::new(&image), "memory.rdb", b"RDSTbase", 1)
-        .expect("create");
+    let mut file =
+        EmbeddedRdbFile::create(MemoryFile::new(&image), "memory.rdb", b"RDSTbase", 1).expect("");
     let checkpointed = |file: &mut EmbeddedRdbFile<MemoryFile>| {
         file.write_snapshot(b"RDSTcheckpoint", 64 * 1024)
-            .expect("checkpoint")
+            .expect("")
             .selected_superblock
             .generation
     };
@@ -585,32 +543,27 @@ fn an_older_value_that_looks_like_a_later_commit_does_not_lock_the_file() {
             stored.extend_from_slice(&frame(generation + later, sequence, b"planted"));
         }
     }
-    file.append_wal_payloads(&[stored]).expect("stored value");
+    file.append_wal_payloads(&[stored]).expect("");
     let current = checkpointed(&mut file);
     assert!((generation + 1..generation + 20).contains(&current));
     file.append_wal_payloads(&[b"confirmed".to_vec()])
-        .expect("confirmed commit");
-    let interrupted = file
-        .append_wal_payloads(&[value(2 * PAGE)])
-        .expect("last commit");
+        .expect("");
+    let interrupted = file.append_wal_payloads(&[value(2 * PAGE)]).expect("");
     drop(file);
-    let end = usize::try_from(interrupted.manifest.wal_recovery_boundary).expect("offset");
+    let end = usize::try_from(interrupted.manifest.wal_recovery_boundary).expect("");
     let start = end - 2 * PAGE - FRAME_HEADER;
     let bytes = image.borrow().durable.clone();
     let planted = frame(current, 2_000, b"planted");
-    assert!(
-        bytes.windows(planted.len()).any(|window| window == planted),
-        "the planted frame must still be in the log region"
-    );
+    assert!(bytes.windows(planted.len()).any(|window| window == planted));
     for missing in [start + PAGE..end, start + 28..end] {
         let mut bytes = bytes.clone();
         bytes[missing].fill(0);
-        let mut file = open_bytes(bytes).expect("open");
+        let mut file = open_bytes(bytes).expect("");
         assert_eq!(
-            file.read_wal_payloads().expect("WAL"),
+            file.read_wal_payloads().expect(""),
             vec![b"confirmed".to_vec()]
         );
-        assert!(file.state().expect("state").ignored_wal_tail.is_some());
+        assert!(file.state().expect("").ignored_wal_tail.is_some());
     }
 }
 
@@ -636,14 +589,14 @@ fn action(name_len: usize, seed: u8) -> Vec<u8> {
             .map(|byte| char::from(b'a' + byte.wrapping_add(seed) % 26))
             .collect(),
     })
-    .expect("action")
+    .expect("")
 }
 
 fn batch(name_len: usize) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let actions: Vec<Vec<u8>> = (0..4).map(|seed| action(name_len, seed)).collect();
     let payloads = vec![
         actions[0].clone(),
-        encode_store_wal_tx_batch(&actions[1..3]).expect("envelope"),
+        encode_store_wal_tx_batch(&actions[1..3]).expect(""),
         actions[3].clone(),
     ];
     (payloads, actions)
@@ -666,9 +619,9 @@ fn one_append_is_recovered_completely_or_not_at_all() {
     let old = file_with(std::slice::from_ref(&first));
     for name_len in [30, 3000] {
         let (payloads, actions) = batch(name_len);
-        let mut file = open_bytes(old.clone()).expect("open");
-        let state = file.append_wal_payloads(&payloads).expect("one append");
-        let live_bytes = EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads).expect("length");
+        let mut file = open_bytes(old.clone()).expect("");
+        let state = file.append_wal_payloads(&payloads).expect("");
+        let live_bytes = EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads).expect("");
         assert_eq!(
             state.manifest.wal_live_bytes,
             (FRAME_HEADER + first.len()) as u64 + live_bytes
@@ -688,15 +641,15 @@ fn one_append_is_recovered_completely_or_not_at_all() {
                 expected.extend_from_slice(&actions);
             }
             let mut file = open_bytes(bytes).unwrap_or_else(|error| panic!("{context}: {error}"));
-            let payloads = file.read_wal_payloads().expect("WAL");
-            assert_eq!(recovered_actions(&payloads), expected, "{context}");
+            let payloads = file.read_wal_payloads().expect("");
+            assert_eq!(recovered_actions(&payloads), expected);
             file.append_wal_payloads(std::slice::from_ref(&next))
-                .expect("next commit");
+                .expect("");
             expected.push(next.clone());
             let bytes = file.into_inner().image.borrow().durable.clone();
-            let mut file = open_bytes(bytes).expect("reopen");
-            let payloads = file.read_wal_payloads().expect("WAL");
-            assert_eq!(recovered_actions(&payloads), expected, "{context}");
+            let mut file = open_bytes(bytes).expect("");
+            let payloads = file.read_wal_payloads().expect("");
+            assert_eq!(recovered_actions(&payloads), expected);
         };
         let step = if name_len < 100 { 1 } else { 97 };
         for cut in (start..=end).filter(|cut| (cut - start) % step == 0 || end - cut < 4) {
@@ -728,9 +681,8 @@ fn sharing_a_frame_never_needs_more_space() {
             .map(|payload| (FRAME_HEADER + payload.len()) as u64)
             .sum()
     };
-    let shared = |payloads: &[Vec<u8>]| {
-        EmbeddedRdbArtifact::wal_payloads_encoded_len(payloads).expect("length")
-    };
+    let shared =
+        |payloads: &[Vec<u8>]| EmbeddedRdbArtifact::wal_payloads_encoded_len(payloads).expect("");
     let (payloads, _) = batch(700);
     for end in 2..=payloads.len() {
         assert!(shared(&payloads[..end]) < separate(&payloads[..end]));
@@ -741,11 +693,10 @@ fn sharing_a_frame_never_needs_more_space() {
     for (missing, fits) in [(0, true), (1, false)] {
         let image = Rc::new(RefCell::new(Image::default()));
         let mut file =
-            EmbeddedRdbFile::create(MemoryFile::new(&image), "memory.rdb", &[], 1).expect("create");
-        let region = file.state().expect("state").manifest.wal_region_bytes;
-        let filler = usize::try_from(region - needed + missing).expect("length") - FRAME_HEADER;
-        file.append_wal_payloads(&[vec![0xA5; filler]])
-            .expect("fill the log");
+            EmbeddedRdbFile::create(MemoryFile::new(&image), "memory.rdb", &[], 1).expect("");
+        let region = file.state().expect("").manifest.wal_region_bytes;
+        let filler = usize::try_from(region - needed + missing).expect("") - FRAME_HEADER;
+        file.append_wal_payloads(&[vec![0xA5; filler]]).expect("");
         let before = image.borrow().bytes.clone();
         match file.append_wal_payloads(&payloads) {
             Ok(state) => {
@@ -753,8 +704,8 @@ fn sharing_a_frame_never_needs_more_space() {
                 assert_eq!(state.manifest.wal_live_bytes, region);
             }
             Err(error) => {
-                assert!(!fits, "{error}");
-                assert!(error.to_string().contains("wal region full"), "{error}");
+                assert!(!fits);
+                assert!(error.to_string().contains("wal region full"));
                 assert_eq!(image.borrow().bytes, before);
             }
         }

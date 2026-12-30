@@ -8,7 +8,7 @@ const ASK: &str = "ASK 'What is the status and city of traveler Alice?' STRICT O
 
 #[test]
 fn two_reads_combine_independent_sources_and_preserve_the_final_query() {
-    let _env = env_lock().lock().expect("env lock");
+    let _env = env_lock().lock().expect("");
     let stub = ScriptedStub::start(vec![
         PLAN.into(),
         DRAFT.into(),
@@ -67,7 +67,7 @@ fn two_reads_combine_independent_sources_and_preserve_the_final_query() {
 
 #[test]
 fn one_step_cannot_read_again_and_invalid_edits_preserve_the_answer() {
-    let _env = env_lock().lock().expect("env lock");
+    let _env = env_lock().lock().expect("");
     let stub = ScriptedStub::start(vec![
         PLAN.into(),
         DRAFT.into(),
@@ -101,7 +101,7 @@ fn one_step_cannot_read_again_and_invalid_edits_preserve_the_answer() {
 
 #[test]
 fn usd_budget_covers_planning_synthesis_review_and_retries_per_turn() {
-    let _env = env_lock().lock().expect("env lock");
+    let _env = env_lock().lock().expect("");
     let stub = ScriptedStub::start(vec![
         PLAN.into(),
         DRAFT.into(),
@@ -131,7 +131,7 @@ fn usd_budget_covers_planning_synthesis_review_and_retries_per_turn() {
     let before = stub.request_count();
     let rejected = |query: &str| {
         let error = rt.execute_query(query).expect_err("must reject");
-        assert!(error.to_string().contains("budget_usd"), "{error}");
+        assert!(error.to_string().contains("budget_usd"));
     };
     rejected(&format!("{ASK} PLAN BUDGET 0"));
     assert_eq!(stub.request_count(), before);
@@ -160,7 +160,7 @@ fn usd_budget_covers_planning_synthesis_review_and_retries_per_turn() {
 
 #[test]
 fn retrieval_shares_planner_spend_and_cache_hits_need_no_model_budget() {
-    let _env = env_lock().lock().expect("env lock");
+    let _env = env_lock().lock().expect("");
     let stub = ScriptedStub::start(vec![
         r#"{"intent":"synthesis","query":null,"rationale":"summarize travelers"}"#.into(),
         DRAFT.into(),
@@ -184,7 +184,7 @@ fn retrieval_shares_planner_spend_and_cache_hits_need_no_model_budget() {
     let error = rt
         .execute_query(&format!("{query} BUDGET 0.004010"))
         .expect_err("the planner has spent the available output budget");
-    assert!(error.to_string().contains("budget_usd"), "{error}");
+    assert!(error.to_string().contains("budget_usd"));
     assert_eq!(stub.chat_bodies().len(), 1);
 
     exec(&rt, "SET CONFIG ai.ask.planner = false");
@@ -203,7 +203,7 @@ fn retrieval_shares_planner_spend_and_cache_hits_need_no_model_budget() {
 
 #[test]
 fn effort_controls_planner_rounds_under_the_server_cap() {
-    let _env = env_lock().lock().expect("env lock");
+    let _env = env_lock().lock().expect("");
     let discover = r#"{"intent":"factual","query":null,"tool":{"name":"reddb_find_field","arguments":{"field":"name"}},"rationale":"find the name"}"#;
     let stub = ScriptedStub::start(vec![
         discover.into(),
@@ -238,15 +238,15 @@ fn effort_controls_planner_rounds_under_the_server_cap() {
         let record = &result.result.records[0];
         assert_eq!(text(record, "answer").as_deref(), Some(DRAFT));
         let trace = json(record, "reasoning");
-        assert_eq!(trace["max_plan_steps"].as_u64(), Some(limit), "{clause}");
-        assert_eq!(trace["executed_steps"].as_u64(), Some(used), "{clause}");
+        assert_eq!(trace["max_plan_steps"].as_u64(), Some(limit));
+        assert_eq!(trace["executed_steps"].as_u64(), Some(used));
     }
     assert_eq!(stub.chat_bodies().len(), 8);
 }
 
 #[test]
 fn systemone_never_switches_the_selected_provider() {
-    let _env = env_lock().lock().expect("env lock");
+    let _env = env_lock().lock().expect("");
     let stub = ScriptedStub::start(vec![PLAN.into(), DRAFT.into()]);
     let _p = EnvVarGuard::set("REDDB_AI_PROVIDER", "openai");
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));

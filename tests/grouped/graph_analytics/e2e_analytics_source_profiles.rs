@@ -10,7 +10,7 @@ fn null_or_text<'a>(row: &'a reddb::storage::query::UnifiedRecord, field: &str) 
     match row.get(field) {
         Some(Value::Null) => None,
         Some(Value::Text(value)) => Some(value.as_ref()),
-        other => panic!("expected {field} text or null, got {other:?} in {row:?}"),
+        other => panic!("{field} {other:?} {row:?}"),
     }
 }
 
@@ -57,10 +57,7 @@ fn analytics_source_profile_persists_and_keeps_backing_collection_writable() {
         &rt,
         "SELECT name FROM red.collections WHERE name = 'product_events'",
     );
-    assert!(
-        collections.result.records.is_empty(),
-        "analytics source profile must not create a raw collection"
-    );
+    assert!(collections.result.records.is_empty());
 
     let reopened = checkpoint_and_reopen(&path, rt);
     let persisted = exec(
@@ -80,7 +77,7 @@ fn analytics_source_profile_persists_and_keeps_backing_collection_writable() {
 
 #[test]
 fn analytics_source_profile_validates_backing_collection_and_fields() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     exec(
         &rt,
         "CREATE TABLE events (ts INTEGER, event_name TEXT, actor_id TEXT)",
@@ -99,9 +96,6 @@ fn analytics_source_profile_validates_backing_collection_and_fields() {
             .execute_query(sql)
             .expect_err(&format!("{sql} should fail"))
             .to_string();
-        assert!(
-            err.contains("analytics source"),
-            "expected clear analytics source error for {sql}, got {err}"
-        );
+        assert!(err.contains("analytics source"));
     }
 }

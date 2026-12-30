@@ -1,6 +1,5 @@
 use super::error::ParseError;
-use super::Parser;
-use super::PlaceholderMode;
+use super::{Parser, PlaceholderMode};
 use crate::ast::{BinOp, Expr, ExprSubquery, FieldRef, QueryExpr, Span, TableSource, UnaryOp};
 use crate::lexer::Token;
 use reddb_types::types::{DataType, Value};
@@ -1752,8 +1751,8 @@ mod tests {
     use crate::ast::FieldRef;
 
     fn parse(input: &str) -> Expr {
-        let mut parser = Parser::new(input).expect("lexer init");
-        let expr = parser.parse_expr().expect("parse_expr");
+        let mut parser = Parser::new(input).expect("");
+        let expr = parser.parse_expr().expect("");
         expr
     }
 
@@ -1765,7 +1764,7 @@ mod tests {
                 value: Value::Integer(42),
                 ..
             } => {}
-            other => panic!("expected Integer(42), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -1777,7 +1776,7 @@ mod tests {
                 value: Value::Float(f),
                 ..
             } => assert!((f - 3.14).abs() < 1e-9),
-            other => panic!("expected float literal, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -1789,7 +1788,7 @@ mod tests {
                 value: Value::Text(ref s),
                 ..
             } if s.as_ref() == "hello" => {}
-            other => panic!("expected Text(hello), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -1828,7 +1827,7 @@ mod tests {
             } => {
                 assert_eq!(column, "user_id");
             }
-            other => panic!("expected column, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -1841,10 +1840,10 @@ mod tests {
             ..
         } = e
         else {
-            panic!("root must be Add");
+            panic!();
         };
         let Expr::BinaryOp { op: BinOp::Mul, .. } = *rhs else {
-            panic!("rhs must be Mul");
+            panic!();
         };
     }
 
@@ -1857,10 +1856,10 @@ mod tests {
             ..
         } = e
         else {
-            panic!("root must be Sub");
+            panic!();
         };
         let Expr::BinaryOp { op: BinOp::Sub, .. } = *lhs else {
-            panic!("lhs must be Sub (left-assoc)");
+            panic!();
         };
     }
 
@@ -1873,10 +1872,10 @@ mod tests {
             ..
         } = e
         else {
-            panic!("root must be Mul");
+            panic!();
         };
         let Expr::BinaryOp { op: BinOp::Add, .. } = *lhs else {
-            panic!("lhs must be Add");
+            panic!();
         };
     }
 
@@ -1890,7 +1889,7 @@ mod tests {
             ..
         } = e
         else {
-            panic!("root must be Eq");
+            panic!();
         };
         assert!(matches!(*lhs, Expr::BinaryOp { op: BinOp::Add, .. }));
         assert!(matches!(*rhs, Expr::BinaryOp { op: BinOp::Sub, .. }));
@@ -1903,7 +1902,7 @@ mod tests {
             op: BinOp::Or, rhs, ..
         } = e
         else {
-            panic!("root must be Or");
+            panic!();
         };
         assert!(matches!(*rhs, Expr::BinaryOp { op: BinOp::And, .. }));
     }
@@ -1915,7 +1914,7 @@ mod tests {
             op: UnaryOp::Neg, ..
         } = e
         else {
-            panic!("expected unary Neg");
+            panic!();
         };
     }
 
@@ -1926,7 +1925,7 @@ mod tests {
             op: UnaryOp::Not, ..
         } = e
         else {
-            panic!("expected unary Not");
+            panic!();
         };
     }
 
@@ -1937,7 +1936,7 @@ mod tests {
             op: BinOp::Concat, ..
         } = e
         else {
-            panic!("expected Concat");
+            panic!();
         };
     }
 
@@ -1945,7 +1944,7 @@ mod tests {
     fn cast_expr() {
         let e = parse("CAST(age AS TEXT)");
         let Expr::Cast { target, .. } = e else {
-            panic!("expected Cast");
+            panic!();
         };
         assert_eq!(target, DataType::Text);
     }
@@ -1957,7 +1956,7 @@ mod tests {
             branches, else_, ..
         } = e
         else {
-            panic!("expected Case");
+            panic!();
         };
         assert_eq!(branches.len(), 2);
         assert!(else_.is_some());
@@ -1970,13 +1969,13 @@ mod tests {
             branches, else_, ..
         } = e
         else {
-            panic!("expected Case");
+            panic!();
         };
         assert_eq!(branches.len(), 2);
         assert!(else_.is_some());
         for (cond, _) in &branches {
             let Expr::BinaryOp { op, lhs, .. } = cond else {
-                panic!("expected desugared equality condition");
+                panic!();
             };
             assert_eq!(*op, BinOp::Eq);
             assert!(matches!(**lhs, Expr::Column { .. }));
@@ -2006,7 +2005,7 @@ mod tests {
             ..
         } = e
         else {
-            panic!("expected Between");
+            panic!();
         };
         assert!(!negated);
         assert!(matches!(*target, Expr::Column { .. }));
@@ -2018,7 +2017,7 @@ mod tests {
     fn not_between_negates() {
         let e = parse("temp NOT BETWEEN 0 AND 100");
         let Expr::Between { negated: true, .. } = e else {
-            panic!("expected negated Between");
+            panic!();
         };
     }
 
@@ -2029,7 +2028,7 @@ mod tests {
             values, negated, ..
         } = e
         else {
-            panic!("expected InList");
+            panic!();
         };
         assert!(!negated);
         assert_eq!(values.len(), 3);
@@ -2039,7 +2038,7 @@ mod tests {
     fn not_in_list() {
         let e = parse("status NOT IN (1, 2)");
         let Expr::InList { negated: true, .. } = e else {
-            panic!("expected negated InList");
+            panic!();
         };
     }
 
@@ -2047,7 +2046,7 @@ mod tests {
     fn function_call_with_args() {
         let e = parse("UPPER(name)");
         let Expr::FunctionCall { name, args, .. } = e else {
-            panic!("expected FunctionCall");
+            panic!();
         };
         assert_eq!(name, "UPPER");
         assert_eq!(args.len(), 1);
@@ -2057,7 +2056,7 @@ mod tests {
     fn nested_function_call() {
         let e = parse("COALESCE(a, UPPER(b))");
         let Expr::FunctionCall { name, args, .. } = e else {
-            panic!("expected FunctionCall");
+            panic!();
         };
         assert_eq!(name, "COALESCE");
         assert_eq!(args.len(), 2);
@@ -2068,14 +2067,12 @@ mod tests {
     fn duration_literal_parses_as_text() {
         let e = parse("time_bucket(5m)");
         let Expr::FunctionCall { name, args, .. } = e else {
-            panic!("expected FunctionCall, got {e:?}");
+            panic!("{e:?}");
         };
         assert_eq!(name.to_uppercase(), "TIME_BUCKET");
         assert_eq!(args.len(), 1);
         assert!(
-            matches!(&args[0], Expr::Literal { value: Value::Text(s), .. } if s.as_ref() == "5m"),
-            "expected Text(\"5m\"), got {:?}",
-            args[0]
+            matches!(&args[0], Expr::Literal { value: Value::Text(s), .. } if s.as_ref() == "5m")
         );
     }
 
@@ -2084,7 +2081,7 @@ mod tests {
         let e = parse("$1");
         match e {
             Expr::Parameter { index: 0, .. } => {}
-            other => panic!("expected Parameter(0), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -2093,7 +2090,7 @@ mod tests {
         let e = parse("$7");
         match e {
             Expr::Parameter { index: 6, .. } => {}
-            other => panic!("expected Parameter(6), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -2105,7 +2102,7 @@ mod tests {
                 value: Value::Text(s),
                 ..
             } if s.as_ref() == "$1" => {}
-            other => panic!("expected text literal '$1', got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -2116,7 +2113,7 @@ mod tests {
             op: BinOp::Eq, rhs, ..
         } = e
         else {
-            panic!("root must be Eq");
+            panic!();
         };
         assert!(matches!(*rhs, Expr::Parameter { index: 0, .. }));
     }
@@ -2125,15 +2122,14 @@ mod tests {
     fn some_quantifier_keeps_quoted_function_calls() {
         for (sql, quantified) in [("id = SOME($1)", true), (r#"id = "SOME"($1)"#, false)] {
             let Expr::BinaryOp { rhs, .. } = parse(sql) else {
-                panic!("expected comparison expression");
+                panic!();
             };
             assert_eq!(rhs.any_array_operand().is_some(), quantified);
 
-            let mut parser = Parser::new(sql).expect("lexer");
-            let crate::ast::Filter::CompareExpr { rhs, .. } =
-                parser.parse_filter().expect("comparison filter")
+            let mut parser = Parser::new(sql).expect("");
+            let crate::ast::Filter::CompareExpr { rhs, .. } = parser.parse_filter().expect("")
             else {
-                panic!("expected comparison filter");
+                panic!();
             };
             assert_eq!(rhs.any_array_operand().is_some(), quantified);
         }
@@ -2141,7 +2137,7 @@ mod tests {
 
     #[test]
     fn placeholder_zero_rejected() {
-        let mut parser = Parser::new("$0").expect("lexer");
+        let mut parser = Parser::new("$0").expect("");
         let err = parser.parse_expr().unwrap_err();
         assert!(err.to_string().contains("placeholder"));
     }
@@ -2151,7 +2147,7 @@ mod tests {
         let e = parse("?");
         match e {
             Expr::Parameter { index: 0, .. } => {}
-            other => panic!("expected Parameter(0), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -2160,13 +2156,13 @@ mod tests {
         let e = parse("?7");
         match e {
             Expr::Parameter { index: 6, .. } => {}
-            other => panic!("expected Parameter(6), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
     #[test]
     fn placeholder_question_numbered_zero_rejected() {
-        let mut parser = Parser::new("?0").expect("lexer");
+        let mut parser = Parser::new("?0").expect("");
         let err = parser.parse_expr().unwrap_err();
         assert!(err.to_string().contains("placeholder"));
     }
@@ -2181,7 +2177,7 @@ mod tests {
             ..
         } = e
         else {
-            panic!("root must be And");
+            panic!();
         };
         let Expr::BinaryOp {
             op: BinOp::Eq,
@@ -2189,7 +2185,7 @@ mod tests {
             ..
         } = *lhs
         else {
-            panic!("lhs must be Eq");
+            panic!();
         };
         assert!(matches!(*r1, Expr::Parameter { index: 0, .. }));
         let Expr::BinaryOp {
@@ -2198,7 +2194,7 @@ mod tests {
             ..
         } = *rhs
         else {
-            panic!("rhs must be Eq");
+            panic!();
         };
         assert!(matches!(*r2, Expr::Parameter { index: 1, .. }));
     }
@@ -2211,37 +2207,31 @@ mod tests {
                 value: Value::Text(s),
                 ..
             } if s.as_ref() == "?" => {}
-            other => panic!("expected text literal '?', got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
     #[test]
     fn placeholder_mixing_question_then_dollar_rejected() {
-        let mut parser = Parser::new("id = ? AND x = $2").expect("lexer");
-        let err = parser.parse_expr().err().expect("should fail");
-        assert!(
-            err.to_string().contains("mix"),
-            "expected mixing error, got: {err}"
-        );
+        let mut parser = Parser::new("id = ? AND x = $2").expect("");
+        let err = parser.parse_expr().err().expect("");
+        assert!(err.to_string().contains("mix"));
     }
 
     #[test]
     fn placeholder_mixing_dollar_then_question_rejected() {
-        let mut parser = Parser::new("id = $1 AND x = ?").expect("lexer");
-        let err = parser.parse_expr().err().expect("should fail");
-        assert!(
-            err.to_string().contains("mix"),
-            "expected mixing error, got: {err}"
-        );
+        let mut parser = Parser::new("id = $1 AND x = ?").expect("");
+        let err = parser.parse_expr().err().expect("");
+        assert!(err.to_string().contains("mix"));
     }
 
     #[test]
     fn placeholder_question_in_comment_ignored() {
-        let mut parser = Parser::new("-- ? ignored\n  ?").expect("lexer");
-        let e = parser.parse_expr().expect("parse_expr");
+        let mut parser = Parser::new("-- ? ignored\n  ?").expect("");
+        let e = parser.parse_expr().expect("");
         match e {
             Expr::Parameter { index: 0, .. } => {}
-            other => panic!("expected Parameter(0), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -2273,7 +2263,7 @@ mod tests {
         ] {
             let mut parser = Parser::new(input).unwrap();
             let Expr::Column { field, .. } = parser.parse_expr().unwrap() else {
-                panic!("expected column for {input}");
+                panic!("{input}");
             };
             assert_eq!(
                 field,
@@ -2291,10 +2281,7 @@ mod tests {
         assert!(matches!(parse("red.lca(name, name)"),
             Expr::FunctionCall { name, .. } if name == "red.lca"));
         for invalid in ["a.", "a..b", "a.b.", r#"a."b.c""#] {
-            assert!(
-                crate::parse(&format!("SELECT {invalid}")).is_err(),
-                "{invalid}"
-            );
+            assert!(crate::parse(&format!("SELECT {invalid}")).is_err());
         }
     }
 
@@ -2311,14 +2298,11 @@ mod tests {
             (r#"items[0]."Unit Price""#, "", "items[0].Unit Price"),
         ] {
             let mut parser = Parser::new(input).unwrap();
-            assert!(
-                matches!(
-                    parser.parse_expr().unwrap(),
-                    Expr::Column { field: FieldRef::TableColumn { table: t, column: c }, .. }
-                        if t == table && c == column
-                ),
-                "{input}"
-            );
+            assert!(matches!(
+                parser.parse_expr().unwrap(),
+                Expr::Column { field: FieldRef::TableColumn { table: t, column: c }, .. }
+                    if t == table && c == column
+            ));
             assert_eq!(parser.peek(), &Token::Eof);
         }
         for input in [
@@ -2327,13 +2311,10 @@ mod tests {
             "nums[n + 1]",
             "(ARRAY[7,8]::integer[])[1]",
         ] {
-            assert!(
-                matches!(
-                    parse(input),
-                    Expr::FunctionCall { name, .. } if name == reddb_types::sql_array::ARRAY_SUBSCRIPT
-                ),
-                "{input}"
-            );
+            assert!(matches!(
+                parse(input),
+                Expr::FunctionCall { name, .. } if name == reddb_types::sql_array::ARRAY_SUBSCRIPT
+            ));
         }
         for input in [
             "items[-1].sku",
@@ -2344,7 +2325,7 @@ mod tests {
             r#"items[0]."a.b""#,
             r#"items[0].details."sku[0]""#,
         ] {
-            assert!(crate::parse(&format!("SELECT {input}")).is_err(), "{input}");
+            assert!(crate::parse(&format!("SELECT {input}")).is_err());
         }
     }
 
@@ -2380,7 +2361,7 @@ mod tests {
         ] {
             let e = parse(input);
             let Expr::FunctionCall { name, args, .. } = e else {
-                panic!("expected FunctionCall for {input}");
+                panic!("{input}");
             };
             assert_eq!(name, expected);
             assert!(args.is_empty());
@@ -2399,9 +2380,9 @@ mod tests {
         ] {
             let e = parse(input);
             let Expr::FunctionCall { args, .. } = e else {
-                panic!("expected FunctionCall for {input}");
+                panic!("{input}");
             };
-            assert_eq!(args.len(), expected_len, "{input}");
+            assert_eq!(args.len(), expected_len);
         }
     }
 
@@ -2409,7 +2390,7 @@ mod tests {
     fn count_distinct_lowers_to_count_distinct_function() {
         let e = parse("COUNT(DISTINCT user_id)");
         let Expr::FunctionCall { name, args, .. } = e else {
-            panic!("expected FunctionCall");
+            panic!();
         };
         assert_eq!(name, "COUNT_DISTINCT");
         assert_eq!(args.len(), 1);
@@ -2430,7 +2411,7 @@ mod tests {
         ] {
             let e = parse(input);
             let Expr::FunctionCall { name, args, .. } = e else {
-                panic!("expected FunctionCall for {input}");
+                panic!("{input}");
             };
             assert_eq!(name, expected_name);
             assert!(matches!(
@@ -2442,7 +2423,7 @@ mod tests {
 
     #[test]
     fn dollar_ref_rejects_unknown_namespace() {
-        let mut parser = Parser::new("$tenant.id").expect("lexer");
+        let mut parser = Parser::new("$tenant.id").expect("");
         let err = parser
             .parse_expr()
             .expect_err("unknown namespace should fail");
@@ -2453,7 +2434,7 @@ mod tests {
     fn config_and_kv_bare_path_args_lowercase_to_text() {
         let e = parse("CONFIG(AI.Default.Provider, 'openai')");
         let Expr::FunctionCall { name, args, .. } = e else {
-            panic!("expected FunctionCall");
+            panic!();
         };
         assert_eq!(name, "CONFIG");
         assert_eq!(args.len(), 2);
@@ -2469,7 +2450,7 @@ mod tests {
 
         let e = parse("KV(cfg, default.role, LOWER(name))");
         let Expr::FunctionCall { name, args, .. } = e else {
-            panic!("expected FunctionCall");
+            panic!();
         };
         assert_eq!(name, "KV");
         assert!(matches!(
@@ -2485,7 +2466,7 @@ mod tests {
 
     #[test]
     fn cast_rejects_unknown_type_name() {
-        let mut parser = Parser::new("CAST(age AS BOGUS_TYPE)").expect("lexer");
+        let mut parser = Parser::new("CAST(age AS BOGUS_TYPE)").expect("");
         let err = parser
             .parse_expr()
             .expect_err("unknown cast target should fail");
@@ -2496,41 +2477,41 @@ mod tests {
     fn trim_position_and_substring_sql_forms_lower_to_function_args() {
         let e = parse("TRIM(LEADING 'x' FROM name)");
         let Expr::FunctionCall { name, args, .. } = e else {
-            panic!("expected trim function");
+            panic!();
         };
         assert_eq!(name, "LTRIM");
         assert_eq!(args.len(), 2);
 
         let e = parse("TRIM(TRAILING FROM name)");
         let Expr::FunctionCall { name, args, .. } = e else {
-            panic!("expected trim function");
+            panic!();
         };
         assert_eq!(name, "RTRIM");
         assert_eq!(args.len(), 1);
 
         let e = parse("POSITION('x' IN name)");
         let Expr::FunctionCall { name, args, .. } = e else {
-            panic!("expected position function");
+            panic!();
         };
         assert_eq!(name, "POSITION");
         assert_eq!(args.len(), 2);
 
         let e = parse("POSITION('x', name)");
         let Expr::FunctionCall { args, .. } = e else {
-            panic!("expected position function");
+            panic!();
         };
         assert_eq!(args.len(), 2);
 
         let e = parse("SUBSTRING(name FROM 2 FOR 3)");
         let Expr::FunctionCall { name, args, .. } = e else {
-            panic!("expected substring function");
+            panic!();
         };
         assert_eq!(name, "SUBSTRING");
         assert_eq!(args.len(), 3);
 
         let e = parse("SUBSTRING(name FOR 3)");
         let Expr::FunctionCall { args, .. } = e else {
-            panic!("expected substring function");
+            panic!();
         };
         assert_eq!(args.len(), 3);
         assert!(matches!(
@@ -2546,20 +2527,20 @@ mod tests {
     fn postfix_in_accepts_subquery_and_empty_list() {
         let e = parse("id IN (SELECT user_id FROM users)");
         let Expr::InList { values, .. } = e else {
-            panic!("expected InList");
+            panic!();
         };
         assert!(matches!(&values[..], [Expr::Subquery { .. }]));
 
         let e = parse("id IN ()");
         let Expr::InList { values, .. } = e else {
-            panic!("expected InList");
+            panic!();
         };
         assert!(values.is_empty());
     }
 
     #[test]
     fn postfix_not_requires_between_or_in() {
-        let mut parser = Parser::new("status NOT NULL").expect("lexer");
+        let mut parser = Parser::new("status NOT NULL").expect("");
         let err = parser.parse_expr().expect_err("postfix NOT should fail");
         assert!(err.to_string().contains("BETWEEN or IN"));
     }
@@ -2571,25 +2552,22 @@ mod tests {
             "CASE WHEN a = 1 'one' END",
             "CASE WHEN a = 1 THEN 'one'",
         ] {
-            let mut parser = Parser::new(input).expect("lexer");
-            assert!(
-                parser.parse_expr().is_err(),
-                "expected CASE parse failure for {input}"
-            );
+            let mut parser = Parser::new(input).expect("");
+            assert!(parser.parse_expr().is_err());
         }
     }
 
     #[test]
     fn span_tracks_token_range() {
-        let mut parser = Parser::new("123 + 456").expect("lexer");
-        let e = parser.parse_expr().expect("parse_expr");
+        let mut parser = Parser::new("123 + 456").expect("");
+        let e = parser.parse_expr().expect("");
         let span = e.span();
-        assert!(!span.is_synthetic(), "root span must be real");
+        assert!(!span.is_synthetic());
         assert!(span.start.offset < span.end.offset);
     }
 
     fn try_parse(input: &str) -> Result<Expr, ParseError> {
-        let mut parser = Parser::new(input).expect("lexer init");
+        let mut parser = Parser::new(input).expect("");
         parser.parse_expr()
     }
 
@@ -2600,7 +2578,7 @@ mod tests {
             name, args, window, ..
         } = e
         else {
-            panic!("expected WindowFunctionCall");
+            panic!();
         };
         assert_eq!(name.to_uppercase(), "LAG");
         assert_eq!(args.len(), 1);
@@ -2617,7 +2595,7 @@ mod tests {
             name, args, window, ..
         } = e
         else {
-            panic!("expected WindowFunctionCall");
+            panic!();
         };
         assert_eq!(name.to_uppercase(), "ROW_NUMBER");
         assert!(args.is_empty());
@@ -2633,10 +2611,10 @@ mod tests {
              ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)",
         );
         let Expr::WindowFunctionCall { name, window, .. } = e else {
-            panic!("expected WindowFunctionCall");
+            panic!();
         };
         assert_eq!(name.to_uppercase(), "SUM");
-        let frame = window.frame.expect("frame present");
+        let frame = window.frame.expect("");
         assert!(matches!(frame.unit, crate::ast::WindowFrameUnit::Rows));
         assert!(matches!(
             frame.start,
@@ -2652,7 +2630,7 @@ mod tests {
     fn window_rank_order_desc_multiple_keys() {
         let e = parse("RANK() OVER (ORDER BY score DESC, ts)");
         let Expr::WindowFunctionCall { window, .. } = e else {
-            panic!("expected WindowFunctionCall");
+            panic!();
         };
         assert_eq!(window.order_by.len(), 2);
         assert!(!window.order_by[0].ascending);
@@ -2666,9 +2644,9 @@ mod tests {
              RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)",
         );
         let Expr::WindowFunctionCall { window, .. } = e else {
-            panic!("expected WindowFunctionCall");
+            panic!();
         };
-        let frame = window.frame.expect("frame present");
+        let frame = window.frame.expect("");
         assert!(matches!(frame.unit, crate::ast::WindowFrameUnit::Range));
         assert!(matches!(
             frame.start,
@@ -2684,12 +2662,9 @@ mod tests {
     fn window_rejects_non_window_function() {
         let err = try_parse("UPPER(name) OVER (PARTITION BY id)")
             .err()
-            .expect("should reject scalar OVER");
+            .expect("");
         let msg = err.to_string();
-        assert!(
-            msg.contains("UPPER") || msg.contains("upper"),
-            "error should mention function name, got: {msg}"
-        );
+        assert!(msg.contains("UPPER") || msg.contains("upper"));
         assert!(msg.to_ascii_uppercase().contains("OVER") || msg.contains("window"));
     }
 
@@ -2697,24 +2672,18 @@ mod tests {
     fn window_rejects_missing_open_paren() {
         let err = try_parse("LAG(ts) OVER PARTITION BY user_id")
             .err()
-            .expect("should reject");
+            .expect("");
         let msg = err.to_string();
-        assert!(
-            msg.contains("(") || msg.to_ascii_uppercase().contains("EXPECTED"),
-            "got: {msg}"
-        );
+        assert!(msg.contains("(") || msg.to_ascii_uppercase().contains("EXPECTED"));
     }
 
     #[test]
     fn window_rejects_invalid_frame_syntax() {
         let err = try_parse("LAG(ts) OVER (ORDER BY ts ROWS CURRENT)")
             .err()
-            .expect("should reject");
+            .expect("");
         let msg = err.to_string();
-        assert!(
-            !msg.is_empty(),
-            "expected non-empty error for malformed frame"
-        );
+        assert!(!msg.is_empty());
     }
 
     #[test]
@@ -2724,7 +2693,7 @@ mod tests {
             name, window, args, ..
         } = e
         else {
-            panic!("expected WindowFunctionCall");
+            panic!();
         };
         assert_eq!(name.to_uppercase(), "FIRST_VALUE");
         assert_eq!(args.len(), 1);
@@ -2736,7 +2705,7 @@ mod tests {
     fn window_order_nulls_first_and_last() {
         let e = parse("SUM(x) OVER (ORDER BY score ASC NULLS FIRST, ts DESC NULLS LAST)");
         let Expr::WindowFunctionCall { window, .. } = e else {
-            panic!("expected WindowFunctionCall");
+            panic!();
         };
         assert_eq!(window.order_by.len(), 2);
         assert!(window.order_by[0].ascending);
@@ -2749,9 +2718,9 @@ mod tests {
     fn window_single_bound_frames() {
         let e = parse("SUM(x) OVER (ORDER BY ts ROWS 3 PRECEDING)");
         let Expr::WindowFunctionCall { window, .. } = e else {
-            panic!("expected WindowFunctionCall");
+            panic!();
         };
-        let frame = window.frame.expect("frame");
+        let frame = window.frame.expect("");
         assert!(matches!(
             frame.start,
             crate::ast::WindowFrameBound::Preceding(_)
@@ -2760,9 +2729,9 @@ mod tests {
 
         let e = parse("SUM(x) OVER (ORDER BY ts RANGE 1 FOLLOWING)");
         let Expr::WindowFunctionCall { window, .. } = e else {
-            panic!("expected WindowFunctionCall");
+            panic!();
         };
-        let frame = window.frame.expect("frame");
+        let frame = window.frame.expect("");
         assert!(matches!(
             frame.start,
             crate::ast::WindowFrameBound::Following(_)
@@ -2778,7 +2747,7 @@ mod tests {
             "SUM(x) OVER (ORDER BY score ROWS 3)",
         ] {
             let err = try_parse(input).expect_err("window syntax should fail");
-            assert!(!err.to_string().is_empty(), "{input}");
+            assert!(!err.to_string().is_empty());
         }
     }
 
@@ -2792,16 +2761,15 @@ mod tests {
             "SELECT id, flag FROM t ORDER BY (flag IS UNKNOWN) DESC, (flag IS NOT UNKNOWN) ASC",
             "SELECT id FROM t WHERE flag IS TRUE AND (other IS NOT FALSE)",
         ] {
-            let parsed = crate::parser::parse(sql)
-                .unwrap_or_else(|err| panic!("failed to parse {sql:?}: {err}"));
+            let parsed = crate::parser::parse(sql).unwrap_or_else(|err| panic!("{sql:?} {err}"));
             assert!(matches!(parsed.query, crate::ast::QueryExpr::Table(_)));
         }
 
         let parsed =
             crate::parser::parse("SELECT id, col FROM t ORDER BY (col IS NULL) DESC, col ASC")
-                .expect("ORDER BY (col IS NULL) DESC, col ASC should parse");
+                .expect("");
         let crate::ast::QueryExpr::Table(table) = parsed.query else {
-            panic!("expected TableQuery");
+            panic!();
         };
         assert_eq!(table.order_by.len(), 2);
         assert!(matches!(

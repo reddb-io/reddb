@@ -299,8 +299,8 @@ mod tests {
         };
         let store = Arc::new(AuthStore::new(config));
         let resolved = resolve_listener_auth(Some(Arc::clone(&store)), Some(Arc::clone(&store)))
-            .expect("matching authorities")
-            .expect("authority");
+            .expect("")
+            .expect("");
         assert!(Arc::ptr_eq(&store, &resolved));
     }
 }

@@ -8,7 +8,7 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
 }
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE base (o_id INT, n INT)",
         "INSERT INTO base (o_id, n) VALUES (7, 1), (8, 2), (9, 3), (10, 3)",
@@ -145,7 +145,7 @@ fn assert_view(runtime: &RedDBRuntime, view: &str) {
             wrong.push(format!("{sql}: {got:?}"));
         }
     }
-    assert!(wrong.is_empty(), "{view}:\n{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }
 
 fn assert_select(name: &str, select: &str) {
@@ -237,5 +237,5 @@ fn two_views_with_a_column_of_the_same_name() {
     ] {
         wrong.extend(wrong_answers(&runtime, condition, accepted));
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }

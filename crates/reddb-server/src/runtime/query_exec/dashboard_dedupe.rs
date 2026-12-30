@@ -1316,7 +1316,7 @@ mod tests {
         match res.result.records[0].get(col) {
             Some(Value::Integer(n)) | Some(Value::BigInt(n)) => *n,
             Some(Value::Float(f)) => *f as i64,
-            other => panic!("expected numeric '{col}', got {other:?}"),
+            other => panic!("{col} {other:?}"),
         }
     }
 
@@ -1343,31 +1343,23 @@ mod tests {
 
     #[test]
     fn b84a_default_off_set_config_validation_boot_reload_and_metrics() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b84a_cfg.rdb");
         let make_opts = || RedDBOptions::persistent(&db_path).with_memory_budget(64 * 1024 * 1024);
 
         {
-            let rt = RedDBRuntime::with_options(make_opts()).expect("open");
+            let rt = RedDBRuntime::with_options(make_opts()).expect("");
             let coord = coordinator_for_store(&rt.db().store());
-            assert_eq!(
-                coord.mode(),
-                DashboardDedupeMode::Off,
-                "dashboard dedupe must default to OFF"
-            );
+            assert_eq!(coord.mode(), DashboardDedupeMode::Off);
             for bad in ["'on'", "'true'", "'invalid'", "''", "1", "true"] {
                 let err = rt.exec_err(&format!(
                     "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = {bad}"
                 ));
-                assert!(
-                    matches!(err, RedDBError::Query(_)),
-                    "expected Query error for {bad}, got {err:?}"
-                );
+                assert!(matches!(err, RedDBError::Query(_)));
             }
             assert_eq!(
                 rt.db().store().get_config(DASHBOARD_DEDUPE_MODE_CONFIG_KEY),
-                None,
-                "invalid SET CONFIG must never persist"
+                None
             );
             seed_metrics_table(&rt, "off_tbl", 40);
             let r = rt.exec("SELECT COUNT(*) AS n, SUM(amount) AS s FROM off_tbl");
@@ -1391,15 +1383,11 @@ mod tests {
                 "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
             ));
             assert_eq!(coord.mode(), DashboardDedupeMode::Enabled);
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().expect("");
         }
-        let rt = RedDBRuntime::with_options(make_opts()).expect("reopen");
+        let rt = RedDBRuntime::with_options(make_opts()).expect("");
         let coord = coordinator_for_store(&rt.db().store());
-        assert_eq!(
-            coord.mode(),
-            DashboardDedupeMode::Enabled,
-            "persisted enabled mode must reload on boot"
-        );
+        assert_eq!(coord.mode(), DashboardDedupeMode::Enabled);
         let mut metrics_body = String::new();
         rt.execution_admission()
             .render_gate_metrics(&mut metrics_body);
@@ -1412,7 +1400,7 @@ mod tests {
             RedDBRuntime::with_options(
                 RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024),
             )
-            .expect("runtime"),
+            .expect(""),
         );
         seed_metrics_table(&rt, "dash_orders", 200);
         let sql = "SELECT region, COUNT(*) AS n, SUM(amount) AS s FROM dash_orders GROUP BY region ORDER BY region";
@@ -1452,10 +1440,7 @@ mod tests {
                 let res = leader_entered
                     .1
                     .wait_for(&mut entered, Duration::from_secs(5));
-                assert!(
-                    *entered && !res.timed_out(),
-                    "baseline leader must enter in-flight dedupe hook (not bypass)"
-                );
+                assert!(*entered && !res.timed_out());
             }
         }
         let follower_start = Arc::new(Barrier::new(8));
@@ -1475,7 +1460,7 @@ mod tests {
             release.1.notify_all();
         }
         for h in handles {
-            let res = h.join().expect("thread join");
+            let res = h.join().expect("");
             assert_eq!(res.result.columns, expected.columns);
             assert_eq!(res.result.records.len(), expected.records.len());
             for (got, exp) in res.result.records.iter().zip(expected.records.iter()) {
@@ -1487,13 +1472,11 @@ mod tests {
         let after_enabled = coord.metrics_snapshot();
         assert_eq!(
             after_enabled.physical_executions_total - before.physical_executions_total,
-            1,
-            "8 concurrent identical queries in enabled mode must execute physically once"
+            1
         );
         assert_eq!(
             after_enabled.shared_hits_total - before.shared_hits_total,
-            7,
-            "7 concurrent followers in enabled mode must hit shared in-flight result"
+            7
         );
         assert_eq!(after_enabled.active_inflight, 0);
         rt.exec(&format!(
@@ -1537,10 +1520,7 @@ mod tests {
         while coord.metrics_snapshot().shadow_proposed_total - before_shadow.shadow_proposed_total
             < 7
         {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "shadow followers must not wait on leader"
-            );
+            assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
         {
@@ -1549,25 +1529,20 @@ mod tests {
             release2.1.notify_all();
         }
         for h in shadow_handles {
-            let res = h.join().expect("shadow join");
+            let res = h.join().expect("");
             assert_eq!(res.result.records.len(), expected.records.len());
         }
         coord.set_test_leader_hook(None);
         let after_shadow = coord.metrics_snapshot();
         assert_eq!(
             after_shadow.physical_executions_total - before_shadow.physical_executions_total,
-            8,
-            "shadow mode must execute all 8 queries independently"
+            8
         );
         assert_eq!(
             after_shadow.shared_hits_total - before_shadow.shared_hits_total,
-            0,
-            "shadow mode must never share results"
+            0
         );
-        assert!(
-            after_shadow.shadow_proposed_total - before_shadow.shadow_proposed_total >= 7,
-            "shadow mode must record >= 7 proposed sharing opportunities"
-        );
+        assert!(after_shadow.shadow_proposed_total - before_shadow.shadow_proposed_total >= 7);
         assert_eq!(after_shadow.active_inflight, 0);
     }
 
@@ -1577,7 +1552,7 @@ mod tests {
             RedDBRuntime::with_options(
                 RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024),
             )
-            .expect("runtime"),
+            .expect(""),
         );
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec(&format!(
@@ -1642,10 +1617,7 @@ mod tests {
                 let res = leader_entered
                     .1
                     .wait_for(&mut entered, Duration::from_secs(5));
-                assert!(
-                    *entered && !res.timed_out(),
-                    "baseline leader must enter in-flight dedupe hook (not bypass)"
-                );
+                assert!(*entered && !res.timed_out());
             }
         }
         set_current_connection_id(102);
@@ -1668,8 +1640,7 @@ mod tests {
             rt.exec("SELECT MIN(secret_code) AS sc FROM iso_tbl WHERE region = 'us'");
         assert_ne!(
             r_mask_reader.result.records[0].get("sc"),
-            r_mask_admin.result.records[0].get("sc"),
-            "masked Reader and unmasked Admin must see distinct values"
+            r_mask_admin.result.records[0].get("sc")
         );
         set_current_connection_id(103);
         set_current_tenant("t1".to_string());
@@ -1679,18 +1650,12 @@ mod tests {
         let r_tx = rt.exec_params(base_sql, &[Value::text("us")]);
         assert_eq!(extract_i64(&r_tx, "s"), 10);
         rt.exec("ROLLBACK");
-        assert!(
-            coord.metrics_snapshot().bypassed_total > bypassed_before_tx,
-            "explicit BEGIN transaction must bypass dashboard dedupe"
-        );
+        assert!(coord.metrics_snapshot().bypassed_total > bypassed_before_tx);
         set_current_connection_id(104);
         let bypassed_before_vol = coord.metrics_snapshot().bypassed_total;
         let _ = rt.exec("SELECT COUNT(*) AS n, MAX(NOW()) AS t FROM iso_tbl");
         let _ = rt.exec("SELECT COUNT(*) AS n, MAX(GEN_RANDOM_UUID()) AS u FROM iso_tbl");
-        assert!(
-            coord.metrics_snapshot().bypassed_total >= bypassed_before_vol + 2,
-            "volatile NOW() and GEN_RANDOM_UUID() queries must bypass dashboard dedupe"
-        );
+        assert!(coord.metrics_snapshot().bypassed_total >= bypassed_before_vol + 2);
         clear_current_auth_identity();
         clear_current_tenant();
         set_current_connection_id(105);
@@ -1711,15 +1676,12 @@ mod tests {
             *open = true;
             release.1.notify_all();
         }
-        let r_leader = leader_handle.join().expect("leader join");
+        let r_leader = leader_handle.join().expect("");
         assert_eq!(extract_i64(&r_leader, "n"), 1);
         assert_eq!(extract_i64(&r_leader, "s"), 10);
         let ddl_before = rt.ddl_epoch();
         rt.exec("ALTER TABLE iso_tbl ADD COLUMN extra_tag TEXT");
-        assert!(
-            rt.ddl_epoch() > ddl_before,
-            "ALTER TABLE must advance ddl_epoch"
-        );
+        assert!(rt.ddl_epoch() > ddl_before);
         set_current_connection_id(106);
         set_current_tenant("t1".to_string());
         set_current_auth_principal(UserId::platform("alice".to_string()), Role::Read);
@@ -1731,10 +1693,7 @@ mod tests {
 
         coord.set_test_leader_hook(None);
         let end_snap = coord.metrics_snapshot();
-        assert_eq!(
-            end_snap.shared_hits_total, start_hits,
-            "all 8 negative isolation controls must produce ZERO shared hits"
-        );
+        assert_eq!(end_snap.shared_hits_total, start_hits);
         assert_eq!(end_snap.active_inflight, 0);
     }
 
@@ -1744,7 +1703,7 @@ mod tests {
             RedDBRuntime::with_options(
                 RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024),
             )
-            .expect("runtime"),
+            .expect(""),
         );
         seed_metrics_table(&rt, "live_tbl", 50);
         rt.exec(&format!(
@@ -1784,18 +1743,15 @@ mod tests {
                 }));
             }
             for r in readers {
-                let (n, s) = r.join().expect("reader join");
-                assert!(n >= 50, "prefix count must be >= initial 50, got {n}");
-                assert_eq!(s, n * 10, "exact prefix sum invariant s == n * 10");
+                let (n, s) = r.join().expect("");
+                assert!(n >= 50);
+                assert_eq!(s, n * 10);
             }
         }
 
         stop_writer.store(true, Ordering::Release);
-        writer.join().expect("writer join");
-        assert!(
-            writes_done.load(Ordering::Acquire) > 0,
-            "writer must have committed concurrent writes during reader waves"
-        );
+        writer.join().expect("");
+        assert!(writes_done.load(Ordering::Acquire) > 0);
 
         let final_rows = 50 + writes_done.load(Ordering::Acquire) as i64;
         let final_res = rt.exec(sql);
@@ -1803,11 +1759,7 @@ mod tests {
         assert_eq!(extract_i64(&final_res, "s"), final_rows * 10);
 
         let after = coord.metrics_snapshot();
-        assert_eq!(
-            after.discards_total - before.discards_total,
-            0,
-            "anti-livelock: concurrent same-table writes must never discard or abort active leaders"
-        );
+        assert_eq!(after.discards_total - before.discards_total, 0);
         assert_eq!(after.active_inflight, 0);
     }
 
@@ -1817,7 +1769,7 @@ mod tests {
             RedDBRuntime::with_options(
                 RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024),
             )
-            .expect("runtime"),
+            .expect(""),
         );
         seed_metrics_table(&rt, "cancel_tbl", 100);
         rt.exec(&format!(
@@ -1862,10 +1814,7 @@ mod tests {
                 let res = leader_entered
                     .1
                     .wait_for(&mut entered, Duration::from_secs(5));
-                assert!(
-                    *entered && !res.timed_out(),
-                    "baseline leader must enter in-flight dedupe hook (not bypass)"
-                );
+                assert!(*entered && !res.timed_out());
             }
         }
         let follower_rt = Arc::clone(&rt);
@@ -1877,15 +1826,9 @@ mod tests {
             *open = true;
             release.1.notify_all();
         }
-        let leader_res = leader_h.join().expect("leader join");
-        assert!(
-            matches!(leader_res, Err(RedDBError::QuotaExceeded(_))),
-            "cancelled leader must observe QuotaExceeded, got {leader_res:?}"
-        );
-        let follower_res = follower_h
-            .join()
-            .expect("follower join")
-            .expect("follower must NOT inherit leader cancellation");
+        let leader_res = leader_h.join().expect("");
+        assert!(matches!(leader_res, Err(RedDBError::QuotaExceeded(_))));
+        let follower_res = follower_h.join().expect("").expect("");
         assert_eq!(extract_i64(&follower_res, "n"), 100);
         assert_eq!(extract_i64(&follower_res, "s"), 1000);
         let after_cancel = coord.metrics_snapshot();
@@ -1912,7 +1855,7 @@ mod tests {
                 while !*open {
                     release2.1.wait(&mut open);
                 }
-                panic!("simulated leader drop/panic");
+                panic!();
             })));
         }
         let leader_rt2 = Arc::clone(&rt);
@@ -1935,11 +1878,8 @@ mod tests {
             *open = true;
             release2.1.notify_all();
         }
-        assert!(leader_h2.join().expect("outer join").is_err());
-        let follower_res2 = follower_h2
-            .join()
-            .expect("follower2 join")
-            .expect("follower must recover cleanly after leader panic/drop");
+        assert!(leader_h2.join().expect("").is_err());
+        let follower_res2 = follower_h2.join().expect("").expect("");
         assert_eq!(extract_i64(&follower_res2, "n"), 100);
         let after_panic = coord.metrics_snapshot();
         assert!(after_panic.discards_total > before_panic.discards_total);
@@ -1983,8 +1923,8 @@ mod tests {
             *open = true;
             release3.1.notify_all();
         }
-        assert!(leader_h3.join().expect("leader3 join").is_err());
-        assert!(follower_h3.join().expect("follower3 join").is_err());
+        assert!(leader_h3.join().expect("").is_err());
+        assert!(follower_h3.join().expect("").is_err());
 
         coord.set_test_leader_hook(None);
         assert_eq!(coord.metrics_snapshot().active_inflight, 0);

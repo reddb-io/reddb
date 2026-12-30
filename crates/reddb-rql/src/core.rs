@@ -2893,7 +2893,7 @@ mod tests {
             ("json_object", ConfigValueType::Object, "object"),
             ("list", ConfigValueType::Array, "array"),
         ] {
-            let parsed = ConfigValueType::parse(input).expect("known type");
+            let parsed = ConfigValueType::parse(input).expect("");
             assert_eq!(parsed, expected);
             assert_eq!(parsed.as_str(), as_str);
         }

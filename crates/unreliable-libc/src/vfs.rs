@@ -716,7 +716,7 @@ mod tests {
         f.write_all(b"untouched").unwrap();
         f.sync_all().unwrap();
         assert_eq!(read_back(&vfs, path), b"untouched");
-        assert!(vfs.fault_log().is_empty(), "classes must be off by default");
+        assert!(vfs.fault_log().is_empty());
     }
 
     #[test]
@@ -746,8 +746,8 @@ mod tests {
         f.sync_all().unwrap();
 
         let durable = vfs.crash_image().get(path).unwrap().clone();
-        assert!(durable.len() < payload.len(), "the tear must lose bytes");
-        assert!(payload.starts_with(&durable), "what landed is a prefix");
+        assert!(durable.len() < payload.len());
+        assert!(payload.starts_with(&durable));
         let log = vfs.fault_log();
         assert_eq!(log[0].class, FaultClass::TornWrite);
         assert_eq!(
@@ -785,13 +785,13 @@ mod tests {
         let log = vfs.fault_log();
         assert_eq!(log[0].class, FaultClass::MisdirectedWrite);
         let FaultDecision::MisdirectedWrite { actual_offset } = log[0].decision else {
-            panic!("expected a misdirected write")
+            panic!()
         };
         assert_ne!(actual_offset, 4_096);
 
         let durable = vfs.crash_image().get(path).unwrap().clone();
         let at = as_usize(actual_offset);
-        assert_eq!(&durable[at..at + 7], b"PAYLOAD", "right bytes, wrong place");
+        assert_eq!(&durable[at..at + 7], b"PAYLOAD");
         assert_ne!(durable.get(4_096..4_103), Some(&b"PAYLOAD"[..]));
     }
 
@@ -808,8 +808,8 @@ mod tests {
         let served = read_back(&vfs, path);
         assert_eq!(served.len(), payload.len());
         let flipped: Vec<usize> = (0..payload.len()).filter(|&i| served[i] != 0).collect();
-        assert_eq!(flipped.len(), 1, "exactly one byte rots per read");
-        assert_eq!(served[flipped[0]].count_ones(), 1, "exactly one bit flips");
+        assert_eq!(flipped.len(), 1);
+        assert_eq!(served[flipped[0]].count_ones(), 1);
 
         let log = vfs.fault_log();
         assert_eq!(log[0].class, FaultClass::BitRot);
@@ -828,7 +828,7 @@ mod tests {
             .unwrap();
         f.write_all(b"gone").unwrap();
         let log = vfs.fault_log();
-        assert_eq!(log.len(), 1, "one applied injection, one record");
+        assert_eq!(log.len(), 1);
         assert_eq!(log[0].class, FaultClass::LostWrite);
     }
 
@@ -854,8 +854,8 @@ mod tests {
             vfs.fault_log_lines()
         };
         let first = run();
-        assert!(!first.is_empty(), "the sweep must inject something");
-        assert_eq!(first, run(), "same seed → identical fault schedule");
+        assert!(!first.is_empty());
+        assert_eq!(first, run());
     }
 
     #[test]
@@ -877,6 +877,6 @@ mod tests {
             }
             errs
         };
-        assert_eq!(run(99), run(99), "same seed must replay identically");
+        assert_eq!(run(99), run(99));
     }
 }

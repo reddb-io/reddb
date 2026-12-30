@@ -569,11 +569,11 @@ mod tests {
             }],
         };
         let encoded = encode_column_block_granule_index_blob(&index);
-        let view = decode_column_block_granule_index_view(&encoded).expect("borrowed index");
+        let view = decode_column_block_granule_index_view(&encoded).expect("");
         assert_eq!(view.granule_size(), 128);
         assert_eq!(view.value_width(), 2);
         assert_eq!(view.granule_count(), 1);
-        let (min, max) = view.granules().next().expect("one entry");
+        let (min, max) = view.granules().next().expect("");
         assert_eq!(min, index.granules[0].min);
         assert_eq!(max, index.granules[0].max);
         assert_eq!(min.as_ptr(), encoded[12..].as_ptr());
@@ -593,7 +593,7 @@ mod tests {
             value_width: 8,
             granules: Vec::new(),
         });
-        let view = decode_column_block_granule_index_view(&empty).expect("empty index");
+        let view = decode_column_block_granule_index_view(&empty).expect("");
         assert_eq!(view.granule_count(), 0);
         assert_eq!(view.granules().count(), 0);
     }

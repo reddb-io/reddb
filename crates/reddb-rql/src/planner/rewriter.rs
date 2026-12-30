@@ -399,7 +399,7 @@ mod tests {
             AstFilter::Compare { field, .. } => {
                 assert!(matches!(field, FieldRef::TableColumn { column, .. } if column == "x"));
             }
-            _ => panic!("Expected Compare filter"),
+            _ => panic!(),
         }
     }
 
@@ -419,7 +419,7 @@ mod tests {
             AstFilter::Compare { field, .. } => {
                 assert!(matches!(field, FieldRef::TableColumn { column, .. } if column == "x"));
             }
-            _ => panic!("Expected Compare filter"),
+            _ => panic!(),
         }
     }
 
@@ -482,7 +482,7 @@ mod tests {
         let mut ctx = RewriteContext::default();
         let normalized = NormalizeRule.apply(QueryExpr::Table(table), &mut ctx);
         let QueryExpr::Table(table) = normalized else {
-            panic!("expected table query");
+            panic!();
         };
 
         assert_eq!(ctx.stats.expressions_normalized, 1);
@@ -556,7 +556,7 @@ mod tests {
         let rewritten =
             QueryRewriter::default().rewrite_with_context(QueryExpr::Table(table), &mut ctx);
         let QueryExpr::Table(table) = rewritten else {
-            panic!("expected table query");
+            panic!();
         };
 
         assert!(matches!(
@@ -600,10 +600,10 @@ mod tests {
         let rewritten =
             QueryRewriter::default().rewrite_with_context(QueryExpr::Join(join), &mut ctx);
         let QueryExpr::Join(join) = rewritten else {
-            panic!("expected join query");
+            panic!();
         };
         let QueryExpr::Table(left) = join.left.as_ref() else {
-            panic!("expected table on left side");
+            panic!();
         };
 
         assert_eq!(
@@ -632,7 +632,7 @@ mod tests {
 
         let rewritten = QueryRewriter::default().rewrite(QueryExpr::Table(table));
         let QueryExpr::Table(table) = rewritten else {
-            panic!("expected table query");
+            panic!();
         };
 
         assert!(table.filter.is_none());

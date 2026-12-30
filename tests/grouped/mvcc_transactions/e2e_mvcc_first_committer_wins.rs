@@ -17,7 +17,7 @@ fn rid(rt: &RedDBRuntime, table: &str, id: i64) -> u64 {
     match result.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(id)) => *id,
         Some(Value::Integer(id)) => *id as u64,
-        other => panic!("expected rid, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -29,7 +29,7 @@ fn label_for(rt: &RedDBRuntime, table: &str, rid: u64) -> Option<String> {
         .first()
         .map(|record| match record.get("label") {
             Some(Value::Text(value)) => value.to_string(),
-            other => panic!("expected label or empty result, got {other:?}"),
+            other => panic!("{other:?}"),
         })
 }
 
@@ -37,7 +37,7 @@ fn text(record: &reddb::storage::query::UnifiedRecord, column: &str) -> String {
     match record.get(column) {
         Some(Value::Text(value)) => value.to_string(),
         Some(Value::UnsignedInteger(value)) => value.to_string(),
-        other => panic!("expected text-like value for {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -45,26 +45,23 @@ fn uint(record: &reddb::storage::query::UnifiedRecord, column: &str) -> u64 {
     match record.get(column) {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected unsigned integer for {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
 fn assert_conflict(message: &str) {
-    assert!(
-        message.contains("serialization conflict"),
-        "expected serialization conflict, got {message}"
-    );
+    assert!(message.contains("serialization conflict"));
 }
 
 #[test]
 fn simultaneous_commits_to_same_row_allow_one_writer() {
-    let dir = tempfile::tempdir().expect("temporary directory");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("data.rdb");
     let open = || {
         RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_durability_mode(DurabilityMode::WalDurableGrouped),
         )
-        .expect("persistent runtime")
+        .expect("")
     };
     let rt = Arc::new(open());
     exec(
@@ -114,14 +111,14 @@ fn simultaneous_commits_to_same_row_allow_one_writer() {
         }
         let outcomes = writers
             .into_iter()
-            .map(|writer| writer.join().expect("writer joined"))
+            .map(|writer| writer.join().expect(""))
             .collect::<Vec<_>>();
         assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 1);
         assert_conflict(
             outcomes
                 .iter()
                 .find_map(|outcome| outcome.as_ref().err())
-                .expect("second writer conflicts"),
+                .expect(""),
         );
 
         let rows = rt.exec(&format!(
@@ -133,7 +130,7 @@ fn simultaneous_commits_to_same_row_allow_one_writer() {
         assert_eq!(scanned.result.records.len(), (attempt + 1) as usize);
     }
 
-    rt.checkpoint().expect("checkpoint committed rows");
+    rt.checkpoint().expect("");
     drop(rt);
     let reopened = open();
     let scanned = reopened.exec("SELECT id, revision, rid FROM fcw_simultaneous");
@@ -153,13 +150,13 @@ fn simultaneous_commits_to_same_row_allow_one_writer() {
 
 #[test]
 fn autocommit_cannot_replace_a_row_with_a_pending_writer() {
-    let dir = tempfile::tempdir().expect("temporary directory");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("data.rdb");
     let open = || {
         RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_durability_mode(DurabilityMode::WalDurableGrouped),
         )
-        .expect("persistent runtime")
+        .expect("")
     };
     let rt = open();
     exec(
@@ -194,13 +191,13 @@ fn autocommit_cannot_replace_a_row_with_a_pending_writer() {
             "SELECT id, rev, rid FROM fcw_mixed_writers WHERE id = 1",
         ] {
             let result = rt.exec(query);
-            assert_eq!(result.result.records.len(), 1, "{query}");
+            assert_eq!(result.result.records.len(), 1);
             assert_eq!(uint(&result.result.records[0], "rev"), 2);
             assert_eq!(uint(&result.result.records[0], "rid"), original);
         }
     };
     verify(&rt);
-    rt.checkpoint().expect("checkpoint");
+    rt.checkpoint().expect("");
     drop(rt);
     verify(&open());
 }
@@ -493,10 +490,7 @@ fn queue_push_dedup_key_is_first_committer_wins_under_transactions() {
     exec(&rt, "BEGIN");
     let second = rt.exec("QUEUE PUSH fcw_dedup 'second' DEDUP 'producer-1'");
     let second_id = text(&second.result.records[0], "message_id");
-    assert_ne!(
-        second_id, first_id,
-        "concurrent transaction must not observe the uncommitted dedup outcome"
-    );
+    assert_ne!(second_id, first_id);
 
     set_current_connection_id(43962);
     exec(&rt, "COMMIT");
@@ -522,8 +516,7 @@ fn queue_push_dedup_key_is_first_committer_wins_under_transactions() {
     let after_rollback = rt.exec("QUEUE PUSH fcw_dedup 'after-rollback' DEDUP 'producer-rollback'");
     assert_ne!(
         text(&after_rollback.result.records[0], "message_id"),
-        rolled_back_id,
-        "rolled-back dedup outcome must not be reused"
+        rolled_back_id
     );
     let len = rt.exec("QUEUE LEN fcw_dedup");
     assert_eq!(uint(&len.result.records[0], "len"), 2);

@@ -630,15 +630,15 @@ mod tests {
                 let filters: Vec<_> = (0..count)
                     .map(|n| Filter::IsNull(FieldRef::column("t", &format!("c{n}"))))
                     .collect();
-                let chain = chain_filters(filters.clone(), combine).expect("not empty");
+                let chain = chain_filters(filters.clone(), combine).expect("");
                 let mut found = Vec::new();
                 leaves(&chain, &mut found);
-                assert_eq!(found, filters, "{count}");
+                assert_eq!(found, filters);
                 if count <= 32 {
                     let mut left = &chain;
                     for _ in 1..count {
                         let (Filter::And(next, _) | Filter::Or(next, _)) = left else {
-                            panic!("a short chain leans to the left");
+                            panic!();
                         };
                         left = next;
                     }
@@ -650,28 +650,23 @@ mod tests {
     }
 
     fn parse(input: &str) -> Filter {
-        let mut parser =
-            Parser::new(input).unwrap_or_else(|err| panic!("failed to lex {input:?}: {err:?}"));
+        let mut parser = Parser::new(input).unwrap_or_else(|err| panic!("{input:?} {err:?}"));
         let filter = parser
             .parse_filter()
-            .unwrap_or_else(|err| panic!("failed to parse filter {input:?}: {err:?}"));
-        assert_eq!(
-            parser.peek(),
-            &Token::Eof,
-            "filter did not consume all input: {input:?}"
-        );
+            .unwrap_or_else(|err| panic!("{input:?} {err:?}"));
+        assert_eq!(parser.peek(), &Token::Eof);
         filter
     }
 
     #[test]
     fn a_parenthesised_predicate_parses_to_its_typed_form() {
         let Filter::And(left, right) = parse("completed_at IS NULL AND (id = 7)") else {
-            panic!("expected AND");
+            panic!();
         };
         assert!(matches!(*left, Filter::IsNull(_)));
         assert_compare_integer(&right, "id", CompareOp::Eq, 7);
         let Filter::Or(first, second) = parse("(id = 1 OR id = 2)") else {
-            panic!("expected OR");
+            panic!();
         };
         assert_compare_integer(&first, "id", CompareOp::Eq, 1);
         assert_compare_integer(&second, "id", CompareOp::Eq, 2);
@@ -692,14 +687,14 @@ mod tests {
             let mut parser = Parser::new(&input).unwrap();
             let filter = parser
                 .parse_filter()
-                .unwrap_or_else(|err| panic!("failed to parse {input:?}: {err:?}"));
-            assert_eq!(filter, parse("a = 1 AND (b IS NULL OR b <= 5)"), "{input}");
+                .unwrap_or_else(|err| panic!("{input:?} {err:?}"));
+            assert_eq!(filter, parse("a = 1 AND (b IS NULL OR b <= 5)"));
             assert!(
                 matches!(
                     parser.peek(),
                     Token::Order | Token::Limit | Token::Group | Token::Offset | Token::Returning
                 ),
-                "{input}: stopped at {:?}",
+                "{input} {:?}",
                 parser.peek()
             );
         }
@@ -718,7 +713,7 @@ mod tests {
             "SELECT id FROM t WHERE env = $1 AND (retry_after <= $2) ORDER BY id LIMIT 10",
             "SELECT id FROM t WHERE (retry_after IS NULL OR retry_after <= 'z') LIMIT 10",
         ] {
-            crate::parser::parse(sql).unwrap_or_else(|err| panic!("failed to parse {sql:?}: {err:?}"));
+            crate::parser::parse(sql).unwrap_or_else(|err| panic!("{sql:?} {err:?}"));
         }
     }
 
@@ -727,7 +722,7 @@ mod tests {
         let Filter::Or(left, right) =
             parse("((source_resource LIKE $2 OR destination_resource LIKE $3))")
         else {
-            panic!("expected OR");
+            panic!();
         };
         for (branch, parameter) in [(left, 1), (right, 2)] {
             let Filter::CompareExpr {
@@ -735,7 +730,7 @@ mod tests {
                 ..
             } = *branch
             else {
-                panic!("expected LIKE function");
+                panic!();
             };
             assert_eq!(name, "LIKE");
             assert!(matches!(
@@ -750,8 +745,7 @@ mod tests {
     }
 
     fn parse_err(input: &str) -> ParseError {
-        let mut parser =
-            Parser::new(input).unwrap_or_else(|err| panic!("failed to lex {input:?}: {err:?}"));
+        let mut parser = Parser::new(input).unwrap_or_else(|err| panic!("{input:?} {err:?}"));
         parser.parse_filter().unwrap_err()
     }
 
@@ -761,7 +755,7 @@ mod tests {
             column: actual_column,
         } = field
         else {
-            panic!("expected table column, got {field:?}");
+            panic!("{field:?}");
         };
         assert_eq!(actual_table, table);
         assert_eq!(actual_column, column);
@@ -774,7 +768,7 @@ mod tests {
             value,
         } = filter
         else {
-            panic!("expected integer Compare filter, got {filter:?}");
+            panic!("{filter:?}");
         };
         assert_table_column(field, "", column);
         assert_eq!(*actual_op, op);
@@ -782,21 +776,18 @@ mod tests {
     }
 
     fn assert_true_literal(expr: &Expr) {
-        assert!(
-            matches!(
-                expr,
-                Expr::Literal {
-                    value: Value::Boolean(true),
-                    ..
-                }
-            ),
-            "expected literal true, got {expr:?}"
-        );
+        assert!(matches!(
+            expr,
+            Expr::Literal {
+                value: Value::Boolean(true),
+                ..
+            }
+        ));
     }
 
     fn assert_text_value(value: &Value, expected: &str) {
         let Value::Text(actual) = value else {
-            panic!("expected text value {expected:?}, got {value:?}");
+            panic!("{expected:?} {value:?}");
         };
         assert_eq!(actual.as_ref(), expected);
     }
@@ -805,7 +796,7 @@ mod tests {
     fn parse_or_expression_chains_left_associatively() {
         let filter = parse("a = 1 OR b = 2 OR c = 3");
         let Filter::Or(left, right) = filter else {
-            panic!("expected OR filter");
+            panic!();
         };
 
         assert!(matches!(*left, Filter::Or(_, _)));
@@ -830,7 +821,7 @@ mod tests {
     fn parse_compare_rhs_field_value_and_expression_paths() {
         let filter = parse("temp = max_temp");
         let Filter::CompareFields { left, op, right } = filter else {
-            panic!("expected CompareFields");
+            panic!();
         };
         assert_table_column(&left, "", "temp");
         assert_eq!(op, CompareOp::Eq);
@@ -838,13 +829,13 @@ mod tests {
 
         let filter = parse("temp = max_temp + 1");
         let Filter::CompareExpr { rhs, .. } = filter else {
-            panic!("expected CompareExpr for arithmetic rhs");
+            panic!();
         };
         assert!(matches!(rhs, Expr::BinaryOp { op: BinOp::Add, .. }));
 
         let filter = parse("created_at >= CURRENT_TIMESTAMP");
         let Filter::CompareExpr { rhs, .. } = filter else {
-            panic!("expected CompareExpr for bare zero-arg function rhs");
+            panic!();
         };
         assert!(matches!(
             rhs,
@@ -854,7 +845,7 @@ mod tests {
 
         let filter = parse("LOWER(name) = 'ada'");
         let Filter::CompareExpr { lhs, rhs, .. } = filter else {
-            panic!("expected CompareExpr for expression lhs");
+            panic!();
         };
         assert!(matches!(lhs, Expr::FunctionCall { ref name, .. } if name == "LOWER"));
         assert!(matches!(
@@ -870,7 +861,7 @@ mod tests {
     fn parse_in_value_expression_and_subquery_lists() {
         let filter = parse("status IN ('open', 'closed')");
         let Filter::In { field, values } = filter else {
-            panic!("expected value-list IN filter");
+            panic!();
         };
         assert_table_column(&field, "", "status");
         assert_eq!(values.len(), 2);
@@ -879,12 +870,12 @@ mod tests {
 
         let filter = parse("LOWER(name) IN ('ada', UPPER(alias), 1 + 2)");
         let Filter::CompareExpr { lhs, op, rhs } = filter else {
-            panic!("expected expression-list IN as CompareExpr");
+            panic!();
         };
         assert_eq!(op, CompareOp::Eq);
         assert_true_literal(&rhs);
         let Expr::InList { target, values, .. } = lhs else {
-            panic!("expected InList lhs");
+            panic!();
         };
         assert!(matches!(*target, Expr::FunctionCall { ref name, .. } if name == "LOWER"));
         assert_eq!(values.len(), 3);
@@ -894,26 +885,26 @@ mod tests {
 
         let filter = parse("LOWER(name) IN ()");
         let Filter::CompareExpr { lhs, .. } = filter else {
-            panic!("expected empty expression-list IN as CompareExpr");
+            panic!();
         };
         let Expr::InList { values, .. } = lhs else {
-            panic!("expected InList lhs");
+            panic!();
         };
         assert!(values.is_empty());
 
         let filter = parse("id IN (SELECT user_id FROM users)");
         let Filter::CompareExpr { lhs, rhs, .. } = filter else {
-            panic!("expected subquery IN as CompareExpr");
+            panic!();
         };
         assert_true_literal(&rhs);
         let Expr::InList { values, .. } = lhs else {
-            panic!("expected InList lhs");
+            panic!();
         };
         assert!(matches!(&values[..], [Expr::Subquery { .. }]));
 
         let filter = parse("id NOT IN (SELECT user_id FROM users)");
         let Filter::CompareExpr { lhs, rhs, .. } = filter else {
-            panic!("expected subquery NOT IN as CompareExpr");
+            panic!();
         };
         assert_true_literal(&rhs);
         assert!(matches!(lhs, Expr::InList { negated: true, .. }));
@@ -931,7 +922,7 @@ mod tests {
                 ..
             } = filter
             else {
-                panic!("expected expression BETWEEN with parameters for {sql}");
+                panic!("{sql}");
             };
             assert!(matches!(*low, Expr::BinaryOp { op: BinOp::Add, .. }));
             assert!(matches!(*high, Expr::Parameter { index: 1, .. }));
@@ -939,7 +930,7 @@ mod tests {
 
         let range = parse("temp BETWEEN -1 AND 2");
         let Filter::Between { field, low, high } = range else {
-            panic!("expected literal Filter::Between for signed numeric bounds");
+            panic!();
         };
         assert_table_column(&field, "", "temp");
         assert_eq!(low, Value::Integer(-1));
@@ -950,7 +941,7 @@ mod tests {
     fn parse_between_literal_mixed_and_expression_variants() {
         let filter = parse("temp BETWEEN 10 AND 20");
         let Filter::Between { field, low, high } = filter else {
-            panic!("expected literal BETWEEN");
+            panic!();
         };
         assert_table_column(&field, "", "temp");
         assert_eq!(low, Value::Integer(10));
@@ -958,11 +949,11 @@ mod tests {
 
         let filter = parse("temp BETWEEN 0 AND max_temp");
         let Filter::And(left, right) = filter else {
-            panic!("expected mixed value/field BETWEEN to lower to AND");
+            panic!();
         };
         assert_compare_integer(left.as_ref(), "temp", CompareOp::Ge, 0);
         let Filter::CompareFields { left, op, right } = right.as_ref() else {
-            panic!("expected upper field bound CompareFields");
+            panic!();
         };
         assert_table_column(left, "", "temp");
         assert_eq!(*op, CompareOp::Le);
@@ -970,7 +961,7 @@ mod tests {
 
         let filter = parse("temp BETWEEN min_temp AND 100");
         let Filter::And(left, right) = filter else {
-            panic!("expected mixed field/value BETWEEN to lower to AND");
+            panic!();
         };
         let Filter::CompareFields {
             left: lower_left,
@@ -978,7 +969,7 @@ mod tests {
             right: lower_right,
         } = left.as_ref()
         else {
-            panic!("expected lower field bound CompareFields");
+            panic!();
         };
         assert_table_column(lower_left, "", "temp");
         assert_eq!(*op, CompareOp::Ge);
@@ -987,7 +978,7 @@ mod tests {
 
         let filter = parse("LOWER(name) BETWEEN 'a' AND 'm'");
         let Filter::CompareExpr { lhs, op, rhs } = filter else {
-            panic!("expected expression BETWEEN to become CompareExpr");
+            panic!();
         };
         assert_eq!(op, CompareOp::Eq);
         assert_true_literal(&rhs);
@@ -999,7 +990,7 @@ mod tests {
             ..
         } = lhs
         else {
-            panic!("expected Expr::Between lhs");
+            panic!();
         };
         assert!(!negated);
         assert!(matches!(*target, Expr::FunctionCall { ref name, .. } if name == "LOWER"));
@@ -1023,14 +1014,14 @@ mod tests {
     fn parse_string_predicates_and_infix_not() {
         let filter = parse("name LIKE 'A%'");
         let Filter::Like { field, pattern } = filter else {
-            panic!("expected LIKE filter");
+            panic!();
         };
         assert_table_column(&field, "", "name");
         assert_eq!(pattern, "A%");
 
         let filter = parse("name NOT LIKE 'A%'");
         let Filter::Not(inner) = filter else {
-            panic!("expected NOT LIKE filter");
+            panic!();
         };
         assert!(matches!(*inner, Filter::Like { .. }));
         for input in [
@@ -1051,21 +1042,21 @@ mod tests {
 
         let filter = parse("name STARTS WITH 'A'");
         let Filter::StartsWith { field, prefix } = filter else {
-            panic!("expected STARTS WITH filter");
+            panic!();
         };
         assert_table_column(&field, "", "name");
         assert_eq!(prefix, "A");
 
         let filter = parse("name ENDS WITH 'z'");
         let Filter::EndsWith { field, suffix } = filter else {
-            panic!("expected ENDS WITH filter");
+            panic!();
         };
         assert_table_column(&field, "", "name");
         assert_eq!(suffix, "z");
 
         let filter = parse("name CONTAINS 'mid'");
         let Filter::Contains { field, substring } = filter else {
-            panic!("expected CONTAINS filter");
+            panic!();
         };
         assert_table_column(&field, "", "name");
         assert_eq!(substring, "mid");
@@ -1088,10 +1079,7 @@ mod tests {
             ),
         ] {
             let err = parse_err(input);
-            assert!(
-                err.to_string().contains(message),
-                "unexpected error for {input:?}: {err}"
-            );
+            assert!(err.to_string().contains(message));
         }
     }
 
@@ -1099,7 +1087,7 @@ mod tests {
     fn booleanish_lhs_becomes_compare_expr_against_true() {
         let filter = parse("TRUE");
         let Filter::CompareExpr { lhs, op, rhs } = filter else {
-            panic!("expected boolean literal to become CompareExpr");
+            panic!();
         };
         assert_eq!(op, CompareOp::Eq);
         assert_true_literal(&lhs);
@@ -1111,10 +1099,8 @@ mod tests {
         use crate::sql_lowering::{boolean_column_test, expr_to_filter, filter_to_expr};
 
         let filter = expr_to_filter(&filter_to_expr(&parse("zones.enabled")));
-        let (Expr::Column { field, .. }, true) =
-            boolean_column_test(&filter).expect("strict column predicate")
-        else {
-            panic!("expected a positive column test");
+        let (Expr::Column { field, .. }, true) = boolean_column_test(&filter).expect("") else {
+            panic!();
         };
         assert_table_column(field, "zones", "enabled");
         assert!(matches!(
@@ -1122,10 +1108,10 @@ mod tests {
             Filter::Compare { .. }
         ));
         let Filter::Not(negated) = parse("NOT (zones.enabled OR zones.id = 'disabled')") else {
-            panic!("expected negated expression");
+            panic!();
         };
         let Filter::Or(left, _) = negated.as_ref() else {
-            panic!("expected nested disjunction");
+            panic!();
         };
         assert!(boolean_column_test(left).is_some());
     }
@@ -1134,25 +1120,22 @@ mod tests {
     fn compare_operator_error_reports_expected_ops() {
         let err = parse_err("age + 1 AND active = true");
         let message = err.to_string();
-        assert!(message.contains("="), "{message}");
-        assert!(message.contains("<="), "{message}");
-        assert!(message.contains(">="), "{message}");
+        assert!(message.contains("="));
+        assert!(message.contains("<="));
+        assert!(message.contains(">="));
     }
 
     #[test]
     fn field_ref_segments_accept_keywords_and_reject_empty_segments() {
-        let mut parser = Parser::new("table.ORDER.by").expect("lexer init");
-        let field = parser.parse_field_ref().expect("parse field ref");
+        let mut parser = Parser::new("table.ORDER.by").expect("");
+        let field = parser.parse_field_ref().expect("");
         assert_table_column(&field, "table", "order.by");
         assert_eq!(parser.peek(), &Token::Eof);
 
         for input in ["table.", "*"] {
-            let mut parser = Parser::new(input).expect("lexer init");
+            let mut parser = Parser::new(input).expect("");
             let err = parser.parse_field_ref().unwrap_err();
-            assert!(
-                err.to_string().contains("identifier or field name"),
-                "unexpected error for {input:?}: {err}"
-            );
+            assert!(err.to_string().contains("identifier or field name"));
         }
     }
 }

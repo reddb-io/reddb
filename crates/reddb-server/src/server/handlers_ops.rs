@@ -773,9 +773,9 @@ mod b146_tests {
         std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
             .spawn(body)
-            .expect("spawn fixture")
+            .expect("")
             .join()
-            .expect("fixture");
+            .expect("");
     }
 
     fn call(
@@ -785,32 +785,32 @@ mod b146_tests {
         path: &str,
         body: &str,
     ) -> (u16, String) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local HTTP");
-        let address = listener.local_addr().expect("local address");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("");
+        let address = listener.local_addr().expect("");
         let server = server.clone();
         let serving = std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
-            .spawn(move || server.serve_one_on(listener).expect("serve"))
-            .expect("server thread");
-        let mut stream = TcpStream::connect(address).expect("connect");
+            .spawn(move || server.serve_one_on(listener).expect(""))
+            .expect("");
+        let mut stream = TcpStream::connect(address).expect("");
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(30)))
-            .expect("read timeout");
+            .expect("");
         let request = format!(
             "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
-        stream.write_all(request.as_bytes()).expect("request");
+        stream.write_all(request.as_bytes()).expect("");
         let mut response = String::new();
-        stream.read_to_string(&mut response).expect("response");
-        serving.join().expect("server thread");
-        let (head, body) = response.split_once("\r\n\r\n").expect("HTTP response");
+        stream.read_to_string(&mut response).expect("");
+        serving.join().expect("");
+        let (head, body) = response.split_once("\r\n\r\n").expect("");
         let status = head
             .split_whitespace()
             .nth(1)
             .and_then(|code| code.parse().ok())
-            .expect("HTTP status");
+            .expect("");
         (status, body.to_string())
     }
 
@@ -827,9 +827,9 @@ mod b146_tests {
     }
 
     fn fixture() -> Fixture {
-        let dir = tempfile::tempdir().expect("temporary directory");
+        let dir = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(dir.path().join("b146.rdb"));
-        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         sql(&runtime, "CREATE TABLE b146_t (id INTEGER, note TEXT)");
         sql(
             &runtime,
@@ -858,10 +858,10 @@ mod b146_tests {
             ("writer", Role::Write),
             ("root", Role::Admin),
         ] {
-            auth.create_user(name, "pw", role).expect("user");
+            auth.create_user(name, "pw", role).expect("");
         }
         auth.create_user_in_tenant(Some("acme"), "tenant_writer", "pw", Role::Write)
-            .expect("tenant user");
+            .expect("");
         for (id, statement) in [
             (
                 "b146_allow",
@@ -873,8 +873,8 @@ mod b146_tests {
             ),
         ] {
             let policy = format!(r#"{{"id":"{id}","version":1,"statements":[{statement}]}}"#);
-            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-                .expect("install policy");
+            auth.put_policy(Policy::from_json_str(&policy).expect(""))
+                .expect("");
         }
         for (user, policy) in [
             ("denied", "b146_allow"),
@@ -883,11 +883,11 @@ mod b146_tests {
             ("root", "b146_allow"),
         ] {
             auth.attach_policy(PrincipalRef::User(UserId::platform(user)), policy)
-                .expect("attach policy");
+                .expect("");
         }
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
         let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
-        let login = |name: &str| auth.authenticate(name, "pw").expect("login").token;
+        let login = |name: &str| auth.authenticate(name, "pw").expect("").token;
         Fixture {
             refused: vec![
                 ("explicit deny", login("denied")),
@@ -896,7 +896,7 @@ mod b146_tests {
                 (
                     "other tenant",
                     auth.authenticate_in_tenant(Some("acme"), "tenant_writer", "pw")
-                        .expect("tenant login")
+                        .expect("")
                         .token,
                 ),
             ],
@@ -969,19 +969,13 @@ mod b146_tests {
                     let by_role = path == "/query"
                         && status == 400
                         && text.contains("permission denied: principal=");
-                    assert!(
-                        refused(status) || by_role,
-                        "{who}: {method} {path} {body}: {status} {text}"
-                    );
-                    assert!(
-                        !text.contains(CANARY),
-                        "{who}: {method} {path} leaked: {text}"
-                    );
+                    assert!(refused(status) || by_role);
+                    assert!(!text.contains(CANARY));
                 }
             }
-            assert_eq!(rows("b146_t"), table_rows, "no refused call may write");
-            assert_eq!(rows("b146_v"), vector_rows, "no refused call may drop");
-            assert!(rows("b146_new").is_none(), "no refused call may create");
+            assert_eq!(rows("b146_t"), table_rows);
+            assert_eq!(rows("b146_v"), vector_rows);
+            assert!(rows("b146_new").is_none());
             for token in [&f.writer, &f.admin] {
                 for (method, path, body, canary) in [
                     (
@@ -1011,12 +1005,12 @@ mod b146_tests {
                     ("DELETE", "/collections/b146_made", "", false),
                 ] {
                     let (status, text) = call(&f.server, token, method, path, body);
-                    assert_eq!(status, 200, "{method} {path}: {text}");
-                    assert_eq!(text.contains(CANARY), canary, "{method} {path}: {text}");
+                    assert_eq!(status, 200);
+                    assert_eq!(text.contains(CANARY), canary);
                 }
             }
             let (status, text) = call(&f.server, &f.writer, "DELETE", "/collections/b146_t", "");
-            assert_eq!(status, 200, "{text}");
+            assert_eq!(status, 200);
             assert!(rows("b146_t").is_none());
         });
     }
@@ -1028,45 +1022,45 @@ mod b146_tests {
             let store = f.server.runtime.db().store();
             store
                 .try_set_config_tree("b146.setting", &crate::json!(CANARY))
-                .expect("config");
+                .expect("");
             for name in ["red.config", "red_config"] {
                 let path = format!("/logs/{name}/query");
                 for (who, token) in f.refused.iter().chain([&("writer", f.writer.clone())]) {
                     let (status, text) = call(&f.server, token, "GET", &path, "");
-                    assert!(refused(status), "{who} {name}: {status} {text}");
+                    assert!(refused(status));
                     assert!(!text.contains(CANARY));
                 }
                 for token in [&f.writer, &f.admin] {
                     let path = format!("/logs/{name}/append");
                     let (status, text) = call(&f.server, token, "POST", &path, r#"{"key":"x"}"#);
-                    assert_eq!(status, 403, "{name}: {text}");
+                    assert_eq!(status, 403);
                 }
             }
             let (status, text) = call(&f.server, &f.writer, "GET", "/logs/b146_absent/query", "");
-            assert_eq!(status, 200, "{text}");
+            assert_eq!(status, 200);
             assert!(store.get_collection("b146_absent").is_none());
             sql(
                 &f.server.runtime,
                 "ALTER TABLE b146_t ENABLE ROW LEVEL SECURITY",
             );
             let (status, text) = call(&f.server, &f.writer, "GET", "/logs/b146_t/query", "");
-            assert_eq!(status, 403, "{text}");
+            assert_eq!(status, 403);
             sql(
                 &f.server.runtime,
                 "ALTER TABLE b146_v ENABLE ROW LEVEL SECURITY",
             );
             let body = r#"{"collection":"b146_v","k":1}"#;
             let (_, text) = call(&f.server, &f.writer, "POST", "/vectors/cluster", body);
-            assert!(!text.contains(CANARY), "{text}");
+            assert!(!text.contains(CANARY));
         });
     }
 
     #[test]
     fn b146_drop_by_name_targets_only_that_collection() {
         on_large_stack(|| {
-            let runtime = RedDBRuntime::in_memory().expect("runtime");
+            let runtime = RedDBRuntime::in_memory().expect("");
             let store = runtime.db().store();
-            store.create_collection("keep").expect("collection");
+            store.create_collection("keep").expect("");
             for name in [
                 "Mixed-Case",
                 "with space",
@@ -1076,7 +1070,7 @@ mod b146_tests {
             ] {
                 store.create_collection(name).expect(name);
                 runtime.drop_named_collection(name).expect(name);
-                assert!(store.get_collection(name).is_none(), "{name}");
+                assert!(store.get_collection(name).is_none());
             }
             for name in [
                 "keep\"; DROP COLLECTION \"keep",
@@ -1084,7 +1078,7 @@ mod b146_tests {
                 "keep\" --",
                 "red.config",
             ] {
-                assert!(runtime.drop_named_collection(name).is_err(), "{name}");
+                assert!(runtime.drop_named_collection(name).is_err());
             }
             assert!(store.get_collection("keep").is_some());
         });

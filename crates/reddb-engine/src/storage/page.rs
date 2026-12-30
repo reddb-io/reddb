@@ -419,7 +419,7 @@ mod tests {
             match page.insert_cell(key.as_bytes(), &large_value) {
                 Ok(_) => count += 1,
                 Err(PageError::PageFull) => break,
-                Err(e) => panic!("Unexpected error: {:?}", e),
+                Err(e) => panic!("{:?}", e),
             }
         }
 
@@ -800,7 +800,7 @@ mod tests {
             for slot in 0..8u32 {
                 let key = format!("k-{page_id:03}-{slot:02}");
                 let val: Vec<u8> = (0..64).map(|_| next_byte()).collect();
-                page.insert_cell(key.as_bytes(), &val).expect("insert cell");
+                page.insert_cell(key.as_bytes(), &val).expect("");
             }
             page.update_checksum();
 
@@ -810,32 +810,28 @@ mod tests {
                 reddb_file::paged_page_checksum(page.as_bytes()),
                 crc32(&full_copy)
             );
-            page.verify_checksum().expect("valid populated page");
+            page.verify_checksum().expect("");
         }
         let mut page = Page::new(PageType::BTreeLeaf, 42);
         page.set_lsn(0x0123_4567_89ab_cdef);
         for slot in 0..32u32 {
             let key = format!("key-{slot:04}");
             let val: Vec<u8> = (0..128).map(|_| next_byte()).collect();
-            page.insert_cell(key.as_bytes(), &val).expect("insert cell");
+            page.insert_cell(key.as_bytes(), &val).expect("");
         }
         page.update_checksum();
-        page.verify_checksum().expect("uncorrupted baseline page");
+        page.verify_checksum().expect("");
 
         for offset in 0..PAGE_SIZE {
             let mask = 1u8 << (offset & 7);
             page.as_bytes_mut()[offset] ^= mask;
-            assert!(
-                matches!(
-                    page.verify_checksum(),
-                    Err(PageError::ChecksumMismatch { .. })
-                ),
-                "single-bit flip at byte offset {offset} must fail verify_checksum"
-            );
+            assert!(matches!(
+                page.verify_checksum(),
+                Err(PageError::ChecksumMismatch { .. })
+            ));
             page.as_bytes_mut()[offset] ^= mask;
         }
-        page.verify_checksum()
-            .expect("restored page must pass verify_checksum");
+        page.verify_checksum().expect("");
     }
 
     #[test]
@@ -855,7 +851,7 @@ mod tests {
         page.content_mut()[9] = 1;
         page.update_checksum();
         assert!(page.cached_digest.get().is_none());
-        page.verify_checksum().expect("the new checksum");
+        page.verify_checksum().expect("");
         assert_ne!(page.image_digest(), digest);
     }
 
@@ -864,16 +860,8 @@ mod tests {
         let mut page = Page::new(PageType::BTreeLeaf, 7);
         let assert_exact = |p: &Page, label: &str| {
             let expected = reddb_file::page_proof::page_digest(p.as_bytes());
-            assert_eq!(
-                p.image_digest(),
-                expected,
-                "first image_digest mismatch after {label}"
-            );
-            assert_eq!(
-                p.image_digest(),
-                expected,
-                "cached image_digest mismatch after {label}"
-            );
+            assert_eq!(p.image_digest(), expected);
+            assert_eq!(p.image_digest(), expected);
             expected
         };
 
@@ -902,15 +890,14 @@ mod tests {
         page.set_cell_count(1);
         let d8 = assert_exact(&page, "set_cell_count");
         assert_ne!(d7, d8);
-        page.set_cell_pointer(0, PAGE_SIZE as u16 - 32)
-            .expect("cell pointer");
+        page.set_cell_pointer(0, PAGE_SIZE as u16 - 32).expect("");
         let d9 = assert_exact(&page, "set_cell_pointer");
         assert_ne!(d8, d9);
         let fresh_hdr = PageHeader::new(PageType::BTreeLeaf, 7);
         page.set_header(&fresh_hdr);
         let d10 = assert_exact(&page, "set_header");
         assert_ne!(d9, d10);
-        page.insert_cell(b"k1", b"v1").expect("insert_cell");
+        page.insert_cell(b"k1", b"v1").expect("");
         let d11 = assert_exact(&page, "insert_cell");
         assert_ne!(d10, d11);
         page.update_checksum();

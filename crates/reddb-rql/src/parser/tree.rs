@@ -307,7 +307,7 @@ mod tests {
         entries
             .iter()
             .find_map(|(entry_key, value)| (entry_key == key).then_some(value))
-            .unwrap_or_else(|| panic!("missing entry {key}"))
+            .unwrap_or_else(|| panic!("{key}"))
     }
 
     #[test]
@@ -319,7 +319,7 @@ mod tests {
         .unwrap();
 
         let QueryExpr::CreateTree(tree) = query else {
-            panic!("expected create tree");
+            panic!();
         };
         assert_eq!(tree.collection, "forest");
         assert_eq!(tree.name, "org");
@@ -355,7 +355,7 @@ mod tests {
             position,
         }) = query
         else {
-            panic!("expected tree insert");
+            panic!();
         };
         assert_eq!(collection, "forest");
         assert_eq!(tree_name, "org");
@@ -380,7 +380,7 @@ mod tests {
             position,
         }) = query
         else {
-            panic!("expected tree move");
+            panic!();
         };
         assert_eq!(collection, "forest");
         assert_eq!(tree_name, "org");
@@ -435,7 +435,7 @@ mod tests {
             "TREE INSERT INTO forest.org PARENT 1 LABEL child PROPERTIES 'not-object'",
             "TREE UNKNOWN forest.org",
         ] {
-            assert!(parse_query(sql).is_err(), "{sql} should not parse");
+            assert!(parse_query(sql).is_err());
         }
     }
 }

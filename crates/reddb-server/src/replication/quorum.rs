@@ -309,7 +309,7 @@ mod tests {
                 assert_eq!(required, 2);
                 assert_eq!(connected, 0);
             }
-            other => panic!("expected InsufficientReplicas, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
 
@@ -384,10 +384,7 @@ mod tests {
         p.ack_replica_lsn("us_a", 75, 75);
         p.ack_replica_lsn("eu_a", 75, 75);
 
-        handle
-            .join()
-            .expect("waiter thread")
-            .expect("quorum should release after durable acks");
+        handle.join().expect("").expect("");
     }
 
     #[test]
@@ -403,7 +400,7 @@ mod tests {
             Err(QuorumError::MissingRegions { missing }) => {
                 assert_eq!(missing, vec!["eu".to_string()]);
             }
-            other => panic!("expected MissingRegions, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
 

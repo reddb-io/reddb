@@ -194,11 +194,9 @@ mod tests {
         ];
         for (i, &len) in sizes.iter().enumerate() {
             let input = pseudo_random(0xDEAD_BEEF ^ (i as u64), len);
-            let compressed = L2BlobCompressor::compress(&input, None, &opts)
-                .expect("compress should not fail on in-memory input");
-            let decoded = L2BlobCompressor::decompress(&compressed)
-                .expect("decompress should not fail on freshly-encoded input");
-            assert_eq!(decoded, input, "round-trip mismatch at len={len}");
+            let compressed = L2BlobCompressor::compress(&input, None, &opts).expect("");
+            let decoded = L2BlobCompressor::decompress(&compressed).expect("");
+            assert_eq!(decoded, input);
             assert_eq!(compressed.original_len(), input.len());
         }
     }
@@ -207,8 +205,7 @@ mod tests {
     fn text_payload_shrinks_at_least_thirty_percent() {
         let input = lorem_4kb();
         let opts = CompressOpts::default();
-        let compressed = L2BlobCompressor::compress(&input, Some("text/plain"), &opts)
-            .expect("compress text payload");
+        let compressed = L2BlobCompressor::compress(&input, Some("text/plain"), &opts).expect("");
         match compressed {
             Compressed::Zstd {
                 bytes,
@@ -216,14 +213,9 @@ mod tests {
             } => {
                 assert_eq!(original_len as usize, input.len());
                 let ratio = bytes.len() as f64 / input.len() as f64;
-                assert!(
-                    ratio <= 0.70,
-                    "expected >=30% reduction, got ratio {ratio} ({}/{})",
-                    bytes.len(),
-                    input.len()
-                );
+                assert!(ratio <= 0.70);
             }
-            other => panic!("expected Zstd variant for repetitive text, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -234,7 +226,7 @@ mod tests {
         let out = L2BlobCompressor::compress(&input, None, &opts).unwrap();
         match out {
             Compressed::Raw(bytes) => assert_eq!(bytes, input),
-            other => panic!("expected Raw for tiny payload, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -243,7 +235,7 @@ mod tests {
         let input = vec![0u8; 8 * 1024];
         let opts = CompressOpts::default();
         let out = L2BlobCompressor::compress(&input, Some("image/png"), &opts).unwrap();
-        assert!(matches!(out, Compressed::Raw(_)), "PNG must be Raw");
+        assert!(matches!(out, Compressed::Raw(_)));
     }
 
     #[test]
@@ -256,7 +248,7 @@ mod tests {
         }
         let opts = CompressOpts::default();
         let out = L2BlobCompressor::compress(&input, Some("image/svg+xml"), &opts).unwrap();
-        assert!(out.is_compressed(), "image/svg+xml should be compressed");
+        assert!(out.is_compressed());
     }
 
     #[test]
@@ -267,12 +259,7 @@ mod tests {
         match out {
             Compressed::Raw(bytes) => assert_eq!(bytes, input),
             Compressed::Zstd { bytes, .. } => {
-                panic!(
-                    "high-entropy input was kept as Zstd ({} bytes vs {} original) — \
-                     max_ratio gate failed",
-                    bytes.len(),
-                    input.len()
-                );
+                panic!("{} {}", bytes.len(), input.len());
             }
         }
     }
@@ -284,10 +271,7 @@ mod tests {
             original_len: 4096,
         };
         let err = L2BlobCompressor::decompress(&bogus).expect_err("must fail to decode");
-        assert!(
-            matches!(err, CompressError::ZstdDecode(_)),
-            "expected ZstdDecode, got {err:?}"
-        );
+        assert!(matches!(err, CompressError::ZstdDecode(_)));
     }
 
     #[test]
@@ -301,7 +285,7 @@ mod tests {
                 bytes,
                 original_len: (input.len() as u32) + 1,
             },
-            other => panic!("expected Zstd, got {other:?}"),
+            other => panic!("{other:?}"),
         };
         let err = L2BlobCompressor::decompress(&lying).expect_err("must fail length check");
         assert!(matches!(err, CompressError::ZstdDecode(_)));
@@ -330,7 +314,7 @@ mod tests {
             .expect_err("must reject oversize input");
         match err {
             CompressError::OversizeOriginal(n) => assert_eq!(n, fake_len),
-            other => panic!("expected OversizeOriginal, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 

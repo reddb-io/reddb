@@ -29,15 +29,15 @@ impl PageStore for Pages {
                 "injected page read failure",
             )));
         }
-        let page = self.pages.lock().expect("fixture lock")[&id].clone();
-        if page.page_type().expect("fixture page type") == PageType::Overflow {
+        let page = self.pages.lock().expect("")[&id].clone();
+        if page.page_type().expect("") == PageType::Overflow {
             self.overflow_reads.fetch_add(1, Ordering::Relaxed);
         }
         Ok(page)
     }
 
     fn write_page(&self, id: u32, page: Page) -> Result<(), PagerError> {
-        self.pages.lock().expect("fixture lock").insert(id, page);
+        self.pages.lock().expect("").insert(id, page);
         Ok(())
     }
 
@@ -49,7 +49,7 @@ impl PageStore for Pages {
     }
 
     fn free_page(&self, id: u32) -> Result<(), PagerError> {
-        self.pages.lock().expect("fixture lock").remove(&id);
+        self.pages.lock().expect("").remove(&id);
         Ok(())
     }
 
@@ -86,10 +86,7 @@ fn checkpoint_reuses_only_identical_clean_paged_sources() {
             128 * 1024,
             0,
         );
-        manager
-            .current_backing_overlay()
-            .expect("installed backing overlay")
-            .0
+        manager.current_backing_overlay().expect("").0
     };
     let initial = install(&keys);
     assert!(Arc::ptr_eq(&initial, &install(&keys)));
@@ -108,7 +105,7 @@ fn the_newest_base_rows_come_first_also_when_ids_have_large_gaps() {
             &id.to_be_bytes(),
             &serialize_entity_record(&row(*id), None, 11),
         )
-        .expect("seed a base row");
+        .expect("");
     }
     let newest = |count: usize| {
         let mut found = Vec::new();
@@ -117,10 +114,10 @@ fn the_newest_base_rows_come_first_also_when_ids_have_large_gaps() {
                 found.push(entity.id.raw());
                 true
             })
-            .expect("read the newest rows");
+            .expect("");
         found
     };
-    assert!(newest(4).is_empty(), "no base yet");
+    assert!(newest(4).is_empty());
     let root = tree.root_page_id();
     manager.install_paged_backing(
         PagedCollection::new(tree),
@@ -131,11 +128,11 @@ fn the_newest_base_rows_come_first_also_when_ids_have_large_gaps() {
     );
     assert!(newest(0).is_empty());
     assert_eq!(newest(2), [5_002, 5_003]);
-    assert!(manager.delete(EntityId::new(5_001)).expect("delete"));
-    manager.insert(row(6_000)).expect("insert");
+    assert!(manager.delete(EntityId::new(5_001)).expect(""));
+    manager.insert(row(6_000)).expect("");
     let found = newest(10);
     assert_eq!(found[..3], [5_000, 5_002, 5_003]);
-    assert_eq!(found.len(), 10, "{found:?}");
+    assert_eq!(found.len(), 10);
     let mut all = newest(1_000);
     all.sort_unstable();
     let kept: Vec<u64> = ids.iter().copied().filter(|id| *id != 5_001).collect();
@@ -155,7 +152,7 @@ fn publishing_a_new_key_tree_for_the_same_primary_preserves_later_physical_rows(
         &1u64.to_be_bytes(),
         &serialize_entity_record(&cold, None, 11),
     )
-    .expect("seed the cold row");
+    .expect("");
     let root = tree.root_page_id();
     manager.install_paged_backing(
         PagedCollection::with_key_index(tree.clone(), keys),
@@ -164,17 +161,10 @@ fn publishing_a_new_key_tree_for_the_same_primary_preserves_later_physical_rows(
         128 * 1024,
         1,
     );
-    let initial = manager
-        .current_backing_overlay()
-        .expect("installed backing overlay")
-        .0;
-    let cut = manager
-        .clean_backing_cut()
-        .expect("clean backing before mutation");
-    manager.insert(row(2)).expect("insert the later row");
-    assert!(manager
-        .delete(EntityId::new(1))
-        .expect("delete the cold row"));
+    let initial = manager.current_backing_overlay().expect("").0;
+    let cut = manager.clean_backing_cut().expect("");
+    manager.insert(row(2)).expect("");
+    assert!(manager.delete(EntityId::new(1)).expect(""));
     assert!(manager.clean_backing_cut().is_none());
     let next = PagedCollection::with_key_index(tree.clone(), Arc::new(BTree::new(pages)));
     assert!(manager
@@ -182,19 +172,16 @@ fn publishing_a_new_key_tree_for_the_same_primary_preserves_later_physical_rows(
         .is_none());
     assert!(!Arc::ptr_eq(
         &initial,
-        &manager
-            .current_backing_overlay()
-            .expect("installed backing overlay")
-            .0
+        &manager.current_backing_overlay().expect("").0
     ));
     assert_eq!(manager.count(), 1);
     assert!(manager
         .try_get(EntityId::new(1), usize::MAX)
-        .expect("read deleted row")
+        .expect("")
         .is_none());
     assert!(manager
         .try_get(EntityId::new(2), usize::MAX)
-        .expect("read preserved row")
+        .expect("")
         .is_some());
 }
 
@@ -206,28 +193,22 @@ fn secondary_postings_cursor_is_lazy_and_pins_immutable_leaves() {
     for id in 1..=5000u64 {
         let mut key = b"same".to_vec();
         key.extend_from_slice(&id.to_be_bytes());
-        tree.insert(&key, &[]).expect("posting");
+        tree.insert(&key, &[]).expect("");
     }
     pages.reads.store(0, Ordering::Relaxed);
     let source = Arc::new(BTree::new(Arc::clone(&pages)));
     let index = SecondaryIndexRead::with_source(Arc::clone(&tree), Arc::clone(&source));
-    let mut cursor = index.candidates(b"same").expect("seek");
+    let mut cursor = index.candidates(b"same").expect("");
     assert!(tree.has_retirement_readers());
     drop(index);
-    assert_eq!(Arc::strong_count(&source), 2, "cursor pins paired data");
-    assert_eq!(cursor.next_id().expect("first"), Some(EntityId::new(1)));
-    assert!(
-        pages.reads.load(Ordering::Relaxed) <= 8,
-        "first result must not scan 5000 postings"
-    );
+    assert_eq!(Arc::strong_count(&source), 2);
+    assert_eq!(cursor.next_id().expect(""), Some(EntityId::new(1)));
+    assert!(pages.reads.load(Ordering::Relaxed) <= 8);
     for id in 2..=5000u64 {
-        assert_eq!(cursor.next_id().expect("posting"), Some(EntityId::new(id)));
+        assert_eq!(cursor.next_id().expect(""), Some(EntityId::new(id)));
     }
-    assert_eq!(cursor.next_id().expect("end"), None);
-    assert!(
-        pages.reads.load(Ordering::Relaxed) < 100,
-        "immutable leaves must be retained between postings"
-    );
+    assert_eq!(cursor.next_id().expect(""), None);
+    assert!(pages.reads.load(Ordering::Relaxed) < 100);
     drop(cursor);
     assert_eq!(Arc::strong_count(&source), 1);
     assert!(!tree.has_retirement_readers());
@@ -245,32 +226,28 @@ fn secondary_exact_lookup_separates_prefix_keys_and_bounds_input() {
         for id in [ordinal as u64 + 1, u64::MAX - ordinal as u64] {
             let mut posting = key.to_vec();
             posting.extend_from_slice(&id.to_be_bytes());
-            tree.insert(&posting, &[]).expect("posting");
+            tree.insert(&posting, &[]).expect("");
         }
     }
     let index = SecondaryIndexRead::new(tree);
     for (ordinal, key) in keys.iter().enumerate() {
-        let mut cursor = index.candidates(key).expect("seek");
+        let mut cursor = index.candidates(key).expect("");
         assert_eq!(
-            cursor.next_id().expect("first"),
+            cursor.next_id().expect(""),
             Some(EntityId::new(ordinal as u64 + 1))
         );
         assert_eq!(
-            cursor.next_id().expect("second"),
+            cursor.next_id().expect(""),
             Some(EntityId::new(u64::MAX - ordinal as u64))
         );
-        assert_eq!(cursor.next_id().expect("end"), None);
+        assert_eq!(cursor.next_id().expect(""), None);
     }
     let before = pages.reads.load(Ordering::Relaxed);
     assert!(matches!(
         index.candidates(&vec![0; SECONDARY_KEY_BYTES_MAX + 1]),
         Err(StoreError::ReadLimitExceeded { .. })
     ));
-    assert_eq!(
-        pages.reads.load(Ordering::Relaxed),
-        before,
-        "reject oversized input before I/O"
-    );
+    assert_eq!(pages.reads.load(Ordering::Relaxed), before);
 }
 
 #[test]
@@ -289,12 +266,12 @@ fn secondary_ordered_ranges_match_all_bound_combinations_and_physical_ids() {
             &CanonicalKey::Text(CanonicalKeyFamily::Text, text.into()),
             &mut buffer,
         )
-        .expect("encode");
+        .expect("");
         for id in [0, 1, u64::MAX] {
             let key = buffer[..length].to_vec();
             let mut posting = key.clone();
             posting.extend_from_slice(&id.to_be_bytes());
-            tree.insert(&posting, &[]).expect("posting");
+            tree.insert(&posting, &[]).expect("");
             expected.push((key, EntityId::new(id)));
         }
     }
@@ -327,14 +304,14 @@ fn secondary_ordered_ranges_match_all_bound_combinations_and_physical_ids() {
                 })
                 .cloned()
                 .collect();
-            let mut cursor = index.ordered_range(*lower, *upper).expect("seek");
+            let mut cursor = index.ordered_range(*lower, *upper).expect("");
             let mut buffer = [0; 1016];
             let mut actual = Vec::new();
-            while let Some((length, id)) = cursor.next_posting(&mut buffer).expect("posting") {
+            while let Some((length, id)) = cursor.next_posting(&mut buffer).expect("") {
                 actual.push((buffer[..length].to_vec(), id));
             }
-            assert_eq!(actual, matches, "{lower:?}..{upper:?}");
-            assert_eq!(cursor.next_posting(&mut buffer).expect("fused end"), None);
+            assert_eq!(actual, matches);
+            assert_eq!(cursor.next_posting(&mut buffer).expect(""), None);
         }
     }
 }
@@ -350,7 +327,7 @@ fn secondary_ordered_range_is_lazy_pins_generation_and_rejects_invalid_bounds_be
     for key in 0..5000u64 {
         let mut posting = key.to_be_bytes().to_vec();
         posting.extend_from_slice(&key.to_be_bytes());
-        tree.insert(&posting, &[]).expect("posting");
+        tree.insert(&posting, &[]).expect("");
     }
     let source = Arc::new(BTree::new(Arc::clone(&pages)));
     let index = SecondaryIndexRead::with_source(Arc::clone(&tree), Arc::clone(&source));
@@ -368,36 +345,28 @@ fn secondary_ordered_range_is_lazy_pins_generation_and_rejects_invalid_bounds_be
     let mut buffer = [0; SECONDARY_KEY_BYTES_MAX];
     let mut empty = index
         .ordered_range(Excluded(&key), Included(&key))
-        .expect("empty");
-    assert!(empty.next_posting(&mut buffer).expect("empty").is_none());
+        .expect("");
+    assert!(empty.next_posting(&mut buffer).expect("").is_none());
     drop(empty);
     assert_eq!(pages.reads.load(Ordering::Relaxed), 0);
-    let mut cursor = index
-        .ordered_range(Included(&key), Unbounded)
-        .expect("range");
+    let mut cursor = index.ordered_range(Included(&key), Unbounded).expect("");
     drop(index);
     assert!(tree.has_retirement_readers());
     assert_eq!(Arc::strong_count(&source), 2);
     assert_eq!(
-        cursor.next_posting(&mut buffer).expect("first"),
+        cursor.next_posting(&mut buffer).expect(""),
         Some((8, EntityId::new(2000)))
     );
     assert_eq!(&buffer[..8], &key);
-    assert!(
-        pages.reads.load(Ordering::Relaxed) <= 8,
-        "seek must not scan the preceding 2000 keys"
-    );
+    assert!(pages.reads.load(Ordering::Relaxed) <= 8);
     for id in 2001..5000u64 {
         assert_eq!(
-            cursor.next_posting(&mut buffer).expect("next"),
+            cursor.next_posting(&mut buffer).expect(""),
             Some((8, EntityId::new(id)))
         );
     }
-    assert_eq!(cursor.next_posting(&mut buffer).expect("end"), None);
-    assert!(
-        pages.reads.load(Ordering::Relaxed) < 100,
-        "one retained leaf, not a read per posting"
-    );
+    assert_eq!(cursor.next_posting(&mut buffer).expect(""), None);
+    assert!(pages.reads.load(Ordering::Relaxed) < 100);
     drop(cursor);
     assert!(!tree.has_retirement_readers());
     assert_eq!(Arc::strong_count(&source), 1);
@@ -409,19 +378,16 @@ fn secondary_ordered_range_reports_corrupt_postings_and_pages() {
     use std::ops::Bound::Unbounded;
     let pages = Arc::new(Pages::default());
     let tree = Arc::new(BTree::new(Arc::clone(&pages)));
-    tree.insert(b"bad", &[]).expect("short posting");
+    tree.insert(b"bad", &[]).expect("");
     let index = SecondaryIndexRead::new(Arc::clone(&tree));
     let mut buffer = [0; 1016];
-    let mut cursor = index.ordered_range(Unbounded, Unbounded).expect("seek");
-    assert!(
-        cursor.next_posting(&mut buffer).is_err(),
-        "corruption must not become an empty range"
-    );
+    let mut cursor = index.ordered_range(Unbounded, Unbounded).expect("");
+    assert!(cursor.next_posting(&mut buffer).is_err());
     drop(cursor);
     let root = tree.root_page_id();
     pages
         .write_page(root, Page::new(PageType::Overflow, root))
-        .expect("corrupt page");
+        .expect("");
     assert!(index.ordered_range(Unbounded, Unbounded).is_err());
 }
 
@@ -434,13 +400,13 @@ fn secondary_ordered_range_reports_io_failure_after_delivering_a_leaf() {
     for id in 0..5000u64 {
         let mut posting = id.to_be_bytes().to_vec();
         posting.extend_from_slice(&id.to_be_bytes());
-        tree.insert(&posting, &[]).expect("posting");
+        tree.insert(&posting, &[]).expect("");
     }
     let index = SecondaryIndexRead::new(tree);
-    let mut cursor = index.ordered_range(Unbounded, Unbounded).expect("seek");
+    let mut cursor = index.ordered_range(Unbounded, Unbounded).expect("");
     let mut output = [0; 1016];
     assert_eq!(
-        cursor.next_posting(&mut output).expect("first"),
+        cursor.next_posting(&mut output).expect(""),
         Some((8, EntityId::new(0)))
     );
     pages.fail_reads.store(true, Ordering::Relaxed);
@@ -448,20 +414,14 @@ fn secondary_ordered_range_reports_io_failure_after_delivering_a_leaf() {
     loop {
         match cursor.next_posting(&mut output) {
             Ok(Some(_)) => delivered += 1,
-            Ok(None) => panic!("partial range must not become a successful end"),
+            Ok(None) => panic!(),
             Err(error) => {
-                assert!(
-                    error.to_string().contains("injected page read failure"),
-                    "{error}"
-                );
+                assert!(error.to_string().contains("injected page read failure"));
                 break;
             }
         }
     }
-    assert!(
-        delivered < 5000,
-        "the cursor must not prefetch the full range"
-    );
+    assert!(delivered < 5000);
 }
 
 #[test]
@@ -472,33 +432,26 @@ fn medium_values_pack_into_native_leaves_without_dedicated_overflow_pages() {
         let tree = BTree::new(Arc::clone(&pages));
         let value = noise(length);
         for id in 0..ROWS {
-            tree.insert(&id.to_be_bytes(), &value)
-                .expect("medium value");
+            tree.insert(&id.to_be_bytes(), &value).expect("");
         }
-        let images = pages.pages.lock().expect("fixture lock");
+        let images = pages.pages.lock().expect("");
         let overflow_pages = images
             .values()
-            .filter(|page| page.page_type().expect("page type") == PageType::Overflow)
+            .filter(|page| page.page_type().expect("") == PageType::Overflow)
             .count();
         let physical_bytes = images.len() * reddb_engine::storage::page::PAGE_SIZE;
-        let payload_bytes = usize::try_from(ROWS).expect("fixture row count") * length;
+        let payload_bytes = usize::try_from(ROWS).expect("") * length;
         eprintln!("medium values: length={length} physical_bytes={physical_bytes} payload_bytes={payload_bytes} overflow_pages={overflow_pages}");
-        assert_eq!(
-            overflow_pages, 0,
-            "medium values must share the 16-KiB leaves"
-        );
-        assert!(
-            physical_bytes <= payload_bytes * 3 + 4 * reddb_engine::storage::page::PAGE_SIZE,
-            "splits and interior pages must not turn medium records into page-per-row storage"
-        );
+        assert_eq!(overflow_pages, 0);
+        assert!(physical_bytes <= payload_bytes * 3 + 4 * reddb_engine::storage::page::PAGE_SIZE);
         drop(images);
-        let mut cursor = tree.cursor_first().expect("readback cursor");
+        let mut cursor = tree.cursor_first().expect("");
         for id in 0..ROWS {
-            let (key, actual) = cursor.next().expect("readback").expect("row");
+            let (key, actual) = cursor.next().expect("").expect("");
             assert_eq!(key, id.to_be_bytes());
             assert_eq!(actual, value);
         }
-        assert!(cursor.next().expect("end").is_none());
+        assert!(cursor.next().expect("").is_none());
     }
 }
 
@@ -508,22 +461,16 @@ fn medium_compressible_values_keep_the_existing_compression_policy() {
     let pages = Pages::default();
     for length in [1025, 2048, 3072, 4096] {
         let value = vec![b'x'; length];
-        let encoded = value_layout::encode(&pages, &value).expect("compressed medium value");
-        assert!(
-            matches!(
-                reddb_file::decode_btree_value_cell(&encoded).expect("cell framing"),
-                reddb_file::BTreeValueCell::Inline {
-                    is_compressed: true,
-                    ..
-                }
-            ),
-            "packing more raw values inline must not disable compression"
-        );
+        let encoded = value_layout::encode(&pages, &value).expect("");
+        assert!(matches!(
+            reddb_file::decode_btree_value_cell(&encoded).expect(""),
+            reddb_file::BTreeValueCell::Inline {
+                is_compressed: true,
+                ..
+            }
+        ));
         assert!(encoded.len() < value.len() / 4);
-        assert_eq!(
-            value_layout::decode(&pages, &encoded).expect("readback"),
-            value
-        );
+        assert_eq!(value_layout::decode(&pages, &encoded).expect(""), value);
     }
 }
 
@@ -539,37 +486,28 @@ fn medium_inline_values_keep_large_keys_and_overflow_replacements_intact() {
     let limit = reddb_engine::storage::btree::value_layout::OVERFLOW_THRESHOLD;
     let value = noise(limit);
     for id in 0..128 {
-        tree.insert(&key(id), &value)
-            .expect("maximum key and medium value");
+        tree.insert(&key(id), &value).expect("");
     }
     let overflow_pages = || {
         pages
             .pages
             .lock()
-            .expect("fixture lock")
+            .expect("")
             .values()
-            .filter(|page| page.page_type().expect("page type") == PageType::Overflow)
+            .filter(|page| page.page_type().expect("") == PageType::Overflow)
             .count()
     };
     assert_eq!(overflow_pages(), 0);
     for _ in 0..6 {
         let overflow = noise(limit + 1);
-        tree.upsert(&key(64), &overflow)
-            .expect("grow beyond inline capacity");
-        assert_eq!(
-            tree.get(&key(64)).expect("overflow readback"),
-            Some(overflow)
-        );
+        tree.upsert(&key(64), &overflow).expect("");
+        assert_eq!(tree.get(&key(64)).expect(""), Some(overflow));
         assert_eq!(overflow_pages(), 1);
-        tree.upsert(&key(64), &value)
-            .expect("shrink back into shared leaf");
-        assert_eq!(overflow_pages(), 0, "replaced chain must be reclaimed");
+        tree.upsert(&key(64), &value).expect("");
+        assert_eq!(overflow_pages(), 0);
     }
     for id in 0..128 {
-        assert_eq!(
-            tree.get(&key(id)).expect("unchanged row"),
-            Some(value.clone())
-        );
+        assert_eq!(tree.get(&key(id)).expect(""), Some(value.clone()));
     }
 }
 
@@ -579,53 +517,48 @@ fn ordered_cursor_peek_and_read_have_bounded_page_read_amplification() {
     let tree = Arc::new(BTree::new(Arc::clone(&pages)));
     let rows = 2000u64;
     for id in 1..=rows {
-        tree.insert(&id.to_be_bytes(), b"cold").expect("fixture");
+        tree.insert(&id.to_be_bytes(), b"cold").expect("");
     }
-    let tree_pages = pages.pages.lock().expect("fixture lock").len();
+    let tree_pages = pages.pages.lock().expect("").len();
     let base = PagedCollection::new(tree);
-    let mut cursor = base.scan().expect("cursor");
+    let mut cursor = base.scan().expect("");
     pages.reads.store(0, Ordering::Relaxed);
     for id in 1..=rows {
-        assert_eq!(cursor.peek_id().expect("peek"), Some(EntityId::new(id)));
-        let record = cursor.next_record(4).expect("bounded read").expect("row");
+        assert_eq!(cursor.peek_id().expect(""), Some(EntityId::new(id)));
+        let record = cursor.next_record(4).expect("").expect("");
         assert_eq!(record.id, EntityId::new(id));
         assert_eq!(record.bytes, b"cold");
     }
-    assert!(cursor.peek_id().expect("end").is_none());
+    assert!(cursor.peek_id().expect("").is_none());
     let reads = pages.reads.load(Ordering::Relaxed);
-    let rows = usize::try_from(rows).expect("fixture row count");
+    let rows = usize::try_from(rows).expect("");
     eprintln!("ordered cursor: {reads} page reads, {rows} rows, {tree_pages} tree pages");
-    assert!(
-        reads <= 4 * tree_pages,
-        "an immutable cursor must fetch each leaf once instead of re-reading and copying it for each row: {reads} reads, {rows} rows, {tree_pages} pages"
-    );
+    assert!(reads <= 4 * tree_pages);
 }
 
 #[test]
 fn mutable_tree_cursor_keeps_observing_in_place_updates() {
     let tree = BTree::new(Arc::new(Pages::default()));
     for id in 1_u64..=3 {
-        tree.insert(&id.to_be_bytes(), b"old").expect("fixture");
+        tree.insert(&id.to_be_bytes(), b"old").expect("");
     }
-    let mut cursor = tree.cursor_first().expect("mutable cursor");
+    let mut cursor = tree.cursor_first().expect("");
     assert_eq!(
-        cursor.peek_key().expect("peek"),
+        cursor.peek_key().expect(""),
         Some(1_u64.to_be_bytes().to_vec())
     );
-    tree.upsert(&1_u64.to_be_bytes(), b"new")
-        .expect("in-place update");
+    tree.upsert(&1_u64.to_be_bytes(), b"new").expect("");
     assert_eq!(
-        cursor.next_with_budget(3).expect("updated entry"),
+        cursor.next_with_budget(3).expect(""),
         Some((1_u64.to_be_bytes().to_vec(), b"new".to_vec()))
     );
     assert_eq!(
-        cursor.peek_key().expect("peek"),
+        cursor.peek_key().expect(""),
         Some(2_u64.to_be_bytes().to_vec())
     );
-    tree.upsert(&2_u64.to_be_bytes(), b"changed")
-        .expect("second update");
+    tree.upsert(&2_u64.to_be_bytes(), b"changed").expect("");
     assert_eq!(
-        cursor.next_with_budget(7).expect("updated entry"),
+        cursor.next_with_budget(7).expect(""),
         Some((2_u64.to_be_bytes().to_vec(), b"changed".to_vec()))
     );
 }
@@ -634,18 +567,16 @@ fn mutable_tree_cursor_keeps_observing_in_place_updates() {
 fn immutable_cursor_preserves_budget_retry_after_crossing_leaves() {
     let tree = Arc::new(BTree::new(Arc::new(Pages::default())));
     for id in 0_u64..32 {
-        tree.insert(&id.to_be_bytes(), &noise(1000))
-            .expect("fixture");
+        tree.insert(&id.to_be_bytes(), &noise(1000)).expect("");
     }
     let large = vec![b'x'; 256 * 1024];
-    tree.insert(&32_u64.to_be_bytes(), &large)
-        .expect("large final row");
+    tree.insert(&32_u64.to_be_bytes(), &large).expect("");
     let base = PagedCollection::new(tree);
-    let mut cursor = base.scan().expect("immutable cursor");
+    let mut cursor = base.scan().expect("");
     for id in 0_u64..32 {
-        assert_eq!(cursor.peek_id().expect("peek"), Some(EntityId::new(id)));
+        assert_eq!(cursor.peek_id().expect(""), Some(EntityId::new(id)));
         assert_eq!(
-            cursor.next_record(2048).expect("entry").expect("row").id,
+            cursor.next_record(2048).expect("").expect("").id,
             EntityId::new(id)
         );
     }
@@ -653,17 +584,11 @@ fn immutable_cursor_preserves_budget_retry_after_crossing_leaves() {
         cursor.next_record(2048),
         Err(StoreError::ReadLimitExceeded { .. })
     ));
-    assert_eq!(
-        cursor.peek_id().expect("same oversized row"),
-        Some(EntityId::new(32))
-    );
-    let record = cursor
-        .next_record(1024 * 1024)
-        .expect("retry")
-        .expect("row");
+    assert_eq!(cursor.peek_id().expect(""), Some(EntityId::new(32)));
+    let record = cursor.next_record(1024 * 1024).expect("").expect("");
     assert_eq!(record.id, EntityId::new(32));
     assert_eq!(record.bytes, large);
-    assert!(cursor.next_record(0).expect("end").is_none());
+    assert!(cursor.next_record(0).expect("").is_none());
 }
 
 #[test]
@@ -671,32 +596,29 @@ fn immutable_cursor_rejects_corruption_when_entering_another_leaf() {
     let pages = Arc::new(Pages::default());
     let tree = Arc::new(BTree::new(Arc::clone(&pages)));
     for id in 1_u64..=2000 {
-        tree.insert(&id.to_be_bytes(), b"cold").expect("fixture");
+        tree.insert(&id.to_be_bytes(), b"cold").expect("");
     }
-    let mut images = pages.pages.lock().expect("fixture lock");
+    let mut images = pages.pages.lock().expect("");
     let last_leaf = images
         .iter()
-        .filter(|(_, page)| page.page_type().expect("fixture page type") == PageType::BTreeLeaf)
+        .filter(|(_, page)| page.page_type().expect("") == PageType::BTreeLeaf)
         .map(|(id, _)| *id)
         .max()
-        .expect("leaf pages");
+        .expect("");
     images.insert(last_leaf, Page::new(PageType::Overflow, last_leaf));
     drop(images);
     let base = PagedCollection::new(tree);
-    let mut cursor = base.scan().expect("first leaf remains valid");
+    let mut cursor = base.scan().expect("");
     let mut rows = 0;
     loop {
         match cursor.next_record(4) {
             Ok(Some(_)) => rows += 1,
-            Ok(None) => panic!("corrupt leaf must not look like end of data"),
+            Ok(None) => panic!(),
             Err(StoreError::StorageIntegrity(_)) => break,
-            Err(error) => panic!("unexpected failure: {error}"),
+            Err(error) => panic!("{error}"),
         }
     }
-    assert!(
-        rows > 0 && rows < 2000,
-        "valid prefix followed by corrupt leaf"
-    );
+    assert!(rows > 0 && rows < 2000);
 }
 
 #[test]
@@ -704,7 +626,7 @@ fn raw_overflow_is_refused_before_reading_its_chain() {
     let pages = Arc::new(Pages::default());
     let tree = BTree::new(Arc::clone(&pages));
     let value = noise(256 * 1024);
-    tree.insert(b"large", &value).expect("fixture insert");
+    tree.insert(b"large", &value).expect("");
     pages.overflow_reads.store(0, Ordering::Relaxed);
     assert!(matches!(
         tree.get_with_budget(b"large", 1024),
@@ -715,14 +637,10 @@ fn raw_overflow_is_refused_before_reading_its_chain() {
     ));
     assert_eq!(pages.overflow_reads.load(Ordering::Relaxed), 0);
     assert_eq!(
-        tree.get_with_budget(b"large", value.len())
-            .expect("admitted read"),
+        tree.get_with_budget(b"large", value.len()).expect(""),
         Some(value)
     );
-    assert_eq!(
-        tree.get_with_budget(b"absent", 0).expect("missing key"),
-        None
-    );
+    assert_eq!(tree.get_with_budget(b"absent", 0).expect(""), None);
 }
 
 #[test]
@@ -733,14 +651,13 @@ fn compressed_values_are_charged_for_expansion_before_decoding() {
         (b"inline".as_slice(), vec![b'x'; 256 * 1024]),
         (b"spilled".as_slice(), noise(64 * 1024).repeat(4)),
     ] {
-        tree.insert(key, &value).expect("fixture insert");
+        tree.insert(key, &value).expect("");
         assert!(matches!(
             tree.get_with_budget(key, 128 * 1024),
             Err(BTreeError::ReadLimitExceeded { .. })
         ));
         assert_eq!(
-            tree.get_with_budget(key, 1024 * 1024)
-                .expect("admitted read"),
+            tree.get_with_budget(key, 1024 * 1024).expect(""),
             Some(value)
         );
     }
@@ -750,20 +667,14 @@ fn compressed_values_are_charged_for_expansion_before_decoding() {
 fn cursor_limit_failure_does_not_skip_the_entry() {
     let tree = BTree::new(Arc::new(Pages::default()));
     for id in 0_u64..32 {
-        tree.insert(&id.to_be_bytes(), &noise(1000))
-            .expect("fixture insert");
+        tree.insert(&id.to_be_bytes(), &noise(1000)).expect("");
     }
     let large = vec![b'x'; 256 * 1024];
-    tree.insert(&32_u64.to_be_bytes(), &large)
-        .expect("fixture insert");
-    let mut cursor = tree.cursor_first().expect("fixture cursor");
+    tree.insert(&32_u64.to_be_bytes(), &large).expect("");
+    let mut cursor = tree.cursor_first().expect("");
     for id in 0_u64..32 {
         assert_eq!(
-            cursor
-                .next_with_budget(2048)
-                .expect("small entry")
-                .expect("entry")
-                .0,
+            cursor.next_with_budget(2048).expect("").expect("").0,
             id.to_be_bytes()
         );
     }
@@ -772,10 +683,10 @@ fn cursor_limit_failure_does_not_skip_the_entry() {
         Err(BTreeError::ReadLimitExceeded { .. })
     ));
     assert_eq!(
-        cursor.next_with_budget(1024 * 1024).expect("retry entry"),
+        cursor.next_with_budget(1024 * 1024).expect(""),
         Some((32_u64.to_be_bytes().to_vec(), large))
     );
-    assert!(cursor.next_with_budget(0).expect("end of tree").is_none());
+    assert!(cursor.next_with_budget(0).expect("").is_none());
 }
 
 #[test]
@@ -783,11 +694,10 @@ fn merged_cursor_keeps_cold_records_and_applies_replacements_and_removals() {
     let pages = Arc::new(Pages::default());
     let tree = Arc::new(BTree::new(Arc::clone(&pages)));
     for id in 1_u64..=40 {
-        tree.insert(&id.to_be_bytes(), &noise(1000))
-            .expect("base record");
+        tree.insert(&id.to_be_bytes(), &noise(1000)).expect("");
     }
     tree.insert(&41_u64.to_be_bytes(), &noise(256 * 1024))
-        .expect("base overflow");
+        .expect("");
     let base = PagedCollection::new(tree);
     let mut changes = FrozenOverlay::new();
     changes.insert(EntityId::new(2), Some(Arc::from(b"replacement".as_slice())));
@@ -795,22 +705,19 @@ fn merged_cursor_keeps_cold_records_and_applies_replacements_and_removals() {
     changes.insert(EntityId::new(41), None);
     changes.insert(EntityId::new(42), Some(Arc::from(b"new".as_slice())));
     let merged = MergedCollection::new(&base, Arc::new(changes));
-    assert!(merged
-        .get_record(EntityId::new(7), 0)
-        .expect("removed record")
-        .is_none());
+    assert!(merged.get_record(EntityId::new(7), 0).expect("").is_none());
     assert_eq!(
         merged
             .get_record(EntityId::new(2), 64)
-            .expect("replacement")
-            .expect("record")
+            .expect("")
+            .expect("")
             .bytes,
         b"replacement"
     );
     pages.overflow_reads.store(0, Ordering::Relaxed);
-    let mut cursor = merged.cursor().expect("merged cursor");
+    let mut cursor = merged.cursor().expect("");
     let mut ids = Vec::new();
-    while let Some(record) = cursor.next_record(2048).expect("bounded record") {
+    while let Some(record) = cursor.next_record(2048).expect("") {
         ids.push(record.id.raw());
     }
     let expected: Vec<_> = (1..=40).filter(|id| *id != 7).chain([42]).collect();
@@ -818,8 +725,8 @@ fn merged_cursor_keeps_cold_records_and_applies_replacements_and_removals() {
     assert_eq!(pages.overflow_reads.load(Ordering::Relaxed), 0);
     assert_eq!(
         base.get_record(EntityId::new(2), 2048)
-            .expect("unchanged base")
-            .expect("record")
+            .expect("")
+            .expect("")
             .bytes,
         noise(1000)
     );
@@ -828,41 +735,24 @@ fn merged_cursor_keeps_cold_records_and_applies_replacements_and_removals() {
 #[test]
 fn merged_cursor_preserves_its_position_after_budget_denial() {
     let tree = Arc::new(BTree::new(Arc::new(Pages::default())));
-    tree.insert(&1_u64.to_be_bytes(), b"base")
-        .expect("base record");
-    tree.insert(&2_u64.to_be_bytes(), b"cold")
-        .expect("base record");
+    tree.insert(&1_u64.to_be_bytes(), b"base").expect("");
+    tree.insert(&2_u64.to_be_bytes(), b"cold").expect("");
     let base = PagedCollection::new(tree);
     let mut changes = FrozenOverlay::new();
     changes.insert(EntityId::new(1), Some(Arc::from(vec![b'x'; 16384])));
     let merged = MergedCollection::new(&base, Arc::new(changes));
-    let mut cursor = merged.cursor().expect("merged cursor");
+    let mut cursor = merged.cursor().expect("");
     assert!(matches!(
         cursor.next_record(1024),
         Err(StoreError::ReadLimitExceeded { .. })
     ));
+    assert_eq!(cursor.peek_id().expect(""), Some(EntityId::new(1)));
     assert_eq!(
-        cursor.peek_id().expect("same position"),
-        Some(EntityId::new(1))
-    );
-    assert_eq!(
-        cursor
-            .next_record(16384)
-            .expect("retry")
-            .expect("record")
-            .bytes
-            .len(),
+        cursor.next_record(16384).expect("").expect("").bytes.len(),
         16384
     );
-    assert_eq!(
-        cursor
-            .next_record(4)
-            .expect("cold record")
-            .expect("record")
-            .bytes,
-        b"cold"
-    );
-    assert!(cursor.next_record(0).expect("end").is_none());
+    assert_eq!(cursor.next_record(4).expect("").expect("").bytes, b"cold");
+    assert!(cursor.next_record(0).expect("").is_none());
 }
 
 #[test]
@@ -871,32 +761,23 @@ fn native_record_identity_and_corrupt_keys_are_not_missing_data() {
     let tree = Arc::new(BTree::new(Arc::new(Pages::default())));
     let row = UnifiedEntity::table_row(EntityId::new(3), "rows", 1, vec![]);
     let record = serialize_entity_record(&row, None, STORE_VERSION_V11);
-    tree.insert(&3_u64.to_be_bytes(), &record)
-        .expect("native row");
-    tree.insert(&4_u64.to_be_bytes(), &record)
-        .expect("inconsistent identity fixture");
+    tree.insert(&3_u64.to_be_bytes(), &record).expect("");
+    tree.insert(&4_u64.to_be_bytes(), &record).expect("");
     let base = PagedCollection::new(Arc::clone(&tree));
-    let good = base
-        .get_record(row.id, 4096)
-        .expect("native record")
-        .expect("record");
-    assert_eq!(
-        good.decode(STORE_VERSION_V11).expect("typed record").0.id,
-        row.id
-    );
+    let good = base.get_record(row.id, 4096).expect("").expect("");
+    assert_eq!(good.decode(STORE_VERSION_V11).expect("").0.id, row.id);
     let inconsistent = base
         .get_record(EntityId::new(4), 4096)
-        .expect("encoded record")
-        .expect("record");
+        .expect("")
+        .expect("");
     assert!(matches!(
         inconsistent.decode(STORE_VERSION_V11),
         Err(StoreError::StorageIntegrity(_))
     ));
-    tree.insert(b"invalid-key", &record)
-        .expect("bad-key fixture");
-    let mut cursor = base.scan().expect("cursor");
-    assert!(cursor.skip_record().expect("first"));
-    assert!(cursor.skip_record().expect("second"));
+    tree.insert(b"invalid-key", &record).expect("");
+    let mut cursor = base.scan().expect("");
+    assert!(cursor.skip_record().expect(""));
+    assert!(cursor.skip_record().expect(""));
     assert!(matches!(
         cursor.peek_id(),
         Err(StoreError::StorageIntegrity(_))
@@ -908,24 +789,19 @@ fn paged_cursor_outlives_the_read_handle_without_hydrating_the_collection() {
     let pages = Arc::new(Pages::default());
     let tree = Arc::new(BTree::new(Arc::clone(&pages)));
     for id in 1_u64..=1000 {
-        tree.insert(&id.to_be_bytes(), b"cold")
-            .expect("base record");
+        tree.insert(&id.to_be_bytes(), b"cold").expect("");
     }
     let base = PagedCollection::new(tree);
-    let mut cursor = base.scan().expect("cursor");
+    let mut cursor = base.scan().expect("");
     drop(base);
     for id in 1..=1000 {
-        assert_eq!(cursor.peek_id().expect("key"), Some(EntityId::new(id)));
+        assert_eq!(cursor.peek_id().expect(""), Some(EntityId::new(id)));
         assert_eq!(
-            cursor
-                .next_record(4)
-                .expect("bounded record")
-                .expect("record")
-                .id,
+            cursor.next_record(4).expect("").expect("").id,
             EntityId::new(id)
         );
     }
-    assert!(cursor.next_record(0).expect("end").is_none());
+    assert!(cursor.next_record(0).expect("").is_none());
 }
 
 #[test]
@@ -944,12 +820,10 @@ fn typed_record_budget_includes_native_expansion_and_metadata_containers() {
         record.decode_with_budget(11, 4096),
         Err(StoreError::ReadLimitExceeded { .. })
     ));
-    let (decoded, _) = record
-        .decode_with_budget(11, 128 * 1024)
-        .expect("admitted expanded value");
+    let (decoded, _) = record.decode_with_budget(11, 128 * 1024).expect("");
     assert_eq!(
-        decoded.data.as_row().expect("decoded row").columns,
-        entity.data.as_row().expect("original row").columns
+        decoded.data.as_row().expect("").columns,
+        entity.data.as_row().expect("").columns
     );
 
     let entity = UnifiedEntity::table_row(id, "rows", 7, vec![Value::Null]);
@@ -970,9 +844,9 @@ fn typed_record_budget_includes_native_expansion_and_metadata_containers() {
     assert_eq!(
         record
             .decode_with_budget(11, 256 * 1024)
-            .expect("admitted metadata")
+            .expect("")
             .1
-            .expect("metadata")
+            .expect("")
             .fields,
         metadata.fields
     );
@@ -994,13 +868,10 @@ fn typed_record_budget_is_shared_across_all_columns() {
         bytes: serialize_entity_record(&entity, None, 11),
     };
     assert!(record.bytes.len() < 1024);
-    assert!(
-        matches!(
-            record.decode_with_budget(11, 6000),
-            Err(StoreError::ReadLimitExceeded { .. })
-        ),
-        "columns cannot each spend the complete decoder allowance"
-    );
+    assert!(matches!(
+        record.decode_with_budget(11, 6000),
+        Err(StoreError::ReadLimitExceeded { .. })
+    ));
     assert!(record.decode_with_budget(11, 16 * 1024).is_ok());
 }
 
@@ -1009,10 +880,10 @@ fn owned_merged_cursor_survives_its_views_and_preserves_retry_position() {
     let pages = Arc::new(Pages::default());
     let tree = Arc::new(BTree::new(Arc::clone(&pages)));
     for id in 1_u64..=4 {
-        tree.insert(&id.to_be_bytes(), b"base").expect("base");
+        tree.insert(&id.to_be_bytes(), b"base").expect("");
     }
     tree.insert(&5_u64.to_be_bytes(), &noise(256 * 1024))
-        .expect("cold overflow");
+        .expect("");
     let base = PagedCollection::new(tree);
     let changes = FrozenOverlay::from([
         (EntityId::new(1), Some(Arc::from(vec![b'x'; 16384]))),
@@ -1021,7 +892,7 @@ fn owned_merged_cursor_survives_its_views_and_preserves_retry_position() {
         (EntityId::new(6), Some(Arc::from(b"new".as_slice()))),
     ]);
     let merged = MergedCollection::new(&base, Arc::new(changes));
-    let mut cursor = merged.owned_cursor().expect("owned cursor");
+    let mut cursor = merged.owned_cursor().expect("");
     drop(merged);
     drop(base);
     pages.overflow_reads.store(0, Ordering::Relaxed);
@@ -1029,21 +900,13 @@ fn owned_merged_cursor_survives_its_views_and_preserves_retry_position() {
         cursor.next_record(1024),
         Err(StoreError::ReadLimitExceeded { .. })
     ));
+    assert_eq!(cursor.peek_id().expect(""), Some(EntityId::new(1)));
     assert_eq!(
-        cursor.peek_id().expect("same position"),
-        Some(EntityId::new(1))
-    );
-    assert_eq!(
-        cursor
-            .next_record(16384)
-            .expect("retry")
-            .expect("replacement")
-            .bytes
-            .len(),
+        cursor.next_record(16384).expect("").expect("").bytes.len(),
         16384
     );
     let mut ids = Vec::new();
-    while let Some(record) = cursor.next_record(4).expect("remaining bounded rows") {
+    while let Some(record) = cursor.next_record(4).expect("") {
         ids.push(record.id.raw());
     }
     assert_eq!(ids, vec![3, 4, 6]);
@@ -1081,7 +944,7 @@ fn cold_key_projection_keeps_snapshot_history_and_masks_replaced_base_rows() {
             &entity.id.raw().to_be_bytes(),
             &serialize_entity_record(&entity, None, 11),
         )
-        .expect("base version");
+        .expect("");
     }
     let manager = SegmentManager::new("keys");
     manager.install_backing(Arc::new(PagedCollection::new(tree)), 0, 11, 128 * 1024, 5);
@@ -1100,15 +963,13 @@ fn cold_key_projection_keeps_snapshot_history_and_masks_replaced_base_rows() {
     let lookup = |key, snapshot| {
         manager
             .try_project_key_entity(key, snapshot, true, 128 * 1024, |entity| entity.id)
-            .expect("keyed read")
+            .expect("")
     };
     assert_eq!(lookup("history", Some(&snapshot)), Some(EntityId::new(1)));
     assert_eq!(lookup("history", None), Some(EntityId::new(2)));
     assert_eq!(lookup("deleted", None), None);
-    manager
-        .update(make(4, "replacement", 3, 0))
-        .expect("rename key in overlay");
-    manager.delete(EntityId::new(5)).expect("physical delete");
+    manager.update(make(4, "replacement", 3, 0)).expect("");
+    manager.delete(EntityId::new(5)).expect("");
     assert_eq!(lookup("renamed", None), None);
     assert_eq!(lookup("replacement", None), Some(EntityId::new(4)));
     assert_eq!(lookup("removed", None), None);
@@ -1149,7 +1010,7 @@ fn cold_key_projection_propagates_failed_base_io_even_with_a_resident_version() 
         vec![Value::text("key")],
         vec!["key".into()],
     ));
-    manager.insert(entity).expect("resident candidate");
+    manager.insert(entity).expect("");
     assert!(matches!(
         manager.try_project_key_entity("key", None, true, 128 * 1024, |entity| entity.id),
         Err(StoreError::Io(_))
@@ -1177,24 +1038,24 @@ fn cold_physical_cursor_keeps_hidden_versions_and_their_metadata() {
             &id.to_be_bytes(),
             &serialize_entity_record(&entity, Some(&metadata), 11),
         )
-        .expect("version");
+        .expect("");
     }
     let manager = SegmentManager::new("rows");
     manager.install_backing(Arc::new(PagedCollection::new(tree)), 0, 11, 128 * 1024, 2);
     let visible: Vec<_> = manager
         .try_paged_entity_cursor(None)
-        .expect("visible cursor")
-        .expect("cold")
-        .map(|record| record.expect("visible row").0.id.raw())
+        .expect("")
+        .expect("")
+        .map(|record| record.expect("").0.id.raw())
         .collect();
     assert_eq!(visible, vec![2]);
     let physical: Vec<_> = manager
         .try_paged_physical_cursor()
-        .expect("physical cursor")
-        .expect("cold")
+        .expect("")
+        .expect("")
         .map(|record| {
-            let (entity, metadata) = record.expect("physical row");
-            let metadata = metadata.expect("version metadata");
+            let (entity, metadata) = record.expect("");
+            let metadata = metadata.expect("");
             assert_eq!(
                 metadata.get("version"),
                 Some(&reddb_engine::storage::metadata::MetadataValue::Int(
@@ -1250,7 +1111,7 @@ fn indexed_cold_keys_bound_reads_preserve_versions_and_verify_candidates() {
             &id.to_be_bytes(),
             &serialize_entity_record(&entity, None, 11),
         )
-        .expect("record");
+        .expect("");
         let fingerprint = if id == 5 {
             wanted
         } else {
@@ -1260,7 +1121,7 @@ fn indexed_cold_keys_bound_reads_preserve_versions_and_verify_candidates() {
             &reddb_file::native_key_index::encode_candidate(&fingerprint, id),
             &[],
         )
-        .expect("candidate");
+        .expect("");
     }
     let manager = SegmentManager::new("keys");
     manager.install_backing(
@@ -1277,13 +1138,10 @@ fn indexed_cold_keys_bound_reads_preserve_versions_and_verify_candidates() {
     assert_eq!(
         manager
             .try_project_key_entity("wanted", None, true, 4096, |entity| entity.id)
-            .expect("indexed key"),
+            .expect(""),
         Some(EntityId::new(4))
     );
-    assert!(
-        pages.reads.load(Ordering::Relaxed) < 100,
-        "an indexed probe must not walk unrelated collection pages"
-    );
+    assert!(pages.reads.load(Ordering::Relaxed) < 100);
     let snapshot = SnapshotContext {
         branch: None,
         snapshot: Snapshot {
@@ -1299,11 +1157,10 @@ fn indexed_cold_keys_bound_reads_preserve_versions_and_verify_candidates() {
     assert_eq!(
         manager
             .try_project_key_entity("wanted", Some(&snapshot), true, 4096, |entity| entity.id)
-            .expect("historical candidate"),
+            .expect(""),
         Some(EntityId::new(3))
     );
-    data.delete(&4_u64.to_be_bytes())
-        .expect("injected broken index reference");
+    data.delete(&4_u64.to_be_bytes()).expect("");
     assert!(matches!(
         manager.try_project_key_entity("wanted", None, true, 4096, |_| ()),
         Err(StoreError::StorageIntegrity(_))
@@ -1347,14 +1204,14 @@ fn owned_key_history_freezes_metadata_and_masks_renamed_or_deleted_base_rows() {
             row.set_xmax(7);
         }
         data.insert(&id.to_be_bytes(), &serialize_entity_record(&row, None, 11))
-            .expect("base");
+            .expect("");
         let fingerprint =
             reddb_file::native_key_index::fingerprint(if id == 4 { "wanted" } else { key });
         keys.insert(
             &reddb_file::native_key_index::encode_candidate(&fingerprint, id),
             &[],
         )
-        .expect("key");
+        .expect("");
     }
     let manager = SegmentManager::new("keys");
     manager.install_backing(
@@ -1366,14 +1223,14 @@ fn owned_key_history_freezes_metadata_and_masks_renamed_or_deleted_base_rows() {
     );
     manager
         .update(entity(3, "renamed", Value::text("x".repeat(32 * 1024))))
-        .expect("renamed base row");
-    manager.delete(EntityId::new(5)).expect("deleted base row");
+        .expect("");
+    manager.delete(EntityId::new(5)).expect("");
     manager
         .insert(entity(7, "wanted", Value::Integer(7)))
-        .expect("matching overlay");
+        .expect("");
     manager
         .insert(entity(8, "unrelated", Value::text("x".repeat(32 * 1024))))
-        .expect("large dirty row");
+        .expect("");
     manager.set_column_schema_if_empty(vec!["key".into(), "value".into()]);
     manager
         .insert(UnifiedEntity::table_row(
@@ -1382,22 +1239,22 @@ fn owned_key_history_freezes_metadata_and_masks_renamed_or_deleted_base_rows() {
             10,
             vec![Value::text("wanted"), Value::Integer(10)],
         ))
-        .expect("positional dirty row");
+        .expect("");
     let mut metadata = Metadata::new();
     metadata.set("version", MetadataValue::Int(1));
     manager
         .set_metadata(EntityId::new(7), metadata.clone())
-        .expect("metadata");
+        .expect("");
 
     let frozen = manager
         .try_paged_key_physical_cursor("wanted")
-        .expect("key cursor")
-        .expect("cold");
+        .expect("")
+        .expect("");
     let visible: Vec<_> = manager
         .try_paged_key_entity_cursor("wanted", None)
-        .expect("visible cursor")
-        .expect("cold")
-        .map(|record| record.expect("visible row").0.id.raw())
+        .expect("")
+        .expect("")
+        .map(|record| record.expect("").0.id.raw())
         .collect();
     assert_eq!(visible, vec![7, 10]);
     let snapshot = reddb_engine::transaction::read::SnapshotContext {
@@ -1414,27 +1271,23 @@ fn owned_key_history_freezes_metadata_and_masks_renamed_or_deleted_base_rows() {
     };
     let historical: Vec<_> = manager
         .try_paged_key_entity_cursor("wanted", Some(snapshot))
-        .expect("snapshot cursor")
-        .expect("cold")
-        .map(|record| record.expect("snapshot row").0.id.raw())
+        .expect("")
+        .expect("")
+        .map(|record| record.expect("").0.id.raw())
         .collect();
     assert_eq!(historical, vec![2, 7, 10]);
     metadata.set("version", MetadataValue::Int(2));
-    manager
-        .set_metadata(EntityId::new(7), metadata)
-        .expect("new metadata");
-    manager
-        .delete(EntityId::new(7))
-        .expect("delete after capture");
+    manager.set_metadata(EntityId::new(7), metadata).expect("");
+    manager.delete(EntityId::new(7)).expect("");
     manager
         .insert(entity(9, "wanted", Value::Integer(9)))
-        .expect("new version");
+        .expect("");
     let old: Vec<_> = frozen
         .map(|record| {
-            let (entity, metadata) = record.expect("frozen physical history");
+            let (entity, metadata) = record.expect("");
             if entity.id.raw() == 7 {
                 assert_eq!(
-                    metadata.expect("frozen metadata").get("version"),
+                    metadata.expect("").get("version"),
                     Some(&MetadataValue::Int(1))
                 );
             }
@@ -1444,9 +1297,9 @@ fn owned_key_history_freezes_metadata_and_masks_renamed_or_deleted_base_rows() {
     assert_eq!(old, vec![2, 7, 10]);
     let current: Vec<_> = manager
         .try_paged_key_physical_cursor("wanted")
-        .expect("new cursor")
-        .expect("cold")
-        .map(|record| record.expect("current history").0.id.raw())
+        .expect("")
+        .expect("")
+        .map(|record| record.expect("").0.id.raw())
         .collect();
     assert_eq!(current, vec![2, 9, 10]);
     assert!(matches!(
@@ -1458,9 +1311,9 @@ fn owned_key_history_freezes_metadata_and_masks_renamed_or_deleted_base_rows() {
     legacy.install_backing(Arc::new(PagedCollection::new(data)), 0, 11, 128 * 1024, 5);
     let fallback: Vec<_> = legacy
         .try_paged_key_physical_cursor("wanted")
-        .expect("legacy cursor")
-        .expect("cold")
-        .map(|record| record.expect("unindexed fallback row").0.id.raw())
+        .expect("")
+        .expect("")
+        .map(|record| record.expect("").0.id.raw())
         .collect();
     assert_eq!(fallback, vec![2, 3, 5]);
 }
@@ -1475,26 +1328,22 @@ fn copying_a_collection_encodes_one_changed_row_at_a_time() {
         UnifiedEntity::table_row(EntityId::new(id), "copied", id, vec![value])
     };
     let encoded = |id: u64, value: i64| serialize_entity_record(&row(id, value), None, 11);
-    let no_base = manager.visit_base_and_changes(
-        usize::MAX,
-        |_, _| panic!("nothing to encode"),
-        |_, _| panic!("nothing to visit"),
-    );
-    assert!(!no_base.expect("no base"));
+    let no_base = manager.visit_base_and_changes(usize::MAX, |_, _| panic!(), |_, _| panic!());
+    assert!(!no_base.expect(""));
     for id in (10..=1_000).step_by(10) {
         tree.insert(&u64::to_be_bytes(id), &encoded(id, 0))
-            .expect("seed a base row");
+            .expect("");
     }
     let root = tree.root_page_id();
     manager.install_paged_backing(PagedCollection::new(tree), root, 11, 128 * 1024, 100);
     for id in [10, 500, 1_000] {
-        assert!(manager.delete(EntityId::new(id)).expect("delete"));
+        assert!(manager.delete(EntityId::new(id)).expect(""));
     }
     for id in [2_000, 505, 5, 500, 15] {
-        manager.insert(row(id, 1)).expect("insert");
+        manager.insert(row(id, 1)).expect("");
     }
     for id in [20, 30] {
-        manager.update(row(id, 1)).expect("update");
+        manager.update(row(id, 1)).expect("");
     }
 
     let waiting = std::cell::Cell::new(0);
@@ -1507,21 +1356,21 @@ fn copying_a_collection_encodes_one_changed_row_at_a_time() {
                     return None;
                 }
                 waiting.set(waiting.get() + 1);
-                assert_eq!(waiting.get(), 1, "encoded before the last one was used");
+                assert_eq!(waiting.get(), 1);
                 Some(serialize_entity_record(entity, metadata.as_ref(), 11))
             },
             |id, bytes| {
                 if [5, 20, 500, 505, 2_000].contains(&id.raw()) {
                     waiting.set(waiting.get() - 1);
                 }
-                let (row, _) = deserialize_entity_record(&bytes, 11).expect("decode");
+                let (row, _) = deserialize_entity_record(&bytes, 11).expect("");
                 assert_eq!(row.id, id);
-                let columns = &row.data.as_row().expect("row").columns;
+                let columns = &row.data.as_row().expect("").columns;
                 copied.push((id.raw(), columns.clone()));
                 Ok(())
             },
         )
-        .expect("copy");
+        .expect("");
     assert!(found);
 
     let mut expected: Vec<(u64, i64)> = (20..1_000).step_by(10).map(|id| (id, 0)).collect();

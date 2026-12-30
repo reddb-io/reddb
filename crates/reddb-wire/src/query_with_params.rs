@@ -415,8 +415,8 @@ mod tests {
             &params,
             &QueryWithParamsOptions::default().with_binary_result(true),
         )
-        .expect("encode rqp2 binary");
-        let decoded = decode_query_with_params_request(&plain).expect("decode rqp2 binary");
+        .expect("");
+        let decoded = decode_query_with_params_request(&plain).expect("");
         assert_eq!(decoded.sql, sql);
         assert_eq!(decoded.params, params);
         assert!(decoded.options.binary_result);
@@ -429,9 +429,8 @@ mod tests {
                 .with_binary_result(true)
                 .with_commit_policy("quorum"),
         )
-        .expect("encode rqp2 binary+policy");
-        let decoded_policy =
-            decode_query_with_params_request(&with_policy).expect("decode rqp2 binary+policy");
+        .expect("");
+        let decoded_policy = decode_query_with_params_request(&with_policy).expect("");
         assert!(decoded_policy.options.binary_result);
         assert_eq!(
             decoded_policy.options.commit_policy.as_deref(),
@@ -442,9 +441,9 @@ mod tests {
             &params,
             &QueryWithParamsOptions::default().with_commit_policy("local"),
         )
-        .expect("encode rqp1");
+        .expect("");
         assert!(rqp1.windows(4).any(|w| w == OPTIONS_MAGIC));
-        let decoded_rqp1 = decode_query_with_params_request(&rqp1).expect("decode rqp1");
+        let decoded_rqp1 = decode_query_with_params_request(&rqp1).expect("");
         assert!(!decoded_rqp1.options.binary_result);
         assert_eq!(decoded_rqp1.options.commit_policy.as_deref(), Some("local"));
     }

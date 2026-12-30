@@ -3241,15 +3241,15 @@ mod b55_deadlock_tests {
 
     #[test]
     fn b55_flush_slots_bg_never_deadlocks_against_vault_publication_lock_holder() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b55_primary.rdb");
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(&db_path)
                 .with_durability_mode(DurabilityMode::WalDurableGrouped)
                 .with_replication(ReplicationConfig::primary()),
         )
-        .expect("open primary runtime");
-        let primary = rt.primary_replication().expect("primary replication");
+        .expect("");
+        let primary = rt.primary_replication().expect("");
         let store = rt.db().store();
         let opened = primary.current_logical_lsn();
         let _stream = primary.register_active_wal_stream();
@@ -3268,41 +3268,32 @@ mod b55_deadlock_tests {
         });
         std::thread::sleep(Duration::from_millis(20));
         let mut rec = [(opened + 1, b"b55-catalog-record".to_vec())];
-        primary
-            .try_append_logical_records(&mut rec)
-            .expect("try_append_logical_records must not deadlock");
-        primary
-            .sync_durable_projections()
-            .expect("sync_durable_projections must not deadlock");
+        primary.try_append_logical_records(&mut rec).expect("");
+        primary.sync_durable_projections().expect("");
 
-        done_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("replica ack thread completed");
-        ack_thread.join().expect("join ack thread");
+        done_rx.recv_timeout(Duration::from_secs(2)).expect("");
+        ack_thread.join().expect("");
         assert!(
             started.elapsed() < Duration::from_secs(2),
-            "projection flush stalled while vault_publication_lock was held: {:?}",
+            "{:?}",
             started.elapsed()
         );
         drop(_pub_guard);
         primary.flush_dirty_slots();
-        assert!(
-            !primary.has_dirty_slots(),
-            "dirty slots must flush cleanly after vault_publication_lock is released"
-        );
+        assert!(!primary.has_dirty_slots());
     }
 
     #[test]
     fn b55_create_kv_with_active_stream_and_concurrent_slot_acks_never_deadlocks() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b55_create_kv.rdb");
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(&db_path)
                 .with_durability_mode(DurabilityMode::Strict)
                 .with_replication(ReplicationConfig::primary()),
         )
-        .expect("open primary runtime");
-        let primary = rt.primary_replication().expect("primary replication");
+        .expect("");
+        let primary = rt.primary_replication().expect("");
         let _stream = primary.register_active_wal_stream();
         primary.register_replica("r1".to_string());
 
@@ -3326,28 +3317,28 @@ mod b55_deadlock_tests {
         rt.exec("CREATE KV IF NOT EXISTS bench_kv_async");
 
         stop.store(true, Ordering::Release);
-        ack_worker.join().expect("join ack worker");
+        ack_worker.join().expect("");
         assert!(
             started.elapsed() < Duration::from_secs(10),
-            "CREATE KV stalled under concurrent replica slot ACKs: {:?}",
+            "{:?}",
             started.elapsed()
         );
     }
 
     #[test]
     fn b62_shared_bytes_are_handed_over_once_and_bound_their_capacity() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b62_primary.rdb");
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(&db_path).with_replication(ReplicationConfig::primary()),
         )
-        .expect("open primary runtime");
-        let primary = rt.primary_replication().expect("primary replication");
+        .expect("");
+        let primary = rt.primary_replication().expect("");
         let opened = primary.current_logical_lsn();
         let mut no_stream_rec = [(opened + 1, vec![0x11u8; 256])];
         primary
             .try_append_logical_records_outbox_backed(&mut no_stream_rec)
-            .expect("append without streams");
+            .expect("");
         assert_eq!(primary.wal_buffer.back_is_bytes(), Some(true));
         let _stream_guard = primary.register_active_wal_stream();
         let tight = vec![0x22u8; 256];
@@ -3355,25 +3346,25 @@ mod b55_deadlock_tests {
         let mut active_rec = [(opened + 2, tight)];
         primary
             .try_append_logical_records_outbox_backed(&mut active_rec)
-            .expect("append with active stream");
+            .expect("");
         assert_eq!(primary.wal_buffer.back_is_bytes(), Some(true));
 
         let r1 = primary
             .wal_buffer
             .read_since_bytes_bounded_if_covered(opened + 1, 8, usize::MAX)
-            .expect("r1 covered");
+            .expect("");
         let r2 = primary
             .wal_buffer
             .read_since_bytes_bounded_if_covered(opened + 1, 8, usize::MAX)
-            .expect("r2 covered");
+            .expect("");
         let r3 = primary
             .wal_buffer
             .read_since_bytes_bounded_if_covered(opened + 1, 8, usize::MAX)
-            .expect("r3 covered");
+            .expect("");
         let r4 = primary
             .wal_buffer
             .read_since_bytes_bounded_if_covered(opened + 1, 8, usize::MAX)
-            .expect("r4 covered");
+            .expect("");
         assert_eq!(r1.len(), 1);
         assert_eq!(r1[0].0, opened + 2);
         assert_eq!(r1[0].1.as_ptr(), tight_ptr);
@@ -3390,14 +3381,9 @@ mod b55_deadlock_tests {
         let empty_bloated: Vec<u8> = Vec::with_capacity(16 * 1024);
         let empty_bytes = owned_vec_to_bounded_bytes(empty_bloated);
         assert!(empty_bytes.is_empty());
-        primary
-            .sync_durable_projections()
-            .expect("sync durable projections");
-        let spool = primary
-            .logical_wal_spool
-            .as_ref()
-            .expect("persistent primary has logical_wal_spool");
-        let spooled = spool.read_since(opened, 16).expect("read spool");
+        primary.sync_durable_projections().expect("");
+        let spool = primary.logical_wal_spool.as_ref().expect("");
+        let spooled = spool.read_since(opened, 16).expect("");
         assert_eq!(spooled.len(), 2);
         assert_eq!(spooled[0], (opened + 1, vec![0x11u8; 256]));
         assert_eq!(spooled[1], (opened + 2, vec![0x22u8; 256]));
@@ -3444,10 +3430,7 @@ mod b55_deadlock_tests {
                             used = next;
                             expected.push((lsn, bytes::Bytes::from(payload)));
                         }
-                        assert_eq!(
-                            got, expected,
-                            "mismatch for lsns={lsns:?} since={since} max_count={max_count} budget={budget}"
-                        );
+                        assert_eq!(got, expected);
                     }
                 }
             }

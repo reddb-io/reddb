@@ -145,7 +145,7 @@ mod tests {
             TombstoneRange::new("events", 5, 5),
         ];
         let json = serialize_ranges(&ranges);
-        let parsed = parse_ranges(&json).expect("valid ranges");
+        let parsed = parse_ranges(&json).expect("");
         assert_eq!(parsed, ranges);
     }
 
@@ -160,7 +160,7 @@ mod tests {
     fn parse_garbage_is_an_error() {
         assert!(parse_ranges("not json").is_err());
         assert!(parse_ranges("{}").is_err());
-        assert!(parse_ranges("[]").expect("empty list").is_empty());
+        assert!(parse_ranges("[]").expect("").is_empty());
     }
 
     #[test]
@@ -188,7 +188,7 @@ mod tests {
     fn table_name_with_quote_is_escaped() {
         let ranges = vec![TombstoneRange::new("a\"b", 1, 2)];
         let json = serialize_ranges(&ranges);
-        let parsed = parse_ranges(&json).expect("valid ranges");
+        let parsed = parse_ranges(&json).expect("");
         assert_eq!(parsed, ranges);
     }
     #[test]
@@ -196,7 +196,7 @@ mod tests {
         for rid in [(1_u64 << 53) + 1, (i64::MAX as u64) + 1, u64::MAX] {
             let expected = vec![TombstoneRange::new("events", rid, rid)];
             assert_eq!(
-                parse_ranges(&serialize_ranges(&expected)).expect("exact integer bounds"),
+                parse_ranges(&serialize_ranges(&expected)).expect(""),
                 expected
             );
         }
@@ -206,10 +206,7 @@ mod tests {
             r#"[{"table":"events","lo":-1,"hi":2}]"#,
             r#"[{"table":"events","lo":1,"hi":18446744073709551616}]"#,
         ] {
-            assert!(
-                parse_ranges(invalid).is_err(),
-                "invalid RID bounds: {invalid}"
-            );
+            assert!(parse_ranges(invalid).is_err());
         }
     }
 }

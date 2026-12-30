@@ -23,14 +23,14 @@ struct WriterOutcome {
 }
 
 fn selected_i64(rt: &RedDBRuntime, sql: &str, column: &str) -> i64 {
-    let result = rt.execute_query(sql).expect("select");
+    let result = rt.execute_query(sql).expect("");
     let Some(row) = result.result.records.first() else {
-        panic!("expected one row for {sql}");
+        panic!("{sql}");
     };
     match row.get(column) {
         Some(Value::Integer(value)) => *value,
         Some(Value::UnsignedInteger(value)) => *value as i64,
-        other => panic!("expected integer column {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -141,33 +141,18 @@ fn run_harness(config: HarnessConfig) {
             }));
         }
 
-        outcomes.extend(
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("writer thread should not panic")),
-        );
+        outcomes.extend(handles.into_iter().map(|handle| handle.join().expect("")));
     }
 
     let committed = outcomes.iter().filter(|outcome| outcome.committed).count();
     let aborted = outcomes.len() - committed;
     let expected_commits = expected_rows.len() * config.transactions_per_connection;
 
-    assert_eq!(
-        committed, expected_commits,
-        "one writer per contended logical row should commit: {outcomes:?}"
-    );
-    assert_eq!(
-        aborted,
-        outcomes.len() - expected_commits,
-        "abort count should follow the conflict dial: {outcomes:?}"
-    );
+    assert_eq!(committed, expected_commits);
+    assert_eq!(aborted, outcomes.len() - expected_commits);
     for outcome in outcomes.iter().filter(|outcome| !outcome.committed) {
         let message = outcome.error.as_deref().unwrap_or("");
-        assert!(
-            message.contains("serialization conflict"),
-            "expected serialization conflict for row {}, got {message}",
-            outcome.row_id
-        );
+        assert!(message.contains("serialization conflict"));
     }
 
     set_current_connection_id(1650_999);
@@ -176,37 +161,19 @@ fn run_harness(config: HarnessConfig) {
         "SELECT SUM(value) AS total FROM tm_multi_writer",
         "total",
     );
-    assert_eq!(
-        visible_sum, committed as i64,
-        "every successful commit's effect must be observable"
-    );
+    assert_eq!(visible_sum, committed as i64);
     let changed_rows = selected_i64(
         &rt,
         "SELECT COUNT(*) AS row_count FROM tm_multi_writer WHERE value > 0",
         "row_count",
     );
-    assert_eq!(
-        changed_rows,
-        expected_rows.len() as i64,
-        "each round should update the same deterministic logical row set"
-    );
+    assert_eq!(changed_rows, expected_rows.len() as i64);
 
     exec(&rt, "VACUUM tm_multi_writer");
     let snapshot_manager = rt.snapshot_manager();
-    assert_eq!(
-        snapshot_manager.oldest_active_xid(),
-        None,
-        "writer transactions must not leak active xids"
-    );
-    assert_eq!(
-        snapshot_manager.oldest_pinned_xid(),
-        None,
-        "harness should leave no pinned snapshots"
-    );
-    assert!(
-        snapshot_manager.peek_next_xid() > next_xid_before,
-        "commits/aborts should advance the MVCC xid floor"
-    );
+    assert_eq!(snapshot_manager.oldest_active_xid(), None);
+    assert_eq!(snapshot_manager.oldest_pinned_xid(), None);
+    assert!(snapshot_manager.peek_next_xid() > next_xid_before);
     clear_current_connection_id();
 }
 

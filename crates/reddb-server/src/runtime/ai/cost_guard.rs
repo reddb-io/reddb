@@ -207,7 +207,7 @@ mod tests {
                 assert_eq!(http_status, 413);
                 assert!(detail.contains("max_prompt_tokens"));
             }
-            other => panic!("expected Reject, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -226,7 +226,7 @@ mod tests {
                 assert_eq!(limit, LimitKind::SourcesBytes);
                 assert_eq!(http_status, 413);
             }
-            other => panic!("expected Reject, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -245,7 +245,7 @@ mod tests {
                 assert_eq!(limit, LimitKind::CompletionTokens);
                 assert_eq!(http_status, 413);
             }
-            other => panic!("expected Reject, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -264,7 +264,7 @@ mod tests {
                 assert_eq!(limit, LimitKind::Timeout);
                 assert_eq!(http_status, 504);
             }
-            other => panic!("expected Reject, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -307,7 +307,7 @@ mod tests {
                 assert_eq!(limit, LimitKind::DailyCostCap);
                 assert_eq!(http_status, 413);
             }
-            other => panic!("expected Reject, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -346,8 +346,7 @@ mod tests {
         };
         assert_eq!(
             evaluate(&u, &daily, &s, now_at(day_one_start_plus_1)),
-            Decision::Allow,
-            "stale spend from yesterday must not count against today",
+            Decision::Allow
         );
     }
 
@@ -387,7 +386,7 @@ mod tests {
         let d = evaluate(&u, &fresh_state(), &s, now_at(0));
         match d {
             Decision::Reject { limit, .. } => assert_eq!(limit, LimitKind::PromptTokens),
-            other => panic!("expected Reject, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -405,7 +404,7 @@ mod tests {
         let d = evaluate(&u, &fresh_state(), &s, now_at(0));
         match d {
             Decision::Reject { limit, .. } => assert_eq!(limit, LimitKind::Timeout),
-            other => panic!("expected Reject, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 

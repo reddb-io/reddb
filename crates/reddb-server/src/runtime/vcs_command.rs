@@ -561,7 +561,7 @@ mod tests {
         for (sql, abort) in [("merge abort", true), ("MERGE 'abort'", false)] {
             let command = parse_runtime_vcs_command(sql).expect(sql).expect(sql);
             let is_abort = matches!(command, RuntimeVcsCommand::AbortMerge);
-            assert_eq!(is_abort, abort, "{sql}");
+            assert_eq!(is_abort, abort);
         }
     }
 }

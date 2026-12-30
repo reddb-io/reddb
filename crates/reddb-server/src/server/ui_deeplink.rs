@@ -307,7 +307,7 @@ mod tests {
         assert_eq!(uri, "file:///C:/work/db/data.rdb");
         assert_eq!(canonicalize_target_uri(&uri, cwd).unwrap(), uri);
         let reddb_wire::ConnectionTarget::File { path } = reddb_wire::parse(&uri).unwrap() else {
-            panic!("local file expected");
+            panic!();
         };
         assert_eq!(path, Path::new(r"C:\work\db\data.rdb"));
     }
@@ -404,7 +404,7 @@ mod tests {
             assert!(!deep_link.contains("auth"));
             assert_eq!(deep_link, "redui://?connect=red://db.internal:5050");
         } else {
-            panic!("expected handoff");
+            panic!();
         }
     }
 }

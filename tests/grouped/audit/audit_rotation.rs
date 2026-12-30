@@ -38,15 +38,9 @@ fn rotates_at_threshold_and_compresses() {
             rotated.push(entry.path());
         }
     }
-    assert!(
-        !rotated.is_empty(),
-        "expected at least one rotated .zst archive"
-    );
+    assert!(!rotated.is_empty());
     let active_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    assert!(
-        active_size > 0,
-        "active file should still receive new lines"
-    );
+    assert!(active_size > 0);
 }
 
 #[test]
@@ -83,7 +77,7 @@ fn query_reads_across_rotated_files() {
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "zst"))
         .count();
-    assert!(archives >= 2, "query must span multiple archives");
+    assert!(archives >= 2);
 
     let q = AuditQuery {
         principal: Some("alice".to_string()),
@@ -92,11 +86,7 @@ fn query_reads_across_rotated_files() {
         ..Default::default()
     };
     let hits = run_query(&path, &q);
-    assert_eq!(
-        hits.len(),
-        100,
-        "expected all 100 alice events across rotations"
-    );
+    assert_eq!(hits.len(), 100);
     for ev in &hits {
         assert_eq!(ev.principal.as_deref(), Some("alice"));
         assert_eq!(ev.tenant.as_deref(), Some("acme"));

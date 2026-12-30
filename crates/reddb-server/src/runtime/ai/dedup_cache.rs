@@ -158,7 +158,7 @@ mod tests {
             }
         }
 
-        assert_eq!(miss_count, 10, "only 10 unique texts → 10 provider calls");
+        assert_eq!(miss_count, 10);
         assert_eq!(embeddings.len(), 1000);
         assert_eq!(c.misses(), 10);
         assert_eq!(c.hits(), 990);

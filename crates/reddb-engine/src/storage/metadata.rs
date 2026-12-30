@@ -539,7 +539,7 @@ mod tests {
         all.set("gone", MetadataValue::Null);
         storage.set_all(first, &all);
         assert_eq!(storage.get_all(first).fields, all.fields);
-        let fields = storage.fields(first).expect("fields");
+        let fields = storage.fields(first).expect("");
         for (key, value) in all.iter() {
             assert_eq!(fields.get(key), Some(value));
         }

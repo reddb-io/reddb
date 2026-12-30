@@ -818,11 +818,7 @@ mod tests {
     fn no_duplicate_names() {
         let mut seen = HashSet::new();
         for entry in ACTIONS {
-            assert!(
-                seen.insert(entry.name),
-                "duplicate action name in catalog: {}",
-                entry.name
-            );
+            assert!(seen.insert(entry.name));
         }
     }
 
@@ -830,20 +826,14 @@ mod tests {
     fn covers_historical_allowlist() {
         let names: HashSet<&'static str> = ACTIONS.iter().map(|e| e.name).collect();
         for action in HISTORICAL_ALLOWLIST {
-            assert!(
-                names.contains(action),
-                "catalog missing historically-accepted action: {action}",
-            );
+            assert!(names.contains(action));
         }
     }
 
     #[test]
     fn historical_allowlist_still_validates() {
         for action in HISTORICAL_ALLOWLIST {
-            assert!(
-                is_valid_action(action),
-                "action {action} was accepted before the catalog and must still validate",
-            );
+            assert!(is_valid_action(action));
         }
     }
 
@@ -853,21 +843,14 @@ mod tests {
             .iter()
             .filter(|e| matches!(e.lifecycle_state, LifecycleState::Deprecated { .. }))
             .count();
-        assert!(
-            count >= 1,
-            "catalog must demonstrate the Deprecated lifecycle state with at least one entry",
-        );
+        assert!(count >= 1);
     }
 
     #[test]
     fn removed_entries_are_rejected() {
         for entry in ACTIONS {
             if matches!(entry.lifecycle_state, LifecycleState::Removed) {
-                assert!(
-                    !is_valid_action(entry.name),
-                    "Removed entry {} must not validate",
-                    entry.name,
-                );
+                assert!(!is_valid_action(entry.name));
             }
         }
     }

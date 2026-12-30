@@ -18,17 +18,14 @@ mod tests {
         let previous = super::restrict_new_file_permissions();
 
         let dir = std::env::temp_dir().join(format!("reddb-umask-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::create_dir_all(&dir).expect("");
         let path = dir.join("durable.rdb");
-        std::fs::write(&path, b"rows").expect("write");
+        std::fs::write(&path, b"rows").expect("");
 
-        let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&path).expect("").permissions().mode() & 0o777;
         unsafe { libc::umask(previous as libc::mode_t) };
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(
-            mode, 0o600,
-            "a file created after restricting the umask must not be group- or world-readable"
-        );
+        assert_eq!(mode, 0o600);
     }
 }

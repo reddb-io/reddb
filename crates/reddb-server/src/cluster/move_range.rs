@@ -662,7 +662,7 @@ mod tests {
             RangeId::new(2),
             ident("CN=node-b"),
         )
-        .expect("split ok");
+        .expect("");
         assert_eq!(split.retained().range_id(), RangeId::new(1));
         assert_eq!(split.retained().bounds().lower(), &RangeBound::Min);
         assert_eq!(
@@ -736,7 +736,7 @@ mod tests {
             ident("CN=node-b"),
         )
         .unwrap();
-        split.apply(&mut catalog).expect("split applies cleanly");
+        split.apply(&mut catalog).expect("");
 
         assert_eq!(catalog.range_count(), 2);
         assert_eq!(
@@ -758,7 +758,7 @@ mod tests {
             RangeId::new(1),
             ident("CN=node-b"),
         )
-        .expect("begin ok");
+        .expect("");
         assert_eq!(mv.phase(), MovePhase::CopyingSnapshot);
         let serving_epoch = catalog.range(&orders, RangeId::new(1)).unwrap().epoch();
         assert!(catalog

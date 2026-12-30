@@ -695,7 +695,7 @@ mod tests {
         let b = TemplateBody::parse("literal {{ and }}").unwrap();
         let txt = match &b.fragments[0] {
             Frag::Text(t) => t.clone(),
-            _ => panic!("expected text fragment"),
+            _ => panic!(),
         };
         assert!(txt.contains("{ and }"));
     }
@@ -759,15 +759,10 @@ mod tests {
                 ..Default::default()
             };
             let err = tmpl.render(slots, &red).unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    TemplateError::InjectionDetected { ref slot, .. } if slot == "user_question"
-                ),
-                "payload `{}` did not trigger injection detector: {:?}",
-                payload,
-                err
-            );
+            assert!(matches!(
+                err,
+                TemplateError::InjectionDetected { ref slot, .. } if slot == "user_question"
+            ));
         }
     }
 
@@ -787,15 +782,10 @@ mod tests {
                 tool_specs: vec![],
             };
             let err = tmpl.render(slots, &red).unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    TemplateError::InjectionDetected { ref slot, .. } if slot == "context"
-                ),
-                "context payload `{}` not blocked: {:?}",
-                payload,
-                err
-            );
+            assert!(matches!(
+                err,
+                TemplateError::InjectionDetected { ref slot, .. } if slot == "context"
+            ));
         }
     }
 
@@ -831,7 +821,7 @@ mod tests {
         let token = api_key_token(&["sk", "live"], 32, 0xabc);
         let red = SecretRedactor::new();
         let (out, report) = red.redact(&format!("token={}", token));
-        assert!(!out.contains(&token), "raw token leaked: {}", out);
+        assert!(!out.contains(&token));
         assert!(out.contains("[REDACTED:api_key]"));
         assert_eq!(*report.hits.get("api_key").unwrap_or(&0), 1);
     }

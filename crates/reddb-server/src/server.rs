@@ -63,7 +63,7 @@ mod tests {
 
     #[test]
     fn health_json_reports_transport_listeners() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let mut options = ServerOptions::default();
         options.transport_readiness = TransportReadiness {
             active: vec![TransportListenerState {
@@ -82,16 +82,16 @@ mod tests {
 
         let payload = server.health_json_with_transport(&HealthReport::healthy());
         let JsonValue::Object(root) = payload else {
-            panic!("health payload should be an object");
+            panic!();
         };
         let Some(JsonValue::Object(listeners)) = root.get("transport_listeners") else {
-            panic!("health payload should include transport_listeners");
+            panic!();
         };
         let Some(JsonValue::Array(active)) = listeners.get("active") else {
-            panic!("transport_listeners.active should be an array");
+            panic!();
         };
         let Some(JsonValue::Array(failed)) = listeners.get("failed") else {
-            panic!("transport_listeners.failed should be an array");
+            panic!();
         };
 
         assert_eq!(active.len(), 1);
@@ -875,7 +875,7 @@ mod b84_server_tests {
     fn metrics_text(server: &RedDBServer) -> String {
         let resp = server.handle_metrics();
         assert_eq!(resp.status, 200);
-        String::from_utf8(resp.body.to_vec()).expect("utf8 metrics")
+        String::from_utf8(resp.body.to_vec()).expect("")
     }
 
     fn parse_prom_u64(metrics: &str, name: &str) -> u64 {
@@ -886,16 +886,16 @@ mod b84_server_tests {
                 let val = rest.strip_prefix(' ')?;
                 val.trim().parse::<u64>().ok()
             })
-            .unwrap_or_else(|| panic!("metric '{name}' not found in /metrics output"))
+            .unwrap_or_else(|| panic!("{name}"))
     }
 
     #[test]
     fn b84_server_restart_preserves_admission_reserve_and_dashboard_dedupe_in_metrics() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b84_server_restart.rdb");
         let make_opts = || RedDBOptions::persistent(&db_path).with_memory_budget(64 * 1024 * 1024);
         {
-            let rt = RedDBRuntime::with_options(make_opts()).expect("open runtime");
+            let rt = RedDBRuntime::with_options(make_opts()).expect("");
             let server = RedDBServer::with_options(rt, ServerOptions::default())
                 .with_http_limiter_cap(32)
                 .with_http_execution_workers(8);
@@ -931,15 +931,14 @@ mod b84_server_tests {
             );
             assert_eq!(parse_prom_u64(&body, "reddb_dashboard_dedupe_mode"), 2);
 
-            server.runtime.checkpoint().expect("checkpoint");
+            server.runtime.checkpoint().expect("");
         }
-        let rt = RedDBRuntime::with_options(make_opts()).expect("reopen runtime");
+        let rt = RedDBRuntime::with_options(make_opts()).expect("");
         let server = RedDBServer::with_options(rt, ServerOptions::default());
         let body_after_with_options = metrics_text(&server);
         assert_eq!(
             parse_prom_u64(&body_after_with_options, "reddb_dashboard_dedupe_mode"),
-            2,
-            "RedDBServer::with_options must preserve persisted dashboard_dedupe mode"
+            2
         );
         if server.http_execution_workers() >= 2 {
             assert_eq!(
@@ -947,16 +946,14 @@ mod b84_server_tests {
                     &body_after_with_options,
                     "reddb_execution_admission_analytics_max_concurrency_config"
                 ),
-                2,
-                "RedDBServer::with_options must preserve persisted analytics_max_concurrency"
+                2
             );
             assert_eq!(
                 parse_prom_u64(
                     &body_after_with_options,
                     "reddb_execution_admission_oltp_reserved_slots_config"
                 ),
-                1,
-                "RedDBServer::with_options must preserve persisted oltp_reserved_slots"
+                1
             );
         }
         let mut limits = HttpLimitsResolved::from_tuning_plan(&server.runtime.auto_tuning_plan());
@@ -1023,7 +1020,7 @@ mod b84_server_tests {
 
     #[test]
     fn b84_server_builder_clamps_policy_on_shrink_and_preserves_dedupe() {
-        let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         let server = RedDBServer::with_options(rt, ServerOptions::default())
             .with_http_limiter_cap(16)
             .with_http_execution_workers(6);

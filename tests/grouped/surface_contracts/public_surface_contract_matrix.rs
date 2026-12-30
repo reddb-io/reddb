@@ -14,25 +14,13 @@ struct PromiseRow<'a> {
 
 #[test]
 fn public_surface_contract_matrix_has_required_contract_shape() {
-    assert!(
-        MATRIX.contains("# Public Surface Contract Matrix"),
-        "matrix must have a stable title"
-    );
-    assert!(
-        MATRIX.contains("## Public Promise Matrix"),
-        "matrix must include the public promise table"
-    );
-    assert!(
-        MATRIX.contains("## Feedback Scenario Coverage"),
-        "matrix must include explicit feedback coverage"
-    );
-    assert!(
-        MATRIX.contains("## Non-Public Inputs"),
-        "matrix must distinguish ADR/internal planning inputs"
-    );
+    assert!(MATRIX.contains("# Public Surface Contract Matrix"));
+    assert!(MATRIX.contains("## Public Promise Matrix"));
+    assert!(MATRIX.contains("## Feedback Scenario Coverage"));
+    assert!(MATRIX.contains("## Non-Public Inputs"));
 
     let rows = parse_promise_rows();
-    assert!(!rows.is_empty(), "promise matrix should not be empty");
+    assert!(!rows.is_empty());
 
     let mut ids = HashSet::new();
     let mut failures = Vec::new();
@@ -69,11 +57,7 @@ fn public_surface_contract_matrix_has_required_contract_shape() {
         }
     }
 
-    assert!(
-        failures.is_empty(),
-        "public surface matrix validation failed:\n{}",
-        failures.join("\n")
-    );
+    assert!(failures.is_empty());
 }
 
 #[test]
@@ -92,11 +76,7 @@ fn public_surface_contract_matrix_represents_every_feedback_scenario() {
         }
     }
 
-    assert!(
-        missing.is_empty(),
-        "feedback scenarios missing from public surface matrix:\n{}",
-        missing.join("\n")
-    );
+    assert!(missing.is_empty());
 }
 
 fn parse_promise_rows() -> Vec<PromiseRow<'static>> {
@@ -109,7 +89,7 @@ fn parse_promise_rows() -> Vec<PromiseRow<'static>> {
 
 fn parse_promise_row(line: &'static str) -> PromiseRow<'static> {
     let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
-    assert_eq!(cells.len(), 7, "promise row should have 7 cells: {line}");
+    assert_eq!(cells.len(), 7);
 
     PromiseRow {
         id: cells[0],

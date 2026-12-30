@@ -138,7 +138,7 @@ fn rows(runtime: &RedDBRuntime, sql: &str) -> Result<Vec<String>, String> {
 }
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE sales (shop TEXT, n INTEGER)".to_string(),
         "CREATE TABLE renamed_sales (shop_id TEXT, n INTEGER)".to_string(),
@@ -155,10 +155,10 @@ fn runtime() -> RedDBRuntime {
             &runtime,
             &format!("CREATE TABLE m_{name} (shop TEXT, total INTEGER)"),
         );
-        for row in rows(&runtime, select).expect("the rows of the view") {
+        for row in rows(&runtime, select).expect("") {
             let value = |name: &str| {
                 let field = row.split(' ').find_map(|field| field.strip_prefix(name));
-                field.expect("field").to_string()
+                field.expect("").to_string()
             };
             let shop = match value("shop=").as_str() {
                 "NULL" | "null" => "NULL".to_string(),
@@ -191,16 +191,7 @@ fn a_select_that_joins_or_nests_a_grouping_view_reads_the_rows_of_the_view() {
             }
         }
     }
-    assert!(
-        wrong.is_empty(),
-        "{} differ
-{}",
-        wrong.len(),
-        wrong.join(
-            "
-"
-        )
-    );
+    assert!(wrong.is_empty());
 }
 
 #[test]
@@ -237,14 +228,5 @@ fn a_write_that_reads_a_view_changes_the_rows_that_it_changes_with_a_table() {
             }
         }
     }
-    assert!(
-        wrong.is_empty(),
-        "{} differ
-{}",
-        wrong.len(),
-        wrong.join(
-            "
-"
-        )
-    );
+    assert!(wrong.is_empty());
 }

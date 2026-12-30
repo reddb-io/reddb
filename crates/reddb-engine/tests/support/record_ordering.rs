@@ -81,10 +81,7 @@ impl OrderingHost for Host<'_> {
     }
     fn record_identity_key(&self, record: &UnifiedRecord) -> String {
         self.identities.set(self.identities.get() + 1);
-        record
-            .get("rid")
-            .expect("fixture identity")
-            .display_string()
+        record.get("rid").expect("").display_string()
     }
     fn topk_disabled(&self) -> bool {
         self.topk_disabled
@@ -136,7 +133,7 @@ fn ids(records: &[UnifiedRecord]) -> Vec<u64> {
         .iter()
         .map(|record| match record.get("rid") {
             Some(Value::UnsignedInteger(id)) => *id,
-            _ => panic!("fixture identity"),
+            _ => panic!(),
         })
         .collect()
 }
@@ -172,9 +169,7 @@ pub fn ordered_records(
     };
     let mut records: Vec<_> = records
         .iter()
-        .filter(|record| {
-            super::record_filters::matches_where(record, query, contract).expect("WHERE verdict")
-        })
+        .filter(|record| super::record_filters::matches_where(record, query, contract).expect(""))
         .cloned()
         .collect();
     sort_or_top_k_records_with_host(
@@ -290,11 +285,7 @@ fn text_prefixes_and_stable_ties() {
         Some("o"),
     );
     assert_eq!(ids(&selected), [4, 6, 2, 3]);
-    assert_eq!(
-        host.identities.get(),
-        0,
-        "stable ties use input index, not identity"
-    );
+    assert_eq!(host.identities.get(), 0);
 }
 
 fn expression_keys_once() {
@@ -408,11 +399,7 @@ fn limit_offset_width() {
             Some("orders"),
             Some("o"),
         );
-        assert_eq!(
-            ids(&sorted),
-            (0..10).collect::<Vec<_>>(),
-            "wide bounds must not truncate to a small top-K on wasm32"
-        );
+        assert_eq!(ids(&sorted), (0..10).collect::<Vec<_>>());
     }
     assert!(ordered_records(
         &rows,
@@ -537,8 +524,7 @@ pub fn verify_recovered(records: &[UnifiedRecord], contract: &CollectionContract
         for disabled in [false, true] {
             assert_eq!(
                 ids(&ordered_records(records, &query, Some(contract), disabled)),
-                expected,
-                "recovered {suffix}"
+                expected
             );
         }
     }
@@ -566,7 +552,7 @@ impl RuntimeExpressionHost for RecordExpressionHost<'_> {
         _: &[Expr],
         _: &dyn Fn(&Expr) -> Option<Value>,
     ) -> Option<Value> {
-        panic!("fixture does not admit context effects")
+        panic!()
     }
     fn evaluate_function(&self, name: &str, arguments: &[Value]) -> Option<Value> {
         evaluate_value_function_with_host(self, name, arguments)
@@ -577,7 +563,7 @@ impl ValueFunctionHost for RecordExpressionHost<'_> {
         reddb_engine::query::runtime::temporal::current_unix_ms()
     }
     fn fallback_function(&self, _: &str, _: &[Value]) -> Option<Value> {
-        panic!("fixture does not admit native scalar effects")
+        panic!()
     }
 }
 
@@ -627,22 +613,18 @@ fn fallible_keys_and_retry_for_query(query: &TableQuery) {
                 ),
             };
             assert_eq!(run(&mut selected), Err("sort key read failed"));
-            assert_eq!(
-                ids(&selected),
-                ids(&rows),
-                "failed keys must not reorder or truncate input"
-            );
+            assert_eq!(ids(&selected), ids(&rows));
             assert_eq!(host.evaluations.get(), failure_at);
             host.failure_at.set(None);
             host.evaluations.set(0);
-            run(&mut selected).expect("retry after key read recovery");
+            run(&mut selected).expect("");
             let count = match strategy {
                 0 => 12,
                 1 => 2,
                 _ => 3,
             };
             assert_eq!(ids(&selected), (0..count).collect::<Vec<_>>());
-            assert_eq!(host.evaluations.get(), 12, "extract keys once per row");
+            assert_eq!(host.evaluations.get(), 12);
         }
     }
     let host = Host::new(query, None);
@@ -670,7 +652,7 @@ fn fallible_keys_and_retry_for_query(query: &TableQuery) {
         Some("orders"),
         Some("o"),
     )
-    .expect("zero result needs no key reads");
+    .expect("");
     assert!(selected.is_empty());
     assert_eq!(host.evaluations.get(), 0);
 }

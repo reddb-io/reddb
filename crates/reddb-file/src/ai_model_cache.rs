@@ -1,6 +1,5 @@
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use serde_json::Value as JsonValue;
 
@@ -288,8 +287,8 @@ mod tests {
             }],
         };
 
-        let bytes = encode_ai_model_cache_manifest_json(&manifest).expect("encode");
-        let decoded = decode_ai_model_cache_manifest_json(&bytes).expect("decode");
+        let bytes = encode_ai_model_cache_manifest_json(&manifest).expect("");
+        let decoded = decode_ai_model_cache_manifest_json(&bytes).expect("");
         assert_eq!(decoded, manifest);
         assert!(String::from_utf8(bytes)
             .unwrap()

@@ -542,17 +542,17 @@ mod tests {
         let rows = store.get_or_create_collection("rows", &config);
         let mut row = UnifiedEntity::table_row(EntityId::new(1), "rows", 1, vec![]);
         row.xmin = OPEN;
-        rows.insert(row).expect("row");
+        rows.insert(row).expect("");
         let graph = store.get_or_create_collection("graph", &config);
-        graph.insert(node(2, OPEN)).expect("sealed node");
-        graph.insert(node(3, 5)).expect("committed node");
-        graph.seal_current().expect("seal");
-        graph.insert(node(4, OPEN)).expect("growing node");
+        graph.insert(node(2, OPEN)).expect("");
+        graph.insert(node(3, 5)).expect("");
+        graph.seal_current().expect("");
+        graph.insert(node(4, OPEN)).expect("");
         rows.bulk_insert(vec![
             UnifiedEntity::table_row(EntityId::new(5), "rows", 5, vec![]),
             node(6, OPEN),
         ])
-        .expect("mixed batch");
+        .expect("");
 
         let hidden = store.snapshot_excluded_graph_ids(&HashSet::new(), &HashSet::from([OPEN]));
         assert_eq!(hidden, [2, 4, 6].map(EntityId::new).into());
@@ -574,13 +574,13 @@ mod tests {
             store
                 .get_or_create_collection(name, &config)
                 .insert(UnifiedEntity::table_row(target, name, 1, vec![]))
-                .expect("target");
+                .expect("");
             row.add_cross_ref(CrossRef::new(source, target, name, RefType::RelatedTo));
         }
         store
             .get_or_create_collection("routes", &config)
             .insert(row)
-            .expect("source");
+            .expect("");
         store.cross_refs.write().insert(
             source,
             vec![
@@ -591,8 +591,8 @@ mod tests {
         );
         let bytes = store.snapshot_bytes(&HashSet::new(), &HashSet::new(), || {});
         for auto_index in [true, false] {
-            let (restored, _) = ResidentStore::from_snapshot(&bytes, &config, auto_index, 8)
-                .expect("restore snapshot");
+            let (restored, _) =
+                ResidentStore::from_snapshot(&bytes, &config, auto_index, 8).expect("");
             assert_eq!(restored.get_refs_from(source), store.get_refs_from(source));
             assert_eq!(
                 restored.get_refs_to(target),
@@ -614,7 +614,7 @@ mod tests {
                 let mut e =
                     UnifiedEntity::table_row(EntityId::new(id), name, id, vec![Value::Integer(7)]);
                 e.ensure_table_logical_id();
-                manager.insert(e).expect("insert");
+                manager.insert(e).expect("");
             }
         }
         for id in [6, 2, 4] {
@@ -629,19 +629,19 @@ mod tests {
                     8,
                     |_| Ok(()),
                 )
-                .expect("cross-reference");
+                .expect("");
         }
         let encode = |s: &ResidentStore| s.snapshot_bytes(&HashSet::new(), &HashSet::new(), || {});
         let recover = |b: &[u8]| {
             ResidentStore::from_snapshot(b, &config, true, 8)
-                .expect("restore")
+                .expect("")
                 .0
         };
         store
             .get_collection("z")
-            .expect("collection")
+            .expect("")
             .seal_current()
-            .expect("seal");
+            .expect("");
         let canonical = encode(&store);
         for _ in 0..3 {
             let restored = recover(&canonical);
@@ -685,13 +685,11 @@ mod tests {
                 entity.xmax = 77_777;
             }
             entity.ensure_table_logical_id();
-            bench.insert(entity).expect("insert bench");
+            bench.insert(entity).expect("");
         }
         let mut ttl_meta = Metadata::new();
         ttl_meta.set("_expires_at", MetadataValue::Int(4_102_444_800_000));
-        bench
-            .set_metadata(EntityId::new(10), ttl_meta)
-            .expect("ttl meta");
+        bench.set_metadata(EntityId::new(10), ttl_meta).expect("");
         let sys = store.get_or_create_collection("red.config", &config);
         let mut cfg_named = HashMap::new();
         cfg_named.insert("key".to_owned(), Value::text("k1"));
@@ -702,7 +700,7 @@ mod tests {
             ..Default::default()
         });
         cfg_entity.ensure_table_logical_id();
-        sys.insert(cfg_entity).expect("insert red.config");
+        sys.insert(cfg_entity).expect("");
 
         let contract = CollectionContract {
             name: "bench".to_owned(),
@@ -751,10 +749,9 @@ mod tests {
         store.set_aux_metadata(aux);
 
         let bytes = store.snapshot_bytes(&HashSet::new(), &HashSet::new(), || {});
-        let (restored, _) =
-            ResidentStore::from_snapshot(&bytes, &config, true, 16).expect("restore");
+        let (restored, _) = ResidentStore::from_snapshot(&bytes, &config, true, 16).expect("");
 
-        let restored_bench = restored.get_collection("bench").expect("bench");
+        let restored_bench = restored.get_collection("bench").expect("");
         assert_eq!(restored_bench.count(), ids.len());
         assert_eq!(restored_bench.resident_max_xid(), 77_777);
         assert_eq!(
@@ -762,33 +759,26 @@ mod tests {
             Some(4_102_444_800_000)
         );
         assert_eq!(restored_bench.compact_recovered_rows(), 0);
-        let col_schema = restored_bench.column_schema().expect("declared schema");
+        let col_schema = restored_bench.column_schema().expect("");
         assert_eq!(col_schema.as_slice(), declared.as_slice());
         for &id in &ids {
-            let row_entity = restored_bench.get(EntityId::new(id)).expect("row");
-            let row = row_entity.data.as_row().expect("row data");
+            let row_entity = restored_bench.get(EntityId::new(id)).expect("");
+            let row = row_entity.data.as_row().expect("");
             assert!(row.named.is_none());
-            assert!(Arc::ptr_eq(
-                row.schema.as_ref().expect("row schema"),
-                &col_schema
-            ));
+            assert!(Arc::ptr_eq(row.schema.as_ref().expect(""), &col_schema));
             assert_eq!(row.columns[0], Value::Integer(id as i64));
             assert_eq!(row.columns[3], Value::text(format!("note-{id}")));
         }
 
-        let restored_sys = restored.get_collection("red.config").expect("red.config");
-        let sys_row = restored_sys.get(EntityId::new(500)).expect("sys row");
-        assert!(
-            sys_row.data.as_row().expect("row").named.is_some(),
-            "internal red.* rows must preserve named map representation"
-        );
+        let restored_sys = restored.get_collection("red.config").expect("");
+        let sys_row = restored_sys.get(EntityId::new(500)).expect("");
+        assert!(sys_row.data.as_row().expect("").named.is_some());
         let restored_bytes = restored.snapshot_bytes(&HashSet::new(), &HashSet::new(), || {});
         let (restored2, _) =
-            ResidentStore::from_snapshot(&restored_bytes, &config, true, 16).expect("restore 2");
+            ResidentStore::from_snapshot(&restored_bytes, &config, true, 16).expect("");
         assert_eq!(
             restored2.snapshot_bytes(&HashSet::new(), &HashSet::new(), || {}),
-            restored_bytes,
-            "restored snapshot must be a byte-for-byte fixed point"
+            restored_bytes
         );
     }
 
@@ -805,23 +795,17 @@ mod tests {
                 vec![Value::Integer(id as i64)],
             );
             e.ensure_table_logical_id();
-            mgr.insert(e).expect("insert");
+            mgr.insert(e).expect("");
         }
         let mut corrupt = store.snapshot_bytes(&HashSet::new(), &HashSet::new(), || {});
         let flip_at = corrupt.len() / 2;
         corrupt[flip_at] ^= 0xFF;
-        assert!(
-            ResidentStore::from_snapshot(&corrupt, &config, true, 16).is_err(),
-            "corrupted snapshot must fail validation"
-        );
+        assert!(ResidentStore::from_snapshot(&corrupt, &config, true, 16).is_err());
         let dup_mgr = SegmentManager::with_config("dups", config);
         let e1 = UnifiedEntity::table_row(EntityId::new(42), "dups", 1, vec![Value::Integer(1)]);
         let e2 = UnifiedEntity::table_row(EntityId::new(42), "dups", 2, vec![Value::Integer(2)]);
-        assert!(
-            dup_mgr
-                .restore_private_snapshot_batch(vec![e1, e2], Vec::new())
-                .is_err(),
-            "duplicate entity ids in one snapshot batch must be rejected"
-        );
+        assert!(dup_mgr
+            .restore_private_snapshot_batch(vec![e1, e2], Vec::new())
+            .is_err());
     }
 }

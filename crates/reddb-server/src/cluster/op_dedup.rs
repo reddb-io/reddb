@@ -676,8 +676,7 @@ mod tests {
         payload: &[u8],
     ) -> OpDedupRecord {
         OpDedupRecord {
-            operation_id: OperationId::new(id, created_at_ms)
-                .expect("invariant: valid test operation id"),
+            operation_id: OperationId::new(id, created_at_ms).expect(""),
             request_fingerprint_blake3: compute_request_fingerprint("orders", 7, payload),
             outcome: OpOutcomeSummary {
                 applied_lsn: lsn,
@@ -691,29 +690,22 @@ mod tests {
     #[test]
     fn lookup_distinguishes_miss_in_flight_completed_and_payload_mismatch() {
         let mut table = RangeOpDedupTable::new();
-        let op = OperationId::new("op-001", 1_000_000).expect("invariant: valid op");
+        let op = OperationId::new("op-001", 1_000_000).expect("");
         let fp = compute_request_fingerprint("orders", 7, b"debit:100");
         let other_fp = compute_request_fingerprint("orders", 7, b"debit:999");
-        assert_eq!(
-            table.lookup(&op, fp, 40).expect("invariant: lookup ok"),
-            OpDedupLookup::Miss
-        );
+        assert_eq!(table.lookup(&op, fp, 40).expect(""), OpDedupLookup::Miss);
         let rec = sample_record("op-001", 1_000_000, 42, 3, b"debit:100");
-        table
-            .record_applied(rec.clone())
-            .expect("invariant: record applied");
+        table.record_applied(rec.clone()).expect("");
         assert_eq!(
-            table.lookup(&op, fp, 41).expect("invariant: lookup ok"),
+            table.lookup(&op, fp, 41).expect(""),
             OpDedupLookup::HitInFlight { applied_lsn: 42 }
         );
         assert_eq!(
-            table.lookup(&op, fp, 42).expect("invariant: lookup ok"),
+            table.lookup(&op, fp, 42).expect(""),
             OpDedupLookup::HitCompleted(rec.outcome)
         );
         assert_eq!(
-            table
-                .lookup(&op, other_fp, 42)
-                .expect("invariant: lookup ok"),
+            table.lookup(&op, other_fp, 42).expect(""),
             OpDedupLookup::PayloadMismatch {
                 expected_fingerprint: fp,
                 received_fingerprint: other_fp,
@@ -752,38 +744,38 @@ mod tests {
 
         table
             .record_applied(sample_record("op-1", 100, 1, 1, b"p1"))
-            .expect("invariant: insert op-1");
+            .expect("");
         table
             .record_applied(sample_record("op-2", 200, 2, 1, b"p2"))
-            .expect("invariant: insert op-2");
+            .expect("");
         table
             .record_applied(sample_record("op-3", 1_500, 3, 1, b"p3"))
-            .expect("invariant: insert op-3");
+            .expect("");
         table
             .record_applied(sample_record("op-4", 1_600, 4, 1, b"p4"))
-            .expect("invariant: insert op-4");
+            .expect("");
         table
             .record_applied(sample_record("op-5", 1_700, 5, 1, b"p5"))
-            .expect("invariant: insert op-5");
+            .expect("");
         let gc = table.collect_garbage(1_700, &policy);
         assert_eq!(gc.evicted_count, 3);
         assert_eq!(gc.remaining_count, 2);
         assert_eq!(gc.previous_floor_ts_ms, 0);
         assert_eq!(gc.new_floor_ts_ms, 1_501);
         assert_eq!(table.dedup_floor_ts_ms(), 1_501);
-        let op3 = OperationId::new("op-3", 1_500).expect("invariant: valid op3");
+        let op3 = OperationId::new("op-3", 1_500).expect("");
         let fp3 = compute_request_fingerprint("orders", 7, b"p3");
         assert_eq!(
-            table.lookup(&op3, fp3, 5).expect("invariant: lookup ok"),
+            table.lookup(&op3, fp3, 5).expect(""),
             OpDedupLookup::WindowExpired {
                 op_created_at_ms: 1_500,
                 dedup_floor_ts_ms: 1_501,
             }
         );
-        let op4 = OperationId::new("op-4", 1_600).expect("invariant: valid op4");
+        let op4 = OperationId::new("op-4", 1_600).expect("");
         let fp4 = compute_request_fingerprint("orders", 7, b"p4");
         assert!(matches!(
-            table.lookup(&op4, fp4, 5).expect("invariant: lookup ok"),
+            table.lookup(&op4, fp4, 5).expect(""),
             OpDedupLookup::HitCompleted(_)
         ));
         table.advance_floor(500);
@@ -796,11 +788,8 @@ mod tests {
     #[test]
     fn binary_codec_roundtrips_and_rejects_corrupt_records_and_snapshots() {
         let rec = sample_record("op-sao-paulo-42", 1_700_000_042, 42, 5, b"credit:50");
-        let encoded_rec = encode_record(&rec).expect("invariant: encode record");
-        assert_eq!(
-            decode_record(&encoded_rec).expect("invariant: decode record"),
-            rec
-        );
+        let encoded_rec = encode_record(&rec).expect("");
+        assert_eq!(decode_record(&encoded_rec).expect(""), rec);
         let mut bad_rec = encoded_rec.clone();
         let last_idx = bad_rec.len() - 1;
         bad_rec[last_idx] ^= 0x01;
@@ -820,13 +809,13 @@ mod tests {
         let mut table = RangeOpDedupTable::with_floor(9_000);
         table
             .record_applied(sample_record("op-a", 9_100, 10, 2, b"a"))
-            .expect("invariant: insert op-a");
+            .expect("");
         table
             .record_applied(sample_record("op-b", 9_200, 11, 2, b"b"))
-            .expect("invariant: insert op-b");
+            .expect("");
 
-        let snap = table.encode_snapshot().expect("invariant: encode snapshot");
-        let decoded = decode_snapshot(&snap).expect("invariant: decode snapshot");
+        let snap = table.encode_snapshot().expect("");
+        let decoded = decode_snapshot(&snap).expect("");
         assert_eq!(decoded, table);
         assert_eq!(
             RangeOpDedupTable::decode_snapshot_with_min_floor(&snap, 9_500),
@@ -845,35 +834,24 @@ mod tests {
     fn op_dedup_survives_owner_crash_and_deduplicates_lost_reply_retry() {
         let mut owner_table = RangeOpDedupTable::with_floor(1_000);
         let op41 = sample_record("op-41", 1_100, 41, 1, b"transfer:10");
-        owner_table
-            .record_applied(op41)
-            .expect("invariant: owner records op-41");
-        let checkpoint_bytes = owner_table
-            .encode_snapshot()
-            .expect("invariant: checkpoint snapshot");
+        owner_table.record_applied(op41).expect("");
+        let checkpoint_bytes = owner_table.encode_snapshot().expect("");
 
         let op42 = sample_record("op-42", 1_200, 42, 1, b"transfer:25");
-        let wal_op42_bytes = encode_record(&op42).expect("invariant: encode WAL op-42");
+        let wal_op42_bytes = encode_record(&op42).expect("");
         drop(owner_table);
         let mut recovered =
-            RangeOpDedupTable::decode_snapshot_with_min_floor(&checkpoint_bytes, 1_000)
-                .expect("invariant: successor restores snapshot");
-        let replayed_op42 = decode_record(&wal_op42_bytes).expect("invariant: replay WAL op-42");
-        recovered
-            .record_applied(replayed_op42)
-            .expect("invariant: apply replayed op-42");
-        let retry_id = OperationId::new("op-42", 1_200).expect("invariant: valid retry id");
+            RangeOpDedupTable::decode_snapshot_with_min_floor(&checkpoint_bytes, 1_000).expect("");
+        let replayed_op42 = decode_record(&wal_op42_bytes).expect("");
+        recovered.record_applied(replayed_op42).expect("");
+        let retry_id = OperationId::new("op-42", 1_200).expect("");
         let retry_fp = compute_request_fingerprint("orders", 7, b"transfer:25");
         assert_eq!(
-            recovered
-                .lookup(&retry_id, retry_fp, 41)
-                .expect("invariant: lookup ok"),
+            recovered.lookup(&retry_id, retry_fp, 41).expect(""),
             OpDedupLookup::HitInFlight { applied_lsn: 42 }
         );
         assert_eq!(
-            recovered
-                .lookup(&retry_id, retry_fp, 42)
-                .expect("invariant: lookup ok"),
+            recovered.lookup(&retry_id, retry_fp, 42).expect(""),
             OpDedupLookup::HitCompleted(op42.outcome)
         );
     }

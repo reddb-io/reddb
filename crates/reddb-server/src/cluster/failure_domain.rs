@@ -1027,7 +1027,7 @@ mod tests {
     use super::*;
 
     fn domains(spec: &str) -> FailureDomainMap {
-        FailureDomainMap::parse_member_spec(spec).expect("invariant: valid test domain spec")
+        FailureDomainMap::parse_member_spec(spec).expect("")
     }
 
     fn data_voter(node_id: &str, port: u16, spec: &str) -> MemberLayoutView {
@@ -1056,20 +1056,18 @@ mod tests {
 
     #[test]
     fn parses_shorthand_structured_and_cluster_env_and_rejects_malformed() {
-        let host_only =
-            FailureDomainMap::parse_member_spec("h1").expect("invariant: host shorthand parses");
+        let host_only = FailureDomainMap::parse_member_spec("h1").expect("");
         assert_eq!(host_only.host(), Some("h1"));
         assert_eq!(host_only.disk(), None);
 
-        let host_disk = FailureDomainMap::parse_member_spec("h1/nvme0")
-            .expect("invariant: host/disk shorthand parses");
+        let host_disk = FailureDomainMap::parse_member_spec("h1/nvme0").expect("");
         assert_eq!(host_disk.host(), Some("h1"));
         assert_eq!(host_disk.disk(), Some("nvme0"));
 
         let structured = FailureDomainMap::parse_member_spec(
             "region=us-east-1,zone=us-east-1a,rack=r01,host=h1,disk=d1,custom_tier-1=gold",
         )
-        .expect("invariant: structured spec parses");
+        .expect("");
         assert_eq!(structured.region(), Some("us-east-1"));
         assert_eq!(structured.zone(), Some("us-east-1a"));
         assert_eq!(structured.rack(), Some("r01"));
@@ -1083,12 +1081,9 @@ mod tests {
         assert!(!structured.shares_domain(&peer, "zone"));
         assert!(!structured.shares_domain(&peer, "disk"));
 
+        assert_eq!(SpreadLevel::parse("zone").expect(""), SpreadLevel::Zone);
         assert_eq!(
-            SpreadLevel::parse("zone").expect("invariant: canonical zone"),
-            SpreadLevel::Zone
-        );
-        assert_eq!(
-            SpreadLevel::parse("power_shelf").expect("invariant: custom level"),
+            SpreadLevel::parse("power_shelf").expect(""),
             SpreadLevel::Custom("power_shelf".to_owned())
         );
         assert!(SpreadLevel::parse("Zone").is_err());
@@ -1106,13 +1101,9 @@ mod tests {
             "region=r1,",
             "region=r1,bare",
         ] {
-            assert!(
-                FailureDomainMap::parse_member_spec(bad).is_err(),
-                "expected member spec {bad:?} to fail"
-            );
+            assert!(FailureDomainMap::parse_member_spec(bad).is_err());
         }
-        let legacy_env = FailureDomainMap::parse_cluster_env("CN=n1=h1/d1,n2=h2/d2")
-            .expect("invariant: legacy env parses");
+        let legacy_env = FailureDomainMap::parse_cluster_env("CN=n1=h1/d1,n2=h2/d2").expect("");
         assert_eq!(legacy_env.len(), 2);
         assert_eq!(legacy_env["n1"].host(), Some("h1"));
         assert_eq!(legacy_env["n1"].disk(), Some("d1"));
@@ -1121,16 +1112,16 @@ mod tests {
         let colon_env = FailureDomainMap::parse_cluster_env(
             "n1=region=r1:zone=z1:host=h1:disk=d1;n2=region=r1:zone=z2:host=h2:disk=d2",
         )
-        .expect("invariant: colon structured env parses");
+        .expect("");
         assert_eq!(colon_env["n1"].zone(), Some("z1"));
         assert_eq!(colon_env["n2"].disk(), Some("d2"));
         let comma_env =
             FailureDomainMap::parse_cluster_env("n1=region=r1,zone=z1;n2=region=r2,zone=z2")
-                .expect("invariant: comma structured env parses");
+                .expect("");
         assert_eq!(comma_env["n1"].region(), Some("r1"));
         assert_eq!(comma_env["n2"].zone(), Some("z2"));
         assert!(FailureDomainMap::parse_cluster_env("   ")
-            .expect("invariant: blank env returns empty")
+            .expect("")
             .is_empty());
         for bad_env in [
             "n1=h1,n1=h2",
@@ -1143,10 +1134,7 @@ mod tests {
             "n1=h1,",
             "garbage",
         ] {
-            assert!(
-                FailureDomainMap::parse_cluster_env(bad_env).is_err(),
-                "expected cluster env {bad_env:?} to fail closed"
-            );
+            assert!(FailureDomainMap::parse_cluster_env(bad_env).is_err());
         }
     }
 
@@ -1388,7 +1376,7 @@ mod tests {
         ];
         let us_only: BTreeSet<String> = ["us-east".to_owned()].into_iter().collect();
         let mirrors = select_strict_spread_mirrors("n1", &members, 3, Some("zone"), Some(&us_only))
-            .expect("invariant: 3 distinct us-east zones available");
+            .expect("");
         assert_eq!(mirrors, vec!["n3".to_owned(), "n5".to_owned()]);
         assert_eq!(
             select_strict_spread_mirrors("n1", &members, 4, Some("zone"), Some(&us_only)),
@@ -1435,8 +1423,7 @@ mod tests {
             Ok(())
         );
         assert_eq!(
-            select_strict_spread_mirrors("n1", &members, 3, Some("zone"), None)
-                .expect("invariant: mirrors exist before kill"),
+            select_strict_spread_mirrors("n1", &members, 3, Some("zone"), None).expect(""),
             vec!["n3".to_owned(), "n4".to_owned()]
         );
         members[3].is_active = false;

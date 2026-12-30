@@ -35,12 +35,8 @@ fn ask_corpus_scoped_to_current_tenant() {
             min_score: Some(0.0),
             ..Default::default()
         })
-        .expect("search_context acme/revenue");
-    assert!(
-        total_matches(&result) == 0,
-        "acme session must not see globex rows — found {} matches",
-        total_matches(&result)
-    );
+        .expect("");
+    assert!(total_matches(&result) == 0, "{}", total_matches(&result));
     let result = rt
         .search_context_input(SearchContextInput {
             query: "launch".to_string(),
@@ -50,11 +46,8 @@ fn ask_corpus_scoped_to_current_tenant() {
             min_score: Some(0.0),
             ..Default::default()
         })
-        .expect("search_context acme/launch");
-    assert!(
-        total_matches(&result) > 0,
-        "acme session must see its own 'launch' row"
-    );
+        .expect("");
+    assert!(total_matches(&result) > 0);
     set_current_tenant("globex".to_string());
     let result = rt
         .search_context_input(SearchContextInput {
@@ -65,12 +58,8 @@ fn ask_corpus_scoped_to_current_tenant() {
             min_score: Some(0.0),
             ..Default::default()
         })
-        .expect("search_context globex/launch");
-    assert!(
-        total_matches(&result) == 0,
-        "globex session must not see acme rows — found {} matches",
-        total_matches(&result)
-    );
+        .expect("");
+    assert!(total_matches(&result) == 0, "{}", total_matches(&result));
     let result = rt
         .search_context_input(SearchContextInput {
             query: "revenue".to_string(),
@@ -80,11 +69,8 @@ fn ask_corpus_scoped_to_current_tenant() {
             min_score: Some(0.0),
             ..Default::default()
         })
-        .expect("search_context globex/revenue");
-    assert!(
-        total_matches(&result) > 0,
-        "globex session must see its own 'revenue' row"
-    );
+        .expect("");
+    assert!(total_matches(&result) > 0);
 
     clear_current_connection_id();
 }

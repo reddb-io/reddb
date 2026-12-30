@@ -41,17 +41,12 @@ fn rt_with_vault(path: &Path) -> RedDBRuntime {
             managed_backup: false,
             wal_retention: false,
         })
-        .expect("operational storage profile should validate");
-    let rt = RedDBRuntime::with_options(options).expect("runtime should open");
-    let pager = Arc::clone(
-        rt.db()
-            .store()
-            .pager()
-            .expect("persistent runtime should expose pager"),
-    );
+        .expect("");
+    let rt = RedDBRuntime::with_options(options).expect("");
+    let pager = Arc::clone(rt.db().store().pager().expect(""));
     let auth = Arc::new(
         AuthStore::with_vault_certificate(AuthConfig::default(), pager, TEST_CERTIFICATE)
-            .expect("vault should open"),
+            .expect(""),
     );
     rt.set_auth_store(auth);
     rt
@@ -60,13 +55,13 @@ fn rt_with_vault(path: &Path) -> RedDBRuntime {
 fn text_field(row: &UnifiedRecord, field: &str) -> String {
     match row.get(field) {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text field {field}, got {other:?}"),
+        other => panic!("{field} {other:?}"),
     }
 }
 
 fn exec_err(rt: &RedDBRuntime, sql: &str) -> String {
     match rt.execute_query(sql) {
-        Ok(_) => panic!("expected error for {sql}"),
+        Ok(_) => panic!("{sql}"),
         Err(err) => err.to_string(),
     }
 }
@@ -75,7 +70,7 @@ fn register_collection(rt: &RedDBRuntime, name: &str, model: CollectionModel) {
     rt.db()
         .store()
         .create_collection(name)
-        .unwrap_or_else(|err| panic!("create {name}: {err}"));
+        .unwrap_or_else(|err| panic!("{name} {err}"));
     rt.db()
         .save_collection_contract(CollectionContract {
             name: name.to_string(),
@@ -86,7 +81,7 @@ fn register_collection(rt: &RedDBRuntime, name: &str, model: CollectionModel) {
             vector_index_strategy: reddb::catalog::VectorIndexStrategy::Standard,
             ..Default::default()
         })
-        .unwrap_or_else(|err| panic!("contract {name}: {err}"));
+        .unwrap_or_else(|err| panic!("{name} {err}"));
 }
 
 #[test]
@@ -146,8 +141,8 @@ fn typed_drop_removes_non_table_models() {
     ] {
         exec(&rt, &create_sql);
         exec(&rt, &drop_sql);
-        assert!(rt.db().store().get_collection(&name).is_none(), "{name}");
-        assert!(rt.db().collection_contract(&name).is_none(), "{name}");
+        assert!(rt.db().store().get_collection(&name).is_none());
+        assert!(rt.db().collection_contract(&name).is_none());
     }
     drop(rt);
 }
@@ -183,21 +178,15 @@ fn create_keyed_models_are_visible_in_typed_show_filters() {
         ("SHOW VAULTS", secrets.as_str(), "kv", "vault"),
     ] {
         let result = rt.exec(sql);
-        assert!(
-            result.result.records.iter().any(|row| {
-                text_field(row, "name") == expected_name
-                    && text_field(row, "model") == expected_model
-                    && text_field(row, "profile") == expected_profile
-            }),
-            "{sql} should include {expected_name}"
-        );
-        assert!(
-            result.result.records.iter().all(|row| {
-                text_field(row, "model") == expected_model
-                    && text_field(row, "profile") == expected_profile
-            }),
-            "{sql} should only return {expected_model}/{expected_profile} models"
-        );
+        assert!(result.result.records.iter().any(|row| {
+            text_field(row, "name") == expected_name
+                && text_field(row, "model") == expected_model
+                && text_field(row, "profile") == expected_profile
+        }));
+        assert!(result.result.records.iter().all(|row| {
+            text_field(row, "model") == expected_model
+                && text_field(row, "profile") == expected_profile
+        }));
     }
     drop(rt);
 }
@@ -211,22 +200,15 @@ fn drop_model_mismatch_and_system_schema_are_rejected() {
     exec(&rt, &format!("CREATE QUEUE {jobs}"));
 
     let err = exec_err(&rt, &format!("DROP TABLE {jobs}"));
-    assert!(
-        err.contains("model mismatch: expected table, got queue"),
-        "unexpected error: {err}"
-    );
+    assert!(err.contains("model mismatch: expected table, got queue"));
 
     exec(&rt, &format!("CREATE CONFIG {app_settings}"));
     let err = exec_err(&rt, &format!("DROP KV {app_settings}"));
     assert!(
         err.contains("INVALID_OPERATION")
-            && err.contains("model mismatch: expected kv, got config"),
-        "unexpected error: {err}"
+            && err.contains("model mismatch: expected kv, got config")
     );
 
     let err = exec_err(&rt, "DROP COLLECTION red.collections");
-    assert!(
-        err.contains("system schema is read-only"),
-        "unexpected error: {err}"
-    );
+    assert!(err.contains("system schema is read-only"));
 }

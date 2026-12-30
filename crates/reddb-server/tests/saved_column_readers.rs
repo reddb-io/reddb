@@ -51,7 +51,7 @@ fn number(value: Option<&Value>) -> i64 {
         Some(Value::Integer(n) | Value::BigInt(n)) => *n,
         Some(Value::UnsignedInteger(n)) => *n as i64,
         None | Some(Value::Null) => 0,
-        other => panic!("not a number: {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -76,7 +76,7 @@ fn plan(rt: &RedDBRuntime, condition: &str) -> String {
     let result = rt.execute_query(&sql).unwrap().result;
     match result.records[0].get("table_scan") {
         Some(Value::Text(plan)) => plan.to_string(),
-        other => panic!("no plan: {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -94,10 +94,7 @@ fn wait_for_saved_columns(rt: &RedDBRuntime, after: &str) {
             println!("saved columns back after {after}: {:?}", started.elapsed());
             return;
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(60),
-            "the cleanup did not bring the saved columns back after {after}"
-        );
+        assert!(started.elapsed() < Duration::from_secs(60));
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -123,10 +120,10 @@ fn saved_columns_come_back_after_the_cleanup() {
         for sql in changes {
             run(&rt, sql);
         }
-        assert_eq!(plan(&rt, ""), "rows", "{changes:?}");
+        assert_eq!(plan(&rt, ""), "rows");
         let by_rows = totals(&rt, "");
         wait_for_saved_columns(&rt, changes[changes.len() / 2]);
-        assert_eq!(totals(&rt, ""), by_rows, "{changes:?}");
+        assert_eq!(totals(&rt, ""), by_rows);
         clear_current_connection_id();
     }
 }
@@ -159,13 +156,9 @@ fn an_older_reader_keeps_its_total_after_delete_and_checkpoint() {
             set_current_connection_id(OTHER);
             run(&rt, "UPDATE sales SET note = 'changed' WHERE id = 5000");
             vacuum_and_save(&rt);
-            assert_eq!(totals(&rt, ""), after, "new reader, round {round}");
+            assert_eq!(totals(&rt, ""), after);
             set_current_connection_id(READER);
-            assert_eq!(
-                totals(&rt, ""),
-                before,
-                "older reader, round {round}, DELETE first: {delete_began_first}"
-            );
+            assert_eq!(totals(&rt, ""), before);
             assert_eq!(
                 totals(&rt, " WHERE day BETWEEN 0 AND 99"),
                 expected(
@@ -238,17 +231,12 @@ fn removed_rows_never_leave_an_old_group_in_use() {
             drop(rt);
             rt = open(&path);
         }
-        assert_eq!(plan(&rt, ""), "columnar", "round {round}");
-        assert_eq!(
-            totals(&rt, ""),
-            expected(&rows, 0, i64::MAX),
-            "round {round}"
-        );
+        assert_eq!(plan(&rt, ""), "columnar");
+        assert_eq!(totals(&rt, ""), expected(&rows, 0, i64::MAX));
         for (low, high) in [(0, 2_048), (2_040, 4_100), (4_096, next + 1)] {
             assert_eq!(
                 totals(&rt, &format!(" WHERE day BETWEEN {low} AND {}", high - 1)),
-                expected(&rows, low, high),
-                "round {round}, {low} to {high}"
+                expected(&rows, low, high)
             );
         }
     }

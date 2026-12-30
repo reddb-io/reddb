@@ -7,16 +7,12 @@ pub fn with_metrics_budget(limit: &str, check: fn()) {
         return;
     }
     let thread = std::thread::current();
-    let name = thread.name().expect("named test thread");
-    let output = Command::new(std::env::current_exe().expect("test executable"))
+    let name = thread.name().expect("");
+    let output = Command::new(std::env::current_exe().expect(""))
         .args(["--exact", name, "--nocapture"])
         .env(KEY, limit)
         .output()
-        .expect("run isolated metrics test");
+        .expect("");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("1 passed"),
-        "{name} with {KEY}={limit} failed: {stdout}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success() && stdout.contains("1 passed"));
 }

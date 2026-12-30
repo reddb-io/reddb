@@ -13,7 +13,7 @@ fn temp_cluster_dir(tag: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix(&format!("reddb-test-election-e2e-{tag}-"))
         .tempdir()
-        .expect("temp dir")
+        .expect("")
 }
 
 struct PeerState {
@@ -70,7 +70,7 @@ impl ElectionTransport for Cluster {
     }
 
     fn request_vote(&mut self, peer_id: &str, req: &VoteRequest) -> VoteDecision {
-        let p = self.peers.get(peer_id).expect("known peer");
+        let p = self.peers.get(peer_id).expect("");
         if !p.reachable {
             return VoteDecision::Refused(RefusalReason::StaleTerm {
                 candidate_term: req.term,
@@ -78,7 +78,7 @@ impl ElectionTransport for Cluster {
             });
         }
         let voter = Voter::new(peer_id, FileLastVoteStore::new(&p.path));
-        voter.consider(req, p.watermark).expect("durable store")
+        voter.consider(req, p.watermark).expect("")
     }
 
     fn elapsed(&self) -> Duration {
@@ -121,10 +121,7 @@ fn covering_replica_is_elected_by_majority_within_timeout() {
         randomized_election_timeout(Duration::from_millis(150), Duration::from_millis(150), 7);
     let outcome = ElectionCoordinator::run(&req, &mut cluster, timeout);
 
-    assert!(
-        matches!(outcome, ElectionOutcome::Elected { term: 5, .. }),
-        "got {outcome:?}",
-    );
+    assert!(matches!(outcome, ElectionOutcome::Elected { term: 5, .. }));
     assert_eq!(cluster.promoted, Some(5));
 }
 
@@ -142,7 +139,7 @@ fn candidate_below_watermark_cannot_win() {
     let outcome = ElectionCoordinator::run(&req, &mut cluster, LONG);
 
     assert_eq!(outcome, ElectionOutcome::NotElectable);
-    assert!(cluster.bumped.is_empty(), "no term burned");
+    assert!(cluster.bumped.is_empty());
     assert_eq!(cluster.promoted, None);
 }
 
@@ -185,14 +182,8 @@ fn failed_probe_does_not_bump_term() {
     let req = candidate("r1", 4, 150, 100);
 
     let outcome = ElectionCoordinator::run(&req, &mut cluster, LONG);
-    assert!(
-        matches!(outcome, ElectionOutcome::ProbeFailed { .. }),
-        "got {outcome:?}"
-    );
-    assert!(
-        cluster.bumped.is_empty(),
-        "dry-run probe must not bump the term"
-    );
+    assert!(matches!(outcome, ElectionOutcome::ProbeFailed { .. }));
+    assert!(cluster.bumped.is_empty());
 }
 
 #[test]
@@ -208,17 +199,14 @@ fn witness_completes_the_quorum() {
     let req = candidate("r1", 4, 150, 100);
 
     let outcome = ElectionCoordinator::run(&req, &mut cluster, LONG);
-    assert!(
-        matches!(
-            outcome,
-            ElectionOutcome::Elected {
-                term: 5,
-                votes: 2,
-                needed: 2
-            }
-        ),
-        "witness vote should complete the majority, got {outcome:?}",
-    );
+    assert!(matches!(
+        outcome,
+        ElectionOutcome::Elected {
+            term: 5,
+            votes: 2,
+            needed: 2
+        }
+    ));
 }
 
 #[test]
@@ -233,17 +221,14 @@ fn catching_up_replica_is_non_voting() {
     let req = candidate("r1", 4, 150, 100);
 
     let outcome = ElectionCoordinator::run(&req, &mut cluster, LONG);
-    assert!(
-        matches!(
-            outcome,
-            ElectionOutcome::Elected {
-                term: 5,
-                needed: 2,
-                ..
-            }
-        ),
-        "got {outcome:?}",
-    );
+    assert!(matches!(
+        outcome,
+        ElectionOutcome::Elected {
+            term: 5,
+            needed: 2,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -255,17 +240,14 @@ fn no_two_primaries_in_a_term_under_partition() {
     majority.partition_away("a");
     majority.partition_away("b");
     let c_outcome = ElectionCoordinator::run(&candidate("c", 4, 150, 100), &mut majority, LONG);
-    assert!(
-        matches!(
-            c_outcome,
-            ElectionOutcome::Elected {
-                term: 5,
-                votes: 3,
-                needed: 3
-            }
-        ),
-        "majority side elects c for term 5, got {c_outcome:?}",
-    );
+    assert!(matches!(
+        c_outcome,
+        ElectionOutcome::Elected {
+            term: 5,
+            votes: 3,
+            needed: 3
+        }
+    ));
     assert_eq!(majority.promoted, Some(5));
 
     let mut minority = Cluster::new(dir.path().to_path_buf(), members, 100);
@@ -273,11 +255,8 @@ fn no_two_primaries_in_a_term_under_partition() {
     minority.partition_away("d");
     minority.partition_away("e");
     let a_outcome = ElectionCoordinator::run(&candidate("a", 4, 150, 100), &mut minority, LONG);
-    assert!(
-        !matches!(a_outcome, ElectionOutcome::Elected { .. }),
-        "minority side must not also elect a primary for term 5, got {a_outcome:?}",
-    );
-    assert_eq!(minority.promoted, None, "no second primary in term 5");
+    assert!(!matches!(a_outcome, ElectionOutcome::Elected { .. }));
+    assert_eq!(minority.promoted, None);
     let d_path = dir.path().join("d.lastvote.json");
     let d = Voter::new("d", FileLastVoteStore::new(&d_path));
     assert_eq!(

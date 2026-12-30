@@ -1520,15 +1520,11 @@ mod tests {
         }
         let e_after = restored.show_chunks("events");
         assert_eq!(e_after.len(), 1);
-        assert!(e_after[0].sealed, "sealed flag must survive restore");
+        assert!(e_after[0].sealed);
         assert_eq!(e_after[0].ttl_override_ns, Some(3 * HOUR_NS));
         let routed = restored.route("metrics", DAY_NS + 1).unwrap();
         assert_eq!(routed.start_ns, DAY_NS);
-        assert_eq!(
-            restored.show_chunks("metrics").len(),
-            m_before.len(),
-            "write after restore must not allocate a new chunk"
-        );
+        assert_eq!(restored.show_chunks("metrics").len(), m_before.len());
     }
 
     fn columnar_chunk(hypertable: &str, start_ns: u64, max_ts_ns: u64) -> ChunkMeta {
@@ -1554,11 +1550,10 @@ mod tests {
         reg.restore_chunk(columnar_chunk("metrics", 0, 0));
         assert!(reg.show_chunks("metrics")[0].columnar_page.is_some());
         let dropped = reg.sweep_expired("metrics", 3 * DAY_NS);
-        assert_eq!(dropped.len(), 1, "columnar chunk must evict via TTL sweep");
+        assert_eq!(dropped.len(), 1);
         assert_eq!(
             dropped[0].columnar_page,
-            Some(PageLocation::new(7, 0, 1234)),
-            "dropped meta must carry columnar_page so physical release frees the RDCC block"
+            Some(PageLocation::new(7, 0, 1234))
         );
         assert!(reg.show_chunks("metrics").is_empty());
     }
@@ -1571,10 +1566,7 @@ mod tests {
 
         let dropped = reg.drop_chunks_before("metrics", DAY_NS);
         assert_eq!(dropped.len(), 1);
-        assert!(
-            dropped[0].columnar_page.is_some(),
-            "drop_chunks_before is metadata-only and carries columnar_page through"
-        );
+        assert!(dropped[0].columnar_page.is_some());
         assert!(reg.show_chunks("metrics").is_empty());
     }
 
@@ -1590,8 +1582,8 @@ mod tests {
             }
             reg.sweep_expired("m", 3 * DAY_NS).len()
         };
-        assert_eq!(mk(false), 1, "row chunk evicts");
-        assert_eq!(mk(true), 1, "columnar chunk evicts the same way");
+        assert_eq!(mk(false), 1);
+        assert_eq!(mk(true), 1);
     }
 
     #[test]
@@ -1608,11 +1600,7 @@ mod tests {
             .filter(|c| c.id.start_ns < hi && c.end_ns_exclusive > lo)
             .map(|c| c.id.start_ns)
             .collect();
-        assert_eq!(
-            overlapping,
-            vec![2 * DAY_NS],
-            "only in-window columnar chunk kept"
-        );
+        assert_eq!(overlapping, vec![2 * DAY_NS]);
         assert!(chunks.iter().all(|c| c.columnar_page.is_some()));
     }
 
@@ -1667,9 +1655,7 @@ mod tests {
         for &(ts, v) in points {
             chunk.append(ts, v);
         }
-        let block = chunk
-            .seal_columnar(start_ns, schema_ref)
-            .expect("seal_columnar");
+        let block = chunk.seal_columnar(start_ns, schema_ref).expect("");
         let page = PageLocation::new(0, 0, block.len() as u32);
 
         let mut meta = ChunkMeta::new(id.clone(), end_ns_exclusive);
@@ -1710,18 +1696,16 @@ mod tests {
 
         let merged_id = reg
             .compact_columnar_chunks("m", &[id_a, id_b, id_c], 0, 1, DEFAULT_GRANULE_SIZE)
-            .expect("compaction failed");
+            .expect("");
         let chunks = reg.show_chunks("m");
-        assert_eq!(chunks.len(), 1, "three source chunks must collapse to one");
+        assert_eq!(chunks.len(), 1);
         let merged_meta = &chunks[0];
         assert_eq!(merged_meta.id.start_ns, merged_id.start_ns);
         assert_eq!(merged_meta.row_count, 30);
         assert!(merged_meta.sealed);
         assert!(merged_meta.is_columnar());
-        let block = reg
-            .columnar_block(&merged_id)
-            .expect("merged block must be RAM-resident");
-        let got = points_from_column_block(&block).expect("decode merged block");
+        let block = reg.columnar_block(&merged_id).expect("");
+        let got = points_from_column_block(&block).expect("");
 
         let mut expected: Vec<(u64, f64)> =
             pts_a.iter().chain(&pts_b).chain(&pts_c).copied().collect();
@@ -1730,13 +1714,7 @@ mod tests {
         assert_eq!(got.len(), expected.len());
         for (point, (exp_ts, exp_val)) in got.iter().zip(&expected) {
             assert_eq!(point.timestamp_ns, *exp_ts);
-            assert!(
-                (point.value - exp_val).abs() < 1e-9,
-                "value mismatch at ts {}: got {}, expected {}",
-                exp_ts,
-                point.value,
-                exp_val
-            );
+            assert!((point.value - exp_val).abs() < 1e-9);
         }
     }
 
@@ -1757,20 +1735,15 @@ mod tests {
 
         let merged_id = reg
             .compact_columnar_chunks("m", &ids, 0, 1, DEFAULT_GRANULE_SIZE)
-            .expect("compaction failed");
+            .expect("");
         let chunks = reg.show_chunks("m");
-        assert_eq!(chunks.len(), 1, "five chunks must compact to one");
+        assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].row_count, 250);
         let block = reg.columnar_block(&merged_id).unwrap();
         let pts = points_from_column_block(&block).unwrap();
-        assert_eq!(pts.len(), 250, "all 250 points must survive compaction");
+        assert_eq!(pts.len(), 250);
         let raw_uncompressed = 250 * 16;
-        assert!(
-            block.len() < raw_uncompressed,
-            "merged block ({} bytes) should be compressed (raw = {})",
-            block.len(),
-            raw_uncompressed
-        );
+        assert!(block.len() < raw_uncompressed);
     }
 
     #[test]
@@ -1785,36 +1758,27 @@ mod tests {
         let id_b = seal_columnar_chunk_into(&reg, "m", DAY_NS, 2 * DAY_NS, &pts_b, 1);
         {
             let guard = reg.inner.lock().unwrap();
-            let block_a = guard
-                .columnar_blocks
-                .get(&("m".to_string(), 0))
-                .expect("block_a must be present before any merge");
+            let block_a = guard.columnar_blocks.get(&("m".to_string(), 0)).expect("");
             let block_b = guard
                 .columnar_blocks
                 .get(&("m".to_string(), DAY_NS))
-                .expect("block_b must be present before any merge");
+                .expect("");
             let pts_decoded_a = points_from_column_block(&block_a.bytes).unwrap();
             let pts_decoded_b = points_from_column_block(&block_b.bytes).unwrap();
-            assert_eq!(pts_decoded_a.len(), 20, "source A readable before merge");
-            assert_eq!(pts_decoded_b.len(), 20, "source B readable before merge");
-            assert!(
-                guard.chunks.contains_key(&("m".to_string(), 0)),
-                "source A must remain intact after torn merge"
-            );
-            assert!(
-                guard.chunks.contains_key(&("m".to_string(), DAY_NS)),
-                "source B must remain intact after torn merge"
-            );
+            assert_eq!(pts_decoded_a.len(), 20);
+            assert_eq!(pts_decoded_b.len(), 20);
+            assert!(guard.chunks.contains_key(&("m".to_string(), 0)));
+            assert!(guard.chunks.contains_key(&("m".to_string(), DAY_NS)));
         }
         let merged_id = reg
             .compact_columnar_chunks("m", &[id_a, id_b], 0, 1, DEFAULT_GRANULE_SIZE)
-            .expect("compaction after torn-merge simulation must succeed");
+            .expect("");
         let chunks = reg.show_chunks("m");
-        assert_eq!(chunks.len(), 1, "only the merged chunk must remain");
+        assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].id.start_ns, merged_id.start_ns);
         let block = reg.columnar_block(&merged_id).unwrap();
         let pts = points_from_column_block(&block).unwrap();
-        assert_eq!(pts.len(), 40, "all 40 points (20+20) must survive");
+        assert_eq!(pts.len(), 40);
     }
 
     #[test]
@@ -1856,12 +1820,9 @@ mod tests {
             seal_columnar_chunk_into(&reg, "m", i * DAY_NS, (i + 1) * DAY_NS, &pts, 1);
         }
         let groups = reg.select_compaction_candidates("m", 250, 2);
-        assert!(
-            !groups.is_empty(),
-            "must find at least one compaction group"
-        );
+        assert!(!groups.is_empty());
         for group in &groups {
-            assert!(group.len() >= 2, "each group must have at least 2 chunks");
+            assert!(group.len() >= 2);
             let total: u64 = group
                 .iter()
                 .map(|id| {
@@ -1872,15 +1833,9 @@ mod tests {
                         .unwrap_or(0)
                 })
                 .sum();
-            assert!(
-                total <= 250,
-                "group total rows {total} must not exceed budget 250"
-            );
+            assert!(total <= 250);
         }
         let groups_high = reg.select_compaction_candidates("m", 250, 10);
-        assert!(
-            groups_high.is_empty(),
-            "threshold of 10 must yield no groups when max is 5 chunks"
-        );
+        assert!(groups_high.is_empty());
     }
 }

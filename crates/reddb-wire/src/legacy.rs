@@ -517,9 +517,9 @@ mod tests {
             json => {
                 let tagged = |tag: &str| Some(json.get(tag)?.as_str()?.to_string());
                 if let Some(number) = tagged("$int") {
-                    WireValue::I64(number.parse().expect("integer"))
+                    WireValue::I64(number.parse().expect(""))
                 } else if let Some(number) = tagged("$uint") {
-                    WireValue::U64(number.parse().expect("integer"))
+                    WireValue::U64(number.parse().expect(""))
                 } else {
                     let json = || json.to_string_compact();
                     WireValue::Text(tagged("$decimal").unwrap_or_else(json))
@@ -596,20 +596,20 @@ mod tests {
         for value in values {
             let mut bytes = Vec::new();
             encode_native_value(&mut bytes, &value);
-            assert_eq!(bytes.len(), native_value_encoded_len(&value), "{value:?}");
-            assert!(!bytes.windows(6).any(|part| part == b"hidden"), "{value:?}");
+            assert_eq!(bytes.len(), native_value_encoded_len(&value));
+            assert!(!bytes.windows(6).any(|part| part == b"hidden"));
             let mut position = 0;
-            let decoded = match try_decode_value(&bytes, &mut position).expect("decode") {
+            let decoded = match try_decode_value(&bytes, &mut position).expect("") {
                 WireValue::U64(number) if i64::try_from(number).is_ok() => {
                     WireValue::I64(number as i64)
                 }
                 decoded => decoded,
             };
-            assert_eq!(position, bytes.len(), "{value:?}");
-            assert_eq!(decoded, shown(&value), "{value:?}");
+            assert_eq!(position, bytes.len());
+            assert_eq!(decoded, shown(&value));
             let mut converted = Vec::new();
             encode_value(&mut converted, &WireValue::from(&value));
-            assert_eq!(converted, bytes, "{value:?}");
+            assert_eq!(converted, bytes);
         }
 
         let mut bytes = Vec::new();
@@ -762,7 +762,7 @@ mod temperature_wire_tests {
     fn temperature_uses_existing_text_tag_in_legacy_wire() {
         let value = Value::Temperature(
             reddb_types::Temperature::new(29_315, 2, reddb_types::TemperatureUnit::Kelvin)
-                .expect("temperature"),
+                .expect(""),
         );
         let expected = WireValue::Text("293.15 K".into());
         assert_eq!(WireValue::from(&value), expected);
@@ -771,6 +771,6 @@ mod temperature_wire_tests {
         let mut bytes = Vec::new();
         encode_native_value(&mut bytes, &value);
         assert_eq!(bytes.len(), native_value_encoded_len(&value));
-        assert_eq!(try_decode_value(&bytes, &mut 0).expect("decode"), expected);
+        assert_eq!(try_decode_value(&bytes, &mut 0).expect(""), expected);
     }
 }

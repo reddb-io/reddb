@@ -176,7 +176,7 @@ mod tests {
     }
 
     fn table(options: RedDBOptions, documents: bool) -> RedDBRuntime {
-        let rt = RedDBRuntime::with_options(options).expect("runtime");
+        let rt = RedDBRuntime::with_options(options).expect("");
         if documents {
             run(&rt, "CREATE DOCUMENT t");
         } else {
@@ -235,7 +235,7 @@ mod tests {
             for (statements, expected) in cases {
                 for end in ["COMMIT", "ROLLBACK"] {
                     let state = format!("{documents} {primary} {statements:?} {end}");
-                    let directory = tempfile::tempdir().expect("directory");
+                    let directory = tempfile::tempdir().expect("");
                     let options = match primary {
                         true => RedDBOptions::persistent(directory.path().join("p.rdb"))
                             .with_replication(ReplicationConfig::primary()),
@@ -247,15 +247,15 @@ mod tests {
                     for sql in &statements {
                         run(&rt, sql);
                     }
-                    assert!(log(&rt, since).is_empty(), "before the end: {state}");
+                    assert!(log(&rt, since).is_empty());
                     let since = rt.cdc_current_lsn();
                     run(&rt, end);
                     let expected = if end == "COMMIT" { &expected[..] } else { &[] };
-                    assert_eq!(log(&rt, since), expected, "{state}");
+                    assert_eq!(log(&rt, since), expected);
 
                     let since = rt.cdc_current_lsn();
                     run(&rt, "UPDATE t SET name = 'c' WHERE id = 2");
-                    assert_eq!(log(&rt, since), [Update], "after: {state}");
+                    assert_eq!(log(&rt, since), [Update]);
                 }
             }
         }
@@ -271,7 +271,7 @@ mod tests {
         }
         {
             let pending = rt.inner.pending_changes.lock();
-            let pending = pending.get(&1).expect("changes");
+            let pending = pending.get(&1).expect("");
             assert_eq!((pending.changes.len(), pending.rows), (4, 4));
             assert_eq!(pending.left_out, 16);
         }

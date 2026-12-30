@@ -73,7 +73,7 @@ fn extract_count(val: &serde_json::Value) -> Option<i64> {
 
 #[test]
 fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let ports = free_ports(6);
     let grpc_ports = [ports[0], ports[1], ports[2]];
     let http_ports = [ports[3], ports[4], ports[5]];
@@ -89,11 +89,11 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
     for idx in 0..3 {
         let node_id = format!("node-{}", idx + 1);
         let node_dir = dir.path().join(&node_id);
-        std::fs::create_dir_all(&node_dir).expect("mkdir node");
+        std::fs::create_dir_all(&node_dir).expect("");
         let db_path = node_dir.join("data.rdb");
         let log_path = node_dir.join("server.log");
-        let stdout_f = File::create(&log_path).expect("log file");
-        let stderr_f = stdout_f.try_clone().expect("clone log");
+        let stdout_f = File::create(&log_path).expect("");
+        let stderr_f = stdout_f.try_clone().expect("");
 
         let child = Command::new(red_binary())
             .args([
@@ -126,7 +126,7 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
             .stdout(Stdio::from(stdout_f))
             .stderr(Stdio::from(stderr_f))
             .spawn()
-            .expect("spawn red server cluster-member");
+            .expect("");
         procs.push(ChildGuard { child, log_path });
     }
 
@@ -152,7 +152,7 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
     }
     assert!(
         ready.iter().all(|r| *r),
-        "all 3 cluster processes must boot; logs:\n[n1]{}\n[n2]{}\n[n3]{}",
+        "{} {} {}",
         procs[0].read_log(),
         procs[1].read_log(),
         procs[2].read_log(),
@@ -163,10 +163,10 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
             "CREATE TABLE items (id BIGINT PRIMARY KEY, owner_hint TEXT, val BIGINT) PARTITION BY HASH (id)",
             None,
         )
-        .expect("create items table");
+        .expect("");
 
-    let range_count = client.refresh_topology().expect("refresh topology");
-    assert_eq!(range_count, 6, "expected 6 hash-slot ranges across 3 nodes");
+    let range_count = client.refresh_topology().expect("");
+    assert_eq!(range_count, 6);
     let mut owned_by_node2 = Vec::new();
     for id in 1..=60i64 {
         let key = id.to_string();
@@ -185,21 +185,14 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
                 ),
                 Some("quorum"),
             )
-            .expect("1-hop quorum insert");
+            .expect("");
     }
-    assert!(
-        !owned_by_node2.is_empty(),
-        "expected at least one of 60 keys to be owned by node-2"
-    );
+    assert!(!owned_by_node2.is_empty());
 
     let pre_count = client
         .query_any("SELECT COUNT(*) FROM items", None)
-        .expect("pre-kill count");
-    assert_eq!(
-        extract_count(&pre_count),
-        Some(60),
-        "expected COUNT(*) == 60 before SIGKILL (reply={pre_count})"
-    );
+        .expect("");
+    assert_eq!(extract_count(&pre_count), Some(60));
     std::thread::sleep(Duration::from_millis(120));
     let kill_started = Instant::now();
     procs[1].kill_hard();
@@ -220,7 +213,7 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
     let failover_ms = kill_started.elapsed().as_millis();
     assert!(
         failover_done,
-        "node-2 ranges must auto-failover after SIGKILL; logs:\n[n1]{}\n[n3]{}",
+        "{} {}",
         procs[0].read_log(),
         procs[2].read_log(),
     );
@@ -236,13 +229,9 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
                 &format!("SELECT id, val FROM items WHERE id = {id}"),
                 None,
             )
-            .expect("read former node-2 key after SIGKILL");
+            .expect("");
         let rows = extract_records(&reply);
-        assert_eq!(
-            rows.len(),
-            1,
-            "committed row id={id} must survive node-2 SIGKILL (reply={reply})"
-        );
+        assert_eq!(rows.len(), 1);
         let got_val = rows[0]
             .get("val")
             .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)));
@@ -250,12 +239,8 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
     }
     let post_count = surviving_client
         .query_any("SELECT COUNT(*) FROM items", None)
-        .expect("post-kill count");
-    assert_eq!(
-        extract_count(&post_count),
-        Some(60),
-        "expected COUNT(*) == 60 after SIGKILL (reply={post_count})"
-    );
+        .expect("");
+    assert_eq!(extract_count(&post_count), Some(60));
 
     let sample_id = owned_by_node2[0];
     surviving_client
@@ -265,5 +250,5 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
             &format!("UPDATE items SET val = 999999 WHERE id = {sample_id}"),
             Some("quorum"),
         )
-        .expect("post-failover write to promoted range");
+        .expect("");
 }

@@ -388,6 +388,6 @@ mod tests {
             assert_eq!(writer.advance_indexed_lsn(10), 10);
         });
         assert!(state.wait_for_indexed_lsn(10, Duration::from_secs(2)).await);
-        updater.await.expect("invariant: updater task completed");
+        updater.await.expect("");
     }
 }

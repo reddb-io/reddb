@@ -16,15 +16,15 @@ struct PublishingPages {
 impl PageStore for PublishingPages {
     fn read_page(&self, id: u32) -> Result<Page, PagerError> {
         if self.reads.fetch_add(1, AtomicOrdering::Relaxed) == 32 {
-            if let Some((tree, root)) = self.publication.lock().expect("publication").take() {
+            if let Some((tree, root)) = self.publication.lock().expect("").take() {
                 tree.upgrade()
-                    .expect("live tree")
+                    .expect("")
                     .root_page_id
                     .store(root, AtomicOrdering::Release);
             }
         }
-        let page = self.pages.lock().expect("pages")[&id].clone();
-        if page.page_type().expect("page type") == PageType::Overflow {
+        let page = self.pages.lock().expect("")[&id].clone();
+        if page.page_type().expect("") == PageType::Overflow {
             self.overflow_reads.fetch_add(1, AtomicOrdering::Relaxed);
         }
         Ok(page)
@@ -32,7 +32,7 @@ impl PageStore for PublishingPages {
 
     fn write_page(&self, id: u32, page: Page) -> Result<(), PagerError> {
         self.writes.fetch_add(1, AtomicOrdering::Relaxed);
-        self.pages.lock().expect("pages").insert(id, page);
+        self.pages.lock().expect("").insert(id, page);
         Ok(())
     }
 
@@ -44,7 +44,7 @@ impl PageStore for PublishingPages {
     }
 
     fn free_page(&self, id: u32) -> Result<(), PagerError> {
-        self.pages.lock().expect("pages").remove(&id);
+        self.pages.lock().expect("").remove(&id);
         Ok(())
     }
 
@@ -86,7 +86,7 @@ fn borrowed_leaf_scans_reuse_inline_output_and_check_each_budget() {
             let mut check = |key: &[u8], value: BorrowedLeafValue<'_>| {
                 assert_eq!(key, next.to_be_bytes());
                 let BorrowedLeafValue::Raw(bytes) = value else {
-                    panic!("inline value must be borrowed");
+                    panic!();
                 };
                 assert_eq!(bytes, rows[next]);
                 if next == 0 {
@@ -213,7 +213,7 @@ fn parallel_document_scans_validate_key_order_across_empty_ranges() {
             let previous_high = if gap { 30 } else { 40 };
             if first_after <= previous_high {
                 let Err(StoreError::StorageIntegrity(error)) = result else {
-                    panic!("overlapping ranges must not return partial results");
+                    panic!();
                 };
                 assert_eq!(error.zone, "collection-tree");
                 let reason = if workers > 1 && overflow {
@@ -221,7 +221,7 @@ fn parallel_document_scans_validate_key_order_across_empty_ranges() {
                 } else {
                     "leaf slice does not advance its key range"
                 };
-                assert!(error.detail.ends_with(reason), "{}", error.detail);
+                assert!(error.detail.ends_with(reason));
             } else {
                 let (rows, stats) = result.unwrap();
                 assert_eq!(rows.into_iter().sum::<u64>(), count);
@@ -246,15 +246,15 @@ fn medium_compressed_rows_share_leaves_and_survive_splits() {
     let entries: Vec<_> = (0..100_u64)
         .map(|key| ((2 * key).to_be_bytes().to_vec(), payload.clone()))
         .collect();
-    tree.bulk_insert_sorted(&entries).expect("seed rows");
+    tree.bulk_insert_sorted(&entries).expect("");
     let allocated = pages.pages.lock().unwrap().len();
-    assert!(allocated <= 51, "{allocated} pages for 100 rows");
+    assert!(allocated <= 51);
 
     let tree = BTree::with_root(Arc::clone(&pages), tree.root_page_id());
     let mut middle = 99_u64.to_be_bytes().to_vec();
     middle.resize(MAX_KEY_SIZE, 0);
     let wide = noise(value_layout::OVERFLOW_THRESHOLD);
-    tree.insert(&middle, &wide).expect("split a full leaf");
+    tree.insert(&middle, &wide).expect("");
     assert_eq!(tree.get(&middle).unwrap().unwrap(), wide);
     assert!(tree.delete(&middle).unwrap());
     let spilled = noise(value_layout::OVERFLOW_THRESHOLD + 1);
@@ -275,62 +275,54 @@ fn root_retry_preserves_read_budget_before_overflow_or_decompression() {
         let tree = Arc::new(BTree::new(Arc::clone(&pages)));
         let row = noise(1024);
         for key in 0..640_u64 {
-            tree.insert(&key.to_be_bytes(), &row).expect("seed leaves");
+            tree.insert(&key.to_be_bytes(), &row).expect("");
         }
         let target = u64::MAX.to_be_bytes();
-        tree.insert(&target, &payload).expect("large target");
+        tree.insert(&target, &payload).expect("");
         let current_root = tree.root_page_id();
-        let first_leaf = tree.find_first_leaf(current_root).expect("first leaf");
+        let first_leaf = tree.find_first_leaf(current_root).expect("");
         let leaf_count = pages
             .pages
             .lock()
-            .expect("pages")
+            .expect("")
             .values()
-            .filter(|page| page.page_type().expect("page type") == PageType::BTreeLeaf)
+            .filter(|page| page.page_type().expect("") == PageType::BTreeLeaf)
             .count();
-        assert!(
-            leaf_count > 33,
-            "target must be beyond the right-link hop cap"
-        );
+        assert!(leaf_count > 33);
 
         let arm_retry = || {
             tree.root_page_id.store(first_leaf, AtomicOrdering::Release);
-            *pages.publication.lock().expect("publication") =
-                Some((Arc::downgrade(&tree), current_root));
+            *pages.publication.lock().expect("") = Some((Arc::downgrade(&tree), current_root));
             pages.reads.store(0, AtomicOrdering::Relaxed);
             pages.overflow_reads.store(0, AtomicOrdering::Relaxed);
         };
         arm_retry();
         let result = tree.get_with_budget(&target, 512);
-        assert!(pages.publication.lock().expect("publication").is_none());
+        assert!(pages.publication.lock().expect("").is_none());
         assert_eq!(tree.root_page_id(), current_root);
-        assert!(
-            matches!(
-                result,
-                Err(BTreeError::ReadLimitExceeded {
-                    limit_bytes: 512,
-                    ..
-                })
-            ),
-            "root retry must reject a 32 KiB value under a 512-byte allowance"
-        );
+        assert!(matches!(
+            result,
+            Err(BTreeError::ReadLimitExceeded {
+                limit_bytes: 512,
+                ..
+            })
+        ));
         assert_eq!(pages.overflow_reads.load(AtomicOrdering::Relaxed), 0);
 
         arm_retry();
         assert_eq!(
-            tree.get_with_budget(&target, 64 * 1024)
-                .expect("admitted retry"),
+            tree.get_with_budget(&target, 64 * 1024).expect(""),
             Some(payload)
         );
-        assert!(pages.publication.lock().expect("publication").is_none());
+        assert!(pages.publication.lock().expect("").is_none());
     }
 }
 
 fn ordered_keys(tree: &BTree<PublishingPages>) -> Vec<u64> {
-    let mut cursor = tree.cursor_first().expect("cursor");
+    let mut cursor = tree.cursor_first().expect("");
     let mut keys = Vec::new();
-    while let Some((key, _)) = cursor.next().expect("row") {
-        keys.push(u64::from_be_bytes(key.as_slice().try_into().expect("key")));
+    while let Some((key, _)) = cursor.next().expect("") {
+        keys.push(u64::from_be_bytes(key.as_slice().try_into().expect("")));
     }
     keys
 }
@@ -342,18 +334,18 @@ fn sorted_posting_deletes_batch_leaf_writes_and_preserve_the_remaining_tree() {
     let entries: Vec<_> = (0..8000_u64)
         .map(|key| (key.to_be_bytes().to_vec(), Vec::new()))
         .collect();
-    tree.bulk_insert_sorted(&entries).expect("seed postings");
+    tree.bulk_insert_sorted(&entries).expect("");
     let doomed: Vec<&[u8]> = entries[..4000]
         .iter()
         .map(|entry| entry.0.as_slice())
         .collect();
     let before = pages.writes.load(AtomicOrdering::Relaxed);
-    assert!(tree.change_sorted(&doomed, &[]).expect("remove postings"));
+    assert!(tree.change_sorted(&doomed, &[]).expect(""));
     let writes = pages.writes.load(AtomicOrdering::Relaxed) - before;
-    assert!(writes < 1000, "{writes} page writes for 4000 postings");
+    assert!(writes < 1000);
     assert_eq!(ordered_keys(&tree), (4000..8000).collect::<Vec<_>>());
     assert_eq!(
-        tree.get(&4000_u64.to_be_bytes()).expect("point lookup"),
+        tree.get(&4000_u64.to_be_bytes()).expect(""),
         Some(Vec::new())
     );
 
@@ -361,12 +353,12 @@ fn sorted_posting_deletes_batch_leaf_writes_and_preserve_the_remaining_tree() {
     let next = entries[4001].0.as_slice();
     assert!(!tree
         .change_sorted(&[repeated, repeated, next], &[])
-        .expect("missing posting"));
+        .expect(""));
     let rest: Vec<&[u8]> = entries[4001..]
         .iter()
         .map(|entry| entry.0.as_slice())
         .collect();
-    assert!(tree.change_sorted(&rest, &[]).expect("drain tree"));
+    assert!(tree.change_sorted(&rest, &[]).expect(""));
     assert!(tree.is_empty());
 }
 
@@ -377,7 +369,7 @@ fn deleting_rows_in_key_order_does_not_rewrite_a_neighbour_for_each_row() {
         let tree = BTree::new(Arc::clone(&pages));
         let row = vec![7_u8; 200];
         for key in 0..4000_u64 {
-            tree.insert(&key.to_be_bytes(), &row).expect("seed");
+            tree.insert(&key.to_be_bytes(), &row).expect("");
         }
         let before = pages.writes.load(AtomicOrdering::Relaxed);
         let swept: Vec<u64> = if descending {
@@ -386,13 +378,10 @@ fn deleting_rows_in_key_order_does_not_rewrite_a_neighbour_for_each_row() {
             (0..2000).collect()
         };
         for key in &swept {
-            assert!(tree.delete(&key.to_be_bytes()).expect("delete"));
+            assert!(tree.delete(&key.to_be_bytes()).expect(""));
         }
         let writes = pages.writes.load(AtomicOrdering::Relaxed) - before;
-        assert!(
-            writes < 3000,
-            "{writes} page writes for 2000 deletes (descending={descending})"
-        );
+        assert!(writes < 3000);
         let kept: Vec<u64> = if descending {
             (0..2000).collect()
         } else {
@@ -416,7 +405,7 @@ fn deletes_in_any_order_leave_exactly_the_other_rows() {
     };
     for key in 0..6000_u64 {
         let row = vec![(key % 251) as u8; 40 + (next() % 400) as usize];
-        tree.insert(&key.to_be_bytes(), &row).expect("seed");
+        tree.insert(&key.to_be_bytes(), &row).expect("");
         model.insert(key, row);
     }
     for _ in 0..4 {
@@ -426,9 +415,8 @@ fn deletes_in_any_order_leave_exactly_the_other_rows() {
         doomed.extend((0..500).map(|_| keys[next() as usize % keys.len()]));
         for key in doomed {
             assert_eq!(
-                tree.delete(&key.to_be_bytes()).expect("delete"),
-                model.remove(&key).is_some(),
-                "key {key}"
+                tree.delete(&key.to_be_bytes()).expect(""),
+                model.remove(&key).is_some()
             );
         }
         assert_eq!(
@@ -437,22 +425,21 @@ fn deletes_in_any_order_leave_exactly_the_other_rows() {
         );
         for (key, row) in &model {
             assert_eq!(
-                tree.get(&key.to_be_bytes()).expect("get").as_deref(),
-                Some(row.as_slice()),
-                "key {key}"
+                tree.get(&key.to_be_bytes()).expect("").as_deref(),
+                Some(row.as_slice())
             );
         }
     }
     for key in model.keys() {
-        assert!(tree.delete(&key.to_be_bytes()).expect("delete"));
+        assert!(tree.delete(&key.to_be_bytes()).expect(""));
     }
     assert!(tree.is_empty());
 }
 
 fn entries(tree: &BTree<PublishingPages>) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let mut cursor = tree.cursor_first().expect("cursor");
+    let mut cursor = tree.cursor_first().expect("");
     let mut all = Vec::new();
-    while let Some(entry) = cursor.next().expect("entry") {
+    while let Some(entry) = cursor.next().expect("") {
         all.push(entry);
     }
     all
@@ -474,7 +461,7 @@ fn sorted_batches_leave_what_single_key_operations_leave() {
     for _ in 0..3_000 {
         let (key, value) = (key(next()), vec![(next() % 251) as u8; 150]);
         if let std::collections::btree_map::Entry::Vacant(entry) = model.entry(key) {
-            tree.insert(entry.key(), &value).expect("seed");
+            tree.insert(entry.key(), &value).expect("");
             entry.insert(value);
         }
     }
@@ -484,16 +471,12 @@ fn sorted_batches_leave_what_single_key_operations_leave() {
         let mut probe = tree.sorted_probe();
         for key in &asked {
             assert_eq!(
-                probe.get(key, usize::MAX).expect("probe"),
-                model.get(key).cloned(),
-                "round {round}"
+                probe.get(key, usize::MAX).expect(""),
+                model.get(key).cloned()
             );
         }
         for key in asked.iter().rev().step_by(7) {
-            assert_eq!(
-                probe.contains(key).expect("contains"),
-                model.contains_key(key)
-            );
+            assert_eq!(probe.contains(key).expect(""), model.contains_key(key));
         }
         drop(probe);
 
@@ -505,18 +488,18 @@ fn sorted_batches_leave_what_single_key_operations_leave() {
             }
         }
         let fresh: Vec<_> = fresh.into_iter().collect();
-        tree.change_sorted(&[], &fresh).expect("sorted insert");
+        tree.change_sorted(&[], &fresh).expect("");
         model.extend(fresh);
         let mut mixed = std::collections::BTreeMap::new();
         for _ in 0..700 {
             mixed.insert(key(next()), vec![(next() % 251) as u8; 150]);
         }
         let mixed: Vec<_> = mixed.into_iter().collect();
-        tree.upsert_batch_sorted(&mixed).expect("batch upsert");
+        tree.upsert_batch_sorted(&mixed).expect("");
         model.extend(mixed);
 
         let expected: Vec<_> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        assert_eq!(entries(&tree), expected, "round {round}");
+        assert_eq!(entries(&tree), expected);
     }
 }
 
@@ -526,51 +509,39 @@ fn a_sorted_batch_reaches_each_leaf_once() {
     let tree = BTree::new(Arc::clone(&pages));
     let row = vec![7_u8; 100];
     for key in (0..8_000_u64).step_by(2) {
-        tree.insert(&key.to_be_bytes(), &row).expect("seed");
+        tree.insert(&key.to_be_bytes(), &row).expect("");
     }
     let leaves = 4_000 * 112 / 4_096;
 
     let before = pages.reads.load(AtomicOrdering::Relaxed);
     let mut probe = tree.sorted_probe();
     for key in 0..8_000_u64 {
-        assert_eq!(
-            probe.contains(&key.to_be_bytes()).expect("probe"),
-            key % 2 == 0
-        );
+        assert_eq!(probe.contains(&key.to_be_bytes()).expect(""), key % 2 == 0);
     }
     drop(probe);
     let reads = pages.reads.load(AtomicOrdering::Relaxed) - before;
-    assert!(
-        reads < 8 * leaves,
-        "{reads} page reads to ask about 8000 keys"
-    );
+    assert!(reads < 8 * leaves);
 
     let odd: Vec<_> = (1..8_000_u64)
         .step_by(2)
         .map(|key| (key.to_be_bytes().to_vec(), row.clone()))
         .collect();
     let before = pages.writes.load(AtomicOrdering::Relaxed);
-    tree.change_sorted(&[], &odd).expect("sorted insert");
+    tree.change_sorted(&[], &odd).expect("");
     let writes = pages.writes.load(AtomicOrdering::Relaxed) - before;
-    assert!(
-        writes < 12 * leaves,
-        "{writes} page writes for 4000 inserts"
-    );
+    assert!(writes < 12 * leaves);
 
     let grown: Vec<_> = (8_000..12_000_u64)
         .map(|key| (key.to_be_bytes().to_vec(), row.clone()))
         .collect();
     let before = pages.writes.load(AtomicOrdering::Relaxed);
-    tree.upsert_batch_sorted(&grown).expect("batch upsert");
+    tree.upsert_batch_sorted(&grown).expect("");
     let writes = pages.writes.load(AtomicOrdering::Relaxed) - before;
-    assert!(
-        writes < 12 * leaves,
-        "{writes} page writes for 4000 appended rows"
-    );
+    assert!(writes < 12 * leaves);
 
     let keys: Vec<u64> = entries(&tree)
         .into_iter()
-        .map(|(key, _)| u64::from_be_bytes(key.try_into().expect("key")))
+        .map(|(key, _)| u64::from_be_bytes(key.try_into().expect("")))
         .collect();
     assert_eq!(keys, (0..12_000).collect::<Vec<u64>>());
 }
@@ -580,7 +551,7 @@ fn a_change_to_a_leaf_reads_only_the_way_to_it() {
     let pages = Arc::new(PublishingPages::default());
     let tree = BTree::new(Arc::clone(&pages));
     for key in (0..20_000_u64).rev() {
-        tree.insert(&(key * 2).to_be_bytes(), &[]).expect("seed");
+        tree.insert(&(key * 2).to_be_bytes(), &[]).expect("");
     }
     assert_eq!(tree_depth(&pages, &tree), 2);
     let scattered: Vec<u64> = (0..20).map(|n| n * 2_000 + 1_001).collect();
@@ -590,22 +561,16 @@ fn a_change_to_a_leaf_reads_only_the_way_to_it() {
         .map(|key| (key.to_be_bytes().to_vec(), Vec::new()))
         .collect();
     pages.reads.store(1_000, AtomicOrdering::Relaxed);
-    tree.change_sorted(&[], &added).expect("add");
+    tree.change_sorted(&[], &added).expect("");
     let reads = pages.reads.load(AtomicOrdering::Relaxed) - 1_000;
-    assert!(
-        reads <= 3 * added.len(),
-        "{reads} page reads to add 20 keys"
-    );
+    assert!(reads <= 3 * added.len());
 
     let removed: Vec<&[u8]> = added.iter().map(|(key, _)| key.as_slice()).collect();
     pages.reads.store(1_000, AtomicOrdering::Relaxed);
     pages.writes.store(0, AtomicOrdering::Relaxed);
-    assert!(tree.change_sorted(&removed, &[]).expect("remove"));
+    assert!(tree.change_sorted(&removed, &[]).expect(""));
     let reads = pages.reads.load(AtomicOrdering::Relaxed) - 1_000;
-    assert!(
-        reads <= 2 * removed.len(),
-        "{reads} page reads to remove 20 keys"
-    );
+    assert!(reads <= 2 * removed.len());
     assert_eq!(pages.writes.load(AtomicOrdering::Relaxed), removed.len());
 
     let left: Vec<u64> = (0..20_000).map(|key| key * 2).collect();
@@ -617,25 +582,25 @@ fn grown_values_write_their_leaf_once() {
     let pages = Arc::new(PublishingPages::default());
     let tree = BTree::new(Arc::clone(&pages));
     for key in (0..4_000_u64).rev() {
-        tree.insert(&key.to_be_bytes(), &[7; 100]).expect("seed");
+        tree.insert(&key.to_be_bytes(), &[7; 100]).expect("");
     }
-    let leaves = pages.pages.lock().expect("pages").len();
+    let leaves = pages.pages.lock().expect("").len();
     let grown: Vec<_> = (0..4_000_u64)
         .step_by(10)
         .map(|key| (key.to_be_bytes().to_vec(), vec![8_u8; 110]))
         .collect();
     pages.writes.store(0, AtomicOrdering::Relaxed);
-    tree.upsert_batch_sorted(&grown).expect("grow");
+    tree.upsert_batch_sorted(&grown).expect("");
     let writes = pages.writes.load(AtomicOrdering::Relaxed);
-    assert!(writes <= leaves, "{writes} writes for {leaves} pages");
-    assert_eq!(pages.pages.lock().expect("pages").len(), leaves);
+    assert!(writes <= leaves);
+    assert_eq!(pages.pages.lock().expect("").len(), leaves);
     for key in 0..4_000_u64 {
         let expected = if key % 10 == 0 {
             vec![8; 110]
         } else {
             vec![7; 100]
         };
-        assert_eq!(tree.get(&key.to_be_bytes()).expect("get"), Some(expected));
+        assert_eq!(tree.get(&key.to_be_bytes()).expect(""), Some(expected));
     }
 }
 
@@ -644,7 +609,7 @@ fn an_entry_that_moves_within_its_leaf_costs_one_write() {
     let pages = Arc::new(PublishingPages::default());
     let tree = BTree::new(Arc::clone(&pages));
     for key in (0..20_000_u64).rev() {
-        tree.insert(&(key * 2).to_be_bytes(), &[]).expect("seed");
+        tree.insert(&(key * 2).to_be_bytes(), &[]).expect("");
     }
     let old: Vec<_> = (0..20_u64)
         .map(|n| (n * 2_000 + 1_000).to_be_bytes())
@@ -655,10 +620,10 @@ fn an_entry_that_moves_within_its_leaf_costs_one_write() {
         .collect();
     pages.reads.store(1_000, AtomicOrdering::Relaxed);
     pages.writes.store(0, AtomicOrdering::Relaxed);
-    assert!(tree.change_sorted(&removed, &added).expect("move"));
+    assert!(tree.change_sorted(&removed, &added).expect(""));
     assert_eq!(pages.writes.load(AtomicOrdering::Relaxed), 20);
     let reads = pages.reads.load(AtomicOrdering::Relaxed) - 1_000;
-    assert!(reads <= 3 * 20, "{reads} page reads to move 20 entries");
+    assert!(reads <= 3 * 20);
     let expected: Vec<u64> = (0..20_000)
         .map(|key| key * 2)
         .map(|key| if key % 2_000 == 1_000 { key + 1 } else { key })
@@ -697,27 +662,24 @@ fn sorted_changes_leave_what_single_key_operations_leave() {
             let new: Vec<_> = added.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             assert!(tree
                 .change_sorted(&gone, &new)
-                .unwrap_or_else(|error| panic!("seed {seed} round {round}: {error}")));
+                .unwrap_or_else(|error| panic!("{seed} {round} {error}")));
             for key in &removed {
                 model.remove(key);
             }
             model.extend(added);
             let expected: Vec<_> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            assert!(entries(&tree) == expected, "seed {seed} round {round}");
+            assert!(entries(&tree) == expected);
             for key in model.keys().step_by(37) {
-                assert!(
-                    tree.get(key).expect("get").is_some(),
-                    "seed {seed} round {round}"
-                );
+                assert!(tree.get(key).expect("").is_some());
             }
             assert_interior_pages_fit(&pages);
         }
         let all: Vec<Vec<u8>> = model.keys().cloned().collect();
         let gone: Vec<&[u8]> = all.iter().map(Vec::as_slice).collect();
-        assert!(tree.change_sorted(&gone, &[]).expect("drain"));
+        assert!(tree.change_sorted(&gone, &[]).expect(""));
         assert!(tree.is_empty());
-        assert_eq!(pages.pages.lock().expect("pages").len(), 0, "seed {seed}");
-        assert!(!tree.change_sorted(&[b"gone"], &[]).expect("missing"));
+        assert_eq!(pages.pages.lock().expect("").len(), 0);
+        assert!(!tree.change_sorted(&[b"gone"], &[]).expect(""));
     }
 }
 
@@ -729,10 +691,10 @@ fn replaced_entries_do_not_make_a_tree_grow() {
     let mut keys = BTreeSet::new();
     while keys.len() < 20_000 {
         let key = rng.next();
-        tree.insert(&key.to_be_bytes(), &[]).expect("seed");
+        tree.insert(&key.to_be_bytes(), &[]).expect("");
         keys.insert(key);
     }
-    let before = pages.pages.lock().expect("pages").len();
+    let before = pages.pages.lock().expect("").len();
     for _ in 0..100 {
         let old: Vec<u64> = keys
             .iter()
@@ -746,7 +708,7 @@ fn replaced_entries_do_not_make_a_tree_grow() {
             .iter()
             .map(|key| (key.to_be_bytes().to_vec(), Vec::new()))
             .collect();
-        assert!(tree.change_sorted(&removed, &items).expect("change"));
+        assert!(tree.change_sorted(&removed, &items).expect(""));
         keys.retain(|key| old.binary_search(key).is_err());
         keys.extend(added);
     }
@@ -754,8 +716,8 @@ fn replaced_entries_do_not_make_a_tree_grow() {
         ordered_keys(&tree),
         keys.iter().copied().collect::<Vec<_>>()
     );
-    let after = pages.pages.lock().expect("pages").len();
-    assert!(after <= before + before / 10, "{before} -> {after} pages");
+    let after = pages.pages.lock().expect("").len();
+    assert!(after <= before + before / 10);
 }
 
 struct Rng(u64);
@@ -783,25 +745,22 @@ fn mixed_key(rng: &mut Rng, ordinal: u64, long_percent: u64) -> Vec<u8> {
 }
 
 fn contents(tree: &BTree<PublishingPages>) -> Vec<Vec<u8>> {
-    let mut cursor = tree.cursor_first().expect("cursor");
+    let mut cursor = tree.cursor_first().expect("");
     let mut keys = Vec::new();
-    while let Some((key, _)) = cursor.next().expect("cursor step") {
+    while let Some((key, _)) = cursor.next().expect("") {
         keys.push(key);
     }
     keys
 }
 
 fn assert_interior_pages_fit(pages: &PublishingPages) {
-    for page in pages.pages.lock().expect("pages").values() {
-        if page.page_type().expect("page type") != PageType::BTreeInterior {
+    for page in pages.pages.lock().expect("").values() {
+        if page.page_type().expect("") != PageType::BTreeInterior {
             continue;
         }
-        let (keys, _) = read_interior_keys_children(page).expect("interior decodes");
+        let (keys, _) = read_interior_keys_children(page).expect("");
         let used: usize = keys.iter().map(|key| 2 + 2 + key.len() + 4).sum();
-        assert!(
-            INTERIOR_DATA_OFFSET + used <= PAGE_SIZE,
-            "interior page overfull"
-        );
+        assert!(INTERIOR_DATA_OFFSET + used <= PAGE_SIZE);
     }
 }
 
@@ -816,7 +775,7 @@ fn seeded_tree(
     let mut keys = Vec::with_capacity(count as usize);
     for ordinal in 0..count {
         let key = mixed_key(&mut rng, ordinal, long_percent);
-        tree.insert(&key, &[]).expect("insert");
+        tree.insert(&key, &[]).expect("");
         keys.push(key);
     }
     (pages, tree, keys)
@@ -839,11 +798,9 @@ fn oldest_first_posting_removal_keeps_interior_pages_within_a_page() {
                 .filter(|_| rng.below(3) != 0)
                 .map(Vec::as_slice)
                 .collect();
-            assert!(
-                tree.change_sorted(&chosen, &[])
-                    .unwrap_or_else(|err| panic!("seed {seed}: {err}")),
-                "seed {seed}: every chosen key exists"
-            );
+            assert!(tree
+                .change_sorted(&chosen, &[])
+                .unwrap_or_else(|err| panic!("seed {seed}: {err}")));
             for key in chosen {
                 expected.remove(key);
             }
@@ -864,11 +821,9 @@ fn random_deletes_keep_interior_pages_within_a_page() {
         }
         let removed = keys.split_off(keys.len() / 5);
         for key in &removed {
-            assert!(
-                tree.delete(key)
-                    .unwrap_or_else(|err| panic!("seed {seed}: {err}")),
-                "seed {seed}: key exists"
-            );
+            assert!(tree
+                .delete(key)
+                .unwrap_or_else(|err| panic!("seed {seed}: {err}")));
         }
         assert_interior_pages_fit(&pages);
         keys.sort();
@@ -889,12 +844,12 @@ fn interior_split_by_key_count_cannot_overfill_one_half() {
     };
     for ordinal in 0..40_000_u64 {
         let key = ordinal.to_be_bytes().to_vec();
-        tree.insert(&key, &[]).expect("short insert");
+        tree.insert(&key, &[]).expect("");
         expected.push(key);
     }
     for ordinal in 0..400_u64 {
         let key = long(ordinal);
-        tree.insert(&key, &[]).expect("long insert");
+        tree.insert(&key, &[]).expect("");
         expected.push(key);
     }
     assert_interior_pages_fit(&pages);
@@ -939,10 +894,10 @@ fn build_shape(pages: &PublishingPages, shape: &Shape, leaves: &mut Vec<u32>) ->
                 .iter()
                 .map(|key| (key.clone(), value.clone()))
                 .collect();
-            let mut page = pages.allocate_page(PageType::BTreeLeaf).expect("leaf");
-            write_leaf_entries(&mut page, &entries).expect("leaf fits");
+            let mut page = pages.allocate_page(PageType::BTreeLeaf).expect("");
+            write_leaf_entries(&mut page, &entries).expect("");
             let id = page.page_id();
-            pages.write_page(id, page).expect("write leaf");
+            pages.write_page(id, page).expect("");
             leaves.push(id);
             id
         }
@@ -951,13 +906,11 @@ fn build_shape(pages: &PublishingPages, shape: &Shape, leaves: &mut Vec<u32>) ->
                 .iter()
                 .map(|child| build_shape(pages, child, leaves))
                 .collect();
-            let mut page = pages
-                .allocate_page(PageType::BTreeInterior)
-                .expect("interior");
-            write_interior_entries(&mut page, keys, &ids).expect("interior fits");
+            let mut page = pages.allocate_page(PageType::BTreeInterior).expect("");
+            write_interior_entries(&mut page, keys, &ids).expect("");
             page.update_checksum();
             let id = page.page_id();
-            pages.write_page(id, page).expect("write interior");
+            pages.write_page(id, page).expect("");
             id
         }
     }
@@ -972,25 +925,22 @@ fn tree_under_full_root(
     let mut leaves = Vec::new();
     let root = build_shape(&pages, &Shape::Interior(keys, children), &mut leaves);
     for (index, &id) in leaves.iter().enumerate() {
-        let mut page = pages.read_page(id).expect("leaf");
+        let mut page = pages.read_page(id).expect("");
         let prev = if index == 0 { 0 } else { leaves[index - 1] };
         let next = leaves.get(index + 1).copied().unwrap_or(0);
         init_leaf_links(&mut page, prev, next);
         page.update_checksum();
-        pages.write_page(id, page).expect("link leaf");
+        pages.write_page(id, page).expect("");
     }
     let tree = BTree::with_root(Arc::clone(&pages), root);
     let all = contents(&tree);
-    assert!(
-        all.windows(2).all(|pair| pair[0] < pair[1]),
-        "fixture is ordered"
-    );
+    assert!(all.windows(2).all(|pair| pair[0] < pair[1]));
     (pages, tree, all)
 }
 
 fn root_keys(pages: &PublishingPages, tree: &BTree<PublishingPages>) -> Vec<Vec<u8>> {
-    let root = pages.read_page(tree.root_page_id()).expect("root");
-    read_interior_keys_children(&root).expect("root decodes").0
+    let root = pages.read_page(tree.root_page_id()).expect("");
+    read_interior_keys_children(&root).expect("").0
 }
 
 fn delete_and_verify(
@@ -999,21 +949,14 @@ fn delete_and_verify(
     mut all: Vec<Vec<u8>>,
     key: &[u8],
 ) {
-    assert!(
-        tree.delete(key)
-            .unwrap_or_else(|err| panic!("delete: {err}")),
-        "key exists"
-    );
+    assert!(tree.delete(key).expect(""));
     all.retain(|other| other.as_slice() != key);
     assert_interior_pages_fit(pages);
     assert_tree_shape(pages, tree);
     shape_defects(pages, tree, true);
     assert_eq!(contents(tree), all);
     for other in &all {
-        assert!(
-            tree.get(other).expect("get").is_some(),
-            "every remaining key is reachable"
-        );
+        assert!(tree.get(other).expect("").is_some());
     }
 }
 
@@ -1033,7 +976,7 @@ fn separator_refresh_keeps_the_old_separator_when_the_new_first_key_does_not_fit
     });
     let before = root_keys(&pages, &tree);
     delete_and_verify(&pages, &tree, all, &root_separator(target));
-    assert_eq!(root_keys(&pages, &tree), before, "old separator kept");
+    assert_eq!(root_keys(&pages, &tree), before);
 }
 
 #[test]
@@ -1049,8 +992,7 @@ fn leaf_borrow_from_left_that_does_not_fit_the_parent_merges_instead() {
     delete_and_verify(&pages, &tree, all, &root_separator(target));
     assert_eq!(
         root_keys(&pages, &tree).len(),
-        FULL_ROOT_SEPARATORS as usize - 1,
-        "merged into the left leaf"
+        FULL_ROOT_SEPARATORS as usize - 1
     );
 }
 
@@ -1066,8 +1008,7 @@ fn leaf_borrow_from_right_that_does_not_fit_the_parent_merges_instead() {
     delete_and_verify(&pages, &tree, all, &root_separator(0));
     assert_eq!(
         root_keys(&pages, &tree).len(),
-        FULL_ROOT_SEPARATORS as usize - 1,
-        "merged the right leaf"
+        FULL_ROOT_SEPARATORS as usize - 1
     );
 }
 
@@ -1085,7 +1026,7 @@ fn leaf_left_underfull_when_neither_borrow_nor_merge_fits() {
     });
     let before = root_keys(&pages, &tree);
     delete_and_verify(&pages, &tree, all, &root_separator(target));
-    assert_eq!(root_keys(&pages, &tree), before, "no borrow and no merge");
+    assert_eq!(root_keys(&pages, &tree), before);
 }
 
 fn interior_case(
@@ -1102,8 +1043,7 @@ fn interior_borrow_from_left_that_does_not_fit_the_parent_merges_instead() {
     delete_and_verify(&pages, &tree, all, &sized_key(target, 1, 100));
     assert_eq!(
         root_keys(&pages, &tree).len(),
-        FULL_ROOT_SEPARATORS as usize - 1,
-        "merged into the left interior page"
+        FULL_ROOT_SEPARATORS as usize - 1
     );
 }
 
@@ -1114,8 +1054,7 @@ fn interior_borrow_from_right_that_does_not_fit_the_parent_merges_instead() {
     delete_and_verify(&pages, &tree, all, &sized_key(0, 1, 100));
     assert_eq!(
         root_keys(&pages, &tree).len(),
-        FULL_ROOT_SEPARATORS as usize - 1,
-        "merged the right interior page"
+        FULL_ROOT_SEPARATORS as usize - 1
     );
 }
 
@@ -1127,7 +1066,7 @@ fn keyless_interior_borrows_an_edge_child_and_splits_the_full_parent() {
     });
     let depth = tree_depth(&pages, &tree);
     delete_and_verify(&pages, &tree, all.clone(), &sized_key(target, 1, 100));
-    assert_eq!(tree_depth(&pages, &tree), depth + 1, "the full root split");
+    assert_eq!(tree_depth(&pages, &tree), depth + 1);
     let mut remaining = all;
     remaining.retain(|key| key.as_slice() != sized_key(target, 1, 100).as_slice());
     delete_and_verify(&pages, &tree, remaining.clone(), &root_separator(target));
@@ -1137,7 +1076,7 @@ fn keyless_interior_borrows_an_edge_child_and_splits_the_full_parent() {
         &[],
         &[(probe.clone(), reddb_file::encode_btree_inline_raw(&[]))],
     )
-    .expect("sorted insert beside the emptied range");
+    .expect("");
     remaining.push(probe);
     remaining.sort();
     assert_tree_shape(&pages, &tree);
@@ -1154,16 +1093,11 @@ fn leaf_emptied_under_a_keyless_interior_from_an_older_build_is_removed() {
             interior_of(group, 1..=1, 100)
         }
     });
-    assert_eq!(
-        tree_shape_defects(&pages, &tree),
-        (0, 1),
-        "fixture has the keyless page"
-    );
+    assert_eq!(tree_shape_defects(&pages, &tree), (0, 1));
     delete_and_verify(&pages, &tree, all, &root_separator(target));
     assert_eq!(
         root_keys(&pages, &tree).len(),
-        FULL_ROOT_SEPARATORS as usize - 1,
-        "keyless page and its separator removed"
+        FULL_ROOT_SEPARATORS as usize - 1
     );
 }
 
@@ -1177,35 +1111,27 @@ fn empty_leaf_from_an_older_build_does_not_end_scans_or_fail_sorted_inserts() {
             interior_of(group, 1..=1, 100)
         }
     });
-    assert_eq!(
-        tree_shape_defects(&pages, &tree),
-        (1, 1),
-        "fixture has the empty leaf"
-    );
-    assert_eq!(
-        all.len(),
-        2 * FULL_ROOT_SEPARATORS as usize,
-        "scan crosses the empty leaf"
-    );
-    let mut frozen = tree.cursor_first_frozen().expect("frozen cursor");
+    assert_eq!(tree_shape_defects(&pages, &tree), (1, 1));
+    assert_eq!(all.len(), 2 * FULL_ROOT_SEPARATORS as usize);
+    let mut frozen = tree.cursor_first_frozen().expect("");
     let mut frozen_keys = Vec::new();
-    while let Some((key, _)) = frozen.next().expect("frozen step") {
+    while let Some((key, _)) = frozen.next().expect("") {
         frozen_keys.push(key);
     }
-    assert_eq!(frozen_keys, all, "immutable cursor crosses the empty leaf");
-    let mut skipping = tree.cursor_first().expect("cursor");
+    assert_eq!(frozen_keys, all);
+    let mut skipping = tree.cursor_first().expect("");
     let mut skipped = 0;
-    while skipping.peek_key().expect("peek").is_some() {
-        assert!(skipping.skip_next().expect("skip"));
+    while skipping.peek_key().expect("").is_some() {
+        assert!(skipping.skip_next().expect(""));
         skipped += 1;
     }
-    assert_eq!(skipped, all.len(), "peek and skip cross the empty leaf");
+    assert_eq!(skipped, all.len());
     let probe = sized_key(target - 1, 200, 20);
     tree.change_sorted(
         &[],
         &[(probe.clone(), reddb_file::encode_btree_inline_raw(&[]))],
     )
-    .expect("sorted insert before the empty leaf");
+    .expect("");
     all.push(probe);
     all.sort();
     assert_eq!(contents(&tree), all);
@@ -1222,34 +1148,34 @@ fn tree_shape_defects(pages: &PublishingPages, tree: &BTree<PublishingPages>) ->
         empty_leaves: &mut usize,
         keyless: &mut usize,
     ) {
-        let page = pages.read_page(id).expect("page");
-        match page.page_type().expect("type") {
+        let page = pages.read_page(id).expect("");
+        match page.page_type().expect("") {
             PageType::BTreeLeaf => {
-                let entries = read_leaf_entries(&page).expect("leaf");
+                let entries = read_leaf_entries(&page).expect("");
                 if entries.is_empty() && !is_root {
                     *empty_leaves += 1;
                 }
                 for w in entries.windows(2) {
-                    assert!(w[0].0 < w[1].0, "leaf keys ascending");
+                    assert!(w[0].0 < w[1].0);
                 }
                 for (k, _) in &entries {
                     if let Some(lo) = lo {
-                        assert!(k.as_slice() >= lo, "leaf key below lower bound");
+                        assert!(k.as_slice() >= lo);
                     }
                     if let Some(hi) = hi {
-                        assert!(k.as_slice() < hi, "leaf key at/above upper bound");
+                        assert!(k.as_slice() < hi);
                     }
                 }
                 leaves.push(id);
             }
             PageType::BTreeInterior => {
-                let (keys, children) = read_interior_keys_children(&page).expect("interior");
+                let (keys, children) = read_interior_keys_children(&page).expect("");
                 if keys.is_empty() && !is_root {
                     *keyless += 1;
                 }
                 assert_eq!(children.len(), keys.len() + 1);
                 for w in keys.windows(2) {
-                    assert!(w[0] < w[1], "separators ascending");
+                    assert!(w[0] < w[1]);
                 }
                 for (i, child) in children.iter().enumerate() {
                     let clo = if i == 0 {
@@ -1263,10 +1189,10 @@ fn tree_shape_defects(pages: &PublishingPages, tree: &BTree<PublishingPages>) ->
                         Some(keys[i].as_slice())
                     };
                     if let (Some(a), Some(b)) = (lo, clo) {
-                        assert!(b >= a, "separator below ancestor lower bound");
+                        assert!(b >= a);
                     }
                     if let (Some(a), Some(b)) = (hi, chi) {
-                        assert!(b <= a, "separator above ancestor upper bound");
+                        assert!(b <= a);
                     }
                     walk(
                         pages,
@@ -1280,7 +1206,7 @@ fn tree_shape_defects(pages: &PublishingPages, tree: &BTree<PublishingPages>) ->
                     );
                 }
             }
-            other => panic!("unexpected page type {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
     let root = tree.root_page_id();
@@ -1300,17 +1226,17 @@ fn tree_shape_defects(pages: &PublishingPages, tree: &BTree<PublishingPages>) ->
         &mut keyless,
     );
     for (i, id) in leaves.iter().enumerate() {
-        let page = pages.read_page(*id).expect("leaf");
+        let page = pages.read_page(*id).expect("");
         let next = read_next_leaf(&page);
         let expected_next = leaves.get(i + 1).copied().unwrap_or(0);
-        assert_eq!(next, expected_next, "leaf chain next pointer");
+        assert_eq!(next, expected_next);
         if i > 0 {
             let prev = u32::from_le_bytes(
                 page.as_bytes()[LEAF_PREV_OFFSET..LEAF_PREV_OFFSET + 4]
                     .try_into()
                     .unwrap(),
             );
-            assert_eq!(prev, leaves[i - 1], "leaf chain prev pointer");
+            assert_eq!(prev, leaves[i - 1]);
         }
     }
     (empty, keyless)
@@ -1318,8 +1244,8 @@ fn tree_shape_defects(pages: &PublishingPages, tree: &BTree<PublishingPages>) ->
 
 fn assert_tree_shape(pages: &PublishingPages, tree: &BTree<PublishingPages>) {
     let (empty, keyless) = tree_shape_defects(pages, tree);
-    assert_eq!(empty, 0, "empty non-root leaf left in the chain");
-    assert_eq!(keyless, 0, "keyless non-root interior page");
+    assert_eq!(empty, 0);
+    assert_eq!(keyless, 0);
 }
 
 fn model_fuzz(seed: u64, ops: usize, long_percent: u64, check_every: usize, phase: usize) {
@@ -1347,10 +1273,10 @@ fn model_fuzz(seed: u64, ops: usize, long_percent: u64, check_every: usize, phas
             }
             if rng.below(2) == 0 {
                 tree.insert(&key, &[])
-                    .unwrap_or_else(|e| panic!("seed {seed} op {op} insert: {e}"));
+                    .unwrap_or_else(|e| panic!("{seed} {op} {e}"));
             } else {
                 tree.upsert(&key, &[])
-                    .unwrap_or_else(|e| panic!("seed {seed} op {op} upsert: {e}"));
+                    .unwrap_or_else(|e| panic!("{seed} {op} {e}"));
             }
             model.insert(key, Vec::new());
             max_keys = max_keys.max(model.len());
@@ -1362,7 +1288,7 @@ fn model_fuzz(seed: u64, ops: usize, long_percent: u64, check_every: usize, phas
             let key = model.keys().nth(n).unwrap().clone();
             assert!(tree
                 .delete(&key)
-                .unwrap_or_else(|e| panic!("seed {seed} op {op} delete: {e}")));
+                .unwrap_or_else(|e| panic!("{seed} {op} {e}")));
             model.remove(&key);
         } else {
             if model.is_empty() {
@@ -1379,7 +1305,7 @@ fn model_fuzz(seed: u64, ops: usize, long_percent: u64, check_every: usize, phas
             let refs: Vec<&[u8]> = chosen.iter().map(Vec::as_slice).collect();
             assert!(tree
                 .change_sorted(&refs, &[])
-                .unwrap_or_else(|e| panic!("seed {seed} op {op} postings: {e}")));
+                .unwrap_or_else(|e| panic!("{seed} {op} {e}")));
             for k in chosen {
                 model.remove(&k);
             }
@@ -1387,11 +1313,7 @@ fn model_fuzz(seed: u64, ops: usize, long_percent: u64, check_every: usize, phas
         if op % check_every == 0 || op + 1 == ops {
             assert_interior_pages_fit(&pages);
             let (empty, keyless) = tree_shape_defects(&pages, &tree);
-            assert_eq!(
-                (empty, keyless),
-                (0, 0),
-                "seed {seed} op {op}: empty leaves, keyless interiors"
-            );
+            assert_eq!((empty, keyless), (0, 0));
             shape_defects(&pages, &tree, true);
             let reach = reachable_tree_pages(&pages, &tree);
             let leaked = pages
@@ -1407,24 +1329,14 @@ fn model_fuzz(seed: u64, ops: usize, long_percent: u64, check_every: usize, phas
                 })
                 .filter(|(id, _)| !reach.contains(id))
                 .count();
-            assert_eq!(leaked, 0, "seed {seed} op {op}: leaked pages");
+            assert_eq!(leaked, 0);
             let scanned = contents(&tree);
-            assert_eq!(
-                scanned.len(),
-                model.len(),
-                "seed {seed} op {op}: scan length (empty leaves={empty})"
-            );
-            assert!(
-                scanned.iter().eq(model.keys()),
-                "seed {seed} op {op}: scan equality"
-            );
+            assert_eq!(scanned.len(), model.len());
+            assert!(scanned.iter().eq(model.keys()));
         }
     }
     for k in model.keys() {
-        assert!(
-            tree.get(k).expect("get").is_some(),
-            "seed {seed}: key reachable"
-        );
+        assert!(tree.get(k).expect("").is_some());
     }
     eprintln!(
         "seed {seed}: final keys={} max_keys={max_keys} depth={}",
@@ -1467,11 +1379,11 @@ fn tree_depth(pages: &PublishingPages, tree: &BTree<PublishingPages>) -> usize {
     let mut depth = 0;
     while id != 0 {
         depth += 1;
-        let page = pages.read_page(id).expect("page");
-        if page.page_type().expect("type") == PageType::BTreeLeaf {
+        let page = pages.read_page(id).expect("");
+        if page.page_type().expect("") == PageType::BTreeLeaf {
             break;
         }
-        id = find_first_child(&page).expect("child");
+        id = find_first_child(&page).expect("");
     }
     depth
 }
@@ -1492,38 +1404,38 @@ fn shape_defects(
         empty: &mut usize,
         keyless: &mut usize,
     ) {
-        let page = pages.read_page(id).expect("page");
-        match page.page_type().expect("type") {
+        let page = pages.read_page(id).expect("");
+        match page.page_type().expect("") {
             PageType::BTreeLeaf => {
                 match leaf_level {
-                    Some(l) => assert_eq!(*l, level, "leaves at different depths"),
+                    Some(l) => assert_eq!(*l, level),
                     None => *leaf_level = Some(level),
                 }
-                let entries = read_leaf_entries(&page).expect("leaf");
+                let entries = read_leaf_entries(&page).expect("");
                 if entries.is_empty() && level > 0 {
                     *empty += 1;
                 }
                 for w in entries.windows(2) {
-                    assert!(w[0].0 < w[1].0, "leaf keys ascending");
+                    assert!(w[0].0 < w[1].0);
                 }
                 for (k, _) in &entries {
                     if let Some(lo) = lo {
-                        assert!(k.as_slice() >= lo, "leaf key below lower bound");
+                        assert!(k.as_slice() >= lo);
                     }
                     if let Some(hi) = hi {
-                        assert!(k.as_slice() < hi, "leaf key at/above upper bound");
+                        assert!(k.as_slice() < hi);
                     }
                 }
                 leaves.push(id);
             }
             PageType::BTreeInterior => {
-                let (keys, children) = read_interior_keys_children(&page).expect("interior");
+                let (keys, children) = read_interior_keys_children(&page).expect("");
                 if keys.is_empty() && level > 0 {
                     *keyless += 1;
                 }
                 assert_eq!(children.len(), keys.len() + 1);
                 for w in keys.windows(2) {
-                    assert!(w[0] < w[1], "separators ascending");
+                    assert!(w[0] < w[1]);
                 }
                 for (i, child) in children.iter().enumerate() {
                     let clo = if i == 0 {
@@ -1537,10 +1449,10 @@ fn shape_defects(
                         Some(keys[i].as_slice())
                     };
                     if let (Some(a), Some(b)) = (lo, clo) {
-                        assert!(b >= a, "separator below ancestor bound");
+                        assert!(b >= a);
                     }
                     if let (Some(a), Some(b)) = (hi, chi) {
-                        assert!(b <= a, "separator above ancestor bound");
+                        assert!(b <= a);
                     }
                     walk(
                         pages,
@@ -1555,7 +1467,7 @@ fn shape_defects(
                     );
                 }
             }
-            other => panic!("unexpected page type {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
     let root = tree.root_page_id();
@@ -1575,18 +1487,13 @@ fn shape_defects(
         &mut keyless,
     );
     for (i, id) in leaves.iter().enumerate() {
-        let page = pages.read_page(*id).expect("leaf");
+        let page = pages.read_page(*id).expect("");
         assert_eq!(
             read_next_leaf(&page),
-            leaves.get(i + 1).copied().unwrap_or(0),
-            "leaf chain next pointer"
+            leaves.get(i + 1).copied().unwrap_or(0)
         );
         if check_prev && i > 0 {
-            assert_eq!(
-                read_prev_leaf(&page),
-                leaves[i - 1],
-                "leaf chain prev pointer"
-            );
+            assert_eq!(read_prev_leaf(&page), leaves[i - 1]);
         }
     }
     (empty, keyless)
@@ -1599,9 +1506,9 @@ fn reachable_tree_pages(pages: &PublishingPages, tree: &BTree<PublishingPages>) 
         if id == 0 || !seen.insert(id) {
             continue;
         }
-        let page = pages.read_page(id).expect("page");
-        if page.page_type().expect("type") == PageType::BTreeInterior {
-            stack.extend(read_interior_keys_children(&page).expect("interior").1);
+        let page = pages.read_page(id).expect("");
+        if page.page_type().expect("") == PageType::BTreeInterior {
+            stack.extend(read_interior_keys_children(&page).expect("").1);
         }
     }
     seen
@@ -1641,7 +1548,7 @@ fn legacy_cleanup_relinks_the_real_predecessor_despite_a_stale_backlink() {
     page.update_checksum();
     pages.write_page(victim, page).unwrap();
 
-    assert!(tree.delete(&root_separator(target)).expect("delete"));
+    assert!(tree.delete(&root_separator(target)).expect(""));
     let mut remaining = all.clone();
     remaining.retain(|k| *k != root_separator(target));
     let scanned = contents(&tree);
@@ -1658,24 +1565,10 @@ fn legacy_cleanup_relinks_the_real_predecessor_despite_a_stale_backlink() {
         victim,
         pages.pages.lock().unwrap().contains_key(&victim)
     );
-    assert_eq!(
-        shape_defects(&pages, &tree, false),
-        (0, 0),
-        "cleanup left no defect"
-    );
-    assert!(
-        !pages.pages.lock().unwrap().contains_key(&victim),
-        "emptied leaf freed"
-    );
-    assert_eq!(
-        read_next_leaf(&pred),
-        chain[pos + 1],
-        "real predecessor relinked"
-    );
-    assert_eq!(
-        scanned, remaining,
-        "scan after cleanup with a stale prev pointer"
-    );
+    assert_eq!(shape_defects(&pages, &tree, false), (0, 0));
+    assert!(!pages.pages.lock().unwrap().contains_key(&victim));
+    assert_eq!(read_next_leaf(&pred), chain[pos + 1]);
+    assert_eq!(scanned, remaining);
 }
 
 fn inject_keyless_interior(
@@ -1785,10 +1678,7 @@ fn legacy_state_fuzz(seed: u64, ops: usize, injections: usize, stale_prev: bool)
             let (e, k) = shape_defects(&pages, &tree, !stale_prev);
             eprintln!("seed {seed}: injected {injected} keyless (empty leaves {e}, keyless {k}), stale prevs {stale_set}");
             let scanned = contents(&tree);
-            assert!(
-                scanned.iter().eq(model.keys()),
-                "seed {seed}: scan right after injection"
-            );
+            assert!(scanned.iter().eq(model.keys()));
         }
         let r = rng.below(100);
         let grow = (op / phase) % 2 == 0;
@@ -1808,13 +1698,13 @@ fn legacy_state_fuzz(seed: u64, ops: usize, injections: usize, stale_prev: bool)
             match rng.below(3) {
                 0 => tree
                     .insert(&key, &[])
-                    .unwrap_or_else(|e| panic!("seed {seed} op {op} insert: {e}")),
+                    .unwrap_or_else(|e| panic!("{seed} {op} {e}")),
                 1 => tree
                     .upsert(&key, &[])
-                    .unwrap_or_else(|e| panic!("seed {seed} op {op} upsert: {e}")),
+                    .unwrap_or_else(|e| panic!("{seed} {op} {e}")),
                 _ => assert!(tree
                     .change_sorted(&[], &[(key.clone(), Vec::new())])
-                    .unwrap_or_else(|e| panic!("seed {seed} op {op} change_sorted: {e}"))),
+                    .unwrap_or_else(|e| panic!("{seed} {op} {e}"))),
             }
             model.insert(key, Vec::new());
         } else if r < del {
@@ -1828,11 +1718,9 @@ fn legacy_state_fuzz(seed: u64, ops: usize, injections: usize, stale_prev: bool)
             } else {
                 0
             };
-            assert!(
-                tree.delete(&key)
-                    .unwrap_or_else(|e| panic!("seed {seed} op {op} delete: {e}")),
-                "seed {seed} op {op}: key present"
-            );
+            assert!(tree
+                .delete(&key)
+                .unwrap_or_else(|e| panic!("{seed} {op} {e}")));
             model.remove(&key);
             if before_empty > 0 {
                 let after = shape_defects(&pages, &tree, false).0;
@@ -1853,7 +1741,7 @@ fn legacy_state_fuzz(seed: u64, ops: usize, injections: usize, stale_prev: bool)
             let refs: Vec<&[u8]> = chosen.iter().map(Vec::as_slice).collect();
             assert!(tree
                 .change_sorted(&refs, &[])
-                .unwrap_or_else(|e| panic!("seed {seed} op {op} postings: {e}")));
+                .unwrap_or_else(|e| panic!("{seed} {op} {e}")));
             for k in chosen {
                 model.remove(&k);
             }
@@ -1862,15 +1750,8 @@ fn legacy_state_fuzz(seed: u64, ops: usize, injections: usize, stale_prev: bool)
             assert_interior_pages_fit(&pages);
             shape_defects(&pages, &tree, !stale_prev);
             let scanned = contents(&tree);
-            assert_eq!(
-                scanned.len(),
-                model.len(),
-                "seed {seed} op {op}: scan length"
-            );
-            assert!(
-                scanned.iter().eq(model.keys()),
-                "seed {seed} op {op}: scan equality"
-            );
+            assert_eq!(scanned.len(), model.len());
+            assert!(scanned.iter().eq(model.keys()));
             let reach = reachable_tree_pages(&pages, &tree);
             let stored: BTreeSet<u32> = pages
                 .pages
@@ -1885,15 +1766,11 @@ fn legacy_state_fuzz(seed: u64, ops: usize, injections: usize, stale_prev: bool)
                 })
                 .map(|(id, _)| *id)
                 .collect();
-            assert_eq!(
-                stored.difference(&reach).count(),
-                0,
-                "seed {seed} op {op}: leaked pages"
-            );
+            assert_eq!(stored.difference(&reach).count(), 0);
         }
     }
     for k in model.keys() {
-        assert!(tree.get(k).unwrap().is_some(), "seed {seed}: get");
+        assert!(tree.get(k).unwrap().is_some());
     }
     let (e, k) = shape_defects(&pages, &tree, !stale_prev);
     eprintln!("seed {seed}: final keys={} depth={} remaining empty={e} keyless={k} cleaned_empty={cleaned_empty}", model.len(), tree_depth(&pages, &tree));
@@ -1925,22 +1802,21 @@ fn m15_read_only_descent_reuses_single_leaf_on_ordinary_and_verified_trees() {
     let entries: Vec<(Vec<u8>, Vec<u8>)> = (0..KEYS)
         .map(|k| ((k * 2).to_be_bytes().to_vec(), payload.clone()))
         .collect();
-    tree.bulk_insert_sorted(&entries).expect("bulk load");
-    assert_eq!(tree_depth(&pages, &tree), 2, "expected 2-level tree");
+    tree.bulk_insert_sorted(&entries).expect("");
+    assert_eq!(tree_depth(&pages, &tree), 2);
 
     pages.reads.store(0, AtomicOrdering::Relaxed);
     for k in 0..KEYS {
         let key = (k * 2).to_be_bytes();
-        assert_eq!(tree.get(&key).expect("get"), Some(payload.clone()));
+        assert_eq!(tree.get(&key).expect(""), Some(payload.clone()));
     }
     assert_eq!(
         pages.reads.load(AtomicOrdering::Relaxed),
-        (KEYS as usize) * 2,
-        "2-level ordinary BTree::get must fetch exactly 2 pages per lookup (no duplicate leaf fetch)"
+        (KEYS as usize) * 2
     );
     pages.reads.store(0, AtomicOrdering::Relaxed);
     for absent in [1u64, 513, KEYS * 2 + 1, u64::MAX] {
-        assert_eq!(tree.get(&absent.to_be_bytes()).expect("absent"), None);
+        assert_eq!(tree.get(&absent.to_be_bytes()).expect(""), None);
     }
     assert_eq!(pages.reads.load(AtomicOrdering::Relaxed), 8);
     let small_budget = tree.get_with_budget(&0u64.to_be_bytes(), 16);
@@ -1952,77 +1828,54 @@ fn m15_read_only_descent_reuses_single_leaf_on_ordinary_and_verified_trees() {
         })
     ));
     pages.reads.store(0, AtomicOrdering::Relaxed);
-    let _cursor = tree.cursor_seek(&500u64.to_be_bytes()).expect("seek");
-    assert_eq!(
-        pages.reads.load(AtomicOrdering::Relaxed),
-        2,
-        "2-level cursor_seek must fetch root + leaf once"
-    );
+    let _cursor = tree.cursor_seek(&500u64.to_be_bytes()).expect("");
+    assert_eq!(pages.reads.load(AtomicOrdering::Relaxed), 2);
     pages.reads.store(0, AtomicOrdering::Relaxed);
     {
         let mut probe = tree.sorted_probe();
         assert_eq!(
-            probe
-                .get(&0u64.to_be_bytes(), usize::MAX)
-                .expect("sorted probe first"),
+            probe.get(&0u64.to_be_bytes(), usize::MAX).expect(""),
             Some(payload.clone())
         );
     }
-    assert_eq!(
-        pages.reads.load(AtomicOrdering::Relaxed),
-        2,
-        "2-level SortedProbe::get must fetch root + leaf once"
-    );
+    assert_eq!(pages.reads.load(AtomicOrdering::Relaxed), 2);
     let v_pages = Arc::new(PublishingPages::default());
-    let writer_tree = BTree::new_verified(Arc::clone(&v_pages)).expect("verified tree");
-    writer_tree
-        .bulk_insert_sorted(&entries)
-        .expect("verified bulk load");
-    let (v_root, v_proof) = writer_tree
-        .seal_page_proofs()
-        .expect("seal proofs")
-        .expect("proof root");
-    let verified =
-        BTree::with_verified_root(Arc::clone(&v_pages), v_root, v_proof).expect("open verified");
+    let writer_tree = BTree::new_verified(Arc::clone(&v_pages)).expect("");
+    writer_tree.bulk_insert_sorted(&entries).expect("");
+    let (v_root, v_proof) = writer_tree.seal_page_proofs().expect("").expect("");
+    let verified = BTree::with_verified_root(Arc::clone(&v_pages), v_root, v_proof).expect("");
     assert_eq!(tree_depth(&v_pages, &verified), 2);
     for k in 0..KEYS {
         assert_eq!(
-            verified.get(&(k * 2).to_be_bytes()).expect("warm"),
+            verified.get(&(k * 2).to_be_bytes()).expect(""),
             Some(payload.clone())
         );
     }
     v_pages.reads.store(0, AtomicOrdering::Relaxed);
     for k in 0..KEYS {
         let key = (k * 2).to_be_bytes();
-        assert_eq!(
-            verified.get(&key).expect("verified get"),
-            Some(payload.clone())
-        );
+        assert_eq!(verified.get(&key).expect(""), Some(payload.clone()));
     }
     assert_eq!(
         v_pages.reads.load(AtomicOrdering::Relaxed),
-        (KEYS as usize) * 2,
-        "2-level verified BTree::get must verify and read each leaf once (2 reads/lookup)"
+        (KEYS as usize) * 2
     );
     {
-        let mut guard = v_pages.pages.lock().expect("lock pages");
-        let root_page = guard.get_mut(&v_root).expect("root exists");
+        let mut guard = v_pages.pages.lock().expect("");
+        let root_page = guard.get_mut(&v_root).expect("");
         root_page.as_bytes_mut()[64] ^= 0xFF;
         root_page.update_checksum();
     }
-    assert!(
-        verified.get(&0u64.to_be_bytes()).is_err(),
-        "tampered root page must still fail page-proof verification"
-    );
+    assert!(verified.get(&0u64.to_be_bytes()).is_err());
 }
 
 #[test]
 fn m15_find_leaf_page_rejects_corrupt_interior_cycle() {
     let pages = Arc::new(PublishingPages::default());
     let mut interior = Page::new(PageType::BTreeInterior, 1);
-    write_interior_entries(&mut interior, &[b"m".to_vec()], &[1, 1]).expect("self cycle");
+    write_interior_entries(&mut interior, &[b"m".to_vec()], &[1, 1]).expect("");
     interior.update_checksum();
-    pages.write_page(1, interior).expect("store cycle root");
+    pages.write_page(1, interior).expect("");
 
     let tree = BTree::with_root(Arc::clone(&pages), 1);
     let err = tree
@@ -2035,7 +1888,7 @@ fn m15_find_leaf_page_rejects_corrupt_interior_cycle() {
 fn b35a_last_key_and_sorted_probe_has_prefix() {
     let pages = Arc::new(PublishingPages::default());
     let tree = BTree::new(Arc::clone(&pages));
-    assert_eq!(tree.last_key().expect("empty last_key"), None);
+    assert_eq!(tree.last_key().expect(""), None);
     let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     for i in 1u64..=800 {
         let mut key = vec![0u8; 40];
@@ -2043,40 +1896,31 @@ fn b35a_last_key_and_sorted_probe_has_prefix() {
         key[32..40].copy_from_slice(&i.to_be_bytes());
         entries.push((key, vec![0xAB; 64]));
     }
-    tree.bulk_insert_sorted(&entries).expect("bulk load");
+    tree.bulk_insert_sorted(&entries).expect("");
     assert!(tree_depth(&pages, &tree) >= 2);
     assert_eq!(
-        tree.last_key().expect("multi-level last_key"),
+        tree.last_key().expect(""),
         Some(entries.last().unwrap().0.clone())
     );
-    assert!(tree.delete(&entries.last().unwrap().0).expect("delete max"));
+    assert!(tree.delete(&entries.last().unwrap().0).expect(""));
     assert_eq!(
-        tree.last_key().expect("after delete last_key"),
+        tree.last_key().expect(""),
         Some(entries[entries.len() - 2].0.clone())
     );
     let mut probe = tree.sorted_probe();
     for i in 1u64..=800 {
         let mut absent = [0u8; 32];
         absent[0..8].copy_from_slice(&(i * 2 - 1).to_be_bytes());
-        assert!(
-            !probe.has_prefix(&absent).expect("absent prefix"),
-            "odd prefix {} should not exist",
-            i * 2 - 1
-        );
+        assert!(!probe.has_prefix(&absent).expect(""));
 
         let mut present = [0u8; 32];
         present[0..8].copy_from_slice(&(i * 2).to_be_bytes());
         let expected = i < 800;
-        assert_eq!(
-            probe.has_prefix(&present).expect("present prefix"),
-            expected,
-            "even prefix {} mismatch",
-            i * 2
-        );
+        assert_eq!(probe.has_prefix(&present).expect(""), expected);
     }
     let mut above_max = [0xFFu8; 32];
     above_max[0] = 0xFF;
-    assert!(!probe.has_prefix(&above_max).expect("above max"));
+    assert!(!probe.has_prefix(&above_max).expect(""));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2109,9 +1953,7 @@ fn m14_cursor_seek_and_first_leaf_next_zero_page_clones_on_verified_pager() {
     use reddb_file::{OpenMode, StdVfs, Vfs};
 
     let guard = TempPagerFileGuard::new("cursor-zero-clone");
-    let file = StdVfs
-        .open(&guard.0, OpenMode::create_keep())
-        .expect("create db file");
+    let file = StdVfs.open(&guard.0, OpenMode::create_keep()).expect("");
     let pager = Arc::new(
         Pager::open_owned(
             file,
@@ -2123,7 +1965,7 @@ fn m14_cursor_seek_and_first_leaf_next_zero_page_clones_on_verified_pager() {
             NoWal,
             true,
         )
-        .expect("open pager"),
+        .expect(""),
     );
 
     const KEYS: u64 = 2_048;
@@ -2131,17 +1973,13 @@ fn m14_cursor_seek_and_first_leaf_next_zero_page_clones_on_verified_pager() {
     let entries: Vec<(Vec<u8>, Vec<u8>)> = (0..KEYS)
         .map(|k| ((k * 2).to_be_bytes().to_vec(), payload.clone()))
         .collect();
-    let writer = BTree::new_verified(Arc::clone(&pager)).expect("verified tree");
-    writer.bulk_insert_sorted(&entries).expect("bulk load");
-    let (root_id, proof) = writer
-        .seal_page_proofs()
-        .expect("seal proofs")
-        .expect("proof root");
-    let verified =
-        BTree::with_verified_root(Arc::clone(&pager), root_id, proof).expect("open verified");
+    let writer = BTree::new_verified(Arc::clone(&pager)).expect("");
+    writer.bulk_insert_sorted(&entries).expect("");
+    let (root_id, proof) = writer.seal_page_proofs().expect("").expect("");
+    let verified = BTree::with_verified_root(Arc::clone(&pager), root_id, proof).expect("");
     for k in 0..KEYS {
         assert_eq!(
-            verified.get(&(k * 2).to_be_bytes()).expect("warm get"),
+            verified.get(&(k * 2).to_be_bytes()).expect(""),
             Some(payload.clone())
         );
     }
@@ -2149,34 +1987,27 @@ fn m14_cursor_seek_and_first_leaf_next_zero_page_clones_on_verified_pager() {
     let borrowed_before = borrowed_page_stats_snapshot();
     for k in 0..512u64 {
         let key = (k * 4).to_be_bytes();
-        let mut cursor = verified.cursor_seek(&key).expect("cursor_seek");
-        let (got_key, got_val) = cursor.next().expect("cursor next").expect("present entry");
+        let mut cursor = verified.cursor_seek(&key).expect("");
+        let (got_key, got_val) = cursor.next().expect("").expect("");
         assert_eq!(got_key.as_slice(), &key);
         assert_eq!(got_val, payload);
     }
     let stats_after = pager.cache_stats();
     let borrowed_after = borrowed_page_stats_snapshot();
-    assert!(
-        borrowed_after.borrowed_hits_total > borrowed_before.borrowed_hits_total,
-        "cursor_seek + first-leaf next must serve hits through zero-clone with_read_page"
-    );
-    assert!(
-        stats_after.hits > stats_before.hits,
-        "expected warm cache hits on verified pager"
-    );
+    assert!(borrowed_after.borrowed_hits_total > borrowed_before.borrowed_hits_total);
+    assert!(stats_after.hits > stats_before.hits);
     assert_eq!(
         stats_after
             .owned_clone_hits
             .saturating_sub(stats_before.owned_clone_hits),
-        0,
-        "cursor_seek + single-leaf next must perform 0 owned 16 KiB Page::clone hits on warm cache"
+        0
     );
     for k in 0..512u64 {
         let key = (k * 4).to_be_bytes();
-        let mut cursor = verified.cursor_seek(&key).expect("cursor_seek cross");
-        let (k1, _) = cursor.next().expect("first").expect("entry 1");
+        let mut cursor = verified.cursor_seek(&key).expect("");
+        let (k1, _) = cursor.next().expect("").expect("");
         assert_eq!(k1.as_slice(), &key);
-        let (k2, v2) = cursor.next().expect("second").expect("entry 2");
+        let (k2, v2) = cursor.next().expect("").expect("");
         assert_eq!(k2.as_slice(), &(k * 4 + 2).to_be_bytes());
         assert_eq!(v2, payload);
     }
@@ -2193,9 +2024,7 @@ fn m14_published_verified_btree_concurrent_point_reads_and_scaling() {
     use reddb_file::{OpenMode, StdVfs, Vfs};
 
     let guard = TempPagerFileGuard::new("published-scale");
-    let file = StdVfs
-        .open(&guard.0, OpenMode::create_keep())
-        .expect("create db file");
+    let file = StdVfs.open(&guard.0, OpenMode::create_keep()).expect("");
     let pager = Arc::new(
         Pager::open_owned(
             file,
@@ -2207,7 +2036,7 @@ fn m14_published_verified_btree_concurrent_point_reads_and_scaling() {
             NoWal,
             true,
         )
-        .expect("open pager"),
+        .expect(""),
     );
 
     const ROWS: u64 = 4_096;
@@ -2226,12 +2055,11 @@ fn m14_published_verified_btree_concurrent_point_reads_and_scaling() {
         entries.push((id.to_be_bytes().to_vec(), bytes));
     }
 
-    let writer = BTree::new_verified(Arc::clone(&pager)).expect("verified tree");
-    writer.bulk_insert_sorted(&entries).expect("bulk load");
-    let (root_id, proof) = writer.seal_page_proofs().expect("seal").expect("proof");
-    let verified = Arc::new(
-        BTree::with_verified_root(Arc::clone(&pager), root_id, proof).expect("open verified"),
-    );
+    let writer = BTree::new_verified(Arc::clone(&pager)).expect("");
+    writer.bulk_insert_sorted(&entries).expect("");
+    let (root_id, proof) = writer.seal_page_proofs().expect("").expect("");
+    let verified =
+        Arc::new(BTree::with_verified_root(Arc::clone(&pager), root_id, proof).expect(""));
 
     let manager = Arc::new(SegmentManager::new("m14_published_scale"));
     manager.install_paged_backing(
@@ -2244,8 +2072,8 @@ fn m14_published_verified_btree_concurrent_point_reads_and_scaling() {
     for id in 1..=ROWS {
         let entity = manager
             .try_get(EntityId::new(id), usize::MAX)
-            .expect("warm try_get")
-            .expect("row exists");
+            .expect("")
+            .expect("");
         assert_eq!(entity.id, EntityId::new(id));
     }
 
@@ -2268,16 +2096,16 @@ fn m14_published_verified_btree_concurrent_point_reads_and_scaling() {
                             let id = (x % ROWS) + 1;
                             let row = mgr
                                 .try_get(EntityId::new(id), usize::MAX)
-                                .expect("try_get")
-                                .expect("row present");
+                                .expect("")
+                                .expect("");
                             assert_eq!(row.id.raw(), id);
                         }
                     })
-                    .expect("spawn worker")
+                    .expect("")
             })
             .collect();
         for h in handles {
-            h.join().expect("worker join");
+            h.join().expect("");
         }
         let elapsed = start.elapsed().as_secs_f64();
         (threads * ops_per_thread) as f64 / elapsed

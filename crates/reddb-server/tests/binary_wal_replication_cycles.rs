@@ -31,14 +31,14 @@ fn install_replication_policy(store: &AuthStore) {
     let policy = Policy::from_json_str(
         r#"{"id":"binary_cycle_replication","version":1,"statements":[{"effect":"allow","actions":["cluster:replication:stream","cluster:replication:ack"],"resources":["cluster:replication"]}]}"#,
     )
-    .expect("replication policy parses");
-    store.put_policy(policy).expect("put replication policy");
+    .expect("");
+    store.put_policy(policy).expect("");
     store
         .attach_policy(
             PrincipalRef::User(UserId::platform(REPLICA_ID)),
             "binary_cycle_replication",
         )
-        .expect("attach replication policy");
+        .expect("");
 }
 
 async fn wait_for_port(port: u16) {
@@ -52,7 +52,7 @@ async fn wait_for_port(port: u16) {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("gRPC server never came up on port {port}");
+    panic!("{port}");
 }
 
 fn config_u64(runtime: &RedDBRuntime, key: &str) -> Option<u64> {
@@ -102,19 +102,15 @@ fn phase_visible(runtime: &RedDBRuntime, phase: u8) -> bool {
 }
 
 fn child_replica_cycle() {
-    let endpoint = std::env::var(ENDPOINT_ENV).expect("child endpoint");
-    let replica_path = PathBuf::from(std::env::var_os(REPLICA_PATH_ENV).expect("child path"));
-    let phase = std::env::var(PHASE_ENV)
-        .expect("child phase")
-        .parse::<u8>()
-        .expect("numeric child phase");
+    let endpoint = std::env::var(ENDPOINT_ENV).expect("");
+    let replica_path = PathBuf::from(std::env::var_os(REPLICA_PATH_ENV).expect(""));
+    let phase = std::env::var(PHASE_ENV).expect("").parse::<u8>().expect("");
     let target_lsn = std::env::var(TARGET_LSN_ENV)
-        .expect("child target LSN")
+        .expect("")
         .parse::<u64>()
-        .expect("numeric child target LSN");
-    let ready_path = PathBuf::from(std::env::var_os(READY_PATH_ENV).expect("child ready path"));
-    let release_path =
-        PathBuf::from(std::env::var_os(RELEASE_PATH_ENV).expect("child release path"));
+        .expect("");
+    let ready_path = PathBuf::from(std::env::var_os(READY_PATH_ENV).expect(""));
+    let release_path = PathBuf::from(std::env::var_os(RELEASE_PATH_ENV).expect(""));
     let expected_state = std::env::var(EXPECTED_STATE_ENV).ok();
 
     let mut replication = ReplicationConfig::replica(endpoint);
@@ -123,8 +119,8 @@ fn child_replica_cycle() {
     let replica = RedDBRuntime::with_options(
         RedDBOptions::persistent(replica_path).with_replication(replication),
     )
-    .expect("replica runtime starts");
-    std::fs::write(&ready_path, b"ready").expect("publish replica process readiness");
+    .expect("");
+    std::fs::write(&ready_path, b"ready").expect("");
     let crash_expected = std::env::var_os(REPLICA_LOOP_CRASH_ENV).is_some();
 
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -132,7 +128,7 @@ fn child_replica_cycle() {
         let cursor = config_u64(&replica, "replication.last_applied_lsn").unwrap_or(0);
         let relay_applied = replica
             .replica_relay_manifest(REPLICA_ID)
-            .expect("read replica relay manifest")
+            .expect("")
             .map(|manifest| manifest.applied_lsn)
             .unwrap_or(0);
         let state = config_text(&replica, "replication.state");
@@ -152,11 +148,7 @@ fn child_replica_cycle() {
         {
             return;
         }
-        assert!(
-            Instant::now() < deadline,
-            "replica phase {phase} did not converge: cursor={cursor} relay={relay_applied} target={target_lsn} state={:?}",
-            state
-        );
+        assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(25));
     }
 }
@@ -185,7 +177,7 @@ fn spawn_replica_child(
     expected_state: Option<String>,
 ) -> tokio::task::JoinHandle<ExitStatus> {
     tokio::task::spawn_blocking(move || {
-        let mut command = Command::new(std::env::current_exe().expect("current test executable"));
+        let mut command = Command::new(std::env::current_exe().expect(""));
         command
             .arg("native_replica_cycle_child")
             .arg("--exact")
@@ -215,23 +207,20 @@ fn spawn_replica_child(
         } else {
             command.env_remove(EXPECTED_STATE_ENV);
         }
-        command.status().expect("run replica child process")
+        command.status().expect("")
     })
 }
 
 async fn wait_for_ready_file(path: &Path) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while !path.exists() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "native replica process did not finish bootstrap"
-        );
+        assert!(tokio::time::Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
 fn release_child(path: &Path) {
-    std::fs::write(path, b"release").expect("release replica child process");
+    std::fs::write(path, b"release").expect("");
 }
 
 async fn wait_for_slot(primary: &RedDBRuntime) {
@@ -244,10 +233,7 @@ async fn wait_for_slot(primary: &RedDBRuntime) {
         {
             return;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "native replica did not register its slot"
-        );
+        assert!(tokio::time::Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
@@ -264,10 +250,7 @@ async fn wait_for_ack(primary: &RedDBRuntime, target_lsn: u64) {
         if acked >= target_lsn {
             return;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "native replica did not ACK target LSN {target_lsn}; last ACK was {acked}"
-        );
+        assert!(tokio::time::Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
@@ -284,13 +267,9 @@ fn replica_ack_lsn(primary: &RedDBRuntime) -> u64 {
 async fn join_child(child: tokio::task::JoinHandle<ExitStatus>, phase: &str, expected_code: i32) {
     let status = tokio::time::timeout(Duration::from_secs(30), child)
         .await
-        .unwrap_or_else(|_| panic!("replica phase {phase} child timed out"))
-        .expect("replica child task joins");
-    assert_eq!(
-        status.code(),
-        Some(expected_code),
-        "replica phase {phase} returned {status}"
-    );
+        .unwrap_or_else(|_| panic!("{phase}"))
+        .expect("");
+    assert_eq!(status.code(), Some(expected_code));
 }
 
 fn assert_persisted_replica(path: &Path, phase: u8, first_replayed_lsn: u64, target_lsn: u64) {
@@ -299,74 +278,56 @@ fn assert_persisted_replica(path: &Path, phase: u8, first_replayed_lsn: u64, tar
             .with_replication(ReplicationConfig::replica("127.0.0.1:1".to_string()))
             .with_replica_loop_enabled(false),
     )
-    .expect("reopen persisted replica without follower thread");
-    assert!(phase_visible(&replica, phase), "phase {phase} rows persist");
+    .expect("");
+    assert!(phase_visible(&replica, phase));
     assert_eq!(
         config_u64(&replica, "replication.last_applied_lsn"),
-        Some(target_lsn),
-        "phase {phase} cursor must persist across process restart"
+        Some(target_lsn)
     );
     let primary_lsn = config_u64(&replica, "replication.last_seen_primary_lsn");
-    assert!(
-        primary_lsn.is_some_and(|lsn| lsn >= target_lsn),
-        "phase {phase} primary frontier {primary_lsn:?} must cover durable cursor {target_lsn}"
-    );
+    assert!(primary_lsn.is_some_and(|lsn| lsn >= target_lsn));
     for lsn in [first_replayed_lsn, target_lsn] {
         replica
             .wait_for_bookmark(
                 &CausalBookmark::new(DEFAULT_REPLICATION_TERM, lsn),
                 Duration::ZERO,
             )
-            .expect("crash recovery preserves the verified WAL range");
+            .expect("");
     }
     let from_basebackup = CausalBookmark::new(DEFAULT_REPLICATION_TERM, first_replayed_lsn - 1);
     let error = replica
         .wait_for_bookmark(&from_basebackup, Duration::ZERO)
         .expect_err("the snapshot cursor has no verified WAL term");
-    assert!(
-        error.to_string().contains("precedes verified WAL"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("precedes verified WAL"));
     let manifest = replica
         .replica_relay_manifest(REPLICA_ID)
-        .expect("read persisted relay manifest")
-        .expect("persisted relay manifest exists");
+        .expect("")
+        .expect("");
     assert_eq!(manifest.received_lsn, target_lsn);
     assert_eq!(manifest.flushed_lsn, target_lsn);
     assert_eq!(manifest.applied_lsn, target_lsn);
     let mut next_lsn = first_replayed_lsn;
     for segment in &manifest.segments {
-        assert_eq!(
-            segment.start_lsn, next_lsn,
-            "phase {phase} relay has a gap or an overlap: {:?}",
-            manifest.segments
-        );
+        assert_eq!(segment.start_lsn, next_lsn);
         assert!(segment.end_lsn >= segment.start_lsn);
         next_lsn = segment.end_lsn + 1;
     }
-    assert_eq!(
-        next_lsn,
-        target_lsn + 1,
-        "phase {phase} relay must end at the target: {:?}",
-        manifest.segments
-    );
-    let manifest_path = replica
-        .replica_relay_manifest_path(REPLICA_ID)
-        .expect("relay manifest path");
+    assert_eq!(next_lsn, target_lsn + 1);
+    let manifest_path = replica.replica_relay_manifest_path(REPLICA_ID).expect("");
     manifest
-        .validate_segments(manifest_path.parent().expect("relay directory"))
-        .expect("persisted relay segments match their checksums");
+        .validate_segments(manifest_path.parent().expect(""))
+        .expect("");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor_and_relay() {
-    let directory = tempfile::tempdir().expect("test directory");
+    let directory = tempfile::tempdir().expect("");
     let primary_path = directory.path().join("primary.rdb");
     let replica_path = directory.path().join("replica.rdb");
     let primary = RedDBRuntime::with_options(
         RedDBOptions::persistent(primary_path).with_replication(ReplicationConfig::primary()),
     )
-    .expect("primary runtime");
+    .expect("");
     primary.exec("CREATE TABLE cycle_items (id TEXT, value INTEGER)");
     primary.exec("INSERT INTO cycle_items (id, value) VALUES ('before', 1)");
 
@@ -377,14 +338,14 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
     }));
     store
         .create_user(REPLICA_ID, "test-password", Role::Read)
-        .expect("create replica principal");
+        .expect("");
     let api_key = store
         .create_api_key(REPLICA_ID, "binary-cycle", Role::Read)
-        .expect("create replica API key");
+        .expect("");
     install_replication_policy(&store);
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gRPC listener");
-    let port = listener.local_addr().expect("listener address").port();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+    let port = listener.local_addr().expect("").port();
     let server = RedDBGrpcServer::with_options(
         primary.clone(),
         GrpcServerOptions {
@@ -394,7 +355,7 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
         store.clone(),
     );
     let server_task = tokio::spawn(async move {
-        server.serve_on(listener).await.expect("gRPC server");
+        server.serve_on(listener).await.expect("");
     });
     wait_for_port(port).await;
     let endpoint = format!("http://127.0.0.1:{port}");
@@ -419,27 +380,16 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
     );
     wait_for_slot(&primary).await;
     wait_for_ready_file(&phase1_ready).await;
-    assert_eq!(
-        primary.primary_logical_head_lsn(),
-        phase1_baseline,
-        "phase 1 writes must start only after snapshot bootstrap"
-    );
+    assert_eq!(primary.primary_logical_head_lsn(), phase1_baseline);
     for index in 0..5 {
         primary.exec(&format!(
             "INSERT INTO cycle_items (id, value) VALUES ('phase1-{index}', {})",
             index + 10
         ));
     }
-    assert_eq!(
-        primary.primary_logical_head_lsn(),
-        phase1_target,
-        "each phase 1 mutation must publish one logical WAL record"
-    );
+    assert_eq!(primary.primary_logical_head_lsn(), phase1_target);
     join_child(phase1_child, "1 crash", 177).await;
-    assert!(
-        replica_ack_lsn(&primary) < phase1_target,
-        "crash point must stop the process after cursor persistence and before ACK"
-    );
+    assert!(replica_ack_lsn(&primary) < phase1_target);
     assert_persisted_replica(&replica_path, 1, phase1_baseline + 1, phase1_target);
 
     let recovery_child = spawn_replica_child(
@@ -465,11 +415,7 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
         ));
     }
     let phase2_target = primary.primary_logical_head_lsn();
-    assert_eq!(
-        phase2_target,
-        phase1_target + 5,
-        "each phase 2 mutation must publish one logical WAL record"
-    );
+    assert_eq!(phase2_target, phase1_target + 5);
 
     let interrupted = spawn_replica_child(
         child_context.clone(),
@@ -488,13 +434,13 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
                 .with_replication(ReplicationConfig::replica("127.0.0.1:1"))
                 .with_replica_loop_enabled(false),
         )
-        .expect("reopen replica after the incomplete publication");
-        let cursor = config_u64(&replica, "replication.last_applied_lsn").expect("prior cursor");
+        .expect("");
+        let cursor = config_u64(&replica, "replication.last_applied_lsn").expect("");
         assert!((phase1_target..phase2_target).contains(&cursor));
         let manifest = replica
             .replica_relay_manifest(REPLICA_ID)
-            .expect("read previous relay manifest")
-            .expect("previous manifest remains");
+            .expect("")
+            .expect("");
         assert_eq!(manifest.flushed_lsn, cursor);
         assert_eq!(manifest.applied_lsn, cursor);
         replica
@@ -502,7 +448,7 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
                 &CausalBookmark::new(DEFAULT_REPLICATION_TERM, cursor),
                 Duration::ZERO,
             )
-            .expect("the previous replay proof remains visible");
+            .expect("");
         assert!(replica
             .wait_for_bookmark(
                 &CausalBookmark::new(DEFAULT_REPLICATION_TERM, phase2_target),
@@ -511,8 +457,7 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
             .is_err());
         assert_eq!(
             query_count(&replica, "SELECT * FROM cycle_items WHERE id = 'phase2-2'"),
-            Some(0),
-            "the last insert and its cursor must both remain unpublished after the crash"
+            Some(0)
         );
     }
 
@@ -537,15 +482,11 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
         RedDBOptions::persistent(directory.path().join("behind-primary.rdb"))
             .with_replication(ReplicationConfig::primary()),
     )
-    .expect("behind primary runtime");
+    .expect("");
     let behind_head = behind_primary.primary_logical_head_lsn();
     assert!(behind_head < phase2_target);
-    let behind_listener =
-        std::net::TcpListener::bind("127.0.0.1:0").expect("bind behind-primary gRPC listener");
-    let behind_port = behind_listener
-        .local_addr()
-        .expect("behind-primary listener address")
-        .port();
+    let behind_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+    let behind_port = behind_listener.local_addr().expect("").port();
     let behind_server = RedDBGrpcServer::with_options(
         behind_primary.clone(),
         GrpcServerOptions {
@@ -555,10 +496,7 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
         store,
     );
     let behind_server_task = tokio::spawn(async move {
-        behind_server
-            .serve_on(behind_listener)
-            .await
-            .expect("behind-primary gRPC server");
+        behind_server.serve_on(behind_listener).await.expect("");
     });
     wait_for_port(behind_port).await;
     let behind_child = spawn_replica_child(
@@ -575,20 +513,13 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
     );
     wait_for_ready_file(&directory.path().join("behind-primary.ready")).await;
     join_child(behind_child, "behind-primary fence", 0).await;
-    assert_eq!(
-        replica_ack_lsn(&behind_primary),
-        behind_head,
-        "a primary must not accept or self-register progress beyond its own head"
-    );
+    assert_eq!(replica_ack_lsn(&behind_primary), behind_head);
     let refused = RedDBRuntime::with_options(
         RedDBOptions::persistent(&replica_path)
             .with_replication(ReplicationConfig::replica("127.0.0.1:1"))
             .with_replica_loop_enabled(false),
     )
-    .expect("reopen the refused replica");
-    assert!(
-        phase_visible(&refused, 2),
-        "a refused replica must keep its rows"
-    );
+    .expect("");
+    assert!(phase_visible(&refused, 2));
     behind_server_task.abort();
 }

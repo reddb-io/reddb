@@ -537,19 +537,17 @@ mod tests {
     }
 
     fn parse_table_query(sql: &str) -> TableQuery {
-        let parsed = reddb_rql::parser::parse(sql)
-            .expect("invariant: valid test SQL")
-            .query;
+        let parsed = reddb_rql::parser::parse(sql).expect("").query;
         match parsed {
             QueryExpr::Table(query) => query,
-            other => panic!("expected TableQuery, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
     fn exec(runtime: &RedDBRuntime, sql: &str) {
         runtime
             .execute_query(sql)
-            .unwrap_or_else(|err| panic!("SQL failed `{sql}`: {err}"));
+            .unwrap_or_else(|err| panic!("{sql} {err}"));
     }
 
     fn extract_column(
@@ -566,8 +564,7 @@ mod tests {
 
     #[test]
     fn projected_decode_preserves_legacy_order_by_inputs() {
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("invariant: runtime");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("");
         exec(
             &runtime,
             r#"CREATE TABLE evolving (seq INTEGER, "kind" TEXT, payload TEXT)"#,
@@ -576,20 +573,16 @@ mod tests {
         let query = parse_table_query(
             "SELECT seq AS n FROM evolving WHERE seq > 0 ORDER BY red_kind LIMIT 1",
         );
-        let cols = compute_required_columns(&runtime.db(), &query).expect("narrow projection");
+        let cols = compute_required_columns(&runtime.db(), &query).expect("");
         for required in ["seq", "red_kind", "kind"] {
-            assert!(
-                cols.iter().any(|c| c == required),
-                "missing {required} in {cols:?}"
-            );
+            assert!(cols.iter().any(|c| c == required));
         }
         assert!(!cols.iter().any(|c| c == "payload"));
     }
 
     #[test]
     fn required_columns_covers_select_where_order_by_and_rejects_unsafe_shapes() {
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("invariant: runtime");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("");
         exec(
             &runtime,
             "CREATE TABLE msgs (message_id TEXT, thread_id TEXT, seq INTEGER, status TEXT, payload_json TEXT)",
@@ -600,16 +593,12 @@ mod tests {
         let narrow = parse_table_query(
             "SELECT message_id FROM msgs WHERE thread_id = 't-1' AND status IS NOT NULL ORDER BY seq DESC",
         );
-        let cols = compute_required_columns(&db, &narrow)
-            .expect("invariant: narrow table SELECT is projectable");
+        let cols = compute_required_columns(&db, &narrow).expect("");
         assert!(cols.iter().any(|c| c == "message_id"));
         assert!(cols.iter().any(|c| c == "thread_id"));
         assert!(cols.iter().any(|c| c == "status"));
         assert!(cols.iter().any(|c| c == "seq"));
-        assert!(
-            !cols.iter().any(|c| c == "payload_json"),
-            "unused wide column must stay excluded: {cols:?}"
-        );
+        assert!(!cols.iter().any(|c| c == "payload_json"));
         let star = parse_table_query("SELECT * FROM msgs WHERE thread_id = 't-1'");
         assert!(compute_required_columns(&db, &star).is_none());
         let doc_query = parse_table_query("SELECT title FROM docs WHERE status = 'ok'");
@@ -625,7 +614,7 @@ mod tests {
             RedDBRuntime::with_options(
                 RedDBOptions::persistent(path).with_bounded_disk_residency(true),
             )
-            .expect("invariant: open persistent runtime")
+            .expect("")
         };
         let payload =
             "{\"role\":\"assistant\",\"content\":\"0123456789abcdef_payload_chunk\"}".repeat(140);
@@ -670,20 +659,17 @@ mod tests {
                     ),
                 );
             }
-            seed.checkpoint().expect("invariant: checkpoint 5000 rows");
+            seed.checkpoint().expect("");
         }
 
         let runtime = open();
         exec(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
-        assert!(
-            runtime
-                .db()
-                .store()
-                .get_collection("orchestration_v2_projection_messages")
-                .expect("invariant: table exists")
-                .has_backing(),
-            "reopened table must be page-backed"
-        );
+        assert!(runtime
+            .db()
+            .store()
+            .get_collection("orchestration_v2_projection_messages")
+            .expect("")
+            .has_backing());
         runtime
     }
 
@@ -692,7 +678,7 @@ mod tests {
             set_current_connection_id(91_000 + conn_id);
             let res = runtime.execute_query(sql);
             clear_current_connection_id();
-            res.unwrap_or_else(|e| panic!("conn {conn_id} `{sql}`: {e}"))
+            res.unwrap_or_else(|e| panic!("{conn_id} {sql} {e}"))
         };
 
         run_conn(1, "BEGIN");
@@ -749,7 +735,7 @@ mod tests {
 
     #[test]
     fn paged_narrow_select_matches_full_decode_and_skips_zstd_decompression() {
-        let dir = tempfile::tempdir().expect("invariant: tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("projected_messages.rdb");
         let runtime = seed_paged_wide_messages(&path);
 
@@ -762,21 +748,17 @@ mod tests {
         for sql in queries {
             let projected = runtime
                 .execute_query(sql)
-                .unwrap_or_else(|e| panic!("projected `{sql}`: {e}"));
+                .unwrap_or_else(|e| panic!("{sql} {e}"));
             let full = without_projected_decode(|| {
                 runtime
                     .execute_query(sql)
-                    .unwrap_or_else(|e| panic!("full `{sql}`: {e}"))
+                    .unwrap_or_else(|e| panic!("{sql} {e}"))
             });
             assert_eq!(
                 extract_column(&projected, "message_id"),
-                extract_column(&full, "message_id"),
-                "exact parity mismatch for `{sql}`"
+                extract_column(&full, "message_id")
             );
-            assert!(
-                !projected.result.records.is_empty(),
-                "expected matching rows for `{sql}`"
-            );
+            assert!(!projected.result.records.is_empty());
         }
 
         let narrow_sql =
@@ -790,7 +772,7 @@ mod tests {
                 runtime.execute_query(narrow_sql)
             });
         let narrow_ms = t_narrow_start.elapsed().as_secs_f64() * 1000.0;
-        let narrow_res = narrow_res.expect("invariant: narrow query succeeds");
+        let narrow_res = narrow_res.expect("");
 
         let t_wide_start = Instant::now();
         let (wide_res, wide_alloc) =
@@ -798,7 +780,7 @@ mod tests {
                 runtime.execute_query(wide_sql)
             });
         let wide_ms = t_wide_start.elapsed().as_secs_f64() * 1000.0;
-        let wide_res = wide_res.expect("invariant: wide query succeeds");
+        let wide_res = wide_res.expect("");
 
         assert_eq!(narrow_res.result.records.len(), 1000);
         assert_eq!(
@@ -809,26 +791,20 @@ mod tests {
             "projected_decode 5k-row (1k hot hits, 8.5 KiB Zstd payload): narrow={narrow_ms:.2}ms ({} B alloc) vs wide={wide_ms:.2}ms ({} B alloc)",
             narrow_alloc.allocated_bytes, wide_alloc.allocated_bytes
         );
-        assert!(
-            narrow_alloc.allocated_bytes * 2 < wide_alloc.allocated_bytes,
-            "narrow projected SELECT must avoid wide payload allocation: narrow={} B vs wide={} B",
-            narrow_alloc.allocated_bytes,
-            wide_alloc.allocated_bytes
-        );
+        assert!(narrow_alloc.allocated_bytes * 2 < wide_alloc.allocated_bytes);
 
         verify_mvcc_uncommitted_parity(&runtime);
     }
 
     #[test]
     fn paged_projected_decode_preserves_rls_and_column_masking() {
-        let dir = tempfile::tempdir().expect("invariant: tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("projected_rls_masking.rdb");
         let auth = Arc::new(AuthStore::new(AuthConfig::default()));
-        auth.bootstrap("admin", "admin-pw")
-            .expect("invariant: bootstrap");
+        auth.bootstrap("admin", "admin-pw").expect("");
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::LegacyRbac);
         auth.create_user("analyst", "analyst-pw", Role::Read)
-            .expect("invariant: analyst user");
+            .expect("");
 
         let as_role = |username: &str, role: Role, f: &dyn Fn()| {
             struct Guard;
@@ -848,7 +824,7 @@ mod tests {
             let rt = RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
             )
-            .expect("invariant: open persistent auth runtime");
+            .expect("");
             rt.set_auth_store(Arc::clone(&auth));
             rt
         };
@@ -886,7 +862,7 @@ mod tests {
                     "CREATE POLICY own_rows ON sec_msgs USING (owner = 'analyst' AND email <> 'boss@example.com')",
                 );
             });
-            seed.checkpoint().expect("invariant: checkpoint rls table");
+            seed.checkpoint().expect("");
         }
 
         let runtime = open_with_auth();
@@ -897,17 +873,13 @@ mod tests {
             .db()
             .store()
             .get_collection("sec_msgs")
-            .expect("invariant: sec_msgs exists")
+            .expect("")
             .has_backing());
 
         as_role("analyst", Role::Read, &|| {
             let sql = "SELECT id, email FROM sec_msgs WHERE thread_id = 't-1'";
-            let projected = runtime
-                .execute_query(sql)
-                .expect("invariant: rls projected");
-            let full = without_projected_decode(|| {
-                runtime.execute_query(sql).expect("invariant: rls full")
-            });
+            let projected = runtime.execute_query(sql).expect("");
+            let full = without_projected_decode(|| runtime.execute_query(sql).expect(""));
             assert_eq!(projected.result.records.len(), 1);
             assert_eq!(
                 extract_column(&projected, "id"),

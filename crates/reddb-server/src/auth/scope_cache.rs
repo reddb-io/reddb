@@ -174,9 +174,9 @@ mod tests {
     fn miss_then_hit() {
         let cache = AuthCache::new(DEFAULT_TTL);
         let k = key("acme", "alice", Role::Read);
-        assert!(cache.get(&k, 2).is_none(), "first lookup is a miss");
+        assert!(cache.get(&k, 2).is_none());
         cache.insert(k.clone(), 2, cache.version(), set(&["orders", "customers"]));
-        let hit = cache.get(&k, 2).expect("post-insert hit");
+        let hit = cache.get(&k, 2).expect("");
         assert_eq!(hit, set(&["orders", "customers"]));
         let stats = cache.stats();
         assert_eq!(stats.hits, 1);
@@ -189,10 +189,7 @@ mod tests {
         let k = key("acme", "alice", Role::Read);
         cache.insert(k.clone(), 2, cache.version(), set(&["x"]));
         sleep(Duration::from_millis(40));
-        assert!(
-            cache.get(&k, 2).is_none(),
-            "TTL'd entry must be treated as a miss"
-        );
+        assert!(cache.get(&k, 2).is_none());
     }
 
     #[test]
@@ -225,10 +222,7 @@ mod tests {
             cache.version(),
             set(&["orders"]),
         );
-        assert!(
-            cache.get(&key("acme", "bob", Role::Read), 2).is_none(),
-            "direct grants are principal-specific"
-        );
+        assert!(cache.get(&key("acme", "bob", Role::Read), 2).is_none());
     }
 
     #[test]

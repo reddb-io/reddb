@@ -123,18 +123,9 @@ mod clock_skew_tests {
         let lease = make_lease(coordinator.now_unix_millis());
         coordinator.advance_ms(6_000);
         holder.advance_ms(6_000);
-        assert!(
-            lease.is_expired(coordinator.now_unix_millis()),
-            "coordinator must see the lease as expired after 6 s"
-        );
-        assert!(
-            !lease.is_expired(holder.now_unix_millis()),
-            "skewed holder clock incorrectly sees lease as live (the hazard clock-skew creates)"
-        );
-        assert!(
-            lease.is_expired(coordinator.now_unix_millis()),
-            "authoritative coordinator check must override holder self-assessment"
-        );
+        assert!(lease.is_expired(coordinator.now_unix_millis()));
+        assert!(!lease.is_expired(holder.now_unix_millis()));
+        assert!(lease.is_expired(coordinator.now_unix_millis()));
     }
 
     #[test]
@@ -142,20 +133,11 @@ mod clock_skew_tests {
         let clock = SimClock::from_seed(SEED_MS);
         let lease = make_lease(clock.now_unix_millis());
         let new_term = 2u64;
-        assert!(
-            !lease.is_expired(clock.now_unix_millis()),
-            "lease is still live by time, but must be fenced by term"
-        );
-        assert!(
-            lease.fenced_by_term(new_term),
-            "deposed primary must be fenced by the higher term"
-        );
+        assert!(!lease.is_expired(clock.now_unix_millis()));
+        assert!(lease.fenced_by_term(new_term));
         let old_primary_clock = SimClock::from_seed(SEED_MS - 3_600_000);
         drop(old_primary_clock);
-        assert!(
-            lease.fenced_by_term(new_term),
-            "term fence must hold regardless of old primary clock skew"
-        );
+        assert!(lease.fenced_by_term(new_term));
     }
 
     #[test]
@@ -165,11 +147,7 @@ mod clock_skew_tests {
         clock_a.advance_ms(3_600_000);
         clock_b.advance_ms(3_600_000);
 
-        assert_eq!(
-            clock_a.now_unix_millis(),
-            clock_b.now_unix_millis(),
-            "SimClock must be deterministic for the same seed and advance sequence"
-        );
+        assert_eq!(clock_a.now_unix_millis(), clock_b.now_unix_millis());
         let lease = make_lease(SEED_MS);
         assert!(lease.is_expired(clock_a.now_unix_millis()));
         assert!(lease.is_expired(clock_b.now_unix_millis()));
@@ -180,15 +158,9 @@ mod clock_skew_tests {
         let clock = SimClock::from_seed(SEED_MS);
         let lease = make_lease(clock.now_unix_millis());
         clock.set_ms(SEED_MS + 3_600_000);
-        assert!(
-            lease.is_expired(clock.now_unix_millis()),
-            "lease expired after timezone shift of +1 h"
-        );
+        assert!(lease.is_expired(clock.now_unix_millis()));
         clock.set_ms(SEED_MS + 1_000);
-        assert!(
-            !lease.is_expired(clock.now_unix_millis()),
-            "lease still live when clock is within the expiry window"
-        );
+        assert!(!lease.is_expired(clock.now_unix_millis()));
     }
 }
 

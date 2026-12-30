@@ -26,19 +26,19 @@ impl Drop for JwksServer {
 }
 
 pub async fn spawn(jwks_body: serde_json::Value) -> JwksServer {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind jwks");
-    let addr = listener.local_addr().expect("local_addr");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+    let addr = listener.local_addr().expect("");
     let issuer = format!("http://{addr}");
     let jwks_url = format!("{issuer}/jwks.json");
     let discovery_url = format!("{issuer}/.well-known/openid-configuration");
 
-    let body = Arc::new(serde_json::to_vec(&jwks_body).expect("serialize jwks"));
+    let body = Arc::new(serde_json::to_vec(&jwks_body).expect(""));
     let discovery = Arc::new(
         serde_json::to_vec(&serde_json::json!({
             "issuer": issuer,
             "jwks_uri": jwks_url,
         }))
-        .expect("serialize discovery"),
+        .expect(""),
     );
 
     let handle = tokio::spawn(async move {

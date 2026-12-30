@@ -14,10 +14,7 @@ fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
 }
 
 fn assert_conflict(message: &str) {
-    assert!(
-        message.contains("serialization conflict"),
-        "expected serialization conflict, got {message}"
-    );
+    assert!(message.contains("serialization conflict"));
 }
 
 fn live_values(rt: &RedDBRuntime, collection: &str, key: &str) -> Vec<String> {
@@ -30,7 +27,7 @@ fn live_values(rt: &RedDBRuntime, collection: &str, key: &str) -> Vec<String> {
         .iter()
         .map(|record| match record.get("value") {
             Some(Value::Text(value)) => value.to_string(),
-            other => panic!("expected text value, got {other:?}"),
+            other => panic!("{other:?}"),
         })
         .collect()
 }
@@ -56,11 +53,7 @@ fn concurrent_versioned_kv_put_conflicts_on_second_commit() {
     assert_conflict(&exec_err(&rt, "COMMIT"));
     set_current_connection_id(51004);
     let live = live_values(&rt, "wc", "k");
-    assert_eq!(
-        live,
-        vec!["v1".to_string()],
-        "exactly one live version (the first committer's) must survive"
-    );
+    assert_eq!(live, vec!["v1".to_string()]);
     clear_current_connection_id();
 }
 
@@ -83,11 +76,7 @@ fn serialized_versioned_kv_put_does_not_conflict() {
 
     set_current_connection_id(52004);
     let live = live_values(&rt, "wcs", "k");
-    assert_eq!(
-        live,
-        vec!["v1b".to_string()],
-        "serialized writes both apply; latest wins, single live version"
-    );
+    assert_eq!(live, vec!["v1b".to_string()]);
     clear_current_connection_id();
 }
 
@@ -115,9 +104,6 @@ fn concurrent_versioned_kv_delete_then_put_conflicts() {
     assert_conflict(&exec_err(&rt, "COMMIT"));
     set_current_connection_id(53004);
     let live = live_values(&rt, "wcd", "k");
-    assert!(
-        live.is_empty(),
-        "the committed DELETE wins; no live version survives, got {live:?}"
-    );
+    assert!(live.is_empty());
     clear_current_connection_id();
 }

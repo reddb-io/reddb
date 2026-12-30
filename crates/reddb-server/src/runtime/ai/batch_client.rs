@@ -554,18 +554,13 @@ mod tests {
 
         let mut body = String::new();
         crate::runtime::ai::metrics::render_ai_metrics(&mut body);
-        assert!(
-            body.contains(
-                "reddb_ai_embedding_batch_size_count{provider=\"test_batch_metrics_provider\"} 2"
-            ),
-            "{body}"
-        );
+        assert!(body.contains(
+            "reddb_ai_embedding_batch_size_count{provider=\"test_batch_metrics_provider\"} 2"
+        ));
         assert!(
             body.contains(
                 "reddb_ai_text_tokens_total{provider=\"test_batch_metrics_provider\",model=\"test-batch-metrics-model\"} 6"
-            ),
-            "{body}"
-        );
+            ));
     }
 
     #[tokio::test]
@@ -582,10 +577,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.len(), 4);
-        assert!(result[0].is_empty(), "empty string → empty vec");
-        assert_eq!(result[1].len(), 2, "hello → embedding");
-        assert!(result[2].is_empty(), "whitespace-only → empty vec");
-        assert_eq!(result[3].len(), 2, "world → embedding");
+        assert!(result[0].is_empty());
+        assert_eq!(result[1].len(), 2);
+        assert!(result[2].is_empty());
+        assert_eq!(result[3].len(), 2);
         assert_eq!(counter.load(Ordering::SeqCst), 1);
     }
 
@@ -646,18 +641,15 @@ mod tests {
 
         assert!(audit_log.wait_idle(Duration::from_secs(2)));
         let body = std::fs::read_to_string(audit_log.path()).unwrap();
-        assert!(body.contains("\"action\":\"ai/embedding_batch\""), "{body}");
-        assert!(
-            body.contains("\"provider\":\"test_audit_provider\""),
-            "{body}"
-        );
-        assert!(body.contains("\"model\":\"test-audit-model\""), "{body}");
-        assert!(body.contains("\"batch_size\":2"), "{body}");
-        assert!(body.contains("\"total_tokens\":2"), "{body}");
-        assert!(body.contains("\"duration_ms\""), "{body}");
-        assert!(body.contains("\"retries\":0"), "{body}");
-        assert!(body.contains("\"dedup_hits\":0"), "{body}");
-        assert!(body.contains("\"chunked\":false"), "{body}");
+        assert!(body.contains("\"action\":\"ai/embedding_batch\""));
+        assert!(body.contains("\"provider\":\"test_audit_provider\""));
+        assert!(body.contains("\"model\":\"test-audit-model\""));
+        assert!(body.contains("\"batch_size\":2"));
+        assert!(body.contains("\"total_tokens\":2"));
+        assert!(body.contains("\"duration_ms\""));
+        assert!(body.contains("\"retries\":0"));
+        assert!(body.contains("\"dedup_hits\":0"));
+        assert!(body.contains("\"chunked\":false"));
     }
 
     #[tokio::test]
@@ -767,12 +759,8 @@ mod tests {
                         vec!["same text".to_string()],
                     )
                     .await
-                    .expect("embedding");
-                assert_eq!(
-                    counter.load(Ordering::SeqCst),
-                    index + 1,
-                    "new connection misses, same connection hits"
-                );
+                    .expect("");
+                assert_eq!(counter.load(Ordering::SeqCst), index + 1);
             }
         }
     }
@@ -792,7 +780,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(result.len(), 1000);
-        assert_eq!(counter.load(Ordering::SeqCst), 1, "1 sub-batch request");
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
         assert_eq!(cache.misses(), 1000);
         assert_eq!(cache.hits(), 0);
         let result2 = client
@@ -800,12 +788,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result2.len(), 1000);
-        assert_eq!(
-            counter.load(Ordering::SeqCst),
-            1,
-            "still 1 provider request total"
-        );
-        assert_eq!(cache.hits(), 1000, "all 1000 hit cache on second call");
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.hits(), 1000);
     }
 
     #[tokio::test]

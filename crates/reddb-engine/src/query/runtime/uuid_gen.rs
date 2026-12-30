@@ -105,16 +105,13 @@ mod tests {
     fn uuidv7_is_strictly_monotonic_within_same_millisecond_and_rfc9562_compliant() {
         let base_ms = 1_800_000_000_000u64;
         let mut prev = generate_uuid_v7(base_ms);
-        assert_eq!(prev[6] >> 4, 7, "version nibble must be 7");
-        assert_eq!(prev[8] >> 6, 2, "variant bits must be 10xx");
+        assert_eq!(prev[6] >> 4, 7);
+        assert_eq!(prev[8] >> 6, 2);
         for _ in 0..5000 {
             let next = generate_uuid_v7(base_ms);
             assert_eq!(next[6] >> 4, 7);
             assert_eq!(next[8] >> 6, 2);
-            assert!(
-                next > prev,
-                "UUIDv7 must remain strictly monotonic under burst generation"
-            );
+            assert!(next > prev);
             prev = next;
         }
     }

@@ -788,8 +788,7 @@ mod tests {
                 value: Value::text("active"),
             }),
         );
-        let plan = extract_rid_in_plan(&filter, "messages", "m")
-            .expect("rid IN with residual AND must extract");
+        let plan = extract_rid_in_plan(&filter, "messages", "m").expect("");
         assert_eq!(
             plan.candidate_ids,
             vec![EntityId::new(10), EntityId::new(20), EntityId::new(30)]
@@ -805,8 +804,7 @@ mod tests {
                 values: vec![Value::BigInt(2), Value::BigInt(3), Value::BigInt(4)],
             }),
         );
-        let plan = extract_rid_in_plan(&intersected, "messages", "m")
-            .expect("intersected rid IN must extract");
+        let plan = extract_rid_in_plan(&intersected, "messages", "m").expect("");
         assert_eq!(plan.candidate_ids, vec![EntityId::new(2), EntityId::new(3)]);
         assert!(plan.residual_filter.is_none());
         let nested = Filter::In {
@@ -826,22 +824,19 @@ mod tests {
     #[test]
     fn rid_in_300_paged_10k_rows_exact_aliases_residual_order_limit_and_mvcc() {
         let _reset_conn = ResetConnectionId;
-        let dir = tempfile::tempdir().expect("tempdir for paged rid lookup test");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("rid_lookup_10k.rdb");
         {
-            let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path))
-                .expect("open persistent runtime for seed");
+            let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
             set_current_connection_id(1);
-            runtime
-                .execute_query(
-                    "CREATE TABLE messages ( \
+            runtime.exec(
+                "CREATE TABLE messages ( \
                      id BIGINT PRIMARY KEY, \
                      thread_id TEXT, \
                      status TEXT, \
                      rank INT, \
                      note TEXT)",
-                )
-                .expect("create messages table");
+            );
 
             for batch_start in (0..10_000_i64).step_by(500) {
                 let mut rows = Vec::with_capacity(500);
@@ -862,38 +857,31 @@ mod tests {
                     "INSERT INTO messages (id, thread_id, status, rank, note) VALUES {}",
                     rows.join(", ")
                 );
-                runtime.execute_query(&sql).expect("seed batch insert");
+                runtime.exec(&sql);
             }
-            runtime
-                .checkpoint()
-                .expect("checkpoint 10k rows to paged B-tree");
+            runtime.checkpoint().expect("");
         }
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path))
-            .expect("reopen persistent runtime");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
         set_current_connection_id(1);
-        let sample = runtime
-            .execute_query("SELECT rid, id, status, rank, note FROM messages WHERE id % 33 = 0")
-            .expect("fetch sample rids");
-        assert!(
-            sample.result.records.len() >= 300,
-            "expected at least 300 sampled rows"
-        );
+        let sample =
+            runtime.exec("SELECT rid, id, status, rank, note FROM messages WHERE id % 33 = 0");
+        assert!(sample.result.records.len() >= 300);
         let picked = &sample.result.records[..300];
         let mut target_rids: Vec<i64> = Vec::with_capacity(300);
         let mut expected_ids: Vec<i64> = Vec::with_capacity(300);
         for rec in picked {
             let rid = rec
                 .get("rid")
-                .expect("rid column present")
+                .expect("")
                 .plain_text()
                 .parse::<i64>()
-                .expect("rid parses as i64");
+                .expect("");
             let id = rec
                 .get("id")
-                .expect("id column present")
+                .expect("")
                 .plain_text()
                 .parse::<i64>()
-                .expect("id parses as i64");
+                .expect("");
             target_rids.push(rid);
             expected_ids.push(id);
         }
@@ -919,38 +907,22 @@ mod tests {
             "SELECT id AS msg_id, thread_id, rank FROM messages WHERE rid IN ({placeholders})"
         );
         runtime.invalidate_result_cache();
-        let _warmup = runtime
-            .execute_query_with_params(&hydrate_sql, &params)
-            .expect("warmup rid IN query");
+        let _warmup = runtime.exec_params(&hydrate_sql, &params);
 
         runtime.invalidate_result_cache();
         reset_rid_in_lookup_counters();
         let started = Instant::now();
-        let res = runtime
-            .execute_query_with_params(&hydrate_sql, &params)
-            .expect("timed rid IN query");
+        let res = runtime.exec_params(&hydrate_sql, &params);
         let elapsed_ms = started.elapsed().as_millis();
         let (hits, probes) = rid_in_lookup_counters();
 
-        assert_eq!(hits, 1, "rid_lookup fast path must fire");
-        assert_eq!(
-            probes, 301,
-            "deduplicated probes must equal 300 existing + 1 nonexistent rid"
-        );
-        assert_eq!(
-            res.result.stats.segments_scanned, 0,
-            "rid_lookup must not perform a full collection scan"
-        );
+        assert_eq!(hits, 1);
+        assert_eq!(probes, 301);
+        assert_eq!(res.result.stats.segments_scanned, 0);
         #[cfg(not(debug_assertions))]
-        assert!(
-            elapsed_ms < 10,
-            "300-rid paged lookup must finish in <10 ms in release (took {elapsed_ms} ms)"
-        );
+        assert!(elapsed_ms < 10);
         #[cfg(debug_assertions)]
-        assert!(
-            elapsed_ms < 500,
-            "300-rid paged lookup must stay fast even in debug (took {elapsed_ms} ms)"
-        );
+        assert!(elapsed_ms < 500);
 
         let mut got_ids: Vec<i64> = res
             .result
@@ -958,10 +930,10 @@ mod tests {
             .iter()
             .map(|rec| {
                 rec.get("msg_id")
-                    .expect("aliased msg_id column present")
+                    .expect("")
                     .plain_text()
                     .parse::<i64>()
-                    .expect("msg_id parses as i64")
+                    .expect("")
             })
             .collect();
         got_ids.sort_unstable();
@@ -974,11 +946,9 @@ mod tests {
         );
         runtime.invalidate_result_cache();
         reset_rid_in_lookup_counters();
-        let filtered = runtime
-            .execute_query_with_params(&filtered_sql, &params)
-            .expect("filtered ordered rid IN query");
+        let filtered = runtime.exec_params(&filtered_sql, &params);
         let (hits, _) = rid_in_lookup_counters();
-        assert_eq!(hits, 1, "residual AND rid IN must still use rid_lookup");
+        assert_eq!(hits, 1);
 
         let mut expected_active: Vec<(bool, i64, i64)> = expected_ids
             .iter()
@@ -999,10 +969,10 @@ mod tests {
             .iter()
             .map(|rec| {
                 rec.get("msg_id")
-                    .expect("msg_id present")
+                    .expect("")
                     .plain_text()
                     .parse::<i64>()
-                    .expect("msg_id integer")
+                    .expect("")
             })
             .collect();
         assert_eq!(got_slice, expected_slice);
@@ -1013,48 +983,36 @@ mod tests {
         );
 
         set_current_connection_id(2);
-        runtime.execute_query("BEGIN").expect("begin snapshot txn");
+        runtime.exec("BEGIN");
         runtime.invalidate_result_cache();
-        let before_in_txn = runtime
-            .execute_query(&mvcc_sql)
-            .expect("snapshot read before concurrent write");
+        let before_in_txn = runtime.exec(&mvcc_sql);
         assert_eq!(before_in_txn.result.records.len(), 2);
 
         set_current_connection_id(1);
-        runtime
-            .execute_query(&format!(
-                "UPDATE messages SET status = 'updated_v2' WHERE rid = {first_rid}"
-            ))
-            .expect("concurrent update on first_rid");
-        runtime
-            .execute_query(&format!("DELETE FROM messages WHERE rid = {second_rid}"))
-            .expect("concurrent delete on second_rid");
+        runtime.exec(&format!(
+            "UPDATE messages SET status = 'updated_v2' WHERE rid = {first_rid}"
+        ));
+        runtime.exec(&format!("DELETE FROM messages WHERE rid = {second_rid}"));
         set_current_connection_id(2);
         runtime.invalidate_result_cache();
-        let after_in_txn = runtime
-            .execute_query(&mvcc_sql)
-            .expect("snapshot read after concurrent write");
+        let after_in_txn = runtime.exec(&mvcc_sql);
         assert_eq!(after_in_txn.result.records.len(), 2);
         assert_ne!(
             after_in_txn.result.records[0]
                 .get("status")
-                .expect("status present")
+                .expect("")
                 .plain_text(),
             "updated_v2"
         );
-        runtime
-            .execute_query("COMMIT")
-            .expect("commit snapshot txn");
+        runtime.exec("COMMIT");
         set_current_connection_id(3);
         runtime.invalidate_result_cache();
-        let after_commit = runtime
-            .execute_query(&mvcc_sql)
-            .expect("post-commit rid IN read");
+        let after_commit = runtime.exec(&mvcc_sql);
         assert_eq!(after_commit.result.records.len(), 1);
         assert_eq!(
             after_commit.result.records[0]
                 .get("status")
-                .expect("status present")
+                .expect("")
                 .plain_text(),
             "updated_v2"
         );
@@ -1062,95 +1020,77 @@ mod tests {
 
     #[test]
     fn order_by_is_null_cte_materialized_and_sqlite_json_helpers_end_to_end() {
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
-        runtime
-            .execute_query("CREATE TABLE items (id INT, col TEXT, raw TEXT)")
-            .expect("create items table");
-        runtime
-            .execute_query(
-                "INSERT INTO items (id, col, raw) VALUES \
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("");
+        runtime.exec("CREATE TABLE items (id INT, col TEXT, raw TEXT)");
+        runtime.exec(
+            "INSERT INTO items (id, col, raw) VALUES \
                  (1, 'beta', '{\"items\":[1,2,3],\"ok\":true}'), \
                  (2, NULL, '[10,20]'), \
                  (3, 'alpha', 'not json'), \
                  (4, NULL, '42')",
-            )
-            .expect("insert items");
-        let ordered = runtime
-            .execute_query("SELECT id, col FROM items ORDER BY (col IS NULL) DESC, col ASC, id ASC")
-            .expect("ORDER BY (col IS NULL) DESC");
+        );
+        let ordered =
+            runtime.exec("SELECT id, col FROM items ORDER BY (col IS NULL) DESC, col ASC, id ASC");
         let ids: Vec<String> = ordered
             .result
             .records
             .iter()
-            .map(|r| r.get("id").expect("id").plain_text())
+            .map(|r| r.get("id").expect("").plain_text())
             .collect();
         assert_eq!(ids, vec!["2", "4", "3", "1"]);
-        let cte_mat = runtime
-            .execute_query(
-                "WITH filtered AS MATERIALIZED (SELECT id FROM items WHERE col IS NOT NULL) \
+        let cte_mat = runtime.exec(
+            "WITH filtered AS MATERIALIZED (SELECT id FROM items WHERE col IS NOT NULL) \
                  SELECT id FROM filtered ORDER BY id ASC",
-            )
-            .expect("WITH AS MATERIALIZED query");
+        );
         let mat_ids: Vec<String> = cte_mat
             .result
             .records
             .iter()
-            .map(|r| r.get("id").expect("id").plain_text())
+            .map(|r| r.get("id").expect("").plain_text())
             .collect();
         assert_eq!(mat_ids, vec!["1", "3"]);
 
-        let cte_not_mat = runtime
-            .execute_query(
-                "WITH filtered AS NOT MATERIALIZED (SELECT id FROM items WHERE col IS NULL) \
+        let cte_not_mat = runtime.exec(
+            "WITH filtered AS NOT MATERIALIZED (SELECT id FROM items WHERE col IS NULL) \
                  SELECT id FROM filtered ORDER BY id ASC",
-            )
-            .expect("WITH AS NOT MATERIALIZED query");
+        );
         let not_mat_ids: Vec<String> = cte_not_mat
             .result
             .records
             .iter()
-            .map(|r| r.get("id").expect("id").plain_text())
+            .map(|r| r.get("id").expect("").plain_text())
             .collect();
         assert_eq!(not_mat_ids, vec!["2", "4"]);
 
-        let recursive_mat = runtime
-            .execute_query(
-                "WITH RECURSIVE seq(x) AS MATERIALIZED ( \
+        let recursive_mat = runtime.exec(
+            "WITH RECURSIVE seq(x) AS MATERIALIZED ( \
                    SELECT 1 \
                    UNION ALL \
                    SELECT x + 1 FROM seq WHERE x < 4 \
                  ) SELECT x FROM seq ORDER BY x ASC",
-            )
-            .expect("WITH RECURSIVE AS MATERIALIZED query");
+        );
         let rec_ids: Vec<String> = recursive_mat
             .result
             .records
             .iter()
-            .map(|r| r.get("x").expect("x").plain_text())
+            .map(|r| r.get("x").expect("").plain_text())
             .collect();
         assert_eq!(rec_ids, vec!["1", "2", "3", "4"]);
-        runtime
-            .execute_query("CREATE TABLE flags (id INT, active BOOLEAN)")
-            .expect("create flags table");
-        runtime
-            .execute_query("INSERT INTO flags (id, active) VALUES (1, FALSE), (2, NULL), (3, TRUE)")
-            .expect("insert flags");
+        runtime.exec("CREATE TABLE flags (id INT, active BOOLEAN)");
+        runtime.exec("INSERT INTO flags (id, active) VALUES (1, FALSE), (2, NULL), (3, TRUE)");
         let flag_ordered = runtime
-            .execute_query(
+            .exec(
                 "SELECT id FROM flags ORDER BY (active IS TRUE) DESC, (active IS NOT FALSE) DESC, id ASC",
-            )
-            .expect("ORDER BY IS TRUE / IS NOT FALSE");
+            );
         let flag_ids: Vec<String> = flag_ordered
             .result
             .records
             .iter()
-            .map(|r| r.get("id").expect("id").plain_text())
+            .map(|r| r.get("id").expect("").plain_text())
             .collect();
         assert_eq!(flag_ids, vec!["3", "2", "1"]);
-        let json_res = runtime
-            .execute_query(
-                "SELECT id, \
+        let json_res = runtime.exec(
+            "SELECT id, \
                         JSON_VALID(raw) AS valid, \
                         JSON_TYPE(raw) AS jtype, \
                         JSON_TYPE(raw, '$.ok') AS ok_type, \
@@ -1158,8 +1098,7 @@ mod tests {
                         JSON_ARRAY_LENGTH(raw, '$.missing') AS missing_len, \
                         JSON_TYPEOF(raw) AS pg_type \
                  FROM items WHERE id IN (1, 2, 4) ORDER BY id ASC",
-            )
-            .expect("SQLite JSON helpers query");
+        );
         assert_eq!(json_res.result.records.len(), 3);
         let r1 = &json_res.result.records[0];
         assert_eq!(r1.get("valid"), Some(&Value::Boolean(true)));
@@ -1173,9 +1112,7 @@ mod tests {
         assert_eq!(r4.get("jtype"), Some(&Value::text("integer")));
         assert_eq!(r4.get("pg_type"), Some(&Value::text("number")));
 
-        let invalid_res = runtime
-            .execute_query("SELECT JSON_VALID(raw) AS valid FROM items WHERE id = 3")
-            .expect("JSON_VALID on invalid JSON");
+        let invalid_res = runtime.exec("SELECT JSON_VALID(raw) AS valid FROM items WHERE id = 3");
         assert_eq!(
             invalid_res.result.records[0].get("valid"),
             Some(&Value::Boolean(false))

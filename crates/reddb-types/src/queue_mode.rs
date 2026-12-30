@@ -34,7 +34,7 @@ mod tests {
 
         assert_eq!(QueueMode::parse("fanout"), Some(QueueMode::Fanout));
         for alias in ["work", "STANDARD", "fifo"] {
-            assert_eq!(QueueMode::parse(alias), Some(QueueMode::Work), "{alias}");
+            assert_eq!(QueueMode::parse(alias), Some(QueueMode::Work));
         }
         assert_eq!(QueueMode::parse("broadcast"), None);
     }

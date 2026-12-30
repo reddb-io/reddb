@@ -380,7 +380,7 @@ mod tests {
                 assert_eq!(path.verb.as_deref(), Some("list"));
                 assert!(remaining_tokens.is_empty());
             }
-            other => panic!("expected Resolved, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
 
@@ -398,7 +398,7 @@ mod tests {
                 assert_eq!(path.verb.as_deref(), Some("start"));
                 assert!(remaining_tokens.is_empty());
             }
-            other => panic!("expected Resolved, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
 
@@ -414,7 +414,7 @@ mod tests {
                 assert_eq!(name, "help");
                 assert!(remaining_tokens.is_empty());
             }
-            other => panic!("expected GlobalCommand, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
 
@@ -430,7 +430,7 @@ mod tests {
                 assert_eq!(name, "version");
                 assert!(remaining_tokens.is_empty());
             }
-            other => panic!("expected GlobalCommand, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
 
@@ -446,7 +446,7 @@ mod tests {
                 assert_eq!(domain, "data");
                 assert!(remaining_tokens.is_empty());
             }
-            other => panic!("expected PartialDomain, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
 
@@ -464,7 +464,7 @@ mod tests {
                 assert_eq!(resource, "collection");
                 assert!(remaining_tokens.is_empty());
             }
-            other => panic!("expected PartialResource, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
 
@@ -480,7 +480,7 @@ mod tests {
                 assert_eq!(toks, vec!["daat", "collection", "list"]);
                 assert!(suggestions.contains(&"data".to_string()));
             }
-            other => panic!("expected Unknown, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
 
@@ -494,7 +494,7 @@ mod tests {
                 assert_eq!(path.resource.as_deref(), Some("collection"));
                 assert_eq!(path.verb.as_deref(), Some("list"));
             }
-            other => panic!("expected Resolved via compat swap, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
 
@@ -520,7 +520,7 @@ mod tests {
                 assert_eq!(remaining_tokens.len(), 3);
                 assert_eq!(remaining_tokens[0], pos("--path"));
             }
-            other => panic!("expected Resolved, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
 

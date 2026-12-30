@@ -103,7 +103,7 @@ mod tests {
 
         for value in ["1", "true", "TRUE", "yes", "on"] {
             set_env("REDDB_META_JSON_SIDECAR", value);
-            assert!(meta_json_sidecar_enabled(), "{value}");
+            assert!(meta_json_sidecar_enabled());
         }
         set_env("REDDB_META_JSON_SIDECAR", "false");
         assert!(!meta_json_sidecar_enabled());

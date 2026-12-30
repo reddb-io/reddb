@@ -816,20 +816,20 @@ mod tests {
 
     #[test]
     fn durable_file_term_store_survives_reopen_and_fences_lower_cli_term() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("term_fence.rdb");
 
         {
             let options =
                 RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary());
-            let runtime = RedDBRuntime::with_options(options).expect("boot primary");
+            let runtime = RedDBRuntime::with_options(options).expect("");
             assert_eq!(runtime.current_replication_term(), 1);
-            assert_eq!(runtime.adopt_replication_term(7).expect("adopt term 7"), 7);
+            assert_eq!(runtime.adopt_replication_term(7).expect(""), 7);
             assert_eq!(runtime.current_replication_term(), 7);
         }
         let options =
             RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary());
-        let reopened = RedDBRuntime::with_options(options).expect("reopen primary");
+        let reopened = RedDBRuntime::with_options(options).expect("");
         assert_eq!(reopened.current_replication_term(), 7);
         assert!(matches!(
             reopened
@@ -842,11 +842,11 @@ mod tests {
     #[test]
     fn a_promoted_replica_leaves_as_much_room_as_a_primary() {
         use crate::storage::unified::store::disk_room::RoomUse;
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let open = |name: &str, replication: Option<ReplicationConfig>| {
             let mut options = RedDBOptions::persistent(folder.path().join(name))
                 .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-                .expect("paged profile")
+                .expect("")
                 .with_replica_loop_enabled(false);
             if let Some(replication) = replication {
                 options = options.with_replication(replication);
@@ -863,32 +863,32 @@ mod tests {
         let primary = open("primary.rdb", Some(ReplicationConfig::primary()));
         let of_a_primary = room_to_delete(&primary);
         let alone = open("replica.rdb", None);
-        alone.checkpoint().expect("saved");
+        alone.checkpoint().expect("");
         drop(alone);
         let replica = ReplicationConfig::replica("127.0.0.1:1");
         let replica = open("replica.rdb", Some(replica));
         assert!(room_to_delete(&replica) < of_a_primary);
         replica
             .promote_to_primary_in_process("replica-a", 2, 10)
-            .expect("promoted");
+            .expect("");
         assert_eq!(room_to_delete(&replica), of_a_primary);
     }
 
     #[test]
     fn hot_promote_and_hot_demote_roundtrip_without_restart() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("hot_flip.rdb");
         {
             let seed = RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
             )
-            .expect("seed local db");
-            seed.checkpoint().expect("seed checkpoint");
+            .expect("");
+            seed.checkpoint().expect("");
         }
         let options = RedDBOptions::persistent(&path)
             .with_replication(ReplicationConfig::replica("127.0.0.1:1"))
             .with_replica_loop_enabled(false);
-        let runtime = RedDBRuntime::with_options(options).expect("boot replica");
+        let runtime = RedDBRuntime::with_options(options).expect("");
 
         assert!(runtime.is_replica());
         assert!(runtime.primary_replication().is_none());
@@ -898,7 +898,7 @@ mod tests {
 
         let promoted = runtime
             .promote_to_primary_in_process("replica-a", 2, 10)
-            .expect("hot promote");
+            .expect("");
         assert_eq!(promoted.term, 2);
         assert_eq!(promoted.timeline, reddb_file::TimelineId(2));
         assert!(!runtime.is_replica());
@@ -911,12 +911,10 @@ mod tests {
         assert_eq!(rows.result.records.len(), 1);
         assert!(runtime.primary_logical_head_lsn() > 10);
 
-        let old_primary = runtime
-            .primary_replication()
-            .expect("primary active before demote");
+        let old_primary = runtime.primary_replication().expect("");
         let demoted = runtime
             .demote_to_replica_in_process("127.0.0.1:1".into(), 3)
-            .expect("hot demote");
+            .expect("");
         assert_eq!(demoted.term, 3);
         assert!(runtime.is_replica());
         assert_eq!(runtime.current_replication_term(), 3);
@@ -930,13 +928,13 @@ mod tests {
     #[test]
     fn hot_demote_follows_from_before_the_records_of_its_start() {
         for since_start in ["nothing", "confirmed", "written"] {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let path = dir.path().join("old_primary.rdb");
             let open = || {
                 let options = RedDBOptions::persistent(&path)
                     .with_replication(ReplicationConfig::primary())
                     .with_replica_loop_enabled(false);
-                RedDBRuntime::with_options(options).expect("boot primary")
+                RedDBRuntime::with_options(options).expect("")
             };
             let runtime = open();
             runtime.exec("CREATE TABLE kept (id INT)");
@@ -949,7 +947,7 @@ mod tests {
             let expected = match since_start {
                 "nothing" => stopped_at,
                 "confirmed" => {
-                    let primary = runtime.primary_replication().expect("primary");
+                    let primary = runtime.primary_replication().expect("");
                     assert_eq!(primary.register_replica("replica".into()), started_at);
                     started_at
                 }
@@ -960,23 +958,19 @@ mod tests {
             };
             runtime
                 .demote_to_replica_in_process("127.0.0.1:1".into(), 2)
-                .expect("demote primary");
-            assert_eq!(
-                runtime.current_durable_logical_lsn(),
-                expected,
-                "{since_start}"
-            );
+                .expect("");
+            assert_eq!(runtime.current_durable_logical_lsn(), expected);
         }
     }
 
     #[test]
     fn hot_demote_wakes_blocked_commit_waiter_immediately() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("demote_wake.rdb");
         let options = RedDBOptions::persistent(&path)
             .with_replication(ReplicationConfig::primary())
             .with_replica_loop_enabled(false);
-        let runtime = RedDBRuntime::with_options(options).expect("boot primary");
+        let runtime = RedDBRuntime::with_options(options).expect("");
 
         let parked = runtime
             .primary_replication()
@@ -991,16 +985,16 @@ mod tests {
 
         parked
             .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("commit waiter parked");
+            .expect("");
         runtime
             .demote_to_replica_in_process("127.0.0.1:1".into(), 2)
-            .expect("demote primary");
+            .expect("");
 
-        let outcome = handle.join().expect("waiter thread joined");
+        let outcome = handle.join().expect("");
         assert!(matches!(outcome, AwaitOutcome::TimedOut { .. }));
         assert!(
             started.elapsed() < std::time::Duration::from_secs(3),
-            "demotion must abort blocked commit waiters immediately, took {:?}",
+            "{:?}",
             started.elapsed()
         );
     }
@@ -1010,7 +1004,7 @@ mod tests {
         online_swap(|path| {
             RedDBOptions::persistent(path)
                 .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-                .expect("profile")
+                .expect("")
         });
     }
 
@@ -1024,7 +1018,7 @@ mod tests {
         online_swap(|path| {
             let mut options = RedDBOptions::persistent(path)
                 .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-                .expect("profile");
+                .expect("");
             options.wal_lanes = Some(4);
             options
         });
@@ -1034,17 +1028,17 @@ mod tests {
         crate::runtime::mvcc::set_current_tenant(tenant.into());
         let created = runtime.execute_query("CREATE TABLE items (id INT PRIMARY KEY, tag TEXT)");
         crate::runtime::mvcc::clear_current_tenant();
-        created.expect("create items");
+        created.expect("");
     }
 
     fn online_swap(options: impl Fn(&std::path::Path) -> RedDBOptions) {
         use crate::ec::config::{EcFieldConfig, EcMode, EcReducer};
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let replica_path = dir.path().join("replica.rdb");
         let pending_path = reddb_file::layout::rebootstrap_pending_path(&replica_path);
         {
-            let seed_v1 = RedDBRuntime::with_options(options(&replica_path)).expect("seed v1");
+            let seed_v1 = RedDBRuntime::with_options(options(&replica_path)).expect("");
             for sql in [
                 r#"SET CONFIG ec.wallets.fields = '["balance", "retired"]'"#,
                 "SET CONFIG ec.wallets.balance.reducer = 'max'",
@@ -1055,7 +1049,7 @@ mod tests {
             }
             create_items(&seed_v1, "globex");
             seed_v1.exec("INSERT INTO items (id, tag) VALUES (1, 'v1-old')");
-            seed_v1.checkpoint().expect("checkpoint v1");
+            seed_v1.checkpoint().expect("");
             for id in 2..=40 {
                 seed_v1.exec(&format!(
                     "INSERT INTO items (id, tag) VALUES ({id}, 'v1-late')"
@@ -1064,7 +1058,7 @@ mod tests {
         }
 
         let wallet = {
-            let seed_v2 = RedDBRuntime::with_options(options(&pending_path)).expect("seed v2");
+            let seed_v2 = RedDBRuntime::with_options(options(&pending_path)).expect("");
             for sql in [
                 r#"SET CONFIG ec.wallets.fields = '["balance", "arrivals"]'"#,
                 "SET CONFIG ec.wallets.balance.mode = 'sync'",
@@ -1078,11 +1072,11 @@ mod tests {
                 .db()
                 .row("wallets", vec![("arrivals", Value::Float(10.0))])
                 .save()
-                .expect("wallet")
+                .expect("")
                 .raw();
             seed_v2
                 .ec_add("wallets", "arrivals", wallet, 7.0, None)
-                .expect("pending arrival");
+                .expect("");
             create_items(&seed_v2, "acme");
             seed_v2.exec("INSERT INTO items (id, tag) VALUES (42, 'v2-fresh')");
             seed_v2.db().store().set_config_tree(
@@ -1092,7 +1086,7 @@ mod tests {
                     "rebootstrap_snapshot_token": "tok-online-25",
                 }),
             );
-            seed_v2.checkpoint().expect("checkpoint v2");
+            seed_v2.checkpoint().expect("");
             wallet
         };
         reddb_file::write_rebootstrap_ready_marker(
@@ -1103,15 +1097,15 @@ mod tests {
                 timeline: reddb_file::TimelineId(2),
             },
         )
-        .expect("write ready marker");
-        reddb_file::discard_ready_rebootstrap_marker(&replica_path).expect("defer marker");
+        .expect("");
+        reddb_file::discard_ready_rebootstrap_marker(&replica_path).expect("");
 
         let runtime = RedDBRuntime::with_options(
             options(&replica_path)
                 .with_replication(ReplicationConfig::replica("127.0.0.1:1"))
                 .with_replica_loop_enabled(false),
         )
-        .expect("boot live replica");
+        .expect("");
 
         let registry = &runtime.inner.ec_registry;
         let worker = &runtime.inner.ec_worker;
@@ -1120,9 +1114,7 @@ mod tests {
         manual.mode = EcMode::Sync;
         runtime.ec_register_field(manual);
         let check_previous = || {
-            let balance = registry
-                .get("wallets", "balance")
-                .expect("original balance");
+            let balance = registry.get("wallets", "balance").expect("");
             assert_eq!(balance.mode, EcMode::Async);
             assert_eq!(balance.reducer, EcReducer::Max);
             assert_eq!(balance.consolidation_interval_secs, 3600);
@@ -1132,7 +1124,7 @@ mod tests {
             assert!(!worker.is_running());
         };
         check_previous();
-        assert_eq!(runtime.adopt_replication_term(5).expect("adopt term 5"), 5);
+        assert_eq!(runtime.adopt_replication_term(5).expect(""), 5);
         reddb_file::write_rebootstrap_ready_marker(
             &replica_path,
             &reddb_file::ReplicaRebootstrapReadyMarker {
@@ -1141,11 +1133,11 @@ mod tests {
                 timeline: reddb_file::TimelineId(2),
             },
         )
-        .expect("rewrite ready marker");
+        .expect("");
         let good_copy = dir.path().join("good-copy.rdb");
-        std::fs::rename(&pending_path, &good_copy).expect("set the good copy aside");
+        std::fs::rename(&pending_path, &good_copy).expect("");
         crate::storage::EmbeddedRdbArtifact::create_with_snapshot(&pending_path, b"RDST broken")
-            .expect("write a broken copy");
+            .expect("");
         runtime
             .complete_online_rebootstrap(25)
             .expect_err("a broken copy cannot be opened");
@@ -1169,7 +1161,7 @@ mod tests {
         assert!(runtime.db_causal().is_err());
         assert!(!reddb_file::layout::rebootstrap_ready_marker_path(&replica_path).exists());
         assert!(!reddb_file::layout::rebootstrap_previous_path(&replica_path).exists());
-        std::fs::rename(&good_copy, &pending_path).expect("put the good copy back");
+        std::fs::rename(&good_copy, &pending_path).expect("");
         reddb_file::write_rebootstrap_ready_marker(
             &replica_path,
             &reddb_file::ReplicaRebootstrapReadyMarker {
@@ -1178,7 +1170,7 @@ mod tests {
                 timeline: reddb_file::TimelineId(2),
             },
         )
-        .expect("write the marker of the good copy");
+        .expect("");
         runtime.inner.db.begin_rebootstrap();
         assert!(runtime.is_rebootstrapping());
         let pre_rows = runtime.exec("SELECT id, tag FROM items WHERE id = 1");
@@ -1194,20 +1186,15 @@ mod tests {
                 std::time::Duration::from_millis(20),
             )
             .expect_err("causal wait must refuse during rebootstrap");
-        assert!(
-            causal_err.to_string().contains("re-bootstrapping"),
-            "unexpected error: {causal_err}"
-        );
-        let outcome = runtime
-            .complete_online_rebootstrap(25)
-            .expect("online SwapDb rebootstrap succeeds");
+        assert!(causal_err.to_string().contains("re-bootstrapping"));
+        let outcome = runtime.complete_online_rebootstrap(25).expect("");
         assert_eq!(outcome.checkpoint_lsn, 25);
         assert_eq!(outcome.timeline, reddb_file::TimelineId(2));
         assert_eq!(outcome.snapshot_token.as_deref(), Some("tok-online-25"));
         assert!(!runtime.is_rebootstrapping());
         assert!(runtime.db_causal().is_ok());
 
-        let balance = registry.get("wallets", "balance").expect("new balance");
+        let balance = registry.get("wallets", "balance").expect("");
         assert_eq!(balance.mode, EcMode::Sync);
         assert_eq!(balance.reducer, EcReducer::Min);
         assert_eq!(balance.consolidation_interval_secs, 7200);
@@ -1258,9 +1245,9 @@ mod tests {
             drop(old);
             Ok(Arc::new(vec![9u64, 10]))
         })
-        .expect("exclusive swap succeeds once reader drops");
+        .expect("");
         swap.finish_rebootstrap();
         assert!(!swap.is_rebootstrapping());
-        assert_eq!(*swap.read_causal().expect("causal ok"), vec![9u64, 10]);
+        assert_eq!(*swap.read_causal().expect(""), vec![9u64, 10]);
     }
 }

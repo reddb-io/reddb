@@ -22,20 +22,16 @@ fn dos_limit_deeply_nested_select_subquery_does_not_overflow_stack() {
         .spawn(|| {
             let input = subquery_grammar::nested_scalar_subquery(200);
             let err = parser::parse(&input).expect_err("must error, not panic");
-            assert!(
-                matches!(
-                    err.kind,
-                    ParseErrorKind::DepthLimit {
-                        limit_name: "max_depth",
-                        ..
-                    } | ParseErrorKind::Syntax
-                ),
-                "expected DepthLimit or Syntax (Phase A), got: {:?}",
-                err.kind
-            );
+            assert!(matches!(
+                err.kind,
+                ParseErrorKind::DepthLimit {
+                    limit_name: "max_depth",
+                    ..
+                } | ParseErrorKind::Syntax
+            ));
         })
-        .expect("spawn deep-SELECT thread");
-    handle.join().expect("deep-SELECT thread must not panic");
+        .expect("");
+    handle.join().expect("");
 }
 
 #[test]
@@ -53,22 +49,16 @@ fn dos_limit_deeply_nested_from_subquery_returns_depth_limit() {
                 s.push_str(&format!(") AS a{}", i));
             }
             let err = parser::parse(&s).expect_err("must error, not panic");
-            assert!(
-                matches!(
-                    err.kind,
-                    ParseErrorKind::DepthLimit {
-                        limit_name: "max_depth",
-                        ..
-                    } | ParseErrorKind::Syntax
-                ),
-                "expected DepthLimit or Syntax (Phase A), got: {:?}",
-                err.kind
-            );
+            assert!(matches!(
+                err.kind,
+                ParseErrorKind::DepthLimit {
+                    limit_name: "max_depth",
+                    ..
+                } | ParseErrorKind::Syntax
+            ));
         })
-        .expect("spawn deep-FROM-subquery thread");
-    handle
-        .join()
-        .expect("deep-FROM-subquery thread must not panic");
+        .expect("");
+    handle.join().expect("");
 }
 
 proptest! {

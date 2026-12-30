@@ -1526,7 +1526,7 @@ pub(crate) mod tests {
     #[test]
     fn openai_chat_uses_native_tool_wire_contract() {
         let payload = build_openai_chat_payload("gpt-test", &chat_fixture());
-        let json = JsonValue::from(parse_json(&payload).expect("payload JSON"));
+        let json = JsonValue::from(parse_json(&payload).expect(""));
 
         assert_eq!(
             json.get("messages")
@@ -1554,7 +1554,7 @@ pub(crate) mod tests {
     #[test]
     fn anthropic_chat_uses_native_tool_wire_contract() {
         let payload = build_anthropic_chat_payload("claude-test", &chat_fixture());
-        let json = JsonValue::from(parse_json(&payload).expect("payload JSON"));
+        let json = JsonValue::from(parse_json(&payload).expect(""));
 
         assert_eq!(
             json.get("system").and_then(JsonValue::as_str),
@@ -1563,7 +1563,7 @@ pub(crate) mod tests {
         let messages = json
             .get("messages")
             .and_then(JsonValue::as_array)
-            .expect("messages");
+            .expect("");
         assert_eq!(
             messages[1]
                 .get("content")
@@ -1590,7 +1590,7 @@ pub(crate) mod tests {
             r#"{"model":"gpt-test","choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_9","type":"function","function":{"name":"reddb_final_query","arguments":"{\"sql\":\"SELECT 1\",\"params\":[],\"purpose\":\"answer\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}"#,
             "fallback",
         )
-        .expect("OpenAI response");
+        .expect("");
         assert_eq!(openai.tool_calls[0].name, "reddb_final_query");
         assert_eq!(openai.total_tokens, Some(14));
 
@@ -1598,7 +1598,7 @@ pub(crate) mod tests {
             r#"{"model":"claude-test","content":[{"type":"tool_use","id":"tool_2","name":"reddb_query","input":{"sql":"SELECT 1","params":[],"purpose":"inspect"}}],"stop_reason":"tool_use","usage":{"input_tokens":8,"output_tokens":3}}"#,
             "fallback",
         )
-        .expect("Anthropic response");
+        .expect("");
         assert_eq!(anthropic.tool_calls[0].id, "tool_2");
         assert_eq!(anthropic.total_tokens, Some(11));
     }
@@ -1615,7 +1615,7 @@ pub(crate) mod tests {
           "usage":{"prompt_tokens":12,"total_tokens":12}
         }"#;
 
-        let result = parse_openai_embedding_response(body).expect("response should parse");
+        let result = parse_openai_embedding_response(body).expect("");
         assert_eq!(result.provider, "openai");
         assert_eq!(result.model, "text-embedding-3-small");
         assert_eq!(result.embeddings.len(), 2);
@@ -1647,8 +1647,7 @@ pub(crate) mod tests {
           "usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}
         }"#;
 
-        let parsed =
-            parse_openai_prompt_response(body, DEFAULT_OPENAI_PROMPT_MODEL).expect("parse");
+        let parsed = parse_openai_prompt_response(body, DEFAULT_OPENAI_PROMPT_MODEL).expect("");
         assert_eq!(parsed.provider, "openai");
         assert_eq!(parsed.model, "gpt-4.1-mini");
         assert_eq!(parsed.output_text, "Resumo pronto.");
@@ -1670,7 +1669,7 @@ pub(crate) mod tests {
         }"#;
 
         let parsed =
-            parse_anthropic_prompt_response(body, DEFAULT_ANTHROPIC_PROMPT_MODEL).expect("parse");
+            parse_anthropic_prompt_response(body, DEFAULT_ANTHROPIC_PROMPT_MODEL).expect("");
         assert_eq!(parsed.provider, "anthropic");
         assert_eq!(parsed.model, "claude-3-5-haiku-latest");
         assert_eq!(parsed.output_text, "Action complete.");
@@ -1697,7 +1696,7 @@ pub(crate) mod tests {
                 Ok(None)
             }
         })
-        .expect("resolve");
+        .expect("");
 
         assert_eq!(resolved, "vault-key");
     }
@@ -1717,8 +1716,8 @@ pub(crate) mod tests {
         })
         .expect_err("must reject removed path");
         let msg = err.to_string();
-        assert!(msg.contains(&removed_legacy), "names removed path: {msg}");
-        assert!(msg.contains(&new_path), "names new vault path: {msg}");
+        assert!(msg.contains(&removed_legacy));
+        assert!(msg.contains(&new_path));
     }
 
     #[test]
@@ -1736,8 +1735,8 @@ pub(crate) mod tests {
         })
         .expect_err("must reject removed vault path");
         let msg = err.to_string();
-        assert!(msg.contains(&removed_vault), "names removed path: {msg}");
-        assert!(msg.contains(&new_path), "names new vault path: {msg}");
+        assert!(msg.contains(&removed_vault));
+        assert!(msg.contains(&new_path));
     }
 
     #[test]
@@ -1755,11 +1754,11 @@ pub(crate) mod tests {
             }
         };
         assert_eq!(
-            resolve_api_key(&provider, Some("prod"), getter).expect("prod"),
+            resolve_api_key(&provider, Some("prod"), getter).expect(""),
             "prod-token"
         );
         assert_eq!(
-            resolve_api_key(&provider, None, getter).expect("default"),
+            resolve_api_key(&provider, None, getter).expect(""),
             "default-token"
         );
     }
@@ -1784,7 +1783,7 @@ pub(crate) mod tests {
                 Ok(None)
             }
         })
-        .expect("resolve");
+        .expect("");
 
         assert_eq!(resolved, "default-vault-key");
     }
@@ -1797,7 +1796,7 @@ pub(crate) mod tests {
         let resolved = resolve_api_key(&provider, None, |_| Ok(None));
 
         std::env::remove_var(&env_name);
-        assert_eq!(resolved.expect("resolve"), "env-fallback-key");
+        assert_eq!(resolved.expect(""), "env-fallback-key");
     }
 
     #[test]
@@ -1815,7 +1814,7 @@ pub(crate) mod tests {
         });
 
         std::env::remove_var(&env_name);
-        assert_eq!(resolved.expect("resolve"), "vault-managed-key");
+        assert_eq!(resolved.expect(""), "vault-managed-key");
     }
 
     #[test]
@@ -1835,7 +1834,7 @@ pub(crate) mod tests {
         });
 
         std::env::remove_var(&env_name);
-        assert_eq!(resolved.expect("resolve"), "vault-alias-key");
+        assert_eq!(resolved.expect(""), "vault-alias-key");
     }
 
     #[test]
@@ -1848,7 +1847,7 @@ pub(crate) mod tests {
         let resolved = resolve_api_key(&provider, Some(alias), |_| Ok(None));
 
         std::env::remove_var(&env_name);
-        assert_eq!(resolved.expect("resolve"), "env-alias-key");
+        assert_eq!(resolved.expect(""), "env-alias-key");
     }
 
     #[test]
@@ -1861,7 +1860,7 @@ pub(crate) mod tests {
             Some(128),
             false,
         );
-        let parsed = JsonValue::from(parse_json(&payload).expect("valid json"));
+        let parsed = JsonValue::from(parse_json(&payload).expect(""));
 
         assert_eq!(
             parsed.get("temperature").and_then(JsonValue::as_f64),
@@ -1878,7 +1877,7 @@ pub(crate) mod tests {
     fn openai_prompt_payload_omits_seed_when_none() {
         let payload =
             build_openai_prompt_payload("gpt-4.1-mini", "hello", Some(0.0), None, None, false);
-        let parsed = JsonValue::from(parse_json(&payload).expect("valid json"));
+        let parsed = JsonValue::from(parse_json(&payload).expect(""));
 
         assert!(parsed.get("seed").is_none());
         assert!(parsed.get("stream").is_none());
@@ -1909,11 +1908,8 @@ pub(crate) mod tests {
             None,
             false,
         );
-        let parsed = JsonValue::from(parse_json(&payload).expect("valid json"));
-        let seed = parsed
-            .get("seed")
-            .and_then(JsonValue::as_u64)
-            .expect("default seed");
+        let parsed = JsonValue::from(parse_json(&payload).expect(""));
+        let seed = parsed.get("seed").and_then(JsonValue::as_u64).expect("");
         assert!(seed <= i32::MAX as u64);
         assert_eq!(Some(seed), applied.seed);
     }
@@ -1922,7 +1918,7 @@ pub(crate) mod tests {
     fn openai_prompt_payload_enables_stream_options() {
         let payload =
             build_openai_prompt_payload("gpt-4.1-mini", "hello", Some(0.0), None, None, true);
-        let parsed = JsonValue::from(parse_json(&payload).expect("valid json"));
+        let parsed = JsonValue::from(parse_json(&payload).expect(""));
 
         assert_eq!(
             parsed.get("stream").and_then(JsonValue::as_bool),
@@ -1961,11 +1957,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn requests_stay_at_the_configured_address() {
-        let listen = || TcpListener::bind("127.0.0.1:0").expect("bind");
+        let listen = || TcpListener::bind("127.0.0.1:0").expect("");
         let (first, second) = (listen(), listen());
-        second.set_nonblocking(true).expect("nonblocking");
-        let address = format!("http://{}", first.local_addr().expect("address"));
-        let elsewhere = second.local_addr().expect("address");
+        second.set_nonblocking(true).expect("");
+        let address = format!("http://{}", first.local_addr().expect(""));
+        let elsewhere = second.local_addr().expect("");
         thread::spawn(move || {
             for stream in first.incoming().flatten() {
                 let mut stream = stream;
@@ -2002,8 +1998,7 @@ pub(crate) mod tests {
         assert!(crate::runtime::ai::vision::fetch_image_bytes(&address).is_err());
         assert_eq!(
             second.accept().map(|_| ()).unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock,
-            "no request goes to the other address"
+            std::io::ErrorKind::WouldBlock
         );
     }
 
@@ -2110,8 +2105,8 @@ pub(crate) mod tests {
         status: u16,
         response_body: &'static str,
     ) -> (String, Arc<Mutex<Option<CapturedRequest>>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("addr");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("");
+        let addr = listener.local_addr().expect("");
         let captured: Arc<Mutex<Option<CapturedRequest>>> = Arc::new(Mutex::new(None));
         let captured_clone = Arc::clone(&captured);
         thread::spawn(move || {
@@ -2149,25 +2144,25 @@ pub(crate) mod tests {
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
+                .expect("")
                 .as_nanos(),
         ));
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path)
                 .with_storage_profile(StorageDeployPreset::Serverless.selection())
-                .expect("profile"),
+                .expect(""),
         )
-        .expect("runtime");
+        .expect("");
         let db = runtime.db();
         let store = db.store();
-        let pager = store.pager().expect("pager");
+        let pager = store.pager().expect("");
         let auth = Arc::new(
             AuthStore::with_vault_certificate(
                 AuthConfig::default(),
                 Arc::clone(pager),
                 "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
             )
-            .expect("vault"),
+            .expect(""),
         );
         let server = crate::server::RedDBServer::new(runtime.clone()).with_auth(auth);
         let embedding_body =
@@ -2194,66 +2189,44 @@ pub(crate) mod tests {
                 r#"{{"provider":"red-router","alias":"mine","api_key":"synthetic-gateway-key","endpoint":"{endpoint}","default":true,"model":"Gateway/Chat"}}"#
             );
             let response = server.handle_ai_credentials(registration.into_bytes());
-            assert_eq!(
-                response.status,
-                200,
-                "{}",
-                String::from_utf8_lossy(&response.body)
-            );
+            assert_eq!(response.status, 200);
             assert!(!String::from_utf8_lossy(&response.body).contains("synthetic-gateway-key"));
             assert_eq!(
                 runtime
                     .db()
                     .store()
                     .get_config("ai.providers.red-router.base_url"),
-                Some(reddb_types::Value::text(endpoint.clone())),
-                "registration must replace the endpoint in red.config"
+                Some(reddb_types::Value::text(endpoint.clone()))
             );
             assert_eq!(
                 runtime
                     .red_config_entry("ai.providers.red-router.base_url")
-                    .expect("read registered gateway endpoint")
+                    .expect("")
                     .map(|(value, _)| value),
-                Some(reddb_types::Value::text(endpoint.clone())),
-                "registration must replace the endpoint visible to runtime readers"
+                Some(reddb_types::Value::text(endpoint.clone()))
             );
             assert_eq!(
                 runtime
                     .red_config_entry("ai.inference.provider")
-                    .expect("read registered gateway provider")
+                    .expect("")
                     .map(|(value, _)| value),
-                Some(reddb_types::Value::text("red-router")),
-                "registration must select the canonical inference provider key"
+                Some(reddb_types::Value::text("red-router"))
             );
             match operation {
                 "prompt" => {
                     let response = server.handle_ai_prompt(br#"{"prompt":"hi"}"#.to_vec());
-                    assert_eq!(
-                        response.status,
-                        200,
-                        "{}",
-                        String::from_utf8_lossy(&response.body)
-                    );
+                    assert_eq!(response.status, 200);
                 }
                 "ask" => {
                     let response = server.handle_ai_ask(
                         br#"{"question":"summarize yesterday","credential":"mine"}"#.to_vec(),
                     );
-                    assert_eq!(
-                        response.status,
-                        200,
-                        "{}",
-                        String::from_utf8_lossy(&response.body)
-                    );
+                    assert_eq!(response.status, 200);
                 }
                 "auto-embed" => {
                     runtime.exec("INSERT INTO gateway_batch (body) VALUES ('hi') WITH AUTO EMBED (body) USING 'red-router' MODEL 'Gateway/Embedding'");
                     let rows = runtime.exec("SELECT * FROM gateway_batch");
-                    assert_eq!(
-                        rows.result.records.len(),
-                        2,
-                        "one row and its embedding vector"
-                    );
+                    assert_eq!(rows.result.records.len(), 2);
                 }
                 "embed" => {
                     runtime.db().store().set_config_tree(
@@ -2278,22 +2251,17 @@ pub(crate) mod tests {
                     let response = server.handle_ai_embeddings(
                         br#"{"model":"Gateway/Embedding","input":"hi"}"#.to_vec(),
                     );
-                    assert_eq!(
-                        response.status,
-                        200,
-                        "{}",
-                        String::from_utf8_lossy(&response.body)
-                    );
+                    assert_eq!(response.status, 200);
                 }
                 "grpc-embeddings" => {
                     let payload =
                         crate::serde_json::json!({"model":"Gateway/Embedding","input":"hi"});
-                    grpc_embeddings(&runtime, &payload).expect("gRPC embedding");
+                    grpc_embeddings(&runtime, &payload).expect("");
                 }
                 "batch" => {
                     let connection =
                         resolve_connection_from_runtime(&AiProvider::RedRouter, None, &runtime)
-                            .expect("connection");
+                            .expect("");
                     let client =
                         crate::runtime::ai::batch_client::AiBatchClient::from_runtime(&runtime);
                     let vectors = client
@@ -2305,16 +2273,12 @@ pub(crate) mod tests {
                             vec!["hi".to_string()],
                         )
                         .await
-                        .expect("batch");
+                        .expect("");
                     assert_eq!(vectors, vec![vec![0.1, 0.2]]);
                 }
                 _ => unreachable!("listed operation"),
             }
-            let request = captured
-                .lock()
-                .expect("capture lock")
-                .take()
-                .expect("request");
+            let request = captured.lock().expect("").take().expect("");
             let suffix = if matches!(operation, "prompt" | "ask") {
                 "chat/completions"
             } else {
@@ -2331,7 +2295,7 @@ pub(crate) mod tests {
             } else {
                 "Gateway/Embedding"
             };
-            assert!(request.body.contains(model), "{}", request.body);
+            assert!(request.body.contains(model));
         }
         drop(server);
         drop(runtime);
@@ -2357,7 +2321,7 @@ pub(crate) mod tests {
             extra_headers: vec![("X-Custom-Tag".to_string(), "abc".to_string())],
             ..Default::default()
         };
-        let resp = openai_compat_chat(req).expect("ok");
+        let resp = openai_compat_chat(req).expect("");
 
         assert_eq!(resp.output_text, "hi");
         assert_eq!(resp.model, "custom-model");
@@ -2366,19 +2330,19 @@ pub(crate) mod tests {
         assert_eq!(resp.usage.total_tokens, Some(9));
         assert_eq!(resp.stop_reason.as_deref(), Some("stop"));
 
-        let cap = captured.lock().unwrap().take().expect("captured");
+        let cap = captured.lock().unwrap().take().expect("");
         assert_eq!(cap.method, "POST");
         assert_eq!(cap.path, "/chat/completions");
         let has_auth = cap
             .headers
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer sk-test");
-        assert!(has_auth, "Authorization header missing");
+        assert!(has_auth);
         let has_custom = cap
             .headers
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("x-custom-tag") && v == "abc");
-        assert!(has_custom, "extra header missing");
+        assert!(has_custom);
         assert!(cap.body.contains("\"model\":\"custom-model\""));
     }
 
@@ -2400,14 +2364,14 @@ pub(crate) mod tests {
             dimensions: Some(2),
             extra_headers: vec![],
         };
-        let resp = openai_compat_embeddings(req).expect("ok");
+        let resp = openai_compat_embeddings(req).expect("");
 
         assert_eq!(resp.embeddings.len(), 1);
         assert_eq!(resp.embeddings[0], vec![0.5_f32, 0.25_f32]);
         assert_eq!(resp.usage.total_tokens, Some(4));
         assert_eq!(resp.usage.input_tokens, Some(4));
 
-        let cap = captured.lock().unwrap().take().expect("captured");
+        let cap = captured.lock().unwrap().take().expect("");
         assert_eq!(cap.path, "/embeddings");
         assert!(cap.body.contains("\"dimensions\":2"));
     }
@@ -2425,8 +2389,8 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let err = openai_compat_chat(req).unwrap_err().to_string();
-        assert!(err.contains("status 401"), "got: {err}");
-        assert!(err.contains("bad api key"), "got: {err}");
+        assert!(err.contains("status 401"));
+        assert!(err.contains("bad api key"));
     }
 
     #[test]
@@ -2442,7 +2406,7 @@ pub(crate) mod tests {
             extra_headers: vec![],
         };
         let err = openai_compat_chat(req).unwrap_err().to_string();
-        assert!(err.contains("model cannot be empty"), "got: {err}");
+        assert!(err.contains("model cannot be empty"));
 
         let req = OpenAiCompatChatRequest {
             api_base: "http://localhost:1".to_string(),
@@ -2455,7 +2419,7 @@ pub(crate) mod tests {
             extra_headers: vec![],
         };
         let err = openai_compat_chat(req).unwrap_err().to_string();
-        assert!(err.contains("prompt cannot be empty"), "got: {err}");
+        assert!(err.contains("prompt cannot be empty"));
     }
 
     #[test]
@@ -2499,30 +2463,24 @@ pub(crate) mod tests {
                 _ => Ok(None),
             }
         };
-        assert_eq!(
-            resolve_default_provider(&kv).expect("provider"),
-            AiProvider::Groq
-        );
+        assert_eq!(resolve_default_provider(&kv).expect(""), AiProvider::Groq);
     }
 
     #[test]
     fn auto_embed_missing_gateway_connection_fails_before_row_write() {
-        let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+        let runtime = crate::RedDBRuntime::in_memory().expect("");
         runtime.exec("CREATE TABLE gateway_docs (id INT, body TEXT)");
         let error = runtime.exec_err(
             "INSERT INTO gateway_docs (id, body) VALUES (1, 'hello') WITH AUTO EMBED (body) USING 'red-router' MODEL 'Gateway/Embedding'",
         );
-        assert!(error.to_string().contains("endpoint"), "{error}");
+        assert!(error.to_string().contains("endpoint"));
         let result = runtime.exec("SELECT * FROM gateway_docs");
-        assert!(
-            result.result.records.is_empty(),
-            "invalid connection must leave no rows"
-        );
+        assert!(result.result.records.is_empty());
     }
 
     #[test]
     fn embed_reports_a_failure_and_stores_nothing() {
-        let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+        let runtime = crate::RedDBRuntime::in_memory().expect("");
         let run = |sql: &str| runtime.execute_query(sql);
         for sql in [
             "CREATE TABLE src (id INT, body TEXT)",
@@ -2541,29 +2499,24 @@ pub(crate) mod tests {
             "UPDATE kb SET e = EMBED('hello', 'red-router')",
         ] {
             let error = run(sql).expect_err(sql);
-            assert!(error.to_string().contains("endpoint"), "{sql}: {error}");
+            assert!(error.to_string().contains("endpoint"));
         }
-        let rows = run("SELECT id FROM kb").expect("rows");
-        assert_eq!(
-            rows.result.records.len(),
-            1,
-            "a failed INSERT leaves no rows"
-        );
+        let rows = run("SELECT id FROM kb").expect("");
+        assert_eq!(rows.result.records.len(), 1);
         for text in ["NULL", "''", "' '"] {
             let sql = format!("SELECT EMBED({text}, 'red-router') AS e FROM src");
             let rows = run(&sql).expect(&sql);
             assert_eq!(
                 rows.result.records[0].get("e"),
-                Some(&reddb_types::Value::Null),
-                "{sql}"
+                Some(&reddb_types::Value::Null)
             );
         }
     }
 
     fn spawn_counting_embeddings() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         const BODY: &str = r#"{"data":[{"index":0,"embedding":[0.1,0.2]}],"choices":[{"message":{"role":"assistant","content":"hello"}}],"model":"m","usage":{"prompt_tokens":1,"total_tokens":1}}"#;
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("");
+        let base = format!("http://{}", listener.local_addr().expect(""));
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let requests = Arc::clone(&count);
         thread::spawn(move || {
@@ -2585,7 +2538,7 @@ pub(crate) mod tests {
     ) -> (crate::RedDBRuntime, Arc<std::sync::atomic::AtomicUsize>) {
         let (base, count) = spawn_counting_embeddings();
         std::env::set_var("REDDB_VENICE_API_KEY", "synthetic");
-        let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+        let runtime = crate::RedDBRuntime::in_memory().expect("");
         runtime.exec(&format!(
             "SET CONFIG ai.providers.venice.base_url = '{base}'"
         ));
@@ -2621,15 +2574,15 @@ pub(crate) mod tests {
             ("SELECT EMBED(body, 'venice') AS e FROM notes", 3),
         ] {
             runtime.execute_query(sql).expect(sql);
-            assert_eq!(requests(), expected, "{sql}");
+            assert_eq!(requests(), expected);
         }
     }
 
     #[test]
     fn a_slow_provider_does_not_hold_rows() {
         let (runtime, _) = runtime_with_counting_embeddings();
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("");
+        let base = format!("http://{}", listener.local_addr().expect(""));
         for sql in [
             "CREATE TABLE notes (id INT, body TEXT)".to_string(),
             "INSERT INTO notes (id, body) VALUES (1, 'x')".to_string(),
@@ -2643,13 +2596,13 @@ pub(crate) mod tests {
         ] {
             let reader = runtime.clone();
             let statement = thread::spawn(move || reader.execute_query(sql).map(|_| ()));
-            let (mut stream, _) = listener.accept().expect("request");
+            let (mut stream, _) = listener.accept().expect("");
             parse_http_request(&mut stream);
             let (finished, wait) = std::sync::mpsc::channel();
             let writer = runtime.clone();
             thread::spawn(move || {
                 let write = writer.execute_query("INSERT INTO notes (id, body) VALUES (2, 'y')");
-                finished.send(write.map(|_| ())).expect("send");
+                finished.send(write.map(|_| ())).expect("");
             });
             let write = wait.recv_timeout(std::time::Duration::from_secs(10));
             const BODY: &str = r#"{"data":[{"index":0,"embedding":[0.1,0.2]}],"model":"m","usage":{"prompt_tokens":1,"total_tokens":1}}"#;
@@ -2658,12 +2611,10 @@ pub(crate) mod tests {
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
                 BODY.len()
             )
-            .expect("answer");
+            .expect("");
             drop(stream);
-            write
-                .unwrap_or_else(|_| panic!("the write waits for the provider: {sql}"))
-                .expect("write");
-            statement.join().expect("thread").expect(sql);
+            write.unwrap_or_else(|_| panic!("{sql}")).expect("");
+            statement.join().expect("").expect(sql);
         }
     }
 
@@ -2710,16 +2661,16 @@ pub(crate) mod tests {
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
         let policy = |user: &str, statements: &str| {
             let policy = format!(r#"{{"id":"p_{user}","version":1,"statements":[{statements}]}}"#);
-            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-                .expect("save policy");
+            auth.put_policy(Policy::from_json_str(&policy).expect(""))
+                .expect("");
             auth.attach_policy(
                 PrincipalRef::User(UserId::platform(user)),
                 &format!("p_{user}"),
             )
-            .expect("attach policy");
+            .expect("");
         };
         for (user, role) in [("root", Role::Admin), ("writer", Role::Write)] {
-            auth.create_user(user, "pw", role).expect("user");
+            auth.create_user(user, "pw", role).expect("");
             policy(user, ALL);
         }
         runtime.set_auth_store(Arc::clone(&auth));
@@ -2739,20 +2690,20 @@ pub(crate) mod tests {
             Role::Write,
             "CREATE MATERIALIZED VIEW note_vectors AS SELECT id, EMBED(body, 'venice') AS e FROM notes",
         )
-        .expect("create");
+        .expect("");
         let audited = || {
             let log = runtime.audit_log();
             assert!(log.wait_idle(std::time::Duration::from_secs(5)));
             std::fs::read_to_string(log.path())
-                .expect("read the audit log")
+                .expect("")
                 .lines()
                 .filter(|line| line.contains("ai.provider.gate") && line.contains("venice"))
                 .count()
         };
         let (before, audited_before) = (requests(), audited());
         runtime.exec(refresh);
-        assert!(requests() >= before + 3, "EMBED runs for every row");
-        assert_eq!(audited(), audited_before + 1, "one entry per statement");
+        assert!(requests() >= before + 3);
+        assert_eq!(audited(), audited_before + 1);
 
         policy("writer", &format!("{ALL},{NO_VENICE}"));
         runtime.exec("INSERT INTO notes (id, body) VALUES (4, 'later')");
@@ -2762,27 +2713,21 @@ pub(crate) mod tests {
             ("administrator", run("root", Role::Admin, refresh)),
         ] {
             let error = result.expect_err(by).to_string();
-            assert!(
-                error.contains("not allowed to use AI provider"),
-                "{by}: {error}"
-            );
+            assert!(error.contains("not allowed to use AI provider"));
         }
-        assert_eq!(requests(), before, "nothing was sent");
+        assert_eq!(requests(), before);
     }
 
     #[test]
     fn gateway_connections_fail_closed_when_either_part_is_missing() {
-        let provider = parse_provider("red-router").expect("router");
+        let provider = parse_provider("red-router").expect("");
         let no_endpoint = |key: &str| -> crate::RedDBResult<Option<String>> {
-            assert!(
-                !key.starts_with("red.secret."),
-                "validate endpoint before reading secrets"
-            );
+            assert!(!key.starts_with("red.secret."));
             Ok(None)
         };
         let err = resolve_connection(&provider, None, &no_endpoint)
             .err()
-            .expect("endpoint required");
+            .expect("");
         assert!(err.to_string().contains("endpoint"));
         let endpoint_only = |key: &str| -> crate::RedDBResult<Option<String>> {
             Ok((key == "ai.providers.red-router.base_url")
@@ -2790,13 +2735,13 @@ pub(crate) mod tests {
         };
         let err = resolve_connection(&provider, None, &endpoint_only)
             .err()
-            .expect("key required");
+            .expect("");
         assert!(err.to_string().contains("API key"));
     }
 
     #[test]
     fn gateway_connections_preserve_endpoint_and_selected_credential() {
-        let provider = parse_provider("openai-compat").expect("gateway");
+        let provider = parse_provider("openai-compat").expect("");
         let getter = |key: &str| -> crate::RedDBResult<Option<String>> {
             Ok(match key {
                 "ai.providers.openai-compat.base_url" => {
@@ -2809,7 +2754,7 @@ pub(crate) mod tests {
                 _ => None,
             })
         };
-        let connection = resolve_connection(&provider, None, &getter).expect("connection");
+        let connection = resolve_connection(&provider, None, &getter).expect("");
         assert_eq!(connection.api_base, "https://example.com/Gateway/v1");
         assert_eq!(connection.api_key, "synthetic-key");
     }
@@ -2825,10 +2770,7 @@ pub(crate) mod tests {
             "https://example.com/v1#fragment",
             "https://[::ffff:10.0.0.8]/v1",
         ] {
-            assert!(
-                validate_custom_provider_url(endpoint).is_err(),
-                "{endpoint}"
-            );
+            assert!(validate_custom_provider_url(endpoint).is_err());
         }
         assert!(validate_custom_provider_url("http://127.0.0.1:8000/MyGateway/v1").is_ok());
     }
@@ -2842,27 +2784,24 @@ pub(crate) mod tests {
         ];
         for endpoint in private {
             if std::env::var_os("REDDB_AI_ALLOW_PRIVATE_PROVIDERS").is_none() {
-                assert!(
-                    validate_custom_provider_url(endpoint).is_err(),
-                    "{endpoint}"
-                );
+                assert!(validate_custom_provider_url(endpoint).is_err());
             }
         }
         for local in ["http://127.0.0.1:11434/v1", "http://localhost:11434/v1"] {
-            assert!(validate_custom_provider_url(local).is_ok(), "{local}");
+            assert!(validate_custom_provider_url(local).is_ok());
         }
         if crate::ran_with_test_env(&[("REDDB_AI_ALLOW_PRIVATE_PROVIDERS", "1")]) {
             return;
         }
         for endpoint in private {
-            assert!(validate_custom_provider_url(endpoint).is_ok(), "{endpoint}");
+            assert!(validate_custom_provider_url(endpoint).is_ok());
         }
     }
 
     #[test]
     fn gateway_provider_names_and_url_paths_keep_their_identity() {
         for name in ["openai-compat", "red-router"] {
-            let provider = parse_provider(name).expect("named gateway");
+            let provider = parse_provider(name).expect("");
             assert_eq!(provider.token(), name);
             assert!(provider.is_openai_compatible());
             assert!(provider.requires_api_key());
@@ -2870,7 +2809,7 @@ pub(crate) mod tests {
             assert!(!provider.default_key_env_name().contains('-'));
         }
         let url = "https://example.com/MyGateway/v1";
-        let provider = parse_provider(url).expect("URL provider");
+        let provider = parse_provider(url).expect("");
         assert_eq!(provider.default_api_base(), url);
     }
 
@@ -2882,7 +2821,7 @@ pub(crate) mod tests {
             if path == key {
                 return Ok(Some("red.secret.aes_key".to_string()));
             }
-            assert_ne!(path, "red.secret.aes_key", "must not read engine secret");
+            assert_ne!(path, "red.secret.aes_key");
             Ok(None)
         })
         .expect_err("non-AI secret ref must fail");
@@ -2907,10 +2846,7 @@ pub(crate) mod tests {
                 _ => Ok(None),
             }
         };
-        assert_eq!(
-            resolve_default_provider(&kv).expect("provider"),
-            AiProvider::Groq
-        );
+        assert_eq!(resolve_default_provider(&kv).expect(""), AiProvider::Groq);
     }
 
     #[test]
@@ -2922,7 +2858,7 @@ pub(crate) mod tests {
             }
         };
         assert_eq!(
-            resolve_default_provider(&pointer).expect("provider"),
+            resolve_default_provider(&pointer).expect(""),
             AiProvider::DeepSeek
         );
 
@@ -2930,13 +2866,13 @@ pub(crate) mod tests {
             Ok((key == "ai.default.provider").then(|| "groq".to_string()))
         };
         assert_eq!(
-            resolve_default_provider(&global).expect("provider"),
+            resolve_default_provider(&global).expect(""),
             AiProvider::Groq
         );
 
         let empty = |_: &str| -> crate::RedDBResult<Option<String>> { Ok(None) };
         assert_eq!(
-            resolve_default_provider(&empty).expect("provider"),
+            resolve_default_provider(&empty).expect(""),
             AiProvider::OpenAi
         );
     }
@@ -3001,12 +2937,12 @@ pub(crate) mod tests {
     #[test]
     fn embeddings_selection_rejects_chat_only_providers_and_accepts_routers() {
         for token in ["anthropic", "groq", "deepseek"] {
-            let provider = parse_provider(token).expect("provider");
+            let provider = parse_provider(token).expect("");
             assert!(!provider.supports_embeddings());
             assert!(ensure_provider_supports_embeddings(&provider).is_err());
         }
         for token in ["openrouter", "venice", "openai-compat", "red-router"] {
-            let provider = parse_provider(token).expect("provider");
+            let provider = parse_provider(token).expect("");
             assert!(ensure_provider_supports_embeddings(&provider).is_ok());
         }
     }
@@ -3020,14 +2956,8 @@ pub(crate) mod tests {
             }
         };
         let err = resolve_embeddings_provider(&kv).unwrap_err().to_string();
-        assert!(
-            err.contains("ai.embeddings.provider"),
-            "error must name the pointer to fix: {err}"
-        );
-        assert!(
-            err.contains("openai") && err.contains("no embeddings API"),
-            "error must name capable alternatives: {err}"
-        );
+        assert!(err.contains("ai.embeddings.provider"));
+        assert!(err.contains("openai") && err.contains("no embeddings API"));
     }
 
     #[test]
@@ -3076,9 +3006,7 @@ pub(crate) mod tests {
             }
         };
         assert_eq!(
-            AiProvider::OpenAi
-                .resolve_api_base_checked(&kv)
-                .expect("endpoint"),
+            AiProvider::OpenAi.resolve_api_base_checked(&kv).expect(""),
             "https://proxy.example/v1"
         );
     }
@@ -3088,7 +3016,7 @@ pub(crate) mod tests {
         let err = validate_ai_config_key_on_write("ai.openai.default.base_url")
             .unwrap_err()
             .to_string();
-        assert!(err.contains("ai.providers.<provider>.base_url"), "{err}");
+        assert!(err.contains("ai.providers.<provider>.base_url"));
         assert!(validate_ai_config_key_on_write("ai.default.provider").is_ok());
         assert!(validate_ai_config_key_on_write("ai.default.model").is_ok());
         assert!(validate_ai_config_key_on_write("ai.inference.provider").is_ok());

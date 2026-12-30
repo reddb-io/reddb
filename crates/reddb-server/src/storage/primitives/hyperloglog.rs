@@ -204,7 +204,7 @@ mod tests {
             "HLL 1K: actual={n}, estimate={estimate}, error={:.2}%",
             error * 100.0
         );
-        assert!(error < 0.10, "Error {error:.4} exceeds 10% for 1K elements");
+        assert!(error < 0.10);
     }
 
     #[test]
@@ -221,10 +221,7 @@ mod tests {
             "HLL 100K: actual={n}, estimate={estimate}, error={:.2}%",
             error * 100.0
         );
-        assert!(
-            error < 0.05,
-            "Error {error:.4} exceeds 5% for 100K elements"
-        );
+        assert!(error < 0.05);
     }
 
     #[test]
@@ -296,21 +293,17 @@ mod tests {
         for r in 0u8..=255u8 {
             let bit_trick = f64::from_bits((1023u64 - u64::from(r)) << 52);
             let reference = 2.0f64.powi(-(r as i32));
-            assert_eq!(
-                bit_trick.to_bits(),
-                reference.to_bits(),
-                "bit-trick mismatch for register value {r}"
-            );
+            assert_eq!(bit_trick.to_bits(), reference.to_bits());
         }
     }
 
     #[test]
     fn b78_hll_register_and_estimate_parity_all_precisions_p4_to_p18() {
         for p in MIN_PRECISION..=MAX_PRECISION {
-            let mut raw = HyperLogLog::with_precision(p).expect("raw");
-            let mut a = HyperLogLog::with_precision(p).expect("a");
-            let mut b = HyperLogLog::with_precision(p).expect("b");
-            let mut c = HyperLogLog::with_precision(p).expect("c");
+            let mut raw = HyperLogLog::with_precision(p).expect("");
+            let mut a = HyperLogLog::with_precision(p).expect("");
+            let mut b = HyperLogLog::with_precision(p).expect("");
+            let mut c = HyperLogLog::with_precision(p).expect("");
 
             for id in 0u64..1_200 {
                 a.add_u64_decimal(id);
@@ -328,12 +321,8 @@ mod tests {
             let merged_ab = HyperLogLog::merged(&a, &b);
             let mut merged_abc = merged_ab.clone();
             merged_abc.merge(&c);
-            assert_eq!(merged_abc.as_bytes(), raw.as_bytes(), "precision {p}");
-            assert_eq!(
-                merged_abc.register_digest_hex(),
-                raw.register_digest_hex(),
-                "digest precision {p}"
-            );
+            assert_eq!(merged_abc.as_bytes(), raw.as_bytes());
+            assert_eq!(merged_abc.register_digest_hex(), raw.register_digest_hex());
             assert_eq!(merged_abc.count(), reference_hll_count(raw.as_bytes()));
 
             let mut via_slice = a.clone();
@@ -341,9 +330,9 @@ mod tests {
             assert!(via_slice.merge_registers(c.as_bytes()));
             assert_eq!(via_slice.as_bytes(), raw.as_bytes());
             assert_eq!(via_slice.count(), raw.count());
-            let mut sparse_raw = HyperLogLog::with_precision(p).expect("sparse raw");
-            let mut sparse_a = HyperLogLog::with_precision(p).expect("sparse a");
-            let mut sparse_b = HyperLogLog::with_precision(p).expect("sparse b");
+            let mut sparse_raw = HyperLogLog::with_precision(p).expect("");
+            let mut sparse_a = HyperLogLog::with_precision(p).expect("");
+            let mut sparse_b = HyperLogLog::with_precision(p).expect("");
             for id in [0u64, 7, 42, 999_999] {
                 sparse_a.add_u64_decimal(id);
                 sparse_raw.add(id.to_string().as_bytes());
@@ -354,16 +343,12 @@ mod tests {
             }
             sparse_a.merge(&sparse_b);
             assert_eq!(sparse_a.as_bytes(), sparse_raw.as_bytes());
-            assert_eq!(
-                sparse_a.count(),
-                reference_hll_count(sparse_raw.as_bytes()),
-                "sparse precision {p}"
-            );
+            assert_eq!(sparse_a.count(), reference_hll_count(sparse_raw.as_bytes()));
         }
-        let mut p10 = HyperLogLog::with_precision(10).expect("p10");
+        let mut p10 = HyperLogLog::with_precision(10).expect("");
         p10.add_u64_decimal(12345);
         let before = p10.as_bytes().to_vec();
-        let mut p12 = HyperLogLog::with_precision(12).expect("p12");
+        let mut p12 = HyperLogLog::with_precision(12).expect("");
         p12.add_u64_decimal(99999);
         p10.merge(&p12);
         assert_eq!(p10.as_bytes(), before.as_slice());

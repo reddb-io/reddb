@@ -699,11 +699,7 @@ mod tests {
             value: pint(42),
         };
         let kept = prune_hash(&spec_hash(), &children, &pred);
-        assert_eq!(
-            kept.len(),
-            1,
-            "hash eq must land on one partition: {kept:?}"
-        );
+        assert_eq!(kept.len(), 1);
     }
 
     #[test]
@@ -783,11 +779,7 @@ mod tests {
                 continue;
             };
             let value = PruneValue::Text(text_key.to_owned());
-            assert_eq!(
-                hash_prune_value_slot(&value),
-                Some(expected_slot),
-                "slot mismatch for golden vector {text_key:?}"
-            );
+            assert_eq!(hash_prune_value_slot(&value), Some(expected_slot));
 
             for modulus in [1u32, 3, 4, 7, 16, 64] {
                 let children: Vec<HashChild> = (0..modulus)
@@ -803,14 +795,9 @@ mod tests {
                     value: value.clone(),
                 };
                 let kept = prune_hash(&spec_hash(), &children, &pred);
-                let modulus_u16 = u16::try_from(modulus).expect("test modulus fits u16");
-                let expected_bucket =
-                    hash_slot_to_bucket(expected_slot, modulus_u16).expect("valid bucket");
-                assert_eq!(
-                    kept,
-                    vec![format!("h{expected_bucket}")],
-                    "bucket mismatch for golden vector {text_key:?} with modulus {modulus}"
-                );
+                let modulus_u16 = u16::try_from(modulus).expect("");
+                let expected_bucket = hash_slot_to_bucket(expected_slot, modulus_u16).expect("");
+                assert_eq!(kept, vec![format!("h{expected_bucket}")]);
             }
         }
         assert_eq!(
@@ -916,7 +903,7 @@ mod tests {
             column: "user_id".to_owned(),
             bucket_count,
         }])
-        .expect("invariant: valid hash scheme");
+        .expect("");
         let mut catalog = PartitionCatalog::new(scheme);
         let policy = resolve_effective_policy(
             &PlacementPolicyLayer {
@@ -929,14 +916,13 @@ mod tests {
             None,
             None,
         )
-        .expect("invariant: valid placement policy");
+        .expect("");
         let start_range_id = 100u64;
         let owners = vec!["n1".to_owned(), "n2".to_owned()];
-        let bindings = uniform_slot_bindings(bucket_count, start_range_id, &owners, 1)
-            .expect("invariant: uniform bindings");
+        let bindings = uniform_slot_bindings(bucket_count, start_range_id, &owners, 1).expect("");
         catalog
             .register_partition(
-                LogicalPartitionId::new("all").expect("pid"),
+                LogicalPartitionId::new("all").expect(""),
                 CompositeKeyPrefix {
                     list_group: None,
                     window_start_ns: None,
@@ -946,7 +932,7 @@ mod tests {
                 policy,
                 bindings,
             )
-            .expect("register hash partition");
+            .expect("");
 
         let children: Vec<HashChild> = (0..u32::from(bucket_count))
             .map(|remainder| HashChild {
@@ -982,23 +968,18 @@ mod tests {
                 value: value.clone(),
             };
             let kept = prune_hash(&spec_hash(), &children, &pred);
-            assert_eq!(kept.len(), 1, "expected 1 kept partition for {value:?}");
+            assert_eq!(kept.len(), 1);
 
-            let key_bytes =
-                prune_value_shard_key_bytes(&value).expect("finite test value has shard key bytes");
+            let key_bytes = prune_value_shard_key_bytes(&value).expect("");
             let plan = catalog
                 .prune_for_query(&PartitionPredicates {
                     hash_eq: Some(key_bytes),
                     ..PartitionPredicates::default()
                 })
-                .expect("catalog prune");
+                .expect("");
             assert_eq!(plan.targets.len(), 1);
             let expected_bucket = plan.targets[0].range_id - start_range_id;
-            assert_eq!(
-                kept,
-                vec![format!("h{expected_bucket}")],
-                "prune_hash diverged from PartitionCatalog::prune_for_query for {value:?}"
-            );
+            assert_eq!(kept, vec![format!("h{expected_bucket}")]);
         }
         let zero_int = prune_hash(
             &spec_hash(),

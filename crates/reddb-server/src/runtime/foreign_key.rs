@@ -748,22 +748,18 @@ mod tests {
                 .unwrap()
                 .query
         else {
-            panic!("expected insert")
+            panic!()
         };
         runtime.import_dump_row(row, false).unwrap();
         let report = runtime.check_imported_references().unwrap_err().to_string();
         assert!(
-            report.contains("1 row(s) of 'children'") && report.contains("(id = 1, parent = 300)"),
-            "{report}"
+            report.contains("1 row(s) of 'children'") && report.contains("(id = 1, parent = 300)")
         );
         let insert = "INSERT INTO children (id, parent) VALUES (2, 3)";
         {
             let _budget = crate::runtime::function_budget::Scope::enter(17, 60_000).unwrap();
             let error = runtime.exec_err(insert);
-            assert!(
-                error.to_string().contains("foreign key violation"),
-                "{error}"
-            );
+            assert!(error.to_string().contains("foreign key violation"));
         }
         runtime.exec("INSERT INTO parents (id) VALUES (300)");
         runtime.exec(insert);
@@ -772,7 +768,7 @@ mod tests {
 
     #[test]
     fn tenancy_starts_at_the_referenced_table() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let run = |sql: &str| {
             runtime
                 .execute_query(sql)
@@ -782,13 +778,13 @@ mod tests {
         run(&format!("CREATE TABLE one {PARENT}")).unwrap();
         run(&format!("CREATE TABLE two {CHILD}")).unwrap();
         let error = run("ALTER TABLE two ENABLE TENANCY ON (org)").unwrap_err();
-        assert!(error.contains("enable tenancy on 'one' first"), "{error}");
+        assert!(error.contains("enable tenancy on 'one' first"));
         assert_eq!(runtime.tenant_column("two"), None);
         run("ALTER TABLE one ENABLE TENANCY ON (org)").unwrap();
         run("ALTER TABLE two ENABLE TENANCY ON (org)").unwrap();
         run("ALTER TABLE two ENABLE TENANCY ON (org)").unwrap();
         let error = run("ALTER TABLE one DISABLE TENANCY").unwrap_err();
-        assert!(error.contains("disable tenancy on 'two' first"), "{error}");
+        assert!(error.contains("disable tenancy on 'two' first"));
         assert_eq!(runtime.tenant_column("one").as_deref(), Some("org"));
         run("ALTER TABLE two DISABLE TENANCY").unwrap();
         run("ALTER TABLE one DISABLE TENANCY").unwrap();
@@ -796,7 +792,7 @@ mod tests {
 
     #[test]
     fn a_foreign_key_includes_the_tenant() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let run = |sql: &str| runtime.execute_query(sql).map(|_| ());
         run("CREATE TABLE one (id INT PRIMARY KEY, org TEXT)").unwrap();
         run("CREATE TABLE two (num INT, org TEXT, parent INT, FOREIGN KEY (parent) REFERENCES one (id) ON DELETE CASCADE)").unwrap();
@@ -804,17 +800,17 @@ mod tests {
         run("CREATE TABLE forest (id INT, org TEXT, up INT, UNIQUE (org, id), FOREIGN KEY (org, up) REFERENCES forest (org, id) ON DELETE CASCADE)").unwrap();
         for table in ["one", "two", "nested"] {
             run(&format!("ALTER TABLE {table} ENABLE TENANCY ON (org)")).expect_err(table);
-            assert_eq!(runtime.tenant_column(table), None, "{table}");
+            assert_eq!(runtime.tenant_column(table), None);
         }
         run("ALTER TABLE forest ENABLE TENANCY ON (org)").unwrap();
     }
 
     #[test]
     fn tables_that_have_tenancy_already_still_open() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("old.rdb"));
         {
-            let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("");
             for sql in [
                 "CREATE TABLE one (id INT PRIMARY KEY, org TEXT)",
                 "CREATE TABLE two (num INT, org TEXT, parent INT, FOREIGN KEY (parent) REFERENCES one (id) ON DELETE CASCADE)",
@@ -831,11 +827,11 @@ mod tests {
                         &format!("tenant_tables.{table}.column"),
                         &crate::json!("org"),
                     )
-                    .expect("marker");
+                    .expect("");
             }
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
         }
-        let runtime = RedDBRuntime::with_options(options).expect("open again");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         for table in ["one", "two"] {
             assert_eq!(runtime.tenant_column(table).as_deref(), Some("org"));
             runtime.exec(&format!("ALTER TABLE {table} ENABLE TENANCY ON (org)"));

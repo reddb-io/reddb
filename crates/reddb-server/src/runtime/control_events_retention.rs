@@ -145,7 +145,7 @@ mod tests {
             .db()
             .store()
             .insert_auto(CONTROL_EVENTS_COLLECTION, entity)
-            .expect("insert control event");
+            .expect("");
     }
 
     fn visible_ids(runtime: &RedDBRuntime) -> Vec<String> {
@@ -169,7 +169,7 @@ mod tests {
             .db()
             .store()
             .get_collection(CONTROL_EVENTS_COLLECTION)
-            .expect("ledger collection");
+            .expect("");
         let mut count = 0;
         manager.for_each_entity(|entity| {
             if entity.xmax == 0
@@ -197,7 +197,7 @@ mod tests {
     }
 
     fn runtime() -> RedDBRuntime {
-        let mut runtime = RedDBRuntime::in_memory().expect("runtime");
+        let mut runtime = RedDBRuntime::in_memory().expect("");
         drop(runtime.background_tasks.take());
         runtime
     }
@@ -206,9 +206,7 @@ mod tests {
     fn default_window_is_seven_days_and_sweeper_removes_expired_events() {
         let runtime = runtime();
         assert_eq!(
-            runtime
-                .apply_control_events_retention()
-                .expect("boot policy"),
+            runtime.apply_control_events_retention().expect(""),
             Some(7 * DAY_MS)
         );
         assert_eq!(
@@ -224,7 +222,7 @@ mod tests {
         for _ in 0..8 {
             runtime.sweep_retention_tick(1_000);
         }
-        assert_eq!(physical_ids(&runtime), 1, "sweeper deletes the stale event");
+        assert_eq!(physical_ids(&runtime), 1);
         assert_eq!(visible_ids(&runtime), vec!["fresh".to_string()]);
         let swept = runtime
             .exec("SELECT rows_swept_total FROM red.retention WHERE name = 'red.control_events'");
@@ -244,23 +242,21 @@ mod tests {
         name: &str,
         seed: impl FnOnce(&RedDBRuntime),
     ) -> (tempfile::TempDir, RedDBRuntime) {
-        let directory = tempfile::tempdir().expect("ledger fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(directory.path().join(name))
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
         {
-            let mut runtime = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
+            let mut runtime = RedDBRuntime::with_options(options.clone()).expect("");
             drop(runtime.background_tasks.take());
-            runtime
-                .apply_control_events_retention()
-                .expect("boot policy");
+            runtime.apply_control_events_retention().expect("");
             seed(&runtime);
-            runtime.flush().expect("persist the ledger");
+            runtime.flush().expect("");
         }
         let mut runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options)
         })
-        .expect("reopen disk-resident runtime");
+        .expect("");
         drop(runtime.background_tasks.take());
         (directory, runtime)
     }
@@ -275,7 +271,7 @@ mod tests {
 
     fn narrow_the_window_after_the_first_pass(runtime: &RedDBRuntime) {
         runtime.sweep_retention_tick(1_000);
-        assert!(!pass_in_progress(runtime), "the first pass has ended");
+        assert!(!pass_in_progress(runtime));
         assert_eq!(swept_total(runtime), Some(Value::UnsignedInteger(0)));
         runtime.exec("SET CONFIG control_events.retention = '48h'");
     }
@@ -293,10 +289,7 @@ mod tests {
         narrow_the_window_after_the_first_pass(&runtime);
         runtime.sweep_retention_tick(16);
         assert_eq!(swept_total(&runtime), Some(Value::UnsignedInteger(3)));
-        assert!(
-            !pass_in_progress(&runtime),
-            "the first event inside the window ends the pass"
-        );
+        assert!(!pass_in_progress(&runtime));
         runtime.sweep_retention_tick(16);
         assert_eq!(swept_total(&runtime), Some(Value::UnsignedInteger(3)));
         assert!(!pass_in_progress(&runtime));
@@ -338,7 +331,7 @@ mod tests {
             .db()
             .store()
             .get_collection(CONTROL_EVENTS_COLLECTION)
-            .expect("ledger collection")
+            .expect("")
             .count()
     }
 
@@ -382,11 +375,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(
-            ledger_entities(&runtime) + 3,
-            removed_logically,
-            "the removed events are still on disk"
-        );
+        assert_eq!(ledger_entities(&runtime) + 3, removed_logically);
         assert_eq!(visible_ids(&runtime), vec!["fresh".to_string()]);
     }
 
@@ -405,28 +394,21 @@ mod tests {
         for _ in 0..40 {
             runtime.sweep_retention_tick(1_000);
         }
-        assert_eq!(
-            swept_total(&runtime),
-            Some(Value::UnsignedInteger(share)),
-            "the sweep did not stop at its share of the next checkpoint"
-        );
-        runtime.checkpoint().expect("checkpoint");
+        assert_eq!(swept_total(&runtime), Some(Value::UnsignedInteger(share)));
+        runtime.checkpoint().expect("");
         for _ in 0..40 {
             runtime.sweep_retention_tick(1_000);
         }
         assert_eq!(
             swept_total(&runtime),
-            Some(Value::UnsignedInteger(2 * share)),
-            "the sweep did not go on after the checkpoint"
+            Some(Value::UnsignedInteger(2 * share))
         );
     }
 
     #[test]
     fn set_config_override_narrows_the_window_at_runtime() {
         let runtime = runtime();
-        runtime
-            .apply_control_events_retention()
-            .expect("boot policy");
+        runtime.apply_control_events_retention().expect("");
         insert_event(&runtime, "fresh", 3_600);
         insert_event(&runtime, "three_days", 3 * 86_400);
         assert_eq!(visible_ids(&runtime).len(), 2);
@@ -439,7 +421,7 @@ mod tests {
         assert_eq!(visible_ids(&runtime), vec!["fresh".to_string()]);
 
         let err = runtime.exec_err("SET CONFIG control_events.retention = 'forever'");
-        assert!(err.to_string().contains(CONFIG_KEY), "{err}");
+        assert!(err.to_string().contains(CONFIG_KEY));
         assert_eq!(
             retention_row(&runtime),
             Some(Value::UnsignedInteger(2 * DAY_MS))
@@ -450,10 +432,7 @@ mod tests {
     fn off_keeps_every_event() {
         let runtime = runtime();
         runtime.exec("SET CONFIG control_events.retention = 'off'");
-        assert_eq!(
-            runtime.apply_control_events_retention().expect("policy"),
-            None
-        );
+        assert_eq!(runtime.apply_control_events_retention().expect(""), None);
         assert_eq!(retention_row(&runtime), Some(Value::Null));
 
         insert_event(&runtime, "fresh", 3_600);

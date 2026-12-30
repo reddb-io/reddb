@@ -296,7 +296,7 @@ mod tests {
             "SELECT v FROM t a WHERE NOT EXISTS (SELECT 1 FROM n b WHERE a.id = b.id AND b.v = 'x')",
             "DELETE FROM t WHERE id = 3 AND id IN (SELECT id FROM n)",
         ] {
-            assert_eq!(left(sql), Vec::<String>::new(), "{sql}");
+            assert_eq!(left(sql), Vec::<String>::new());
         }
     }
 
@@ -318,7 +318,7 @@ mod tests {
             "SELECT v FROM t WHERE id IN (SELECT id FROM n) AND 30 = (SELECT COUNT(*) FROM n)",
             "DELETE FROM t WHERE id = 3 AND 30 > (SELECT COUNT(*) FROM n)",
         ] {
-            assert_eq!(left(sql), ["n"], "{sql}");
+            assert_eq!(left(sql), ["n"]);
         }
         for (sql, table) in [
             (
@@ -338,7 +338,7 @@ mod tests {
                 "elsewhere",
             ),
         ] {
-            assert_eq!(left(sql), [table], "{sql}");
+            assert_eq!(left(sql), [table]);
         }
     }
 }

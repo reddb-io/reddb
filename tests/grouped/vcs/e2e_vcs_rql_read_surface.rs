@@ -15,15 +15,15 @@ fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
 fn text<'a>(record: &'a UnifiedRecord, field: &str) -> &'a str {
     match record.get(field) {
         Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected text field {field}, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
 fn integer(record: &UnifiedRecord, field: &str) -> i64 {
     match record.get(field) {
         Some(Value::Integer(value)) => *value,
-        Some(Value::UnsignedInteger(value)) => i64::try_from(*value).expect("fits i64"),
-        other => panic!("expected integer field {field}, got {other:?} in {record:?}"),
+        Some(Value::UnsignedInteger(value)) => i64::try_from(*value).expect(""),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
@@ -48,33 +48,28 @@ fn rql_exposes_vcs_refs_commits_status_and_versioned_collections() {
             from: Some(c1.clone()),
             connection_id: 42,
         })
-        .expect("branch");
+        .expect("");
     vcs(&rt)
         .tag(CreateTagInput {
             name: "v1".to_string(),
             target: c1.clone(),
             annotation: None,
         })
-        .expect("tag");
+        .expect("");
     rt.exec("CREATE TABLE versioned_docs (id INT)");
-    vcs(&rt)
-        .set_versioned("versioned_docs", true)
-        .expect("versioned");
+    vcs(&rt).set_versioned("versioned_docs", true).expect("");
     vcs(&rt)
         .checkout(CheckoutInput {
             connection_id: 42,
             target: CheckoutTarget::Branch("feature".to_string()),
             force: false,
         })
-        .expect("checkout");
-    assert!(
-        vcs(&rt)
-            .branch_list()
-            .expect("branch list")
-            .iter()
-            .any(|reference| reference.name == "refs/heads/feature"),
-        "feature branch should exist through the port"
-    );
+        .expect("");
+    assert!(vcs(&rt)
+        .branch_list()
+        .expect("")
+        .iter()
+        .any(|reference| reference.name == "refs/heads/feature"));
 
     set_current_connection_id(42);
     let commits =
@@ -96,20 +91,15 @@ fn rql_exposes_vcs_refs_commits_status_and_versioned_collections() {
             .records
             .iter()
             .any(|record| text(record, "name") == "refs/heads/feature"
-                && text(record, "target") == c1),
-        "expected feature branch in {:?}",
-        branches.result.records
+                && text(record, "target") == c1)
     );
 
     let tags = rt.exec("SELECT name, target FROM red.tags");
-    assert!(
-        tags.result
-            .records
-            .iter()
-            .any(|record| text(record, "name") == "refs/tags/v1" && text(record, "target") == c1),
-        "expected v1 tag in {:?}",
-        tags.result.records
-    );
+    assert!(tags
+        .result
+        .records
+        .iter()
+        .any(|record| text(record, "name") == "refs/tags/v1" && text(record, "target") == c1));
 
     let status = rt.exec("SELECT connection_id, head_ref, head_commit FROM red.status");
     assert_eq!(status.result.records.len(), 1);

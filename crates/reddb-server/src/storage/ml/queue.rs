@@ -432,7 +432,7 @@ mod tests {
         thread::sleep(Duration::from_millis(250));
         let job = q.get(second).unwrap();
         assert_eq!(job.status, MlJobStatus::Cancelled);
-        assert_eq!(ran.load(Ordering::SeqCst), 0, "cancelled job must not run");
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
         q.shutdown();
     }
 

@@ -1105,7 +1105,7 @@ mod first_node_tests {
 
     fn graph_query(sql: &str) -> GraphQuery {
         let QueryExpr::Graph(query) = reddb_rql::modes::parse_multi(sql).unwrap() else {
-            panic!("expected MATCH");
+            panic!();
         };
         query
     }
@@ -1318,10 +1318,7 @@ mod first_node_tests {
             let mut q = graph_query(ONE);
             q.filter = Some(Filter::compare(field, CompareOp::Eq, Value::text(expected)));
             let (result, _) = parity(&mut exec, q);
-            assert!(
-                result.records.iter().any(|row| row.nodes["n"].id == "p0"),
-                "{expected}"
-            );
+            assert!(result.records.iter().any(|row| row.nodes["n"].id == "p0"));
         }
     }
 

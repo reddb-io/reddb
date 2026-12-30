@@ -1007,7 +1007,7 @@ mod streaming_tests {
             .columns
             .iter()
             .find(|column| column.name == "id")
-            .expect("id stats");
+            .expect("");
         assert_eq!(ids.distinct_count, 10);
         assert_eq!(ids.min_value, Some(Value::Integer(0)));
         assert_eq!(ids.max_value, Some(Value::Integer(9)));
@@ -1015,7 +1015,7 @@ mod streaming_tests {
             .columns
             .iter()
             .find(|column| column.name == "optional")
-            .expect("optional stats");
+            .expect("");
         assert_eq!(optional.null_count, 5);
         assert_eq!(optional.distinct_count, 1);
     }
@@ -1032,10 +1032,7 @@ mod streaming_tests {
             .collect::<Vec<_>>();
         let stats = analyze_entity_fields("distinct_rows", &rows);
         let estimate = stats.columns[0].distinct_count;
-        assert!(
-            (47_500..=52_500).contains(&estimate),
-            "unexpected cardinality estimate {estimate}"
-        );
+        assert!((47_500..=52_500).contains(&estimate));
     }
 
     #[test]
@@ -1054,13 +1051,6 @@ mod streaming_tests {
         assert!(column.min_value.is_none());
         assert!(column.max_value.is_none());
         assert_eq!(column.distinct_count, 1);
-        assert!(
-            column
-                .histogram
-                .as_ref()
-                .expect("histogram has a bounded sample")
-                .total_count
-                <= 128
-        );
+        assert!(column.histogram.as_ref().expect("").total_count <= 128);
     }
 }

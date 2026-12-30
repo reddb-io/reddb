@@ -212,7 +212,7 @@ mod tests {
     ) -> Result<bytes::Bytes, QueryBufferError> {
         match runtime.serialize_binary_result(result)? {
             BinaryQueryResponse::Admitted(bytes) => Ok(bytes),
-            BinaryQueryResponse::Existing(_) => panic!("materialized reads must own admission"),
+            BinaryQueryResponse::Existing(_) => panic!(),
         }
     }
 
@@ -388,9 +388,7 @@ mod tests {
                 .used_bytes(MemoryPool::QueryBuffers),
             0
         );
-        runtime
-            .serialize_binary_result(&result)
-            .expect("retry after release");
+        runtime.serialize_binary_result(&result).expect("");
         assert!(
             runtime
                 .memory_accounting()

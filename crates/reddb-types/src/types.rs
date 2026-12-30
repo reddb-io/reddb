@@ -1670,7 +1670,7 @@ mod tests {
             .collect::<Vec<_>>();
         for (key, original) in keys.iter().zip(&shared) {
             let Value::Text(hit) = Value::text(*key) else {
-                panic!("expected text");
+                panic!();
             };
             assert_eq!(hit.as_ref(), *key);
             assert!(Arc::ptr_eq(&hit, original));
@@ -1860,7 +1860,7 @@ mod tests {
             let mut buf = Vec::new();
             write_varint(&mut buf, value);
             let (recovered, _) = read_varint(&buf).unwrap();
-            assert_eq!(value, recovered, "Failed for value {}", value);
+            assert_eq!(value, recovered);
         }
     }
 
@@ -2781,11 +2781,11 @@ mod tests {
         ];
 
         for (data_type, category, display, fixed, indexable, orderable) in cases {
-            assert_eq!(data_type.category(), category, "{data_type:?}");
+            assert_eq!(data_type.category(), category);
             assert_eq!(data_type.to_string(), display);
-            assert_eq!(data_type.fixed_size(), fixed, "{data_type:?}");
-            assert_eq!(data_type.is_indexable(), indexable, "{data_type:?}");
-            assert_eq!(data_type.is_orderable(), orderable, "{data_type:?}");
+            assert_eq!(data_type.fixed_size(), fixed);
+            assert_eq!(data_type.is_indexable(), indexable);
+            assert_eq!(data_type.is_orderable(), orderable);
         }
 
         for preferred in [
@@ -2796,7 +2796,7 @@ mod tests {
             DataType::Boolean,
             DataType::Uuid,
         ] {
-            assert!(preferred.is_preferred(), "{preferred:?}");
+            assert!(preferred.is_preferred());
         }
         assert!(!DataType::Integer.is_preferred());
     }
@@ -2830,7 +2830,7 @@ mod tests {
         ];
 
         for (alias, expected) in aliases {
-            assert_eq!(DataType::from_sql_name(alias), Some(expected), "{alias}");
+            assert_eq!(DataType::from_sql_name(alias), Some(expected));
         }
         assert_eq!(DataType::from_sql_name("definitely_not_a_type"), None);
         assert_eq!(DataType::from_byte(0), None);

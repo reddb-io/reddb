@@ -182,7 +182,7 @@ mod tests {
             expires_at_unix_secs: None,
         });
         let AuthResult::Authenticated { principal, .. } = auth else {
-            panic!("expected authenticated result");
+            panic!();
         };
         assert_eq!(principal, UserId::scoped("acme", "alice"));
     }

@@ -5,7 +5,7 @@ use reddb_types::Value;
 fn text_field<'a>(record: &'a UnifiedRecord, field: &str) -> &'a str {
     match record.get(field) {
         Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected {field} text field, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
@@ -13,7 +13,7 @@ fn uint_field(record: &UnifiedRecord, field: &str) -> u64 {
     match record.get(field) {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected {field} unsigned integer field, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
@@ -22,12 +22,9 @@ fn assert_public_graph_envelope(record: &UnifiedRecord, collection: &str, kind: 
     assert_eq!(text_field(record, "collection"), collection);
     assert_eq!(text_field(record, "kind"), kind);
     assert_eq!(record.get("tenant"), Some(&Value::Null));
-    assert!(record.get("created_at").is_some(), "missing created_at");
-    assert!(record.get("updated_at").is_some(), "missing updated_at");
-    assert!(
-        record.get("red_entity_id").is_none(),
-        "public graph envelope should not expose red_entity_id: {record:?}"
-    );
+    assert!(record.get("created_at").is_some());
+    assert!(record.get("updated_at").is_some());
+    assert!(record.get("red_entity_id").is_none());
     rid
 }
 
@@ -57,8 +54,8 @@ fn graph_node_and_edge_returning_and_reads_use_public_envelope() {
     assert_public_graph_envelope(edge_record, "social", "edge");
     assert_eq!(uint_field(edge_record, "from_rid"), alice_rid);
     assert_eq!(uint_field(edge_record, "to_rid"), bob_rid);
-    assert!(edge_record.get("from").is_none(), "edge exposed from");
-    assert!(edge_record.get("to").is_none(), "edge exposed to");
+    assert!(edge_record.get("from").is_none());
+    assert!(edge_record.get("to").is_none());
 
     let selected_node = exec(&rt, "SELECT * FROM social WHERE label = 'alice'");
     assert_eq!(
@@ -74,11 +71,8 @@ fn graph_node_and_edge_returning_and_reads_use_public_envelope() {
     assert_public_graph_envelope(selected_edge_record, "social", "edge");
     assert_eq!(uint_field(selected_edge_record, "from_rid"), alice_rid);
     assert_eq!(uint_field(selected_edge_record, "to_rid"), bob_rid);
-    assert!(
-        selected_edge_record.get("from").is_none(),
-        "edge exposed from"
-    );
-    assert!(selected_edge_record.get("to").is_none(), "edge exposed to");
+    assert!(selected_edge_record.get("from").is_none());
+    assert!(selected_edge_record.get("to").is_none());
 }
 
 #[test]
@@ -108,13 +102,10 @@ fn graph_identity_and_topology_fields_are_immutable_in_sql_update() {
 
     for sql in statements {
         let err = match rt.execute_query(&sql) {
-            Ok(_) => panic!("{sql} should reject immutable graph fields"),
+            Ok(_) => panic!("{sql}"),
             Err(err) => err,
         };
-        assert!(
-            err.to_string().contains("immutable graph field"),
-            "unexpected error for {sql}: {err}"
-        );
+        assert!(err.to_string().contains("immutable graph field"));
     }
 
     let selected = exec(&rt, "SELECT * FROM immutable_graph WHERE label = 'alice'");

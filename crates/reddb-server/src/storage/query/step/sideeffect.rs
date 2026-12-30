@@ -499,11 +499,8 @@ mod tests {
         let step = StoreStep::new("x".to_string());
         let poison_target = step.clone();
         let _ = std::thread::spawn(move || {
-            let _guard = poison_target
-                .values
-                .write()
-                .expect("store values lock should be acquired");
-            panic!("poison store values lock");
+            let _guard = poison_target.values.write().expect("");
+            panic!();
         })
         .join();
 
@@ -518,11 +515,8 @@ mod tests {
         let step = ProfileStep::new();
         let poison_target = step.clone();
         let _ = std::thread::spawn(move || {
-            let _guard = poison_target
-                .metrics
-                .write()
-                .expect("profile metrics lock should be acquired");
-            panic!("poison profile metrics lock");
+            let _guard = poison_target.metrics.write().expect("");
+            panic!();
         })
         .join();
 

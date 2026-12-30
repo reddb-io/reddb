@@ -1000,16 +1000,15 @@ mod tests {
     fn wal_bytes_on_disk_counts_only_this_timelines_segments() {
         let root = temp_root("wal_bytes");
         let plan = PrimaryReplicaFilePlan::new(&root, TimelineId(1));
-        assert_eq!(plan.wal_bytes_on_disk().expect("no WAL yet"), 0);
+        assert_eq!(plan.wal_bytes_on_disk().expect(""), 0);
 
-        write_bytes_atomically(&plan.wal_segment_path(0), b"abc").expect("first segment");
-        write_bytes_atomically(&plan.wal_segment_path(plan.segment_bytes), b"de")
-            .expect("second segment");
-        write_bytes_atomically(&plan.wal_dir().join("unrelated"), b"extra").expect("other file");
+        write_bytes_atomically(&plan.wal_segment_path(0), b"abc").expect("");
+        write_bytes_atomically(&plan.wal_segment_path(plan.segment_bytes), b"de").expect("");
+        write_bytes_atomically(&plan.wal_dir().join("unrelated"), b"extra").expect("");
         let other = PrimaryReplicaFilePlan::new(&root, TimelineId(2));
-        write_bytes_atomically(&other.wal_segment_path(0), b"other").expect("other timeline");
+        write_bytes_atomically(&other.wal_segment_path(0), b"other").expect("");
 
-        assert_eq!(plan.wal_bytes_on_disk().expect("WAL size"), 5);
+        assert_eq!(plan.wal_bytes_on_disk().expect(""), 5);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1025,7 +1024,7 @@ mod tests {
             });
         for index in 0..5 {
             let path = plan.wal_segment_path(index * plan.segment_bytes);
-            write_bytes_atomically(&path, &[index as u8]).expect("write fake redwal");
+            write_bytes_atomically(&path, &[index as u8]).expect("");
         }
         let catalog = ReplicationSlotCatalog::new(TimelineId(1));
 
@@ -1035,7 +1034,7 @@ mod tests {
                 &[2 * plan.segment_bytes],
                 5 * plan.segment_bytes,
             )
-            .expect("plan retention");
+            .expect("");
 
         assert_eq!(retention.oldest_required_lsn, Some(2 * plan.segment_bytes));
         assert_eq!(retention.retained_bytes_before_prune, 5);
@@ -1065,26 +1064,21 @@ mod tests {
             .map(|(lsn, bytes)| (*lsn, bytes.as_slice()))
             .collect();
         let path = plan.wal_segment_path(1);
-        plan.append_wal_records(&batch_refs)
-            .expect("append 64-record batch");
+        plan.append_wal_records(&batch_refs).expect("");
         for lsn in 65..=80u64 {
             plan.append_wal_record(lsn, format!("single-payload-{lsn}").as_bytes())
-                .expect("append incremental record");
+                .expect("");
         }
-        plan.append_wal_records(&batch_refs[..10])
-            .expect("idempotent prefix retry");
+        plan.append_wal_records(&batch_refs[..10]).expect("");
         let conflict = plan.append_wal_record(10, b"tampered-payload");
-        assert!(
-            conflict.is_err(),
-            "conflicting payload at existing LSN must fail"
-        );
-        let raw = fs::read(&path).expect("read v2 redwal bytes");
+        assert!(conflict.is_err());
+        let raw = fs::read(&path).expect("");
         assert_eq!(&raw[..8], PRIMARY_WAL_SEGMENT_MAGIC);
         assert_eq!(
             u16::from_le_bytes(raw[8..10].try_into().unwrap()),
             PRIMARY_WAL_SEGMENT_APPEND_VERSION
         );
-        let decoded = PrimaryReplicaWalSegment::read_from_path(&path).expect("decode v2 segment");
+        let decoded = PrimaryReplicaWalSegment::read_from_path(&path).expect("");
         assert_eq!(decoded.records.len(), 80);
         assert_eq!(decoded.records[0].lsn, 1);
         assert_eq!(decoded.records[79].lsn, 80);
@@ -1095,14 +1089,9 @@ mod tests {
             f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]).unwrap();
             f.sync_all().unwrap();
         }
-        assert!(
-            PrimaryReplicaWalSegment::read_from_path(&path).is_err(),
-            "strict read must reject a torn tail before recovery"
-        );
-        plan.append_wal_record(81, b"post-crash-81")
-            .expect("cold reopen must truncate torn tail and append record 81");
-        let recovered =
-            PrimaryReplicaWalSegment::read_from_path(&path).expect("decode recovered v2 segment");
+        assert!(PrimaryReplicaWalSegment::read_from_path(&path).is_err());
+        plan.append_wal_record(81, b"post-crash-81").expect("");
+        let recovered = PrimaryReplicaWalSegment::read_from_path(&path).expect("");
         assert_eq!(recovered.records.len(), 81);
         assert_eq!(recovered.records[80].lsn, 81);
         assert_eq!(recovered.records[80].payload, b"post-crash-81");
@@ -1122,17 +1111,16 @@ mod tests {
                 1,
                 b"legacy-v1-rec".to_vec(),
             ))
-            .expect("push v1 record");
-        legacy.write_to_path(&path).expect("write v1 segment");
+            .expect("");
+        legacy.write_to_path(&path).expect("");
 
-        let raw = fs::read(&path).expect("read v1 bytes");
+        let raw = fs::read(&path).expect("");
         assert_eq!(
             u16::from_le_bytes(raw[8..10].try_into().unwrap()),
             PRIMARY_REPLICA_ARTIFACT_VERSION
         );
-        plan.append_wal_record(2, b"new-rec-2")
-            .expect("append on top of v1 segment");
-        let decoded = PrimaryReplicaWalSegment::read_from_path(&path).expect("decode upgraded");
+        plan.append_wal_record(2, b"new-rec-2").expect("");
+        let decoded = PrimaryReplicaWalSegment::read_from_path(&path).expect("");
         assert_eq!(decoded.records.len(), 2);
         assert_eq!(decoded.records[0].payload, b"legacy-v1-rec");
         assert_eq!(decoded.records[1].payload, b"new-rec-2");

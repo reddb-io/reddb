@@ -27,20 +27,19 @@ use reddb_types::Value;
 const TEST_VAULT_CERT: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime boots")
+    RedDBRuntime::in_memory().expect("")
 }
 
 fn rt_with_vault() -> (tempfile::TempDir, RedDBRuntime) {
-    let dir = tempfile::tempdir().expect("vault tempdir");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("vault_taxonomy.rdb");
     let opts = RedDBOptions::persistent(&path)
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
-        .expect("serverless paged profile");
-    let runtime = RedDBRuntime::with_options(opts).expect("vault runtime boots");
-    let pager = runtime.db().store().pager().cloned().expect("pager");
+        .expect("");
+    let runtime = RedDBRuntime::with_options(opts).expect("");
+    let pager = runtime.db().store().pager().cloned().expect("");
     let auth = Arc::new(
-        AuthStore::with_vault_certificate(AuthConfig::default(), pager, TEST_VAULT_CERT)
-            .expect("vault auth store"),
+        AuthStore::with_vault_certificate(AuthConfig::default(), pager, TEST_VAULT_CERT).expect(""),
     );
     auth.ensure_vault_secret_key();
     runtime.set_auth_store(auth);
@@ -64,24 +63,24 @@ fn now_unix_ms() -> u64 {
     u64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("system clock after epoch")
+            .expect("")
             .as_millis(),
     )
-    .expect("unix millis fit u64")
+    .expect("")
 }
 
 fn text_col(row: &reddb_server::storage::query::UnifiedRecord, col: &str) -> String {
     match row.get(col) {
         Some(Value::Text(s)) => s.to_string(),
-        other => panic!("expected text column '{col}', got {other:?}"),
+        other => panic!("{col} {other:?}"),
     }
 }
 
 fn int_col(row: &reddb_server::storage::query::UnifiedRecord, col: &str) -> i64 {
     match row.get(col) {
         Some(Value::Integer(v)) => *v,
-        Some(Value::UnsignedInteger(v)) => i64::try_from(*v).expect("u64 fits i64"),
-        other => panic!("expected integer column '{col}', got {other:?}"),
+        Some(Value::UnsignedInteger(v)) => i64::try_from(*v).expect(""),
+        other => panic!("{col} {other:?}"),
     }
 }
 
@@ -89,7 +88,7 @@ fn uint_col(row: &reddb_server::storage::query::UnifiedRecord, col: &str) -> u64
     match row.get(col) {
         Some(Value::UnsignedInteger(v)) => *v,
         Some(Value::Integer(v)) if *v >= 0 => *v as u64,
-        other => panic!("expected unsigned integer column '{col}', got {other:?}"),
+        other => panic!("{col} {other:?}"),
     }
 }
 
@@ -98,14 +97,14 @@ fn float_col(row: &reddb_server::storage::query::UnifiedRecord, col: &str) -> f6
         Some(Value::Float(v)) => *v,
         Some(Value::Integer(v)) => *v as f64,
         Some(Value::UnsignedInteger(v)) => *v as f64,
-        other => panic!("expected float column '{col}', got {other:?}"),
+        other => panic!("{col} {other:?}"),
     }
 }
 
 fn bool_col(row: &reddb_server::storage::query::UnifiedRecord, col: &str) -> bool {
     match row.get(col) {
         Some(Value::Boolean(v)) => *v,
-        other => panic!("expected bool column '{col}', got {other:?}"),
+        other => panic!("{col} {other:?}"),
     }
 }
 
@@ -115,10 +114,10 @@ fn string_array_col(row: &reddb_server::storage::query::UnifiedRecord, col: &str
             .iter()
             .map(|item| match item {
                 Value::Text(s) => s.to_string(),
-                other => panic!("expected text element in '{col}', got {other:?}"),
+                other => panic!("{col} {other:?}"),
             })
             .collect(),
-        other => panic!("expected array column '{col}', got {other:?}"),
+        other => panic!("{col} {other:?}"),
     }
 }
 
@@ -201,22 +200,14 @@ fn layer1_all_eight_core_models_profiles_and_red_collections_metadata() {
     ];
 
     for (name, exp_model, exp_profile, exp_traits) in expected {
-        let (model, profile, traits) = by_name
-            .get(name)
-            .unwrap_or_else(|| panic!("missing collection '{name}' in red.collections"));
-        assert_eq!(model, exp_model, "wrong model for '{name}'");
-        assert_eq!(profile, exp_profile, "wrong profile for '{name}'");
+        let (model, profile, traits) = by_name.get(name).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(model, exp_model);
+        assert_eq!(profile, exp_profile);
         for required_trait in exp_traits {
-            assert!(
-                traits.iter().any(|t| t == required_trait),
-                "expected trait '{required_trait}' on '{name}', got {traits:?}"
-            );
+            assert!(traits.iter().any(|t| t == required_trait));
         }
         if exp_traits.is_empty() {
-            assert!(
-                traits.is_empty(),
-                "expected empty traits on '{name}', got {traits:?}"
-            );
+            assert!(traits.is_empty());
         }
     }
     let distinct_models: BTreeSet<&str> = by_name.values().map(|(m, _, _)| m.as_str()).collect();
@@ -260,42 +251,39 @@ fn layer1_show_kv_configs_vaults_filter_by_kv_profile() {
     let kv_names = names_of("SHOW KV");
     assert_eq!(
         kv_names,
-        BTreeSet::from(["kv_cache".to_string(), "kv_sessions".to_string()]),
-        "SHOW KV must return only KvProfile::Standard collections"
+        BTreeSet::from(["kv_cache".to_string(), "kv_sessions".to_string()])
     );
     assert_eq!(names_of("SHOW KVS"), kv_names);
 
     let config_names = names_of("SHOW CONFIGS");
     assert_eq!(
         config_names,
-        BTreeSet::from(["cfg_flags".to_string(), "cfg_limits".to_string()]),
-        "SHOW CONFIGS must return only KvProfile::Config collections"
+        BTreeSet::from(["cfg_flags".to_string(), "cfg_limits".to_string()])
     );
 
     let vault_names = names_of("SHOW VAULTS");
     assert_eq!(
         vault_names,
-        BTreeSet::from(["vault_keys".to_string(), "vault_tokens".to_string()]),
-        "SHOW VAULTS must return only KvProfile::Vault collections"
+        BTreeSet::from(["vault_keys".to_string(), "vault_tokens".to_string()])
     );
 }
 
 #[test]
 fn layer1_legacy_decode_compat_and_mixed_fail_closed_rejection() {
     assert_eq!(
-        collection_model_from_str("config").expect("legacy config"),
+        collection_model_from_str("config").expect(""),
         CollectionModel::Kv(KvProfile::Config)
     );
     assert_eq!(
-        collection_model_from_str("vault").expect("legacy vault"),
+        collection_model_from_str("vault").expect(""),
         CollectionModel::Kv(KvProfile::Vault)
     );
     assert_eq!(
-        collection_model_from_str("metrics").expect("legacy metrics"),
+        collection_model_from_str("metrics").expect(""),
         CollectionModel::TimeSeries(TimeSeriesProfile::Metrics)
     );
     assert_eq!(
-        collection_model_from_str("time_series").expect("legacy time_series"),
+        collection_model_from_str("time_series").expect(""),
         CollectionModel::TimeSeries(TimeSeriesProfile::Standard)
     );
     let canonical_models = [
@@ -316,7 +304,7 @@ fn layer1_legacy_decode_compat_and_mixed_fail_closed_rejection() {
     for model in canonical_models {
         let (wire_model, wire_profile) = collection_model_to_persisted(model);
         let decoded = collection_model_from_persisted(wire_model, wire_profile)
-            .unwrap_or_else(|e| panic!("round-trip failed for {model:?}: {e}"));
+            .unwrap_or_else(|e| panic!("{model:?} {e}"));
         assert_eq!(decoded, model);
     }
     for (model, bad_profile) in [
@@ -327,49 +315,36 @@ fn layer1_legacy_decode_compat_and_mixed_fail_closed_rejection() {
         ("timeseries", "tree"),
         ("stream", "ledger"),
     ] {
-        assert!(
-            collection_model_from_persisted(model, Some(bad_profile)).is_err(),
-            "expected mismatched ({model}, {bad_profile}) to fail closed"
-        );
+        assert!(collection_model_from_persisted(model, Some(bad_profile)).is_err());
     }
     let mixed_err = collection_model_from_str("mixed").expect_err("mixed must fail closed");
-    assert!(
-        mixed_err.to_string().contains("retired") && mixed_err.to_string().contains("0087"),
-        "unexpected mixed decode error: {mixed_err}"
-    );
+    assert!(mixed_err.to_string().contains("retired") && mixed_err.to_string().contains("0087"));
 
     let sample_rt = rt();
     exec(&sample_rt, "CREATE TABLE legacy_mixed (id INT)");
     let base_contract = sample_rt
         .db()
         .collection_contract("legacy_mixed")
-        .expect("contract exists");
+        .expect("");
     let mut contract_json = collection_contract_to_json(&base_contract);
     contract_json["declared_model"] = reddb_types::json::Value::String("mixed".into());
     let json_err = collection_contract_from_json(&contract_json)
         .expect_err("contract JSON with declared_model='mixed' must fail closed");
-    assert!(
-        json_err.to_string().contains("mixed"),
-        "unexpected contract JSON mixed error: {json_err}"
-    );
+    assert!(json_err.to_string().contains("mixed"));
     for retired in ["hll", "sketch", "filter"] {
         let err = collection_model_from_str(retired)
             .expect_err("retired probabilistic model must fail closed");
-        assert!(
-            err.to_string().contains("red.sketches"),
-            "expected red.sketches message for {retired}, got {err}"
-        );
+        assert!(err.to_string().contains("red.sketches"));
     }
 }
 
 #[test]
 fn layer1_blockchain_and_vector_turbo_persist_on_contract_without_red_config_pollution() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let db_path = dir.path().join("adr0087_contract.rdb");
 
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path))
-            .expect("open persistent runtime");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
         exec(&rt, "CREATE COLLECTION ledger_persist KIND blockchain");
         exec(
             &rt,
@@ -386,22 +361,13 @@ fn layer1_blockchain_and_vector_turbo_persist_on_contract_without_red_config_pol
         let kind_markers = red_config_keys_matching(&rt, |k| {
             k.starts_with("collection.") && k.ends_with(".kind")
         });
-        assert!(
-            kind_markers.is_empty(),
-            "unexpected collection.<name>.kind pollution in red.config: {kind_markers:?}"
-        );
+        assert!(kind_markers.is_empty());
 
-        let ledger_contract = rt
-            .db()
-            .collection_contract("ledger_persist")
-            .expect("ledger contract");
+        let ledger_contract = rt.db().collection_contract("ledger_persist").expect("");
         assert_eq!(ledger_contract.declared_model, CollectionModel::LEDGER);
         assert!(ledger_contract.is_ledger());
 
-        let turbo_contract = rt
-            .db()
-            .collection_contract("turbo_persist")
-            .expect("turbo contract");
+        let turbo_contract = rt.db().collection_contract("turbo_persist").expect("");
         assert_eq!(turbo_contract.declared_model, CollectionModel::Vector);
         assert_eq!(
             turbo_contract.vector_index_strategy,
@@ -409,29 +375,25 @@ fn layer1_blockchain_and_vector_turbo_persist_on_contract_without_red_config_pol
         );
         assert!(turbo_contract.is_vector_turbo());
 
-        rt.checkpoint().expect("checkpoint persistent db");
+        rt.checkpoint().expect("");
     }
-    let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path))
-        .expect("reopen persistent runtime");
+    let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
 
     let kind_markers = red_config_keys_matching(&reopened, |k| {
         k.starts_with("collection.") && k.ends_with(".kind")
     });
-    assert!(
-        kind_markers.is_empty(),
-        "unexpected red.config kind pollution after reopen: {kind_markers:?}"
-    );
+    assert!(kind_markers.is_empty());
 
     let ledger_contract = reopened
         .db()
         .collection_contract("ledger_persist")
-        .expect("ledger contract after reopen");
+        .expect("");
     assert_eq!(ledger_contract.declared_model, CollectionModel::LEDGER);
 
     let turbo_contract = reopened
         .db()
         .collection_contract("turbo_persist")
-        .expect("turbo contract after reopen");
+        .expect("");
     assert_eq!(
         turbo_contract.vector_index_strategy,
         VectorIndexStrategy::Turbo
@@ -452,21 +414,18 @@ fn layer1_blockchain_and_vector_turbo_persist_on_contract_without_red_config_pol
             ),
         );
     }
-    let (lm, lp, lt) = found.get("ledger_persist").expect("ledger in catalog");
+    let (lm, lp, lt) = found.get("ledger_persist").expect("");
     assert_eq!((lm.as_str(), lp.as_str()), ("table", "ledger"));
-    assert!(lt.contains(&"append_only".to_string()), "{lt:?}");
+    assert!(lt.contains(&"append_only".to_string()));
 
-    let (tm, tp, tt) = found.get("turbo_persist").expect("turbo in catalog");
+    let (tm, tp, tt) = found.get("turbo_persist").expect("");
     assert_eq!((tm.as_str(), tp.as_str()), ("vector", "standard"));
-    assert!(tt.contains(&"turbo".to_string()), "{tt:?}");
+    assert!(tt.contains(&"turbo".to_string()));
     let rows = exec(&reopened, "SELECT * FROM ledger_persist");
     assert_eq!(rows.result.records.len(), 2);
     let update_err =
         reopened.exec_err("UPDATE ledger_persist SET actor = 'mallory' WHERE actor = 'alice'");
-    assert!(
-        matches!(update_err, RedDBError::InvalidOperation(_)),
-        "unexpected update error: {update_err:?}"
-    );
+    assert!(matches!(update_err, RedDBError::InvalidOperation(_)));
     let vec_rows = exec(&reopened, "SELECT * FROM turbo_persist");
     assert_eq!(vec_rows.result.records.len(), 1);
 }
@@ -536,53 +495,27 @@ fn layer2_universal_ttl_expiration_across_table_document_kv_vector_and_queue() {
     let tbl_rows = exec(&rt, "SELECT label FROM ttl_tbl").result.records;
     assert_eq!(tbl_rows.len(), 1);
     assert_eq!(text_col(&tbl_rows[0], "label"), "live");
-    assert_eq!(
-        visible_entity_count(&rt, "ttl_tbl"),
-        1,
-        "expired table row must be physically swept"
-    );
+    assert_eq!(visible_entity_count(&rt, "ttl_tbl"), 1);
 
-    assert_eq!(
-        visible_entity_count(&rt, "ttl_docs"),
-        1,
-        "expired document must be physically swept"
-    );
+    assert_eq!(visible_entity_count(&rt, "ttl_docs"), 1);
 
     let kv_expired = exec(&rt, "KV GET ttl_kv.k_expired");
     assert!(
         kv_expired.result.records.is_empty()
-            || matches!(kv_expired.result.records[0].get("value"), Some(Value::Null)),
-        "expired KV key should be gone: {:?}",
-        kv_expired.result.records
+            || matches!(kv_expired.result.records[0].get("value"), Some(Value::Null))
     );
     let kv_live = exec(&rt, "KV GET ttl_kv.k_live");
     assert_eq!(kv_live.result.records.len(), 1);
     assert_eq!(text_col(&kv_live.result.records[0], "value"), "stay");
-    assert_eq!(
-        visible_entity_count(&rt, "ttl_kv"),
-        1,
-        "expired KV entry must be physically swept"
-    );
+    assert_eq!(visible_entity_count(&rt, "ttl_kv"), 1);
 
     let vec_rows = exec(&rt, "SELECT content FROM ttl_vecs").result.records;
     assert_eq!(vec_rows.len(), 1);
     assert_eq!(text_col(&vec_rows[0], "content"), "live");
-    assert_eq!(
-        visible_entity_count(&rt, "ttl_vecs"),
-        1,
-        "expired vector must be physically swept"
-    );
+    assert_eq!(visible_entity_count(&rt, "ttl_vecs"), 1);
 
-    assert_eq!(
-        visible_entity_count(&rt, "ttl_q_exp"),
-        0,
-        "expired queue message must be physically swept"
-    );
-    assert_eq!(
-        visible_entity_count(&rt, "ttl_q_keep"),
-        1,
-        "non-expiring queue message must survive"
-    );
+    assert_eq!(visible_entity_count(&rt, "ttl_q_exp"), 0);
+    assert_eq!(visible_entity_count(&rt, "ttl_q_keep"), 1);
 }
 
 #[test]
@@ -598,11 +531,11 @@ fn layer2_timeseries_hypertable_o1_chunk_drop_and_stream_ordered_retention_sweep
     rt.db()
         .hypertables()
         .route("ts_o1", old_chunk_ns)
-        .expect("old chunk");
+        .expect("");
     rt.db()
         .hypertables()
         .route("ts_o1", fresh_chunk_ns)
-        .expect("fresh chunk");
+        .expect("");
     assert_eq!(rt.db().hypertables().show_chunks("ts_o1").len(), 2);
     exec(&rt, "CREATE COLLECTION audit_stream KIND stream");
     let old_1 = now.saturating_sub(60_000);
@@ -622,11 +555,7 @@ fn layer2_timeseries_hypertable_o1_chunk_drop_and_stream_ordered_retention_sweep
     }
     exec(&rt, "ALTER COLLECTION audit_stream SET RETENTION 5 s");
     rt.sweep_retention_tick(64);
-    assert_eq!(
-        rt.db().hypertables().show_chunks("ts_o1").len(),
-        1,
-        "expected expired hypertable chunk to drop in O(1)"
-    );
+    assert_eq!(rt.db().hypertables().show_chunks("ts_o1").len(), 1);
     let stream_rows = exec(
         &rt,
         "SELECT payload FROM audit_stream ORDER BY created_at ASC",
@@ -646,26 +575,17 @@ fn layer2_ledger_immutability_guard_rejects_ttl_and_retention() {
     exec(&rt, "CREATE COLLECTION ledger_guard KIND blockchain");
 
     let ttl_err = rt.exec_err("INSERT INTO ledger_guard (event) VALUES ('a') WITH TTL 60s");
-    assert!(
-        matches!(ttl_err, RedDBError::InvalidOperation(ref m) if m.contains("hash chain")),
-        "unexpected WITH TTL error: {ttl_err:?}"
-    );
+    assert!(matches!(ttl_err, RedDBError::InvalidOperation(ref m) if m.contains("hash chain")));
 
     let exp_err =
         rt.exec_err("INSERT INTO ledger_guard (event) VALUES ('a') WITH EXPIRES AT 9999999999000");
-    assert!(
-        matches!(exp_err, RedDBError::InvalidOperation(ref m) if m.contains("hash chain")),
-        "unexpected WITH EXPIRES AT error: {exp_err:?}"
-    );
+    assert!(matches!(exp_err, RedDBError::InvalidOperation(ref m) if m.contains("hash chain")));
 
     let ret_err = rt.exec_err("ALTER COLLECTION ledger_guard SET RETENTION 7 d");
-    assert!(
-        matches!(ret_err, RedDBError::InvalidOperation(ref m) if m.contains("hash chain")),
-        "unexpected SET RETENTION error: {ret_err:?}"
-    );
+    assert!(matches!(ret_err, RedDBError::InvalidOperation(ref m) if m.contains("hash chain")));
     exec(&rt, "INSERT INTO ledger_guard (event) VALUES ('valid')");
     let rows = exec(&rt, "SELECT * FROM ledger_guard");
-    assert_eq!(rows.result.records.len(), 2, "genesis + 1 valid block");
+    assert_eq!(rows.result.records.len(), 2);
 }
 
 #[test]
@@ -703,11 +623,7 @@ fn layer2_graph_node_ttl_expiry_cascades_both_outgoing_and_incoming_incident_edg
 
     let _ = rt.sweep_individual_ttl_tick(64);
 
-    let manager = rt
-        .db()
-        .store()
-        .get_collection("dep_graph")
-        .expect("dep_graph exists");
+    let manager = rt.db().store().get_collection("dep_graph").expect("");
     let mut node_id_to_label = BTreeMap::new();
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
@@ -734,8 +650,7 @@ fn layer2_graph_node_ttl_expiry_cascades_both_outgoing_and_incoming_incident_edg
         .collect();
     assert_eq!(
         resolved_edges,
-        vec![("core_a".to_string(), "core_b".to_string())],
-        "no dangling edges may remain after node expiry"
+        vec![("core_a".to_string(), "core_b".to_string())]
     );
 }
 
@@ -763,17 +678,15 @@ fn full_slot_wire_range(
 fn commit_catalog_events(cp_log: &FileControlPlaneLog, term: u64, events: &[ClusterCatalogEvent]) {
     let mut last = None;
     for event in events {
-        let payload = serde_json::to_vec(event).expect("serialize cluster catalog event");
+        let payload = serde_json::to_vec(event).expect("");
         last = Some(
             cp_log
                 .append(term, DurableControlPlaneKind::OwnershipTransition, payload)
-                .expect("append control plane event"),
+                .expect(""),
         );
     }
     if let Some(entry) = last {
-        cp_log
-            .commit_entry(&entry)
-            .expect("commit control plane entries");
+        cp_log.commit_entry(&entry).expect("");
     }
 }
 
@@ -818,24 +731,22 @@ fn attach_two_node_coordinator(
     .with_replication_factor(2)
     .with_ranges_per_collection(1);
     let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
-    coordinator
-        .attach_runtime(rt.clone(), handle)
-        .expect("attach coordinator");
+    coordinator.attach_runtime(rt.clone(), handle).expect("");
     (supervisor, coordinator)
 }
 
 #[test]
 fn layer2_cluster_range_owner_only_sweep_guard_skips_mirrors_and_runs_on_owner() {
-    let dir = tempfile::tempdir().expect("cluster guard tempdir");
+    let dir = tempfile::tempdir().expect("");
     let db_path = dir.path().join("node1.rdb");
     let cp_path = dir.path().join("control_plane.log");
 
     let tokio_rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .expect("tokio runtime");
+        .expect("");
 
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("open runtime");
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
     let (supervisor, coordinator) = attach_two_node_coordinator(&rt, tokio_rt.handle().clone());
     let cp_log = FileControlPlaneLog::new(&cp_path);
     commit_catalog_events(
@@ -884,56 +795,32 @@ fn layer2_cluster_range_owner_only_sweep_guard_skips_mirrors_and_runs_on_owner()
             "ht_guarded",
             now.saturating_sub(120_000).saturating_mul(1_000_000),
         )
-        .expect("old chunk");
+        .expect("");
     rt.db()
         .hypertables()
         .route("ht_guarded", now.saturating_mul(1_000_000))
-        .expect("fresh chunk");
+        .expect("");
     assert_eq!(rt.db().hypertables().show_chunks("ht_guarded").len(), 2);
 
-    assert!(
-        !coordinator.local_node_owns_collection_range("ttl_guarded", None),
-        "node-1 must be a hot mirror for ttl_guarded"
-    );
-    assert!(
-        !coordinator.local_node_owns_collection_range("ht_guarded", None),
-        "node-1 must be a hot mirror for ht_guarded"
-    );
+    assert!(!coordinator.local_node_owns_collection_range("ttl_guarded", None));
+    assert!(!coordinator.local_node_owns_collection_range("ht_guarded", None));
     let sample_entity = rt
         .db()
         .store()
         .get_collection("ttl_guarded")
-        .expect("ttl_guarded collection exists")
+        .expect("")
         .query_all(|_| true)
         .into_iter()
         .next()
-        .expect("row present");
-    assert!(
-        !coordinator.local_node_owns_entity("ttl_guarded", &sample_entity),
-        "hot mirror must not claim entity ownership"
-    );
+        .expect("");
+    assert!(!coordinator.local_node_owns_entity("ttl_guarded", &sample_entity));
     let mirror_swept = rt.sweep_individual_ttl_tick(64);
-    assert_eq!(
-        mirror_swept, 0,
-        "hot mirror must never locally sweep expired TTL rows"
-    );
-    assert_eq!(
-        visible_entity_count(&rt, "ttl_guarded"),
-        1,
-        "mirror row must remain physically untouched until owner replicates delete"
-    );
+    assert_eq!(mirror_swept, 0);
+    assert_eq!(visible_entity_count(&rt, "ttl_guarded"), 1);
 
-    assert_eq!(
-        rt.db().hypertables().show_chunks("ht_guarded").len(),
-        2,
-        "both chunks must still be present before the manual sweep"
-    );
+    assert_eq!(rt.db().hypertables().show_chunks("ht_guarded").len(), 2);
     rt.sweep_retention_tick(64);
-    assert_eq!(
-        rt.db().hypertables().show_chunks("ht_guarded").len(),
-        2,
-        "hot mirror must never locally drop expired hypertable chunks"
-    );
+    assert_eq!(rt.db().hypertables().show_chunks("ht_guarded").len(), 2);
     commit_catalog_events(
         &cp_log,
         2,
@@ -952,18 +839,10 @@ fn layer2_cluster_range_owner_only_sweep_guard_skips_mirrors_and_runs_on_owner()
     assert!(coordinator.local_node_owns_entity("ttl_guarded", &sample_entity));
     assert!(coordinator.local_node_owns_collection_range("ht_guarded", None));
     let _ = rt.sweep_individual_ttl_tick(64);
-    assert_eq!(
-        visible_entity_count(&rt, "ttl_guarded"),
-        0,
-        "expired row must be physically deleted on owner after sweep"
-    );
+    assert_eq!(visible_entity_count(&rt, "ttl_guarded"), 0);
 
     rt.sweep_retention_tick(64);
-    assert_eq!(
-        rt.db().hypertables().show_chunks("ht_guarded").len(),
-        1,
-        "range owner must drop expired hypertable chunk in O(1)"
-    );
+    assert_eq!(rt.db().hypertables().show_chunks("ht_guarded").len(), 1);
 
     supervisor.stop();
 }
@@ -1017,26 +896,17 @@ fn layer3_approx_count_distinct_empty_nulls_group_by_and_high_cardinality() {
     assert_eq!(grouped.result.records.len(), 2);
     assert_eq!(text_col(&grouped.result.records[0], "region"), "eu");
     let eu_uv = int_col(&grouped.result.records[0], "uv");
-    assert!(
-        (190..=210).contains(&eu_uv),
-        "expected ~200 distinct EU users (NULLs & dupes ignored), got {eu_uv}"
-    );
+    assert!((190..=210).contains(&eu_uv));
 
     assert_eq!(text_col(&grouped.result.records[1], "region"), "us");
     let us_uv = int_col(&grouped.result.records[1], "uv");
-    assert!(
-        (1_730..=1_870).contains(&us_uv),
-        "expected ~1800 distinct US users within HLL error bounds, got {us_uv}"
-    );
+    assert!((1_730..=1_870).contains(&us_uv));
     let global = exec(
         &rt,
         "SELECT APPROX_COUNT_DISTINCT(user_id) AS total_uv FROM visits",
     );
     let total_uv = int_col(&global.result.records[0], "total_uv");
-    assert!(
-        (1_920..=2_080).contains(&total_uv),
-        "expected ~2000 total distinct users within ±4%, got {total_uv}"
-    );
+    assert!((1_920..=2_080).contains(&total_uv));
 }
 
 #[test]
@@ -1088,11 +958,8 @@ fn layer3_approx_percentile_empty_nulls_group_by_skewed_and_quantile_bounds() {
     assert_eq!(text_col(fast, "tier"), "fast");
     let fast_p50 = float_col(fast, "p50");
     let fast_p99 = float_col(fast, "p99");
-    assert!((40.0..=60.0).contains(&fast_p50), "fast p50={fast_p50}");
-    assert!(
-        (480.0..=504.0).contains(&fast_p99),
-        "fast p99 should reflect heavy tail spike, got {fast_p99}"
-    );
+    assert!((40.0..=60.0).contains(&fast_p50));
+    assert!((480.0..=504.0).contains(&fast_p99));
     let null_only = &grouped.result.records[1];
     assert_eq!(text_col(null_only, "tier"), "null_only");
     assert_eq!(null_only.get("p50"), Some(&Value::Null));
@@ -1102,8 +969,8 @@ fn layer3_approx_percentile_empty_nulls_group_by_skewed_and_quantile_bounds() {
     assert_eq!(text_col(slow, "tier"), "slow");
     let slow_p50 = float_col(slow, "p50");
     let slow_p95 = float_col(slow, "p95");
-    assert!((1090.0..=1110.0).contains(&slow_p50), "slow p50={slow_p50}");
-    assert!((1180.0..=1200.0).contains(&slow_p95), "slow p95={slow_p95}");
+    assert!((1090.0..=1110.0).contains(&slow_p50));
+    assert!((1180.0..=1200.0).contains(&slow_p95));
     let bounds = exec(
         &rt,
         "SELECT APPROX_PERCENTILE(ms, 0.0) AS q0, \
@@ -1248,23 +1115,11 @@ fn layer3_composable_multi_tier_hll_and_tdigest_rollups_match_direct_raw_scan() 
     let rolled_p50 = float_col(&rolled.result.records[0], "p50");
     let rolled_p95 = float_col(&rolled.result.records[0], "p95");
     let rolled_p99 = float_col(&rolled.result.records[0], "p99");
-    assert_eq!(
-        rolled_uv, direct_uv,
-        "multi-tier HLL rollup must exactly match direct raw HLL scan"
-    );
-    assert!((355..=395).contains(&rolled_uv), "rolled_uv={rolled_uv}");
-    assert!(
-        (rolled_p50 - direct_p50).abs() <= 15.0,
-        "rolled p50 ({rolled_p50}) vs direct ({direct_p50})"
-    );
-    assert!(
-        (rolled_p95 - direct_p95).abs() <= 15.0,
-        "rolled p95 ({rolled_p95}) vs direct ({direct_p95})"
-    );
-    assert!(
-        (rolled_p99 - direct_p99).abs() <= 10.0,
-        "rolled p99 ({rolled_p99}) vs direct ({direct_p99})"
-    );
+    assert_eq!(rolled_uv, direct_uv);
+    assert!((355..=395).contains(&rolled_uv));
+    assert!((rolled_p50 - direct_p50).abs() <= 15.0);
+    assert!((rolled_p95 - direct_p95).abs() <= 15.0);
+    assert!((rolled_p99 - direct_p99).abs() <= 10.0);
 }
 
 #[test]
@@ -1310,26 +1165,23 @@ fn layer4_red_sketches_lifecycle_isolation_and_dml_rejection() {
         );
     }
 
-    let (hk, he, hm, hp) = sketch_map.get("uv_sketch").expect("uv_sketch listed");
+    let (hk, he, hm, hp) = sketch_map.get("uv_sketch").expect("");
     assert_eq!(hk, "hll");
     assert_eq!(*he, 3);
     assert!(*hm > 0);
-    assert!(hp.contains("precision=12"), "unexpected hll params: {hp}");
+    assert!(hp.contains("precision=12"));
 
-    let (sk, se, sm, sp) = sketch_map.get("freq_sketch").expect("freq_sketch listed");
+    let (sk, se, sm, sp) = sketch_map.get("freq_sketch").expect("");
     assert_eq!(sk, "sketch");
     assert_eq!(*se, 9);
     assert!(*sm > 0);
-    assert!(
-        sp.contains("width=512") && sp.contains("depth=4"),
-        "unexpected sketch params: {sp}"
-    );
+    assert!(sp.contains("width=512") && sp.contains("depth=4"));
 
-    let (fk, fe, fm, fp) = sketch_map.get("seen_filter").expect("seen_filter listed");
+    let (fk, fe, fm, fp) = sketch_map.get("seen_filter").expect("");
     assert_eq!(fk, "filter");
     assert_eq!(*fe, 2);
     assert!(*fm > 0);
-    assert!(fp.contains("capacity="), "unexpected filter params: {fp}");
+    assert!(fp.contains("capacity="));
     let sketch_names = ["uv_sketch", "freq_sketch", "seen_filter"];
     let user_colls = exec(
         &rt,
@@ -1337,26 +1189,17 @@ fn layer4_red_sketches_lifecycle_isolation_and_dml_rejection() {
     );
     for row in &user_colls.result.records {
         let name = text_col(row, "name");
-        assert!(
-            !sketch_names.contains(&name.as_str()),
-            "sketch '{name}' leaked into user red.collections"
-        );
+        assert!(!sketch_names.contains(&name.as_str()));
     }
     let show_colls = exec(&rt, "SHOW COLLECTIONS");
     for row in &show_colls.result.records {
         let name = text_col(row, "name");
-        assert!(
-            !sketch_names.contains(&name.as_str()),
-            "sketch '{name}' leaked into SHOW COLLECTIONS"
-        );
+        assert!(!sketch_names.contains(&name.as_str()));
     }
     let after_config_keys: BTreeSet<String> = red_config_keys_matching(&rt, |_| true)
         .into_iter()
         .collect();
-    assert_eq!(
-        after_config_keys, baseline_config_keys,
-        "creating/mutating sketches must not write any keys to red.config"
-    );
+    assert_eq!(after_config_keys, baseline_config_keys);
     let legacy_state_keys = red_config_keys_matching(&rt, |k| {
         k.starts_with("probabilistic.hll.")
             || k.starts_with("probabilistic.sketch.")
@@ -1366,27 +1209,21 @@ fn layer4_red_sketches_lifecycle_isolation_and_dml_rejection() {
             || k.contains("freq_sketch")
             || k.contains("seen_filter")
     });
-    assert!(
-        legacy_state_keys.is_empty(),
-        "sketches must not write legacy probabilistic state keys to red.config: {legacy_state_keys:?}"
-    );
+    assert!(legacy_state_keys.is_empty());
     for sketch_name in sketch_names {
         let ins_err = rt.exec_err(&format!("INSERT INTO {sketch_name} (a) VALUES ('x')"));
         assert!(
-            matches!(ins_err, RedDBError::InvalidOperation(ref m) if m.contains("red.sketches")),
-            "unexpected INSERT error for {sketch_name}: {ins_err:?}"
+            matches!(ins_err, RedDBError::InvalidOperation(ref m) if m.contains("red.sketches"))
         );
 
         let upd_err = rt.exec_err(&format!("UPDATE {sketch_name} SET a = 'y'"));
         assert!(
-            matches!(upd_err, RedDBError::InvalidOperation(ref m) if m.contains("red.sketches")),
-            "unexpected UPDATE error for {sketch_name}: {upd_err:?}"
+            matches!(upd_err, RedDBError::InvalidOperation(ref m) if m.contains("red.sketches"))
         );
 
         let del_err = rt.exec_err(&format!("DELETE FROM {sketch_name}"));
         assert!(
-            matches!(del_err, RedDBError::InvalidOperation(ref m) if m.contains("red.sketches")),
-            "unexpected DELETE error for {sketch_name}: {del_err:?}"
+            matches!(del_err, RedDBError::InvalidOperation(ref m) if m.contains("red.sketches"))
         );
     }
     exec(&rt, "DROP HLL uv_sketch");
@@ -1394,21 +1231,16 @@ fn layer4_red_sketches_lifecycle_isolation_and_dml_rejection() {
     exec(&rt, "DROP FILTER seen_filter");
 
     let after_drop = exec(&rt, "SELECT * FROM red.sketches");
-    assert!(
-        after_drop.result.records.is_empty(),
-        "red.sketches must be empty after DROP: {:?}",
-        after_drop.result.records
-    );
+    assert!(after_drop.result.records.is_empty());
 }
 
 #[test]
 fn layer4_red_sketches_survive_persistent_checkpoint_and_reopen() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let db_path = dir.path().join("adr0087_sketches.rdb");
 
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path))
-            .expect("open persistent runtime");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
         exec(&rt, "CREATE HLL durable_hll PRECISION 14");
         exec(&rt, "HLL ADD durable_hll 'alpha' 'beta' 'gamma' 'delta'");
         exec(&rt, "CREATE SKETCH durable_cms WIDTH 256 DEPTH 4");
@@ -1416,10 +1248,9 @@ fn layer4_red_sketches_survive_persistent_checkpoint_and_reopen() {
         exec(&rt, "CREATE FILTER durable_cf CAPACITY 512");
         exec(&rt, "FILTER ADD durable_cf 'key-99'");
 
-        rt.checkpoint().expect("checkpoint sketches");
+        rt.checkpoint().expect("");
     }
-    let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path))
-        .expect("reopen persistent runtime");
+    let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
 
     let hll = exec(&reopened, "HLL COUNT durable_hll");
     assert_eq!(uint_col(&hll.result.records[0], "count"), 4);
@@ -1448,11 +1279,7 @@ fn layer4_red_sketches_survive_persistent_checkpoint_and_reopen() {
         &reopened,
         "SELECT name FROM red.collections WHERE internal = false",
     );
-    assert!(
-        user_colls.result.records.is_empty(),
-        "no sketch should appear as a user collection after reopen: {:?}",
-        user_colls.result.records
-    );
+    assert!(user_colls.result.records.is_empty());
     let cfg_pollution = red_config_keys_matching(&reopened, |k| {
         k.starts_with("probabilistic.hll.")
             || k.starts_with("probabilistic.sketch.")
@@ -1462,8 +1289,5 @@ fn layer4_red_sketches_survive_persistent_checkpoint_and_reopen() {
             || k.contains("durable_cms")
             || k.contains("durable_cf")
     });
-    assert!(
-        cfg_pollution.is_empty(),
-        "no probabilistic sketch state keys in red.config after reopen: {cfg_pollution:?}"
-    );
+    assert!(cfg_pollution.is_empty());
 }

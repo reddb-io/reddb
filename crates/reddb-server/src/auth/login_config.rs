@@ -498,11 +498,7 @@ mod tests {
     }
 
     fn source(resolved: &Resolved, key: &str) -> (String, SettingSource) {
-        let effective = resolved
-            .effective
-            .iter()
-            .find(|e| e.key == key)
-            .expect("setting listed");
+        let effective = resolved.effective.iter().find(|e| e.key == key).expect("");
         (effective.value.clone(), effective.source)
     }
 
@@ -517,7 +513,7 @@ mod tests {
                 Value::text("ture"),
             ] {
                 let error = validate(key, &value).expect_err(key);
-                assert!(error.contains("--require-auth"), "{error}");
+                assert!(error.contains("--require-auth"));
             }
             for value in [
                 Value::Boolean(false),
@@ -525,7 +521,7 @@ mod tests {
                 Value::text(" Off "),
                 Value::Null,
             ] {
-                assert_eq!(validate(key, &value), Ok(()), "{key} {value:?}");
+                assert_eq!(validate(key, &value), Ok(()));
             }
         }
         assert_eq!(validate("auth.other", &Value::Boolean(true)), Ok(()));
@@ -598,20 +594,12 @@ mod tests {
                 ("auth.login.ban.max_retry", Value::Integer(-1)),
             ],
         );
-        assert_eq!(
-            resolved.limiter.principal.burst,
-            r::DEFAULT_PRINCIPAL_BURST,
-            "bad env -> locked at the default, not the config value"
-        );
+        assert_eq!(resolved.limiter.principal.burst, r::DEFAULT_PRINCIPAL_BURST);
         assert_eq!(
             source(&resolved, "auth.login.principal.burst"),
             ("10".to_string(), SettingSource::EnvInvalid)
         );
-        assert_eq!(
-            resolved.guard.source.max_retry,
-            g::DEFAULT_SOURCE_MAX_RETRY,
-            "bad config -> default"
-        );
+        assert_eq!(resolved.guard.source.max_retry, g::DEFAULT_SOURCE_MAX_RETRY);
     }
 
     #[test]
@@ -619,12 +607,9 @@ mod tests {
         let ok = |key: &str, value: Value| validate(key, &value).expect(key);
         let bad = |key: &str, value: Value| {
             let error = validate(key, &value).expect_err(key);
-            assert!(
-                error
-                    .to_ascii_lowercase()
-                    .contains(&key.to_ascii_lowercase()),
-                "{error}"
-            );
+            assert!(error
+                .to_ascii_lowercase()
+                .contains(&key.to_ascii_lowercase()));
         };
         ok("auth.login.principal.burst", Value::Integer(0));
         bad("auth.login.principal.burst", Value::Integer(-1));

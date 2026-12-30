@@ -426,11 +426,7 @@ mod tests {
         drop(handle);
         assert!(!reg.is_running());
         let drops = backend.drops();
-        assert!(
-            drops.len() >= 2,
-            "expected >= 2 sweep cycles, got {}",
-            drops.len()
-        );
+        assert!(drops.len() >= 2);
     }
 
     #[test]

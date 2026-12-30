@@ -628,13 +628,13 @@ mod tests {
             let got = replay_ok.arrive(Step::new(0, point, 0));
             assert_eq!(got, trace.decisions[idx].1);
         }
-        replay_ok.verify_complete().expect("exact replay must pass");
+        replay_ok.verify_complete().expect("");
         let replay_bad = ReplaySchedule::from_trace(&trace);
         let _ = replay_bad.arrive(Step::new(0, Point::MirrorStaged, 0));
         let err = replay_bad
             .verify_complete()
             .expect_err("divergent replay must fail");
-        assert!(err.contains("diverged"), "unexpected error: {err}");
+        assert!(err.contains("diverged"));
     }
 
     #[test]
@@ -667,15 +667,15 @@ mod tests {
             );
         });
         ctrl.expect_and_decide(Step::new(1, Point::ProofReady, 0), Decision::Continue)
-            .expect("step a1");
+            .expect("");
         ctrl.wait_for_parked(Step::new(1, Point::BeforeVisibility, 0))
-            .expect("wait a1 finished");
+            .expect("");
         ctrl.expect_and_decide(Step::new(0, Point::BeforeCutover, 0), Decision::Continue)
-            .expect("step a0 cutover");
+            .expect("");
         ctrl.expect_and_decide(Step::new(0, Point::PendingInstalled, 0), Decision::Continue)
-            .expect("step a0 pending");
+            .expect("");
         ctrl.expect_and_decide(Step::new(1, Point::BeforeVisibility, 0), Decision::Continue)
-            .expect("release a1");
+            .expect("");
         t0.join().unwrap();
         t1.join().unwrap();
 
@@ -687,7 +687,7 @@ mod tests {
         let err = hang_ctrl
             .expect_and_decide(Step::new(0, Point::BeforeSync, 0), Decision::Continue)
             .expect_err("missing actor must trigger deadline trace dump");
-        assert!(err.contains("SimTrace [hang_dump]"), "missing trace: {err}");
-        assert!(err.contains("seed=99"), "missing seed: {err}");
+        assert!(err.contains("SimTrace [hang_dump]"));
+        assert!(err.contains("seed=99"));
     }
 }

@@ -441,7 +441,7 @@ mod tests {
         ];
 
         for (name, value, expected) in cases {
-            assert_eq!(value.to_json().to_string_compact(), expected, "{name}");
+            assert_eq!(value.to_json().to_string_compact(), expected);
         }
     }
 }

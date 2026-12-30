@@ -456,11 +456,8 @@ mod tests {
         assert_eq!(before, 10);
 
         let deleted = log.apply_retention();
-        assert!(
-            deleted > 0,
-            "should delete some entries to fit under 200 bytes"
-        );
-        assert!(log.len() < 10, "should have fewer entries after retention");
+        assert!(deleted > 0);
+        assert!(log.len() < 10);
     }
 
     #[test]

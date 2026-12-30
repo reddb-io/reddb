@@ -512,7 +512,7 @@ mod tests {
         let stored = r#"{"prompt":"p","response":"r","embedding":[1.0],"expires_at":0,"last_hit":1,"inserted_at":1}"#;
         assert!(decode_entry(stored).is_none());
         let owned = stored.replacen('{', r#"{"scope":"me","#, 1);
-        assert_eq!(decode_entry(&owned).expect("entry").scope, "me");
+        assert_eq!(decode_entry(&owned).expect("").scope, "me");
     }
 
     #[test]

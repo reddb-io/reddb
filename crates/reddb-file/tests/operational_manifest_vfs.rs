@@ -279,32 +279,28 @@ impl VfsFile for RecordingFile {
 fn journal_and_head_failures_preserve_legacy_and_current_generations() {
     for legacy in [true, false] {
         for fail_sync in [true, false] {
-            let directory = tempfile::tempdir().expect("temp directory");
+            let directory = tempfile::tempdir().expect("");
             let path = directory.path().join("data.rdb");
             let vfs = RecordingVfs::default();
             let manifest = OperationalManifest::with_vfs(&path, vfs.clone());
-            manifest.create_collection("live").expect("create");
+            manifest.create_collection("live").expect("");
             let head = manifest.current_manifest_path_for_test();
             if legacy {
-                std::fs::write(
-                    &head,
-                    manifest.legacy_manifest_bytes_for_test().expect("fixture"),
-                )
-                .expect("legacy head");
+                std::fs::write(&head, manifest.legacy_manifest_bytes_for_test().expect(""))
+                    .expect("");
             }
-            let before = std::fs::read(&head).expect("head");
+            let before = std::fs::read(&head).expect("");
             vfs.fail_journal_sync.store(fail_sync, Ordering::SeqCst);
             vfs.fail_head_write.store(!fail_sync, Ordering::SeqCst);
             assert!(manifest.create_collection("new").is_err());
-            assert_eq!(std::fs::read(&head).expect("head"), before);
+            assert_eq!(std::fs::read(&head).expect(""), before);
             drop(manifest);
             let cold = OperationalManifest::with_vfs(&path, vfs);
-            cold.recover_or_bootstrap(&[]).expect("cold recovery");
+            cold.recover_or_bootstrap(&[]).expect("");
             assert!(cold.collection_path_for_test("live").exists());
-            cold.create_collection("new").expect("retry");
+            cold.create_collection("new").expect("");
             let cold = OperationalManifest::for_db_path(&path);
-            cold.recover_or_bootstrap(&[])
-                .expect("second cold recovery");
+            cold.recover_or_bootstrap(&[]).expect("");
             assert!(cold.collection_path_for_test("live").exists());
             assert!(cold.collection_path_for_test("new").exists());
         }
@@ -521,17 +517,14 @@ fn collection_create_orders_physical_durability_before_manifest_publication() {
     let physical_sync = events
         .iter()
         .position(|event| event.contains("sync_file:") && event.ends_with("users.rcol"))
-        .expect("collection file must be made durable");
+        .expect("");
     let manifest_rename = events
         .iter()
         .position(|event| {
             event.contains("manifest.json.next->") && event.ends_with("manifest.json")
         })
-        .expect("manifest must be atomically published");
-    assert!(
-        physical_sync < manifest_rename,
-        "physical file must be durable before manifest publication: {events:?}"
-    );
+        .expect("");
+    assert!(physical_sync < manifest_rename);
 }
 
 #[test]
@@ -550,19 +543,16 @@ fn collection_drop_publishes_pending_before_removing_the_physical_file() {
     let pending_publish = events
         .iter()
         .position(|event| event.contains("manifest.json.next->"))
-        .expect("pending-drop manifest must be published");
+        .expect("");
     let physical_remove = events
         .iter()
         .position(|event| event.contains("remove_file:") && event.ends_with("users.rcol"))
-        .expect("collection file must be removed");
+        .expect("");
     let final_publish = events
         .iter()
         .rposition(|event| event.contains("manifest.json.next->"))
-        .expect("final manifest must be published");
-    assert!(
-        pending_publish < physical_remove && physical_remove < final_publish,
-        "drop must publish pending, remove physical, then publish final: {events:?}"
-    );
+        .expect("");
+    assert!(pending_publish < physical_remove && physical_remove < final_publish);
 }
 
 #[test]
@@ -575,10 +565,7 @@ fn manifest_write_path_has_one_file_owned_ordering_site() {
         let source = std::fs::read_to_string(root.join(relative)).unwrap();
         let production = source.split("#[cfg(test)]").next().unwrap();
         for forbidden in ["std::fs", "fs::", "File::", "OpenOptions"] {
-            assert!(
-                !production.contains(forbidden),
-                "manifest writes must use Vfs; found {forbidden:?} in {relative}"
-            );
+            assert!(!production.contains(forbidden));
         }
     }
 
@@ -593,10 +580,7 @@ fn manifest_write_path_has_one_file_owned_ordering_site() {
             "publish_operational_collection_pending_drop",
             "publish_operational_collection_drop_finished",
         ] {
-            assert!(
-                !source.contains(forbidden),
-                "manifest phase reconstruction returned in {relative}: {forbidden}"
-            );
+            assert!(!source.contains(forbidden));
         }
     }
 }

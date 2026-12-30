@@ -92,7 +92,7 @@ fn header_pointer_to_missing_page_returns_clear_error() {
     let vault = Vault::with_certificate(&pager, TEST_CERTIFICATE).unwrap();
 
     vault.save(&pager, &fat_state()).unwrap();
-    let _ = vault.load(&pager).unwrap().expect("baseline load");
+    let _ = vault.load(&pager).unwrap().expect("");
     let bogus_id = pager.page_count().unwrap() + 1024;
     corrupt_first_data_pointer(&pager, bogus_id);
     drop(vault);
@@ -103,7 +103,7 @@ fn header_pointer_to_missing_page_returns_clear_error() {
     let err = vault.load(&pager).unwrap_err();
     match err {
         VaultError::Corrupt(_) | VaultError::Pager(_) => {}
-        other => panic!("expected Corrupt/Pager error, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -115,10 +115,7 @@ fn data_page_magic_corruption_returns_clear_error() {
 
     vault.save(&pager, &fat_state()).unwrap();
     let first_data = read_first_data_pointer(&pager);
-    assert!(
-        first_data >= 3,
-        "fat state should have produced at least one data page"
-    );
+    assert!(first_data >= 3);
     corrupt_data_page_magic(&pager, first_data);
 
     drop(vault);
@@ -129,12 +126,9 @@ fn data_page_magic_corruption_returns_clear_error() {
     let err = vault.load(&pager).unwrap_err();
     match err {
         VaultError::Corrupt(msg) => {
-            assert!(
-                msg.contains("magic") || msg.contains("data page"),
-                "expected magic-related error, got: {msg}"
-            );
+            assert!(msg.contains("magic") || msg.contains("data page"));
         }
-        other => panic!("expected Corrupt error, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -156,11 +150,10 @@ fn premature_terminator_with_outstanding_payload_fails() {
     match err {
         VaultError::Corrupt(msg) => {
             assert!(
-                msg.contains("prematurely") || msg.contains("next_id") || msg.contains("chain"),
-                "expected chain-end error, got: {msg}"
+                msg.contains("prematurely") || msg.contains("next_id") || msg.contains("chain")
             );
         }
-        other => panic!("expected Corrupt error, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -185,11 +178,8 @@ fn legacy_v1_vault_refuses_to_load() {
     let err = vault.load(&pager).unwrap_err();
     match err {
         VaultError::Corrupt(msg) => {
-            assert!(
-                msg.contains("legacy") && msg.contains("re-bootstrap"),
-                "expected legacy-format guidance, got: {msg}"
-            );
+            assert!(msg.contains("legacy") && msg.contains("re-bootstrap"));
         }
-        other => panic!("expected Corrupt error, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }

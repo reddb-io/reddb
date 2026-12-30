@@ -342,7 +342,7 @@ mod tests {
     #[test]
     fn test_haversine_paris_london() {
         let d = haversine_km(48.8566, 2.3522, 51.5074, -0.1278);
-        assert!((d - 344.0).abs() < 5.0, "Paris-London: {d} km");
+        assert!((d - 344.0).abs() < 5.0);
     }
 
     #[test]
@@ -354,7 +354,7 @@ mod tests {
     #[test]
     fn test_haversine_antipodal() {
         let d = haversine_km(0.0, 0.0, 0.0, 180.0);
-        assert!((d - 20015.0).abs() < 100.0, "antipodal: {d} km");
+        assert!((d - 20015.0).abs() < 100.0);
     }
 
     #[test]
@@ -366,7 +366,7 @@ mod tests {
     #[test]
     fn test_vincenty_coincident() {
         let d = vincenty_m(48.8566, 2.3522, 48.8566, 2.3522);
-        assert!(d.abs() < 0.001, "coincident: {d} m");
+        assert!(d.abs() < 0.001);
     }
 
     #[test]
@@ -378,7 +378,7 @@ mod tests {
     #[test]
     fn test_bearing_north() {
         let b = bearing(0.0, 0.0, 1.0, 0.0);
-        assert!((b - 0.0).abs() < 1.0, "north bearing: {b}°");
+        assert!((b - 0.0).abs() < 1.0);
     }
 
     #[test]
@@ -390,8 +390,8 @@ mod tests {
     #[test]
     fn test_midpoint_equator() {
         let (lat, lon) = midpoint(0.0, 0.0, 0.0, 10.0);
-        assert!((lat - 0.0).abs() < 0.01, "midpoint lat: {lat}");
-        assert!((lon - 5.0).abs() < 0.01, "midpoint lon: {lon}");
+        assert!((lat - 0.0).abs() < 0.01);
+        assert!((lon - 5.0).abs() < 0.01);
     }
 
     #[test]

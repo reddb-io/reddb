@@ -570,7 +570,7 @@ mod tests {
                 sample_draft("red.config.audit.enabled"),
                 1_000,
             )
-            .expect("register");
+            .expect("");
         assert_eq!(entry.version, 1);
 
         let got = reg.get_active("red.config.audit.enabled").unwrap();
@@ -631,10 +631,7 @@ mod tests {
         let err = reg
             .register(&store, &uid, &ctx(), sample_draft("k"), 1_000)
             .unwrap_err();
-        assert!(
-            matches!(err, RegistryError::Unauthorized { .. }),
-            "got {err:?}"
-        );
+        assert!(matches!(err, RegistryError::Unauthorized { .. }));
         assert!(reg.get_active("k").is_none());
     }
 
@@ -657,10 +654,7 @@ mod tests {
         let err = reg
             .register(&store, &uid, &c, sample_draft("k"), 1_000)
             .unwrap_err();
-        assert!(
-            matches!(err, RegistryError::Unauthorized { .. }),
-            "got {err:?}"
-        );
+        assert!(matches!(err, RegistryError::Unauthorized { .. }));
     }
 
     #[test]
@@ -689,7 +683,7 @@ mod tests {
                 2_000,
             )
             .unwrap_err();
-        assert!(matches!(err, RegistryError::Immutable(_)), "got {err:?}");
+        assert!(matches!(err, RegistryError::Immutable(_)));
         assert_eq!(reg.get_active("k").unwrap().version, 1);
         assert!(reg.history("k").is_empty());
     }
@@ -710,9 +704,6 @@ mod tests {
         let err = reg
             .register(&store, &uid, &ctx(), sample_draft("k"), 1_500)
             .unwrap_err();
-        assert!(
-            matches!(err, RegistryError::AlreadyRegistered(_)),
-            "got {err:?}"
-        );
+        assert!(matches!(err, RegistryError::AlreadyRegistered(_)));
     }
 }

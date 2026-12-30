@@ -18,7 +18,7 @@ struct ServerHandle {
 }
 
 async fn start_grpc_server() -> ServerHandle {
-    let runtime = RedDBRuntime::in_memory().expect("runtime boots");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let server = RedDBGrpcServer::with_options(
         runtime.clone(),
         GrpcServerOptions::default(),
@@ -27,14 +27,11 @@ async fn start_grpc_server() -> ServerHandle {
         )),
     );
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let addr = listener.local_addr().expect("server addr");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("");
     let server_for_task = server.clone();
     let task = tokio::spawn(async move {
-        server_for_task
-            .serve_on(listener)
-            .await
-            .expect("gRPC server");
+        server_for_task.serve_on(listener).await.expect("");
     });
 
     ServerHandle {
@@ -46,9 +43,7 @@ async fn start_grpc_server() -> ServerHandle {
 
 async fn connect_client(addr: std::net::SocketAddr) -> RedDbClient<Channel> {
     let endpoint = format!("http://{addr}");
-    RedDbClient::connect(endpoint)
-        .await
-        .expect("grpc client connects")
+    RedDbClient::connect(endpoint).await.expect("")
 }
 
 fn query(sql: &str) -> QueryRequest {
@@ -84,19 +79,9 @@ async fn grpc_wait_returns_empty_after_budget_when_queue_stays_empty() {
     .await;
     let elapsed = started.elapsed();
 
-    assert_eq!(
-        reply.record_count, 0,
-        "WAIT timeout should deliver an empty projection over gRPC, json={}",
-        reply.result_json
-    );
-    assert!(
-        elapsed >= Duration::from_millis(750),
-        "round-trip should park at least ~the WAIT budget, elapsed={elapsed:?}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(3),
-        "round-trip should not stall past the budget, elapsed={elapsed:?}"
-    );
+    assert_eq!(reply.record_count, 0);
+    assert!(elapsed >= Duration::from_millis(750));
+    assert!(elapsed < Duration::from_secs(3));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -124,22 +109,11 @@ async fn grpc_enqueue_during_wait_delivers_message_to_waiter() {
     )
     .await;
     let elapsed = started.elapsed();
-    producer_task.await.expect("producer joined");
+    producer_task.await.expect("");
 
-    assert_eq!(
-        reply.record_count, 1,
-        "committed enqueue must wake the waiter and deliver over gRPC, elapsed={elapsed:?}, json={}",
-        reply.result_json
-    );
-    assert!(
-        reply.result_json.contains("wakeup"),
-        "delivered payload should round-trip in result_json, json={}",
-        reply.result_json
-    );
-    assert!(
-        elapsed < Duration::from_secs(3),
-        "post-commit notify should wake well before the 5s budget (elapsed={elapsed:?})"
-    );
+    assert_eq!(reply.record_count, 1);
+    assert!(reply.result_json.contains("wakeup"));
+    assert!(elapsed < Duration::from_secs(3));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -160,18 +134,9 @@ async fn grpc_wait_above_cap_is_rejected_with_explicit_error() {
     let elapsed = started.elapsed();
 
     let msg = err.message();
-    assert!(
-        msg.contains("queue.max_wait_ms"),
-        "rejection should name the cap key over gRPC, status={err:?}"
-    );
-    assert!(
-        msg.contains("60000"),
-        "rejection should name the active cap value (default 60000ms), status={err:?}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(1),
-        "cap rejection must not park before refusing, elapsed={elapsed:?}"
-    );
+    assert!(msg.contains("queue.max_wait_ms"));
+    assert!(msg.contains("60000"));
+    assert!(elapsed < Duration::from_secs(1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -198,12 +163,9 @@ async fn grpc_wait_cancellation_returns_explicit_error_not_empty_timeout() {
         )))
         .await
         .expect_err("cancellation should surface as a tonic error, not a 0-record reply");
-    canceler.await.expect("canceler joined");
+    canceler.await.expect("");
 
     let msg = err.message();
-    assert!(
-        msg.contains("WAIT cancelled") || msg.contains("shutting down"),
-        "cancellation error should be explicit over gRPC, status={err:?}"
-    );
+    assert!(msg.contains("WAIT cancelled") || msg.contains("shutting down"));
     h.runtime.queue_wait_registry().reset_cancelled();
 }

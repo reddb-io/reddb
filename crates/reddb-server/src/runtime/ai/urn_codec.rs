@@ -282,7 +282,7 @@ mod tests {
         assert_eq!(back.id, "doc-9");
         match back.kind {
             UrnKind::VectorHit { score } => assert!((score - 0.87125).abs() < 1e-5),
-            _ => panic!("wrong kind"),
+            _ => panic!(),
         }
     }
 
@@ -342,7 +342,7 @@ mod tests {
     fn utf8_round_trips_via_pct_encoding() {
         let u = Urn::row("日本語", "café");
         let s = encode(&u);
-        assert!(s.is_ascii(), "wire URN must be ASCII: {s}");
+        assert!(s.is_ascii());
         assert_eq!(decode(&s, KindHint::Row).unwrap(), u);
     }
 
@@ -447,7 +447,7 @@ mod tests {
                         _ => unreachable!(),
                     };
                     let s = encode(&u);
-                    assert_eq!(decode(&s, hint).unwrap(), u, "mismatch for {s}");
+                    assert_eq!(decode(&s, hint).unwrap(), u);
                 }
                 let v = Urn::vector_hit(c, i, 0.42);
                 let back = decode(&encode(&v), KindHint::VectorHit).unwrap();

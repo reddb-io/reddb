@@ -10,14 +10,14 @@ use reddb_types::Value;
 fn int_field(record: &UnifiedRecord, field: &str) -> i64 {
     match record.get(field) {
         Some(Value::Integer(value)) => *value,
-        other => panic!("expected {field} integer field, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
 fn float_field(record: &UnifiedRecord, field: &str) -> f64 {
     match record.get(field) {
         Some(Value::Float(value)) => *value,
-        other => panic!("expected {field} float field, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
@@ -153,8 +153,7 @@ fn update_compound_refreshes_indexes_events_and_persists_materialized_value() {
     let dir = support::temp_data_dir("e2e-compound-assignment");
     let path = dir.join("data.rdb");
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
-            .expect("persistent runtime");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         exec(
             &rt,
             "CREATE TABLE compound_materialized (id INT, score INT) WITH EVENTS (UPDATE)",
@@ -187,8 +186,7 @@ fn update_compound_refreshes_indexes_events_and_persists_materialized_value() {
         assert_eq!(payload["after"]["score"].as_i64(), Some(15));
     }
 
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
-        .expect("reopened persistent runtime");
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     let reopened = exec(&rt, "SELECT score FROM compound_materialized WHERE id = 1");
     assert_eq!(int_field(only_record(&reopened), "score"), 15);
 }

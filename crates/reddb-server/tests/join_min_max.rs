@@ -55,13 +55,13 @@ fn check(runtime: &RedDBRuntime, who: &str) {
             vec![["4", "4"], ["3", "3"]],
         ),
     ] {
-        assert_eq!(rows(runtime, &sql, &["lo", "hi"]), expected, "{who}: {sql}");
+        assert_eq!(rows(runtime, &sql, &["lo", "hi"]), expected);
     }
 }
 
 #[test]
 fn min_and_max_over_a_join() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let run = |sql: &str| {
         runtime.exec(sql);
     };
@@ -80,7 +80,7 @@ fn min_and_max_over_a_join() {
         enabled: true,
         ..AuthConfig::default()
     }));
-    users.create_user("alice", "p", Role::Write).expect("user");
+    users.create_user("alice", "p", Role::Write).expect("");
     runtime.set_auth_store(users);
     let pin = "SELECT MIN(card.pin) AS lo, MAX(card.pin) AS hi FROM card JOIN b ON card.id = b.aid";
     assert_eq!(rows(&runtime, pin, &["lo", "hi"]), [["4711", "4711"]]);
@@ -89,6 +89,6 @@ fn min_and_max_over_a_join() {
     check(&runtime, "alice");
     let masked = rows(&runtime, pin, &["lo", "hi"]);
     clear_current_auth_identity();
-    assert_eq!(masked.len(), 1, "{masked:?}");
-    assert!(!masked[0].contains(&"4711".to_string()), "{masked:?}");
+    assert_eq!(masked.len(), 1);
+    assert!(!masked[0].contains(&"4711".to_string()));
 }

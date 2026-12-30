@@ -324,7 +324,7 @@ mod tests {
         for original in canonical_value_corpus() {
             let mut bytes = Vec::new();
             value_codec::encode(&original, &mut bytes);
-            let (decoded, consumed) = value_codec::decode(&bytes).expect("decode");
+            let (decoded, consumed) = value_codec::decode(&bytes).expect("");
             assert_eq!(consumed, bytes.len());
             assert_eq!(decoded, original);
         }
@@ -353,7 +353,7 @@ mod tests {
         assert_eq!(model_a, model_b);
         let wal_a = std::fs::read(dir_a.path().join(WAL_FILE_NAME)).unwrap();
         let wal_b = std::fs::read(dir_b.path().join(WAL_FILE_NAME)).unwrap();
-        assert_eq!(wal_a, wal_b, "same seed must yield byte-identical WAL");
+        assert_eq!(wal_a, wal_b);
     }
 
     #[test]
@@ -367,11 +367,7 @@ mod tests {
                 let truncated = &wal_bytes[..usize::try_from(cut).unwrap()];
                 std::fs::write(crashed.path().join(WAL_FILE_NAME), truncated).unwrap();
                 let recovered = recover_committed_values(crashed.path()).unwrap();
-                assert_eq!(
-                    recovered,
-                    model.committed_through(cut),
-                    "value equivalence broke at cut={cut}"
-                );
+                assert_eq!(recovered, model.committed_through(cut));
             }
         }
     }

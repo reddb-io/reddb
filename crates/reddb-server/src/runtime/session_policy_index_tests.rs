@@ -182,10 +182,10 @@ fn reads_give_the_same_rows((name, tenancy, _): (&str, bool, Option<&str>)) {
             }
         }
     }
-    assert!(found > 250, "{found} rows");
+    assert!(found > 250);
     assert!(
         wrong.is_empty(),
-        "{} wrong, first: {}",
+        "{} {}",
         wrong.len(),
         wrong[..wrong.len().min(5)].join("\n")
     );
@@ -235,8 +235,8 @@ fn writes_change_the_same_rows_with_and_without_an_index() {
             }
         });
     }
-    assert!(changed > 20, "{changed} statements changed rows");
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(changed > 20);
+    assert!(wrong.is_empty());
 }
 
 #[test]
@@ -262,21 +262,15 @@ fn a_policy_that_names_the_caller_keeps_the_index() {
                 };
                 let reads = EXPRESSION_RESIDUAL_READS.with(|reads| reads.get());
                 run(format!("SELECT id FROM {name} WHERE {condition}"));
-                assert!(
-                    EXPRESSION_RESIDUAL_READS.with(|reads| reads.get()) > reads,
-                    "SELECT {name} {condition}"
-                );
+                assert!(EXPRESSION_RESIDUAL_READS.with(|reads| reads.get()) > reads);
                 let aggregates = INDEXED_AGGREGATES.with(|answered| answered.get());
                 run(format!(
                     "SELECT COUNT(*) AS n FROM {name} WHERE {condition}"
                 ));
-                assert!(
-                    INDEXED_AGGREGATES.with(|answered| answered.get()) > aggregates,
-                    "COUNT {name} {condition}"
-                );
+                assert!(INDEXED_AGGREGATES.with(|answered| answered.get()) > aggregates);
                 run(format!("UPDATE {name} SET n = n + 1 WHERE {condition}"));
                 run(format!("DELETE FROM {name} WHERE {condition}"));
-                assert_eq!(scanned.load(Ordering::Relaxed), 0, "{name} {condition}");
+                assert_eq!(scanned.load(Ordering::Relaxed), 0);
             }
         });
     }

@@ -2,7 +2,7 @@ use super::*;
 use std::path::Path;
 
 fn open(path: &Path) -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("open")
+    RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("")
 }
 
 fn ok(runtime: &RedDBRuntime, sql: &str) {
@@ -41,7 +41,7 @@ fn with_users(path: &Path) -> RedDBRuntime {
 
 #[test]
 fn views_give_the_same_rows_after_a_restart() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     let runtime = with_users(&path);
     let bodies = [
@@ -83,13 +83,13 @@ fn views_give_the_same_rows_after_a_restart() {
             .collect()
     };
     let before = answers(&runtime);
-    assert!(before.iter().all(|rows| !rows.is_empty()), "{before:?}");
+    assert!(before.iter().all(|rows| !rows.is_empty()));
     let killed = directory.path().join("killed");
-    std::fs::create_dir(&killed).expect("folder");
-    for file in std::fs::read_dir(directory.path()).expect("files") {
-        let file = file.expect("file");
-        if file.file_type().expect("type").is_file() {
-            std::fs::copy(file.path(), killed.join(file.file_name())).expect("copy");
+    std::fs::create_dir(&killed).expect("");
+    for file in std::fs::read_dir(directory.path()).expect("") {
+        let file = file.expect("");
+        if file.file_type().expect("").is_file() {
+            std::fs::copy(file.path(), killed.join(file.file_name())).expect("");
         }
     }
     assert_eq!(answers(&open(&killed.join("data.rdb"))), before);
@@ -100,7 +100,7 @@ fn views_give_the_same_rows_after_a_restart() {
 
 #[test]
 fn the_newest_definition_of_a_name_comes_back() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     let runtime = with_users(&path);
     for sql in [
@@ -143,7 +143,7 @@ fn the_newest_definition_of_a_name_comes_back() {
 
 #[test]
 fn a_table_wins_over_a_saved_view_of_its_name() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     let runtime = with_users(&path);
     ok(&runtime, "CREATE VIEW taken AS SELECT id FROM users");
@@ -157,10 +157,7 @@ fn a_table_wins_over_a_saved_view_of_its_name() {
     let runtime = open(&path);
     let table = rows(&runtime, "SELECT id, note FROM taken");
     assert_eq!(table.len(), 1);
-    assert!(
-        table[0].contains("99") && table[0].contains("row"),
-        "{table:?}"
-    );
+    assert!(table[0].contains("99") && table[0].contains("row"));
     assert_eq!(rows(&runtime, "SELECT id FROM other").len(), 3);
     ok(
         &runtime,
@@ -168,12 +165,12 @@ fn a_table_wins_over_a_saved_view_of_its_name() {
     );
     assert_eq!(rows(&runtime, "SELECT id FROM taken").len(), 2);
     let error = runtime.exec_err("CREATE OR REPLACE VIEW taken AS SELECT id FROM users");
-    assert!(error.to_string().contains("already exists"), "{error}");
+    assert!(error.to_string().contains("already exists"));
 }
 
 #[test]
 fn a_view_that_cannot_be_used_does_not_stop_the_start() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     let runtime = with_users(&path);
     ok(&runtime, "CREATE VIEW fine AS SELECT id FROM users");
@@ -189,14 +186,14 @@ fn a_view_that_cannot_be_used_does_not_stop_the_start() {
     assert_eq!(rows(&runtime, "SELECT id FROM broken").len(), 1);
 
     let store = runtime.db().store();
-    let saved = store.try_get_storage_metadata("views.v1").expect("saved");
+    let saved = store.try_get_storage_metadata("views.v1").expect("");
     let Some(Value::Text(saved)) = saved else {
         panic!("{saved:?}");
     };
     let save = |text: String| {
         store
             .try_set_storage_metadata("views.v1", &crate::serde_json::Value::String(text))
-            .expect("save");
+            .expect("");
     };
     save(saved.replace("FROM orders", "FROM FROM"));
     drop((store, runtime));
@@ -212,7 +209,7 @@ fn a_view_that_cannot_be_used_does_not_stop_the_start() {
 
 #[test]
 fn a_view_with_a_parameter_is_refused() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = with_users(&directory.path().join("data.rdb"));
     let error = runtime
         .execute_query_with_params(
@@ -220,6 +217,6 @@ fn a_view_with_a_parameter_is_refused() {
             &[Value::Integer(1)],
         )
         .expect_err("the text has no value");
-    assert!(error.to_string().contains("parameter"), "{error}");
+    assert!(error.to_string().contains("parameter"));
     assert!(runtime.execute_query("SELECT id FROM some").is_err());
 }

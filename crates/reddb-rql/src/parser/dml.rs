@@ -1452,37 +1452,37 @@ mod tests {
     use crate::ast::{InsertEntityType, ReturningItem, UpdateTarget};
 
     fn make_parser(input: &str) -> Parser<'_> {
-        Parser::new(input).expect("lexer")
+        Parser::new(input).expect("")
     }
 
     fn insert(input: &str) -> InsertQuery {
         let mut parser = make_parser(input);
-        let QueryExpr::Insert(query) = parser.parse_insert_query().expect("insert") else {
-            panic!("expected insert query");
+        let QueryExpr::Insert(query) = parser.parse_insert_query().expect("") else {
+            panic!();
         };
         query
     }
 
     fn update(input: &str) -> UpdateQuery {
         let mut parser = make_parser(input);
-        let QueryExpr::Update(query) = parser.parse_update_query().expect("update") else {
-            panic!("expected update query");
+        let QueryExpr::Update(query) = parser.parse_update_query().expect("") else {
+            panic!();
         };
         query
     }
 
     fn delete(input: &str) -> DeleteQuery {
         let mut parser = make_parser(input);
-        let QueryExpr::Delete(query) = parser.parse_delete_query().expect("delete") else {
-            panic!("expected delete query");
+        let QueryExpr::Delete(query) = parser.parse_delete_query().expect("") else {
+            panic!();
         };
         query
     }
 
     fn ask(input: &str) -> AskQuery {
         let mut parser = make_parser(input);
-        let QueryExpr::Ask(query) = parser.parse_ask_query().expect("ask") else {
-            panic!("expected ask query");
+        let QueryExpr::Ask(query) = parser.parse_ask_query().expect("") else {
+            panic!();
         };
         query
     }
@@ -1530,7 +1530,7 @@ mod tests {
                     let actual = insert
                         .parse_insert_value(&mut values)
                         .map(|()| values.pop().unwrap());
-                    assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{sql}");
+                    assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
                     assert_eq!(insert.peek(), regular.peek());
                     assert_eq!(insert.position(), regular.position());
                     assert_eq!(insert.tokens_consumed, regular.tokens_consumed);
@@ -1567,14 +1567,10 @@ mod tests {
             "INSERT INTO t VALUES (9, -1)",
         ] {
             let parsed = buffers.parse(sql);
-            assert_eq!(
-                format!("{parsed:?}"),
-                format!("{:?}", crate::parse(sql)),
-                "{sql}"
-            );
+            assert_eq!(format!("{parsed:?}"), format!("{:?}", crate::parse(sql)));
             if let Ok(parsed) = parsed {
                 let QueryExpr::Insert(query) = parsed.query else {
-                    panic!("expected INSERT");
+                    panic!();
                 };
                 buffers.recycle(query);
             }
@@ -1591,7 +1587,7 @@ mod tests {
         assert!(buffers.columns.iter().all(String::is_empty));
 
         let QueryExpr::Insert(mut query) = buffers.parse(sql).unwrap().query else {
-            panic!("expected INSERT");
+            panic!();
         };
         query.columns[0].reserve(128 * 1024);
         buffers.recycle(query);
@@ -1606,7 +1602,7 @@ mod tests {
         let mut buffers = crate::InsertRowBuffers::default();
         let query = insert("INSERT INTO t VALUES ('a long value outside the short text cache')");
         let Value::Text(text) = &query.values[0][0] else {
-            panic!("expected text");
+            panic!();
         };
         let weak = Arc::downgrade(text);
         buffers.recycle(query);
@@ -1617,7 +1613,7 @@ mod tests {
 
         let QueryExpr::Insert(mut query) = buffers.parse("INSERT INTO t VALUES (1)").unwrap().query
         else {
-            panic!("expected INSERT");
+            panic!();
         };
         query.value_exprs[0].reserve(128 * 1024 / size_of::<Expr>() + 1);
         buffers.recycle(query);
@@ -1681,7 +1677,7 @@ mod tests {
             ("INSERT INTO items KV (id) VALUES (1)", InsertEntityType::Kv),
         ];
         for (input, expected) in cases {
-            assert_eq!(insert(input).entity_type, expected, "{input}");
+            assert_eq!(insert(input).entity_type, expected);
         }
 
         let query = insert(
@@ -1703,7 +1699,7 @@ mod tests {
             query.returning.as_deref(),
             Some([ReturningItem::All].as_slice())
         );
-        let auto_embed = query.auto_embed.expect("auto embed");
+        let auto_embed = query.auto_embed.expect("");
         assert_eq!(auto_embed.fields, vec!["body", "title"]);
         assert_eq!(auto_embed.provider, "openai");
         assert_eq!(auto_embed.model.as_deref(), Some("text-embedding-3-small"));
@@ -1776,21 +1772,21 @@ mod tests {
         let err = parser
             .parse_insert_query()
             .expect_err("document column list should fail");
-        assert!(err.to_string().contains("column list is removed"), "{err}");
+        assert!(err.to_string().contains("column list is removed"));
         let mut parser =
             make_parser("INSERT INTO events DOCUMENT (body, _ttl) VALUES ({\"a\": 1}, 30)");
         let err = parser
             .parse_insert_query()
             .expect_err("legacy _ttl column should fail");
-        assert!(err.to_string().contains("WITH TTL"), "{err}");
+        assert!(err.to_string().contains("WITH TTL"));
         let mut parser =
             make_parser("INSERT INTO events DOCUMENT VALUES ('{\"level\": \"info\"}')");
         let err = parser
             .parse_insert_query()
             .expect_err("quoted-string body should fail");
         let msg = err.to_string();
-        assert!(msg.contains("inline JSON literal"), "{msg}");
-        assert!(msg.contains("JSON_PARSE"), "{msg}");
+        assert!(msg.contains("inline JSON literal"));
+        assert!(msg.contains("JSON_PARSE"));
     }
 
     #[test]
@@ -1801,7 +1797,7 @@ mod tests {
             ("UPDATE docs EDGES SET count = 1", UpdateTarget::Edges),
         ];
         for (input, expected) in cases {
-            assert_eq!(update(input).target, expected, "{input}");
+            assert_eq!(update(input).target, expected);
         }
         for marker in ["DOCUMENTS", "ROWS", "KV"] {
             let input = format!("UPDATE docs {marker} SET count = 1");
@@ -1810,9 +1806,9 @@ mod tests {
                 .parse_update_query()
                 .expect_err("removed update marker should fail");
             let msg = err.to_string();
-            assert!(msg.contains(marker), "{msg}");
-            assert!(msg.contains("has been removed"), "{msg}");
-            assert!(msg.contains("with no marker"), "{msg}");
+            assert!(msg.contains(marker));
+            assert!(msg.contains("has been removed"));
+            assert!(msg.contains("with no marker"));
         }
 
         let query = update(
@@ -2038,7 +2034,7 @@ mod tests {
             "BUDGET 0 BUDGET 1",
         ] {
             let sql = format!("ASK 'q' {clause}");
-            assert!(make_parser(&sql).parse_ask_query().is_err(), "{sql}");
+            assert!(make_parser(&sql).parse_ask_query().is_err());
         }
     }
 
@@ -2068,7 +2064,7 @@ mod tests {
             "ASK 'q' EFFORT LOW STEPS 5",
             "ASK 'q' STEPS 2 EFFORT HIGH",
         ] {
-            assert!(make_parser(sql).parse_ask_query().is_err(), "{sql}");
+            assert!(make_parser(sql).parse_ask_query().is_err());
         }
     }
 
@@ -2076,37 +2072,30 @@ mod tests {
     fn ask_steps_clause_error_paths() {
         let mut parser = make_parser("ASK 'q' STEPS 0");
         let err = parser.parse_ask_query().expect_err("STEPS 0 should fail");
-        assert!(
-            err.to_string()
-                .contains("ASK STEPS must be a positive integer"),
-            "got: {err}"
-        );
+        assert!(err
+            .to_string()
+            .contains("ASK STEPS must be a positive integer"));
 
         let mut parser = make_parser("ASK 'q' STEPS 2 STEPS 3");
         let err = parser
             .parse_ask_query()
             .expect_err("duplicate STEPS should fail");
-        assert!(
-            err.to_string()
-                .contains("ASK STEPS specified more than once"),
-            "got: {err}"
-        );
+        assert!(err
+            .to_string()
+            .contains("ASK STEPS specified more than once"));
 
         let mut parser = make_parser("ASK 'q' STEPS abc");
         let err = parser
             .parse_ask_query()
             .expect_err("non-integer STEPS should fail");
-        assert!(
-            err.to_string().to_ascii_lowercase().contains("integer"),
-            "got: {err}"
-        );
+        assert!(err.to_string().to_ascii_lowercase().contains("integer"));
     }
 
     #[test]
     fn explain_ask_and_ask_error_paths() {
         let mut parser = make_parser("EXPLAIN ASK $2 STRICT ON");
-        let QueryExpr::Ask(query) = parser.parse_explain_ask_query().expect("explain ask") else {
-            panic!("expected ask query");
+        let QueryExpr::Ask(query) = parser.parse_explain_ask_query().expect("") else {
+            panic!();
         };
         assert!(query.explain);
         assert_eq!(query.question_param, Some(1));
@@ -2141,32 +2130,32 @@ mod tests {
     fn literal_value_special_constructors_arrays_and_objects() {
         let mut parser = make_parser("PASSWORD('pw')");
         assert!(matches!(
-            parser.parse_literal_value().expect("password"),
+            parser.parse_literal_value().expect(""),
             Value::Password(secret) if secret == "@@plain@@pw"
         ));
         let mut parser = make_parser("SECRET('pw')");
         assert!(matches!(
-            parser.parse_literal_value().expect("secret"),
+            parser.parse_literal_value().expect(""),
             Value::Secret(bytes) if bytes == b"@@plain@@pw"
         ));
         let mut parser = make_parser("SECRET_REF(vault, red.vault.api_key)");
-        let value = parser.parse_literal_value().expect("secret ref");
+        let value = parser.parse_literal_value().expect("");
         assert!(matches!(value, Value::Json(_)));
         let mut parser = make_parser("[1, 2.5]");
         assert!(matches!(
-            parser.parse_literal_value().expect("array"),
+            parser.parse_literal_value().expect(""),
             Value::Array(items)
                 if items == vec![Value::Integer(1), Value::Float(2.5)]
         ));
         let mut parser = make_parser("['a', 2]");
         assert!(matches!(
-            parser.parse_literal_value().expect("mixed array"),
+            parser.parse_literal_value().expect(""),
             Value::Array(items)
                 if items == vec![Value::Text("a".into()), Value::Integer(2)]
         ));
         let mut parser = make_parser("[1, 2, 9007199254740993]");
         assert!(matches!(
-            parser.parse_literal_value().expect("lossless big-int array"),
+            parser.parse_literal_value().expect(""),
             Value::Array(items)
                 if items
                     == vec![
@@ -2177,7 +2166,7 @@ mod tests {
         ));
         let mut parser = make_parser("{level = 'info', count: 2}");
         assert!(matches!(
-            parser.parse_literal_value().expect("json object"),
+            parser.parse_literal_value().expect(""),
             Value::Json(_)
         ));
     }
@@ -2186,7 +2175,7 @@ mod tests {
     fn signed_array_literals_preserve_numeric_types() {
         let mut parser = make_parser("[-9007199254740993, -0.25, +2, [-2.5e-3]]");
         assert_eq!(
-            parser.parse_literal_value().expect("signed nested array"),
+            parser.parse_literal_value().expect(""),
             Value::Array(vec![
                 Value::Integer(-9007199254740993),
                 Value::Float(-0.25),
@@ -2195,7 +2184,7 @@ mod tests {
             ])
         );
         for input in ["[-true]", "[-'text']", "[-[]]", "[+]", "[-]"] {
-            assert!(make_parser(input).parse_literal_value().is_err(), "{input}");
+            assert!(make_parser(input).parse_literal_value().is_err());
         }
     }
 
@@ -2234,7 +2223,7 @@ mod tests {
             let expected = Value::Json(canonical.as_bytes().to_vec());
             assert_eq!(query.values[i], [expected.clone()]);
             let [Expr::Literal { value, span }] = query.value_exprs[i].as_slice() else {
-                panic!("missing document expression");
+                panic!();
             };
             assert_eq!(value, &expected);
             assert_eq!(

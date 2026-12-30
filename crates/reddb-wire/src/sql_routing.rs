@@ -514,8 +514,7 @@ mod tests {
             let sql = case["sql"].as_str().unwrap();
             assert_eq!(
                 sql_route(sql) == SqlRoute::Replica,
-                case["replica_read"].as_bool().unwrap(),
-                "{sql}"
+                case["replica_read"].as_bool().unwrap()
             );
         }
     }
@@ -528,7 +527,7 @@ mod tests {
             "SELECT nextval('counter')",
             "WITH x AS (DELETE FROM users) SELECT * FROM x",
         ] {
-            assert_eq!(sql_route(sql), SqlRoute::Primary, "{sql}");
+            assert_eq!(sql_route(sql), SqlRoute::Primary);
         }
         assert_eq!(
             sql_route("/* read */ SELECT COUNT(*) FROM users;"),
@@ -577,11 +576,7 @@ mod tests {
             "KV LIST settings PREFIX feature LIMIT 50 OFFSET 0 AS JSON;",
             "kv list settings format json limit 25 offset 5 prefix 'k:'",
         ] {
-            assert_eq!(
-                sql_route(sql),
-                SqlRoute::Replica,
-                "expected Replica route for valid read-only KV statement: {sql}"
-            );
+            assert_eq!(sql_route(sql), SqlRoute::Replica);
         }
     }
 
@@ -681,11 +676,7 @@ mod tests {
             "FIND DOCUMENT orders WHERE total > 10",
             "TIMESERIES SELECT avg(v) FROM metrics",
         ] {
-            assert_eq!(
-                sql_route(sql),
-                SqlRoute::Primary,
-                "expected Primary fail-closed route for: {sql}"
-            );
+            assert_eq!(sql_route(sql), SqlRoute::Primary);
         }
         for sql in [
             "KV GET bench_kv.k1; DROP TABLE users",
@@ -694,11 +685,7 @@ mod tests {
             "KV GET bench_kv.k1;;",
             "; KV GET bench_kv.k1",
         ] {
-            assert_ne!(
-                sql_route(sql),
-                SqlRoute::Replica,
-                "multi-statement SQL must never route to Replica: {sql}"
-            );
+            assert_ne!(sql_route(sql), SqlRoute::Replica);
         }
     }
 }

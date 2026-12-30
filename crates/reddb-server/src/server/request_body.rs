@@ -468,7 +468,7 @@ mod tests {
     #[test]
     fn latency_reserve_classifier_accepts_only_trivial_scalar_queries() {
         for sql in ["SELECT 1", " select 1; ", "SELECT 1 AS health"] {
-            assert!(is_trivial_scalar_sql(sql), "{sql}");
+            assert!(is_trivial_scalar_sql(sql));
         }
         for sql in [
             "SELECT 1 FROM users",
@@ -476,7 +476,7 @@ mod tests {
             "SELECT 1; DELETE FROM users",
             "WITH value AS (SELECT 1) SELECT * FROM value",
         ] {
-            assert!(!is_trivial_scalar_sql(sql), "{sql}");
+            assert!(!is_trivial_scalar_sql(sql));
         }
         assert!(is_trivial_scalar_query(br#"{"query":"SELECT 1"}"#));
         assert!(!is_trivial_scalar_query(
@@ -494,7 +494,7 @@ mod tests {
         match res {
             Ok(parsed) => parsed,
             Err(resp) => panic!(
-                "{label}: unexpected HTTP {}: {}",
+                "{label} {} {}",
                 resp.status,
                 String::from_utf8_lossy(&resp.body)
             ),
@@ -554,11 +554,7 @@ mod tests {
                  \"causal_fallback\":\"fail_closed\"}}"
             );
             let req = expect_parsed(extract_query_request(payload.as_bytes()), "valid timeout");
-            assert_eq!(
-                req.bookmark_wait_timeout_ms,
-                Some(expected),
-                "{raw_timeout}"
-            );
+            assert_eq!(req.bookmark_wait_timeout_ms, Some(expected));
             assert_eq!(req.causal_fallback.as_deref(), Some("fail_closed"));
         }
     }
@@ -672,7 +668,7 @@ mod tests {
         for body in invalid_bodies {
             let err = extract_query_request(body.as_bytes())
                 .expect_err(&format!("expected 400 for body: {body}"));
-            assert_eq!(err.status, 400, "body: {body}");
+            assert_eq!(err.status, 400);
         }
         let valid_body = br#"{"query":"SELECT 1","operation_id":"ok","range_trace":false}"#;
         let bad_header_cases = [
@@ -687,7 +683,7 @@ mod tests {
             let err =
                 extract_query_request_with_http_context(valid_body, &headers, &BTreeMap::new())
                     .expect_err(&format!("expected 400 for header {name}={val}"));
-            assert_eq!(err.status, 400, "header {name}={val}");
+            assert_eq!(err.status, 400);
         }
 
         let mut bad_query = BTreeMap::new();

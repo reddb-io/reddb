@@ -353,7 +353,7 @@ impl RedDBRuntime {
     #[track_caller]
     pub(crate) fn exec(&self, query: &str) -> RuntimeQueryResult {
         self.execute_query(query)
-            .unwrap_or_else(|err| panic!("query failed: {query}\nerror: {err:?}"))
+            .unwrap_or_else(|err| panic!("{query} {err:?}"))
     }
 
     #[cfg(test)]
@@ -368,7 +368,7 @@ impl RedDBRuntime {
     pub(crate) fn exec_err(&self, query: &str) -> RedDBError {
         match self.execute_query(query) {
             Err(err) => err,
-            Ok(res) => panic!("expected query to fail: {query}\ngot: {res:?}"),
+            Ok(res) => panic!("{query} {res:?}"),
         }
     }
 
@@ -4915,22 +4915,19 @@ mod declared_model_validation_tests {
 
     #[test]
     fn declared_model_validation_keeps_mismatches_and_observes_contract_changes() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("KV PUT declared.item = 1")
-            .expect("seed");
+        let runtime = RedDBRuntime::in_memory().expect("");
+        runtime.execute_query("KV PUT declared.item = 1").expect("");
         runtime
             .validate_model_operations_before_auth(&get("declared"))
-            .expect("KV contract");
+            .expect("");
         let db = runtime.db();
         for (model, name) in [
             (CollectionModel::TABLE, "table"),
             (CollectionModel::Document, "document"),
         ] {
-            let mut contract = db.collection_contract("declared").expect("contract");
+            let mut contract = db.collection_contract("declared").expect("");
             contract.declared_model = model;
-            db.save_collection_contract(contract)
-                .expect("replace contract");
+            db.save_collection_contract(contract).expect("");
             let error = runtime
                 .validate_model_operations_before_auth(&get("declared"))
                 .expect_err("mismatch");
@@ -4943,22 +4940,20 @@ mod declared_model_validation_tests {
 
     #[test]
     fn declared_model_validation_preserves_legacy_inference_and_missing_collections() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let db = runtime.db();
         let store = db.store();
-        store
-            .create_collection("legacy")
-            .expect("legacy collection");
+        store.create_collection("legacy").expect("");
         store
             .get_collection("legacy")
-            .expect("manager")
+            .expect("")
             .insert(crate::storage::UnifiedEntity::table_row(
                 crate::storage::EntityId::new(1),
                 "legacy",
                 1,
                 Vec::new(),
             ))
-            .expect("uncontracted table row");
+            .expect("");
         assert!(db.collection_contract("legacy").is_none());
         let error = runtime
             .validate_model_operations_before_auth(&get("legacy"))
@@ -4968,53 +4963,43 @@ mod declared_model_validation_tests {
             .contains("model mismatch: expected kv, got table"));
         runtime
             .validate_model_operations_before_auth(&get("missing"))
-            .expect("missing stays deferred to execution");
+            .expect("");
     }
 
     #[test]
     fn declared_model_validation_does_not_treat_orphan_contracts_as_collections() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("KV PUT declared.item = 1")
-            .expect("seed");
+        let runtime = RedDBRuntime::in_memory().expect("");
+        runtime.execute_query("KV PUT declared.item = 1").expect("");
         let db = runtime.db();
-        let mut contract = db.collection_contract("declared").expect("contract");
+        let mut contract = db.collection_contract("declared").expect("");
         contract.name = "orphan".into();
         contract.declared_model = CollectionModel::TABLE;
-        db.save_collection_contract(contract)
-            .expect("orphan contract");
+        db.save_collection_contract(contract).expect("");
         assert!(db.store().get_collection("orphan").is_none());
         runtime
             .validate_model_operations_before_auth(&get("orphan"))
-            .expect("no physical collection to validate");
+            .expect("");
     }
 
     #[test]
     fn declared_model_validation_allocates_nothing_with_unrelated_collections() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("KV PUT declared.item = 1")
-            .expect("seed");
+        let runtime = RedDBRuntime::in_memory().expect("");
+        runtime.execute_query("KV PUT declared.item = 1").expect("");
         let expr = get("declared");
         for unrelated in [0, 64] {
             let db = runtime.db();
             let store = db.store();
             for index in 0..unrelated {
                 let name = format!("unrelated_{index}");
-                store
-                    .create_collection(&name)
-                    .expect("unrelated collection");
+                store.create_collection(&name).expect("");
             }
             runtime
                 .validate_model_operations_before_auth(&expr)
-                .expect("warm contract cache");
+                .expect("");
             let (result, count) =
                 measure_allocations(|| runtime.validate_model_operations_before_auth(&expr));
-            result.expect("declared KV");
-            assert_eq!(
-                count.allocs, 0,
-                "validation must only borrow the target contract"
-            );
+            result.expect("");
+            assert_eq!(count.allocs, 0);
         }
     }
 }
@@ -5028,7 +5013,7 @@ mod multibyte_sql_tests {
         for pad in 0..16 {
             for wide in ["é", "日", "😀"] {
                 let sql = format!("{}{wide}llo", "a".repeat(pad));
-                assert_eq!(strip_explain_analyze_prefix(&sql), None, "{sql:?}");
+                assert_eq!(strip_explain_analyze_prefix(&sql), None);
             }
         }
         assert_eq!(
@@ -5083,7 +5068,7 @@ mod inline_graph_tvf_tests {
     use super::*;
 
     fn scopes_for(sql: &str) -> HashSet<String> {
-        let expr = reddb_rql::parser::parse(sql).expect("parse").query;
+        let expr = reddb_rql::parser::parse(sql).expect("").query;
         query_expr_result_cache_scopes(&expr)
     }
 
@@ -5092,15 +5077,15 @@ mod inline_graph_tvf_tests {
         let scopes = scopes_for(
             "SELECT * FROM components(nodes => (SELECT id FROM hosts), edges => (SELECT src, dst FROM links))",
         );
-        assert!(scopes.contains("hosts"), "nodes source scoped: {scopes:?}");
-        assert!(scopes.contains("links"), "edges source scoped: {scopes:?}");
+        assert!(scopes.contains("hosts"));
+        assert!(scopes.contains("links"));
     }
 
     #[test]
     fn graph_collection_tvf_cache_scope_is_graph_argument() {
         let scopes = scopes_for("SELECT * FROM components(g)");
-        assert!(scopes.contains("g"), "collection form scoped: {scopes:?}");
-        assert!(scopes.contains("\0any"), "every graph scoped: {scopes:?}");
+        assert!(scopes.contains("g"));
+        assert!(scopes.contains("\0any"));
     }
 
     #[test]
@@ -5111,7 +5096,7 @@ mod inline_graph_tvf_tests {
             "SELECT * FROM t WHERE id IN (SELECT id FROM any)",
         ] {
             let scopes = scopes_for(sql);
-            assert!(scopes.contains("\0any"), "{sql}: {scopes:?}");
+            assert!(scopes.contains("\0any"));
         }
         assert!(scopes_for("SELECT 1").is_empty());
         assert!(scopes_for("SELECT CURRENT_TENANT()").is_empty());
@@ -5175,10 +5160,10 @@ mod query_lifecycle_telemetry_tests {
 
     #[test]
     fn failed_queries_do_not_enter_the_select_histogram() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime
             .execute_query("CREATE TABLE latency_probe (id INT, n INT)")
-            .expect("create probe table");
+            .expect("");
         let count = |kind| {
             runtime
                 .query_latency_snapshot()
@@ -5198,7 +5183,7 @@ mod query_lifecycle_telemetry_tests {
 
         runtime
             .execute_query("SELECT n FROM latency_probe")
-            .expect("select probe table");
+            .expect("");
         assert_eq!(count("select"), before_select + 1);
     }
 }
@@ -5246,13 +5231,9 @@ mod result_cache_execution_tests {
         assert_eq!(aggregate_value(&runtime), 60);
 
         let after = runtime.result_cache_metrics();
-        assert_eq!(
-            result_cache_miss_executions(),
-            1,
-            "hit re-entered the executor"
-        );
-        assert_eq!(after.0 - before.0, 1, "second read must be a cache hit");
-        assert_eq!(after.1 - before.1, 1, "first read must populate the cache");
+        assert_eq!(result_cache_miss_executions(), 1);
+        assert_eq!(after.0 - before.0, 1);
+        assert_eq!(after.1 - before.1, 1);
     }
 
     #[test]
@@ -5279,7 +5260,7 @@ mod result_cache_execution_tests {
         assert_eq!(aggregate_value(&runtime), 60);
         runtime
             .execute_query("INSERT INTO result_cache_probe (id, n) VALUES (4, 40)")
-            .expect("mutate cached table");
+            .expect("");
         reset_result_cache_miss_executions();
         let before = runtime.result_cache_metrics();
 
@@ -5289,12 +5270,8 @@ mod result_cache_execution_tests {
 
         let after = runtime.result_cache_metrics();
         assert_eq!(result_cache_miss_executions(), 1);
-        assert_eq!(after.0 - before.0, 1, "post-write result must become hot");
-        assert_eq!(
-            after.1 - before.1,
-            1,
-            "write must invalidate the old result"
-        );
+        assert_eq!(after.0 - before.0, 1);
+        assert_eq!(after.1 - before.1, 1);
     }
 }
 
@@ -5349,9 +5326,8 @@ mod security_gate_tests {
             cert: Default::default(),
             oauth: Default::default(),
         }));
-        store.create_user(username, "pw", role).expect("user");
-        let runtime =
-            RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
+        store.create_user(username, "pw", role).expect("");
+        let runtime = RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("");
         runtime.set_auth_store(store);
         runtime
     }
@@ -5366,9 +5342,8 @@ mod security_gate_tests {
             cert: Default::default(),
             oauth: Default::default(),
         }));
-        store.create_user(username, "pw", role).expect("user");
-        let runtime =
-            RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
+        store.create_user(username, "pw", role).expect("");
+        let runtime = RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("");
         runtime.set_auth_store(std::sync::Arc::clone(&store));
         (runtime, store)
     }
@@ -5384,22 +5359,21 @@ mod security_gate_tests {
         }));
         store
             .create_user_in_tenant(Some("acme"), "admin", "pw", Role::Admin)
-            .expect("tenant admin");
-        let runtime =
-            RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
+            .expect("");
+        let runtime = RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("");
         runtime.set_auth_store(store);
         let _identity = ScopedIdentityGuard::install("acme", "admin", Role::Admin);
 
         runtime
             .execute_query("WITHIN TENANT 'acme' SELECT 1")
-            .expect("own tenant remains valid");
+            .expect("");
         for sql in [
             "WITHIN TENANT 'globex' SELECT 1",
             "WITHIN TENANT NULL SELECT 1",
             "WITHIN TENANT 'acme' USER 'other' SELECT 1",
             "WITHIN TENANT 'acme' AS ROLE 'read' SELECT 1",
         ] {
-            assert!(runtime.execute_query(sql).is_err(), "must reject {sql}");
+            assert!(runtime.execute_query(sql).is_err());
         }
         assert!(runtime
             .execute_query_with_scope(
@@ -5412,9 +5386,9 @@ mod security_gate_tests {
             .is_err());
 
         set_current_connection_id(44_201);
-        runtime.execute_query("BEGIN").expect("begin");
+        runtime.execute_query("BEGIN").expect("");
         assert!(runtime.execute_query("SET LOCAL TENANT 'globex'").is_err());
-        runtime.execute_query("ROLLBACK").expect("rollback");
+        runtime.execute_query("ROLLBACK").expect("");
         clear_current_connection_id();
     }
 
@@ -5427,15 +5401,14 @@ mod security_gate_tests {
         }));
         store
             .create_user_in_tenant(Some("acme"), "admin", "pw", Role::Admin)
-            .expect("tenant admin");
-        let runtime =
-            RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
+            .expect("");
+        let runtime = RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("");
         runtime.set_auth_store(std::sync::Arc::clone(&store));
         let _identity = ScopedIdentityGuard::install("acme", "admin", Role::Admin);
 
         runtime
             .execute_query("CREATE USER acme.alice PASSWORD 'pw' ROLE read")
-            .expect("same-tenant create");
+            .expect("");
         assert!(runtime
             .execute_query("CREATE USER globex.alice PASSWORD 'pw' ROLE read")
             .is_err());
@@ -5453,8 +5426,8 @@ mod security_gate_tests {
                 }]
             }"#,
         )
-        .expect("cross-tenant policy");
-        store.put_policy(cross_tenant_allow).expect("put policy");
+        .expect("");
+        store.put_policy(cross_tenant_allow).expect("");
         store
             .attach_policy(
                 crate::auth::store::PrincipalRef::User(crate::auth::UserId::scoped(
@@ -5462,7 +5435,7 @@ mod security_gate_tests {
                 )),
                 "tenant-cross-user",
             )
-            .expect("attach policy");
+            .expect("");
         assert!(runtime
             .execute_query("CREATE USER globex.bob PASSWORD 'pw' ROLE read")
             .is_err());
@@ -5487,8 +5460,8 @@ mod security_gate_tests {
             "SELECT id FROM accounts WHERE VERIFY_PASSWORD(pw, 'super-secret') = TRUE",
         ] {
             let redacted = redact_sql_for_slow_log(sql);
-            assert!(!redacted.contains("super-secret"), "leaked from {sql}");
-            assert!(!redacted.contains("unterminated"), "leaked from {sql}");
+            assert!(!redacted.contains("super-secret"));
+            assert!(!redacted.contains("unterminated"));
         }
         assert_eq!(
             redact_sql_for_slow_log("SELECT password FROM accounts"),
@@ -5502,11 +5475,7 @@ mod security_gate_tests {
             "b".repeat(520_000)
         );
         let truncated = redact_sql_for_slow_log(&huge);
-        assert!(
-            truncated.len() <= SLOW_LOG_SQL_MAX_BYTES + 48,
-            "oversized SQL must be capped, got {} bytes",
-            truncated.len()
-        );
+        assert!(truncated.len() <= SLOW_LOG_SQL_MAX_BYTES + 48);
         assert!(truncated.ends_with(&format!("... [truncated, {} bytes]", huge.len())));
         let huge_secret = format!(
             "VAULT PUT secrets.k = '{}'",
@@ -5520,27 +5489,27 @@ mod security_gate_tests {
 
     #[test]
     fn b46b_parameterized_query_ast_bypasses_plan_cache_for_kv_and_large_mutations() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime
             .execute_query("CREATE KV IF NOT EXISTS kv_param_bypass")
-            .expect("create kv");
+            .expect("");
         runtime
             .execute_query("CREATE TABLE tbl_param_bypass (id INTEGER PRIMARY KEY, body TEXT)")
-            .expect("create table");
+            .expect("");
         runtime
             .parameterized_query_ast("KV PUT kv_param_bypass.k1 = 'v1'")
-            .expect("kv put ast");
+            .expect("");
         assert_eq!(runtime.inner.query_cache.read().stats().size, 0);
         let padding = "x".repeat(2100);
         let large_insert =
             format!("INSERT INTO tbl_param_bypass (id, body) VALUES ($1, '{padding}')");
         runtime
             .execute_query_with_params(&large_insert, &[Value::Integer(1)])
-            .expect("large parameterized insert");
+            .expect("");
         assert_eq!(runtime.inner.query_cache.read().stats().size, 0);
         runtime
             .parameterized_query_ast("SELECT body FROM tbl_param_bypass WHERE id = $1")
-            .expect("small parameterized select ast");
+            .expect("");
         assert_eq!(runtime.inner.query_cache.read().stats().size, 1);
     }
 
@@ -5551,10 +5520,10 @@ mod security_gate_tests {
         let (runtime, store) = runtime_with_store("ro", Role::Read);
         runtime
             .execute_query("CREATE TABLE gate_open (a INTEGER)")
-            .expect("create");
+            .expect("");
         runtime
             .execute_query("CREATE TABLE gate_closed (b INTEGER)")
-            .expect("create");
+            .expect("");
         store
             .grant(
                 &UserId::from_parts(None, "admin"),
@@ -5565,11 +5534,11 @@ mod security_gate_tests {
                 false,
                 None,
             )
-            .expect("grant");
+            .expect("");
         let _identity = IdentityGuard::install("ro", Role::Read);
         runtime
             .execute_query("SELECT * FROM (SELECT a FROM gate_open) s")
-            .expect("derived table over a granted table is fine");
+            .expect("");
         for sql in [
             "SELECT * FROM (SELECT b FROM gate_closed) s",
             "SELECT a FROM gate_open WHERE a IN (SELECT b FROM gate_closed)",
@@ -5577,56 +5546,44 @@ mod security_gate_tests {
             let err = runtime
                 .execute_query(sql)
                 .expect_err("nested read of an ungranted table must be refused");
-            assert!(
-                err.to_string().contains("permission denied"),
-                "{sql}: unexpected error: {err}"
-            );
+            assert!(err.to_string().contains("permission denied"));
         }
     }
 
     #[test]
     fn policy_listings_are_self_or_policy_management() {
         let (runtime, store) = runtime_with_store("ro", Role::Read);
-        store.create_user("other", "pw", Role::Read).expect("user");
+        store.create_user("other", "pw", Role::Read).expect("");
         let _identity = IdentityGuard::install("ro", Role::Read);
         runtime
             .execute_query("SHOW EFFECTIVE PERMISSIONS FOR ro")
-            .expect("a principal may inspect its own permissions");
+            .expect("");
         let err = runtime
             .execute_query("SHOW EFFECTIVE PERMISSIONS FOR other")
             .expect_err("inspecting another principal is policy management");
-        assert!(
-            err.to_string().contains("permission denied"),
-            "unexpected error: {err}"
-        );
+        assert!(err.to_string().contains("permission denied"));
     }
 
     #[test]
     fn secret_columns_stay_masked_for_readers_without_secret_read() {
         use reddb_types::Value;
         let (runtime, store) = runtime_with_store("ro", Role::Read);
-        store.create_user("root", "pw", Role::Admin).expect("admin");
+        store.create_user("root", "pw", Role::Admin).expect("");
         store.ensure_vault_secret_key();
         runtime
             .execute_query(
                 "INSERT INTO creds_gate (name, token) VALUES ('stripe', SECRET('sk_live_abc'))",
             )
-            .expect("insert");
+            .expect("");
 
         let token_for = |username: &str, role: Role| {
             let _identity = IdentityGuard::install(username, role);
             let result = runtime
                 .execute_query("SELECT name, token FROM creds_gate")
-                .expect("select");
-            result.result.records[0]
-                .get("token")
-                .cloned()
-                .expect("token column")
+                .expect("");
+            result.result.records[0].get("token").cloned().expect("")
         };
-        assert!(
-            matches!(token_for("ro", Role::Read), Value::Secret(_)),
-            "a read-role principal must see the column masked"
-        );
+        assert!(matches!(token_for("ro", Role::Read), Value::Secret(_)));
         assert!(matches!(token_for("root", Role::Admin), Value::Secret(_)));
     }
 
@@ -5638,10 +5595,7 @@ mod security_gate_tests {
             let err = runtime
                 .execute_query(sql)
                 .expect_err("store-wide operation must be refused for a non-admin");
-            assert!(
-                err.to_string().contains("permission denied"),
-                "{sql}: unexpected error: {err}"
-            );
+            assert!(err.to_string().contains("permission denied"));
         }
     }
 
@@ -5649,16 +5603,11 @@ mod security_gate_tests {
     fn explain_needs_the_privilege_of_the_statement_it_plans() {
         let runtime = runtime_with_user("ro", Role::Read);
         let _identity = IdentityGuard::install("ro", Role::Read);
-        runtime
-            .execute_query("EXPLAIN SELECT 1 AS one")
-            .expect("planning a read is a read");
+        runtime.execute_query("EXPLAIN SELECT 1 AS one").expect("");
         let err = runtime
             .execute_query("EXPLAIN INSERT INTO gate_t (a) VALUES (1)")
             .expect_err("planning a write needs the write privilege");
-        assert!(
-            err.to_string().contains("permission denied"),
-            "unexpected EXPLAIN error: {err}"
-        );
+        assert!(err.to_string().contains("permission denied"));
     }
 
     #[test]
@@ -5668,10 +5617,7 @@ mod security_gate_tests {
         let err = runtime
             .execute_query("COPY leak FROM '/etc/hostname'")
             .expect_err("COPY FROM must be refused for a non-admin");
-        assert!(
-            err.to_string().contains("permission denied"),
-            "unexpected COPY error: {err}"
-        );
+        assert!(err.to_string().contains("permission denied"));
     }
 
     #[test]
@@ -5681,10 +5627,7 @@ mod security_gate_tests {
         let err = runtime
             .execute_query("RESET HARD TO 'deadbeef'")
             .expect_err("RESET must be refused for a non-admin");
-        assert!(
-            err.to_string().contains("permission denied"),
-            "unexpected RESET error: {err}"
-        );
+        assert!(err.to_string().contains("permission denied"));
     }
 
     #[test]
@@ -5696,10 +5639,7 @@ mod security_gate_tests {
                 "SET CONFIG ai.providers.openai.tokens.default.secret_ref = 'red.secret.aes_key'",
             )
             .expect_err("AI provider config must be refused for a non-admin");
-        assert!(
-            err.to_string().contains("permission denied"),
-            "unexpected SET CONFIG error: {err}"
-        );
+        assert!(err.to_string().contains("permission denied"));
     }
 
     #[test]
@@ -5714,10 +5654,7 @@ mod security_gate_tests {
             let err = runtime
                 .execute_query(&format!("SET SECRET {key} = 'x'"))
                 .expect_err("engine-internal vault key must be refused");
-            assert!(
-                err.to_string().contains("engine-internal"),
-                "unexpected error for {key}: {err}"
-            );
+            assert!(err.to_string().contains("engine-internal"));
         }
     }
 }

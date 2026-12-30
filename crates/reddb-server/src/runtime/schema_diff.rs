@@ -611,7 +611,7 @@ mod tests {
         let current = vec![c];
         let target = vec![target("id", "TEXT", true)];
         let diff = compute_column_diff("users", &current, &target);
-        assert!(!diff.drifted, "legacy data_type should match TEXT target");
+        assert!(!diff.drifted);
     }
 
     #[test]

@@ -303,8 +303,8 @@ mod tests {
         };
         let bytes = record.encode();
         let decoded = WalRecord::read(&mut Cursor::new(bytes))
-            .expect("decode WAL record")
-            .expect("record is present");
+            .expect("")
+            .expect("");
         assert_eq!(decoded, record);
     }
 
@@ -658,7 +658,7 @@ mod tests {
             let baseline = record.encode();
             let mut scratch = Vec::new();
             record.encode_into(&mut scratch);
-            assert_eq!(scratch, baseline, "encode_into mismatch for {record:?}");
+            assert_eq!(scratch, baseline);
         }
     }
 
@@ -753,14 +753,11 @@ mod tests {
         for record in every_record_variant() {
             let mut owned_bytes = Vec::new();
             encode_main_wal_record_frame_into(&record.to_file_frame(), 17, &mut owned_bytes)
-                .expect("owning encode");
+                .expect("");
             let mut borrowed_bytes = Vec::new();
             record.encode_with_term_into(&mut borrowed_bytes, 17);
 
-            assert_eq!(
-                borrowed_bytes, owned_bytes,
-                "borrowed encode diverged from the owning baseline for {record:?}"
-            );
+            assert_eq!(borrowed_bytes, owned_bytes);
             let authority = WalRecordAuthority {
                 term: 17,
                 ownership_epoch: Some(5),
@@ -771,15 +768,12 @@ mod tests {
                 authority,
                 &mut owned_auth,
             )
-            .expect("owning authority encode");
+            .expect("");
 
             let mut borrowed_auth = Vec::new();
             record.encode_with_authority_into(&mut borrowed_auth, authority);
 
-            assert_eq!(
-                borrowed_auth, owned_auth,
-                "borrowed authority encode diverged from the owning baseline for {record:?}"
-            );
+            assert_eq!(borrowed_auth, owned_auth);
             let mut cursor = Cursor::new(borrowed_bytes);
             let (term, decoded) = WalRecord::read_with_term(&mut cursor).unwrap().unwrap();
             assert_eq!(term, 17);

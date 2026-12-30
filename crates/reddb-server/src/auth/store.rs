@@ -6288,7 +6288,7 @@ mod tests {
         };
         RIGHTS_WERE_READ.with(|slot| *slot.borrow_mut() = Some((kind, Box::new(hook))));
         ask();
-        let changing = thread.try_recv().expect("the rights were not read");
+        let changing = thread.try_recv().expect("");
         changing.join().unwrap();
     }
 
@@ -6357,7 +6357,7 @@ mod tests {
         ) {
             let store = Arc::clone(&self.0);
             change_while_asking(kind, move || change(&store), || assert!(has(self)));
-            assert!(!has(self), "{kind}: the old answer came back");
+            assert!(!has(self));
         }
     }
 
@@ -6508,7 +6508,7 @@ mod tests {
             ledger.clone(),
             crate::runtime::control_events::ControlEventConfig::default(),
         );
-        store.authenticate("dave", "pw").expect("login");
+        store.authenticate("dave", "pw").expect("");
         store
             .authenticate("dave", "nope")
             .expect_err("bad password");
@@ -6518,16 +6518,12 @@ mod tests {
         let seen = ledger.0.lock().unwrap().clone();
         let allowed = Outcome::Allowed.as_str().to_string();
         let denied = Outcome::Denied.as_str().to_string();
-        assert!(
-            seen.contains(&("auth.login".to_string(), allowed)),
-            "success not recorded: {seen:?}"
-        );
+        assert!(seen.contains(&("auth.login".to_string(), allowed)));
         assert_eq!(
             seen.iter()
                 .filter(|(k, o)| k == "auth.login_failed" && *o == denied)
                 .count(),
-            2,
-            "both refusals must be recorded: {seen:?}"
+            2
         );
     }
 
@@ -6543,8 +6539,8 @@ mod tests {
 
         let stored = store.users.read().unwrap()[&owner].api_keys[0].clone();
         assert_eq!(stored.expires_at, Some(u128::MAX));
-        assert!(stored.key.starts_with("rkh_"), "{}", stored.key);
-        assert_ne!(stored.key, key.key, "the secret must not be stored");
+        assert!(stored.key.starts_with("rkh_"));
+        assert_ne!(stored.key, key.key);
         assert_eq!(stored.key, api_key_credential_id(&key.key));
 
         assert!(store.validate_token(&key.key).is_some());
@@ -6552,10 +6548,7 @@ mod tests {
             let mut users = store.users.write().unwrap();
             users.get_mut(&owner).unwrap().api_keys[0].expires_at = Some(0);
         }
-        assert!(
-            store.validate_token(&key.key).is_none(),
-            "an expired key must not validate"
-        );
+        assert!(store.validate_token(&key.key).is_none());
         store.revoke_api_key(&stored.key).unwrap();
         assert!(store.revoke_api_key(&key.key).is_err());
     }
@@ -6575,7 +6568,7 @@ mod tests {
                 &[Action::Select],
             )
             .expect_err("a tenant admin must not touch another tenant's grants");
-        assert!(err.to_string().contains("cross-tenant"), "{err}");
+        assert!(err.to_string().contains("cross-tenant"));
         store
             .revoke(
                 &UserId::from_parts(None, "platform"),
@@ -6584,7 +6577,7 @@ mod tests {
                 &Resource::table_from_name("orders"),
                 &[Action::Select],
             )
-            .expect("platform admin revokes anywhere");
+            .expect("");
     }
 
     #[test]
@@ -6601,7 +6594,7 @@ mod tests {
                     false,
                     Some(tenant.to_string()),
                 )
-                .expect("grant");
+                .expect("");
         };
         let gus = UserId::scoped("globex", "gus");
         grant("acme", GrantPrincipal::Public, "acme_catalog");
@@ -6618,7 +6611,7 @@ mod tests {
         };
         assert!(!select("acme_catalog"));
         assert!(select("orders") && select("orders"));
-        assert!(!select("acme_catalog"), "another tenant's PUBLIC grant");
+        assert!(!select("acme_catalog"));
     }
 
     #[test]
@@ -6636,7 +6629,7 @@ mod tests {
                     None,
                     columns,
                 )
-                .expect("grant");
+                .expect("");
         };
         let ben = |action: Action| {
             let ctx = AuthzContext {
@@ -6665,10 +6658,7 @@ mod tests {
         let session = store.authenticate("carol", "pw").unwrap();
         assert!(store.validate_token(&session.token).is_some());
         store.change_role("carol", Role::Read).unwrap();
-        assert!(
-            store.validate_token(&session.token).is_none(),
-            "a demotion must not keep riding on the old session"
-        );
+        assert!(store.validate_token(&session.token).is_none());
     }
 
     #[test]
@@ -6939,15 +6929,15 @@ mod tests {
     fn a_new_user_does_not_get_the_rights_of_a_deleted_one() {
         use crate::storage::engine::pager::PagerConfig;
 
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let pager = Arc::new(
-            Pager::open(directory.path().join("test.rdb"), PagerConfig::default()).expect("pager"),
+            Pager::open(directory.path().join("test.rdb"), PagerConfig::default()).expect(""),
         );
         let open = || {
             let mut config = test_config();
             config.vault_enabled = true;
             AuthStore::with_vault_passphrase(config, Arc::clone(&pager), "test-passphrase")
-                .expect("vault store")
+                .expect("")
         };
         let ann = UserId::platform("ann");
         let other_ann = UserId::from_parts(Some("acme"), "ann");
@@ -7012,22 +7002,13 @@ mod tests {
     #[test]
     fn test_password_hash_format() {
         let hash = hash_password("test");
-        assert!(
-            hash.starts_with("$argon2id$v=19$"),
-            "expected a PHC-encoded Argon2id hash, got: {hash}"
-        );
-        assert!(
-            hash.contains(&format!(
-                "m={PASSWORD_M_COST_KIB},t={PASSWORD_T_COST},p={PASSWORD_P_COST}"
-            )),
-            "the PHC string must carry the cost parameters: {hash}"
-        );
+        assert!(hash.starts_with("$argon2id$v=19$"));
+        assert!(hash.contains(&format!(
+            "m={PASSWORD_M_COST_KIB},t={PASSWORD_T_COST},p={PASSWORD_P_COST}"
+        )));
         assert!(verify_password("test", &hash));
         assert!(!verify_password("wrong", &hash));
-        assert!(
-            !password_hash_needs_upgrade(&hash),
-            "a freshly minted hash must not be flagged for upgrade"
-        );
+        assert!(!password_hash_needs_upgrade(&hash));
     }
 
     #[test]
@@ -7053,9 +7034,7 @@ mod tests {
                 .password_hash = legacy.clone();
         }
 
-        store
-            .authenticate("erin", "hunter2")
-            .expect("a legacy hash must still authenticate");
+        store.authenticate("erin", "hunter2").expect("");
 
         let stored = store
             .users
@@ -7065,10 +7044,7 @@ mod tests {
             .unwrap()
             .password_hash
             .clone();
-        assert!(
-            stored.starts_with("$argon2id$v=19$"),
-            "a successful login must upgrade the stored hash, got: {stored}"
-        );
+        assert!(stored.starts_with("$argon2id$v=19$"));
         assert!(store.authenticate("erin", "hunter2").is_ok());
     }
 
@@ -7106,15 +7082,15 @@ mod tests {
     fn first_admin_policy_is_saved_with_policy_checks_still_off() {
         use crate::storage::engine::pager::PagerConfig;
 
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let pager = Arc::new(
-            Pager::open(directory.path().join("test.rdb"), PagerConfig::default()).expect("pager"),
+            Pager::open(directory.path().join("test.rdb"), PagerConfig::default()).expect(""),
         );
         let open = || {
             let mut config = test_config();
             config.vault_enabled = true;
             AuthStore::with_vault_passphrase(config, Arc::clone(&pager), "test-passphrase")
-                .expect("vault store")
+                .expect("")
         };
         let may_write_config = |store: &AuthStore, username: &str| {
             let user = UserId::platform(username);
@@ -7124,21 +7100,21 @@ mod tests {
         };
 
         let first = open();
-        first.bootstrap("admin", "secret").expect("bootstrap");
+        first.bootstrap("admin", "secret").expect("");
         first
             .create_user("second-admin", "secret", Role::Admin)
-            .expect("second admin");
+            .expect("");
         for (boot, store) in [("first", first), ("restart", open())] {
-            assert!(!store.iam_authorization_enabled(), "{boot}");
-            assert!(may_write_config(&store, "admin"), "{boot}");
-            assert!(!may_write_config(&store, "second-admin"), "{boot}");
+            assert!(!store.iam_authorization_enabled());
+            assert!(may_write_config(&store, "admin"));
+            assert!(!may_write_config(&store, "second-admin"));
         }
 
         let operator_policy = Policy::from_json_str(
             r#"{"id":"readers","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["*"]}]}"#,
         )
-        .expect("policy");
-        open().put_policy(operator_policy).expect("put policy");
+        .expect("");
+        open().put_policy(operator_policy).expect("");
         let restarted = open();
         assert!(restarted.iam_authorization_enabled());
         assert!(may_write_config(&restarted, "admin"));
@@ -7155,14 +7131,13 @@ mod tests {
             "reddb-auth-delivery-failure-{}-{id}",
             std::process::id()
         ));
-        std::fs::create_dir_all(&directory).expect("temp directory");
-        let pager = Arc::new(
-            Pager::open(directory.join("test.rdb"), PagerConfig::default()).expect("pager"),
-        );
+        std::fs::create_dir_all(&directory).expect("");
+        let pager =
+            Arc::new(Pager::open(directory.join("test.rdb"), PagerConfig::default()).expect(""));
         let mut config = test_config();
         config.vault_enabled = true;
-        let store = AuthStore::with_vault_optional_certificate(config, Arc::clone(&pager), None)
-            .expect("fresh vault store");
+        let store =
+            AuthStore::with_vault_optional_certificate(config, Arc::clone(&pager), None).expect("");
 
         let error = store
             .bootstrap_with_certificate_delivery("admin", "secret", |_| {
@@ -7194,11 +7169,11 @@ mod tests {
         let mut account = lease.account();
         store.delete_user("bob").unwrap();
         store.create_api_key("alice", "app", Role::Read).unwrap();
-        assert!(!account.ended(), "other changes keep the connection");
+        assert!(!account.ended());
 
         store.set_password_by_admin(&id, "new-pass").unwrap();
         assert!(account.ended());
-        assert!(!connect().account().ended(), "a new login is not affected");
+        assert!(!connect().account().ended());
 
         let lease = connect();
         store.change_role("alice", Role::Read).unwrap();
@@ -7232,7 +7207,7 @@ mod tests {
         async fn ends(mut account: AccountWatch) {
             tokio::time::timeout(std::time::Duration::from_secs(30), account.until_ended())
                 .await
-                .expect("the connection must end");
+                .expect("");
             assert!(account.ended());
         }
 
@@ -7260,9 +7235,9 @@ mod tests {
         use crate::storage::engine::pager::PagerConfig;
         use std::time::Duration;
 
-        let directory = tempfile::tempdir().expect("temp directory");
+        let directory = tempfile::tempdir().expect("");
         let pager = Arc::new(
-            Pager::open(directory.path().join("test.rdb"), PagerConfig::default()).expect("pager"),
+            Pager::open(directory.path().join("test.rdb"), PagerConfig::default()).expect(""),
         );
         let config = AuthConfig {
             vault_enabled: true,
@@ -7270,19 +7245,15 @@ mod tests {
         };
         let open = || {
             AuthStore::with_vault_passphrase(config.clone(), Arc::clone(&pager), "test passphrase")
-                .expect("vault store")
+                .expect("")
         };
 
         let store = Arc::new(open());
-        store
-            .create_user("reader", "secret", Role::Read)
-            .expect("user");
-        let revoked = store
-            .create_api_key("reader", "old", Role::Read)
-            .expect("old key");
+        store.create_user("reader", "secret", Role::Read).expect("");
+        let revoked = store.create_api_key("reader", "old", Role::Read).expect("");
         let kept = store
             .create_api_key("reader", "current", Role::Read)
-            .expect("current key");
+            .expect("");
         let (done, finished) = std::sync::mpsc::channel();
         let (revoking, key) = (Arc::clone(&store), revoked.key.clone());
         std::thread::spawn(move || {
@@ -7290,8 +7261,8 @@ mod tests {
         });
         finished
             .recv_timeout(Duration::from_secs(30))
-            .expect("the revoke must return")
-            .expect("the revoke must succeed");
+            .expect("")
+            .expect("");
 
         for store in [store, Arc::new(open())] {
             assert!(store.validate_token(&revoked.key).is_none());
@@ -7507,16 +7478,13 @@ mod tests {
             PolicyEnforcementMode::PolicyOnly,
         ] {
             store.set_enforcement_mode(mode);
-            assert!(
-                !store.check_policy_authz_with_role(
-                    &uid,
-                    "select",
-                    &resource,
-                    &enforcement_eval_ctx(Role::Admin),
-                    Role::Admin,
-                ),
-                "explicit deny must win under mode {mode:?}"
-            );
+            assert!(!store.check_policy_authz_with_role(
+                &uid,
+                "select",
+                &resource,
+                &enforcement_eval_ctx(Role::Admin),
+                Role::Admin,
+            ));
         }
     }
 
@@ -7598,18 +7566,9 @@ mod tests {
 
         let uid = UserId::platform("carol");
         store.set_user_enabled(&uid, false).unwrap();
-        assert!(
-            store.validate_token(&key).is_none(),
-            "an API key must stop working the moment its owner is disabled"
-        );
-        assert!(
-            store.validate_token(&session.token).is_none(),
-            "live sessions must not survive disabling the account"
-        );
-        assert!(
-            store.lookup_scram_verifier(&uid).is_none(),
-            "SCRAM must not authenticate a disabled account"
-        );
+        assert!(store.validate_token(&key).is_none());
+        assert!(store.validate_token(&session.token).is_none());
+        assert!(store.lookup_scram_verifier(&uid).is_none());
     }
 
     #[test]
@@ -7620,20 +7579,11 @@ mod tests {
 
         store
             .set_password_by_admin(&UserId::platform("dave"), "rotated")
-            .expect("admin reset");
+            .expect("");
 
-        assert!(
-            store.authenticate("dave", "old").is_err(),
-            "the old password must stop working after a reset"
-        );
-        assert!(
-            store.authenticate("dave", "rotated").is_ok(),
-            "the new password must work after a reset"
-        );
-        assert!(
-            store.validate_token(&session.token).is_none(),
-            "a password rotation must revoke live sessions"
-        );
+        assert!(store.authenticate("dave", "old").is_err());
+        assert!(store.authenticate("dave", "rotated").is_ok());
+        assert!(store.validate_token(&session.token).is_none());
     }
 
     fn shared_store(durable: bool) -> Arc<AuthStore> {
@@ -7657,7 +7607,7 @@ mod tests {
             std::hint::spin_loop();
         }
         change(store);
-        login.join().expect("login thread")
+        login.join().expect("")
     }
 
     #[test]
@@ -7668,12 +7618,8 @@ mod tests {
             let session = login_racing_with(&store, "alice", "pw", |store| {
                 store.change_role("alice", Role::Read).unwrap();
             })
-            .expect("login still succeeds");
-            assert_eq!(
-                session.role,
-                Role::Read,
-                "stale role issued (durable={durable})"
-            );
+            .expect("");
+            assert_eq!(session.role, Role::Read);
             if let Some((_, role)) = store.validate_token(&session.token) {
                 assert_eq!(role, Role::Read);
             }
@@ -7690,11 +7636,7 @@ mod tests {
                 store.create_user("bob", "pw", Role::Read).unwrap();
             });
             if let Ok(session) = outcome {
-                assert_eq!(
-                    session.role,
-                    Role::Read,
-                    "stale Admin issued (durable={durable})"
-                );
+                assert_eq!(session.role, Role::Read);
             }
         }
     }
@@ -7709,10 +7651,7 @@ mod tests {
                 store.set_password_by_admin(&id, "new").unwrap();
             });
             if let Ok(session) = outcome {
-                assert!(
-                    store.validate_token(&session.token).is_none(),
-                    "session minted with the old password survives (durable={durable})"
-                );
+                assert!(store.validate_token(&session.token).is_none());
             }
         }
     }
@@ -7735,7 +7674,7 @@ mod tests {
         assert_eq!(limiter.tracked_keys(LoginRateScope::Principal), 0);
         store
             .admit_login(None, &"u".repeat(MAX_LOGIN_USERNAME_BYTES), None)
-            .expect("the limit itself is accepted");
+            .expect("");
         assert_eq!(limiter.tracked_keys(LoginRateScope::Principal), 1);
     }
 
@@ -7830,11 +7769,11 @@ mod tests {
                     Some(LoginRateScope::AccountDelay)
                 );
             }
-            assert_eq!(store.password_verification_count(), hashes, "no Argon2");
-            assert_eq!(ledger.0.lock().unwrap().len(), events, "no ledger append");
+            assert_eq!(store.password_verification_count(), hashes);
+            assert_eq!(ledger.0.lock().unwrap().len(), events);
             clock.advance(Duration::from_secs(1));
-            login(&store, "alice", "right", src(1)).expect("delay served");
-            login(&store, "alice", "right", src(1)).expect("cleared by success");
+            login(&store, "alice", "right", src(1)).expect("");
+            login(&store, "alice", "right", src(1)).expect("");
         }
 
         #[test]
@@ -7842,7 +7781,7 @@ mod tests {
             let clock = ManualClock::new();
             let (store, _) = store_with_guard(clock, 3, 3);
             for _ in 0..20 {
-                login(&store, "alice", "right", src(1)).expect("success never counts");
+                login(&store, "alice", "right", src(1)).expect("");
             }
             assert_eq!(
                 store
@@ -7877,10 +7816,10 @@ mod tests {
                 .iter()
                 .filter(|(kind, _)| kind == "auth.login_ban")
                 .count();
-            assert_eq!(bans, 1, "one audit event per ban, not per refusal");
-            login(&store, "bob", "right", src(8)).expect("other source");
+            assert_eq!(bans, 1);
+            login(&store, "bob", "right", src(8)).expect("");
             clock.advance(Duration::from_secs(600));
-            login(&store, "bob", "right", src(7)).expect("ban expired");
+            login(&store, "bob", "right", src(7)).expect("");
         }
 
         #[test]
@@ -7907,7 +7846,7 @@ mod tests {
                 let outcome: Result<(), AuthError> = Err(AuthError::Forbidden("expired".into()));
                 store.record_login_outcome(attempt, &outcome);
             }
-            login(&store, "alice", "right", src(1)).expect("nothing counted");
+            login(&store, "alice", "right", src(1)).expect("");
         }
 
         mod review_3281_delta {
@@ -7962,7 +7901,7 @@ mod tests {
                     failures += 1;
                 }
                 let burst = crate::auth::login_rate_limit::DEFAULT_SCRAM_BURST;
-                assert!((burst..burst + 3).contains(&failures), "{failures}");
+                assert!((burst..burst + 3).contains(&failures));
             }
 
             #[test]
@@ -7996,15 +7935,13 @@ mod tests {
                 let attempt = store.admit_login(None, "svc", SRC).unwrap();
                 store.record_login_outcome::<()>(attempt, &Err(AuthError::InvalidCredentials));
                 for _ in 0..50 {
-                    let attempt = store
-                        .admit_login(None, "svc", SRC)
-                        .expect("only one real failure");
+                    let attempt = store.admit_login(None, "svc", SRC).expect("");
                     let outcome: Result<(), AuthError> =
                         Err(AuthError::Forbidden("connection limit".into()));
                     store.record_login_outcome(attempt, &outcome);
                 }
                 for _ in 0..50 {
-                    drop(store.admit_scram_login(None, "svc", SRC).expect("released"));
+                    drop(store.admit_scram_login(None, "svc", SRC).expect(""));
                 }
             }
 
@@ -8022,14 +7959,14 @@ mod tests {
                 let pool: Vec<LoginAttempt> = (0..1_000)
                     .filter_map(|_| store.admit_login(None, "alice", None).ok())
                     .collect();
-                assert_eq!(pool.len(), burst, "first burst bounded by the bucket");
+                assert_eq!(pool.len(), burst);
                 for attempt in pool {
                     store.record_login_outcome::<()>(attempt, &Err(AuthError::InvalidCredentials));
                 }
                 let pool: Vec<LoginAttempt> = (0..1_000)
                     .filter_map(|_| store.admit_login(None, "alice", None).ok())
                     .collect();
-                assert!(pool.is_empty(), "delay after the burst");
+                assert!(pool.is_empty());
             }
         }
 
@@ -8054,7 +7991,7 @@ mod tests {
                 tenant_login("right"),
                 Err(AuthError::RateLimited(_))
             ));
-            login(&store, "acme/alice", "right", None).expect("platform namesake");
+            login(&store, "acme/alice", "right", None).expect("");
             assert!(matches!(
                 tenant_login("right"),
                 Err(AuthError::RateLimited(_))
@@ -8068,17 +8005,14 @@ mod tests {
         let owner = crate::auth::self_lock_guard::PLATFORM_OWNER_USERNAME;
         for tenant in [None, Some("acme")] {
             for name in ["", "anonymous", "Anonymous", "ANONYMOUS", owner] {
-                assert!(
-                    matches!(
-                        store.create_user_in_tenant(tenant, name, "pw", Role::Admin),
-                        Err(AuthError::Forbidden(_))
-                    ),
-                    "{tenant:?} {name:?}"
-                );
+                assert!(matches!(
+                    store.create_user_in_tenant(tenant, name, "pw", Role::Admin),
+                    Err(AuthError::Forbidden(_))
+                ));
             }
             store
                 .create_user_in_tenant(tenant, "anonymous2", "pw", Role::Read)
-                .expect("an ordinary name");
+                .expect("");
         }
     }
 
@@ -8097,7 +8031,7 @@ mod tests {
         ));
         store
             .create_user(&"u".repeat(MAX_LOGIN_USERNAME_BYTES), "pw", Role::Read)
-            .expect("the limit itself is accepted");
+            .expect("");
     }
 
     mod out_of_lock_grant_races {
@@ -8220,15 +8154,9 @@ mod tests {
             release(&gate);
             let outcome = login.join().unwrap();
             let Ok(session) = outcome else { return };
-            assert!(
-                store.validate_token(&session.token).is_none(),
-                "valid while disabled"
-            );
+            assert!(store.validate_token(&session.token).is_none());
             store.set_user_enabled(&id, true).unwrap();
-            assert!(
-                store.validate_token(&session.token).is_none(),
-                "grant written after the disable's revocation validates again after re-enable"
-            );
+            assert!(store.validate_token(&session.token).is_none());
         }
 
         #[test]
@@ -8241,15 +8169,9 @@ mod tests {
             let Ok(session) = login.join().unwrap() else {
                 return;
             };
-            assert!(
-                store.validate_token(&session.token).is_none(),
-                "valid after demotion"
-            );
+            assert!(store.validate_token(&session.token).is_none());
             store.change_role("erin", Role::Admin).unwrap();
-            assert!(
-                store.validate_token(&session.token).is_none(),
-                "grant written after the demotion's revocation validates again after re-promotion"
-            );
+            assert!(store.validate_token(&session.token).is_none());
         }
 
         #[test]
@@ -8303,12 +8225,12 @@ mod tests {
                 let saved = store.authenticate("gail", "pw").unwrap();
                 full(true);
                 let session = store.authenticate("gail", "pw").expect(name);
-                assert!(works(&saved) && works(&session), "{name}");
-                assert_eq!(unsaved(), 1, "{name}");
+                assert!(works(&saved) && works(&session));
+                assert_eq!(unsaved(), 1);
                 end(&store, &session);
-                assert!(!works(&session), "{name}");
-                assert_eq!(unsaved(), 0, "{name}");
-                assert_eq!(works(&saved), name == "logout", "{name}: the saved one");
+                assert!(!works(&session));
+                assert_eq!(unsaved(), 0);
+                assert_eq!(works(&saved), name == "logout");
                 store.delete_user("gail").unwrap();
             }
 
@@ -8320,7 +8242,7 @@ mod tests {
                 }
             };
             expire(1);
-            assert!(!works(&session), "expired");
+            assert!(!works(&session));
             store.purge_expired_sessions();
             assert_eq!(unsaved(), 0);
             let session = store.authenticate("gail", "pw").unwrap();
@@ -8342,7 +8264,7 @@ mod tests {
             assert!(store.authenticate("gail", "pw").is_err());
             assert_eq!(unsaved(), UnsavedLogins::MAX);
             expire(1);
-            store.authenticate("gail", "pw").expect("room again");
+            store.authenticate("gail", "pw").expect("");
             assert_eq!(unsaved(), 1);
             full(false);
             assert!(store.unsaved_logins.lock().reported);
@@ -8350,7 +8272,7 @@ mod tests {
             assert!(!store.unsaved_logins.lock().reported);
             *store.credential_registry.write() = start();
             store.unsaved_logins.lock().grants.clear();
-            assert!(works(&session), "saved");
+            assert!(works(&session));
             store.set_user_enabled(&id, false).unwrap();
         }
 

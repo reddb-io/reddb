@@ -28,7 +28,7 @@ enum Projection {
 }
 
 fn runtime_with_auth() -> (RedDBRuntime, Arc<AuthStore>) {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     rt.set_auth_store(Arc::clone(&store));
     (rt, store)
@@ -76,7 +76,7 @@ fn attach_policy(store: &AuthStore, user: &str, policy_id: &str, case: &SelectCa
     })
     .to_string();
     let policy = reddb::auth::policies::Policy::from_json_str(&policy_json)
-        .unwrap_or_else(|err| panic!("policy parse failed: {err}; policy={policy_json}"));
+        .unwrap_or_else(|err| panic!("{err} {policy_json}"));
     store.put_policy(policy).unwrap();
     store
         .attach_policy(

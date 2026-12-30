@@ -113,7 +113,7 @@ fn dos_depth_limit_message_is_pinned() {
         max_depth: 4,
         ..parser::ParserLimits::default()
     };
-    let mut p = parser::Parser::with_limits("SELECT (((((1))))) FROM t", limits).expect("ctor ok");
+    let mut p = parser::Parser::with_limits("SELECT (((((1))))) FROM t", limits).expect("");
     let formatted = match p.parse() {
         Ok(_) => "UNEXPECTED OK".to_string(),
         Err(e) => format!("kind:  {:?}\nerror: {}\n", e.kind, e),

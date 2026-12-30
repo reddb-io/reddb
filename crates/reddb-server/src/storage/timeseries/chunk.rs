@@ -1267,12 +1267,12 @@ mod tests {
             assert!(chunk.append(p.timestamp_ns, p.value));
         }
 
-        let block = chunk.seal_columnar(7, 42).expect("seal columnar");
+        let block = chunk.seal_columnar(7, 42).expect("");
         assert!(chunk.is_sealed());
 
-        let decoded = points_from_column_block(&block).expect("decode block");
+        let decoded = points_from_column_block(&block).expect("");
         assert_eq!(decoded.len(), expected.len());
-        assert_eq!(decoded, expected, "lossless value-for-value round-trip");
+        assert_eq!(decoded, expected);
     }
 
     #[test]
@@ -1382,7 +1382,7 @@ mod tests {
             SealedChunkStorage::Columnar(bytes) => {
                 assert_eq!(points_from_column_block(&bytes).unwrap().len(), 50);
             }
-            SealedChunkStorage::Row => panic!("columnar flag must route to ColumnBlock writer"),
+            SealedChunkStorage::Row => panic!(),
         }
         let mut row = TimeSeriesChunk::new("m", HashMap::new());
         for i in 0..50 {
@@ -1414,26 +1414,24 @@ mod tests {
         for i in 0..200u64 {
             chunk.append(1_000_000 + i * 60_000, 72.5 + (i as f64) * 0.1);
         }
-        let block = chunk.seal_columnar(99, 3).expect("seal columnar");
+        let block = chunk.seal_columnar(99, 3).expect("");
         let path = std::env::temp_dir().join(format!(
             "reddb-columnblock-{}-{}.rdb",
             std::process::id(),
             crate::utils::now_unix_nanos()
         ));
-        let pager = Pager::open_default(&path).expect("open pager");
-        let mut page = pager
-            .allocate_page(PageType::ColumnBlock)
-            .expect("allocate column block page");
+        let pager = Pager::open_default(&path).expect("");
+        let mut page = pager.allocate_page(PageType::ColumnBlock).expect("");
         assert_eq!(page.page_type().unwrap(), PageType::ColumnBlock);
         let page_id = page.page_id();
         page.content_mut()[..block.len()].copy_from_slice(&block);
-        pager.write_page(page_id, page).expect("write page");
+        pager.write_page(page_id, page).expect("");
         let loc = PageLocation::new(page_id, 0, block.len() as u32);
-        let read = pager.read_page(loc.page_id).expect("read page");
+        let read = pager.read_page(loc.page_id).expect("");
         assert_eq!(read.page_type().unwrap(), PageType::ColumnBlock);
         let start = loc.offset as usize;
         let stored = &read.content()[start..start + loc.length as usize];
-        let points = points_from_column_block(stored).expect("decode page block");
+        let points = points_from_column_block(stored).expect("");
         assert_eq!(points, chunk.points());
         let reconstructed = {
             let mut c = TimeSeriesChunk::new("mem.used", make_tags("srv1"));
@@ -1458,16 +1456,11 @@ mod tests {
         for i in 0..1000u64 {
             chunk.append(1_000 + i, 50.0 + (i % 7) as f64);
         }
-        let block = chunk
-            .seal_columnar_with_granule_size(1, 0, 100)
-            .expect("seal columnar");
+        let block = chunk.seal_columnar_with_granule_size(1, 0, 100).expect("");
 
-        let decoded = read_column_block(&block).expect("decode");
+        let decoded = read_column_block(&block).expect("");
         for col in &decoded.columns {
-            let gi = col
-                .granule_index
-                .as_ref()
-                .expect("both numeric columns carry a granule index");
+            let gi = col.granule_index.as_ref().expect("");
             assert_eq!(gi.granule_size, 100);
             assert_eq!(gi.granule_count(), 10);
             assert_eq!(gi.granules.len(), 10);
@@ -1484,17 +1477,10 @@ mod tests {
         for i in 0..1000u64 {
             chunk.append(i * 10, i as f64);
         }
-        let block = chunk
-            .seal_columnar_with_granule_size(1, 0, 100)
-            .expect("seal columnar");
-        let scan = query_column_block_range(&block, 2_050, 2_150).expect("scan");
+        let block = chunk.seal_columnar_with_granule_size(1, 0, 100).expect("");
+        let scan = query_column_block_range(&block, 2_050, 2_150).expect("");
         assert_eq!(scan.granules_total, 10);
-        assert!(
-            scan.granules_scanned < scan.granules_total,
-            "pruning must skip granules: scanned {} of {}",
-            scan.granules_scanned,
-            scan.granules_total
-        );
+        assert!(scan.granules_scanned < scan.granules_total);
         assert_eq!(scan.granules_scanned, 1);
         assert_eq!(scan.points.len(), 11);
         assert!(scan
@@ -1505,7 +1491,7 @@ mod tests {
             .points
             .windows(2)
             .all(|w| w[0].timestamp_ns <= w[1].timestamp_ns));
-        let empty = query_column_block_range(&block, 100_000, 200_000).expect("scan");
+        let empty = query_column_block_range(&block, 100_000, 200_000).expect("");
         assert_eq!(empty.granules_scanned, 0);
         assert!(empty.points.is_empty());
     }
@@ -1517,10 +1503,8 @@ mod tests {
             chunk.append(i, i as f64);
             chunk.append(10_000 + i, i as f64);
         }
-        let original = chunk
-            .seal_columnar_with_granule_size(1, 0, 100)
-            .expect("seal columnar");
-        let frame = reddb_file::decode_column_block_frame(&original).expect("valid frame");
+        let original = chunk.seal_columnar_with_granule_size(1, 0, 100).expect("");
+        let frame = reddb_file::decode_column_block_frame(&original).expect("");
         let parts: Vec<_> = frame
             .columns
             .iter()
@@ -1546,7 +1530,7 @@ mod tests {
             &parts,
         );
         assert!(read_column_block(&block).is_err());
-        let scan = query_column_block_range(&block, 1_000, 9_000).expect("skip empty range");
+        let scan = query_column_block_range(&block, 1_000, 9_000).expect("");
         assert!(scan.points.is_empty());
         assert_eq!((scan.granules_scanned, scan.granules_total), (0, 2));
         assert!(query_column_block_range(&block, 0, 10).is_err());
@@ -1644,11 +1628,11 @@ mod tests {
             }
             let block = chunk
                 .seal_columnar_with_granule_size(1, 0, granule_size)
-                .expect("seal columnar");
+                .expect("");
 
-            let scan = query_column_block_range(&block, start, end).expect("pruned scan");
+            let scan = query_column_block_range(&block, start, end).expect("");
             let expected: Vec<TimeSeriesPoint> = points_from_column_block(&block)
-                .expect("full decode")
+                .expect("")
                 .into_iter()
                 .filter(|p| p.timestamp_ns >= start && p.timestamp_ns <= end)
                 .collect();
@@ -1669,19 +1653,14 @@ mod tests {
         for i in 0..300u64 {
             chunk.append(1_000 + i * 10, (i % 4) as f64 * 100.0);
         }
-        let block = chunk
-            .seal_columnar_with_granule_size(1, 0, 50)
-            .expect("seal columnar");
-        let hit = query_column_block_value_eq(&block, 300.0).expect("scan");
+        let block = chunk.seal_columnar_with_granule_size(1, 0, 50).expect("");
+        let hit = query_column_block_value_eq(&block, 300.0).expect("");
         assert_eq!(hit.granules_total, 6);
         assert!(hit.points.iter().all(|p| p.value == 300.0));
         assert_eq!(hit.points.len(), 300 / 4);
-        let miss = query_column_block_value_eq(&block, 12_345.0).expect("scan");
+        let miss = query_column_block_value_eq(&block, 12_345.0).expect("");
         assert!(miss.points.is_empty());
-        assert!(
-            miss.granules_scanned <= miss.granules_total,
-            "scanned more granules than exist"
-        );
+        assert!(miss.granules_scanned <= miss.granules_total);
     }
 
     proptest! {
@@ -1702,11 +1681,11 @@ mod tests {
             }
             let block = chunk
                 .seal_columnar_with_granule_size(1, 0, granule_size)
-                .expect("seal columnar");
+                .expect("");
 
-            let scan = query_column_block_value_eq(&block, target).expect("pruned scan");
+            let scan = query_column_block_value_eq(&block, target).expect("");
             let expected: Vec<TimeSeriesPoint> = points_from_column_block(&block)
-                .expect("full decode")
+                .expect("")
                 .into_iter()
                 .filter(|p| p.value == target)
                 .collect();
@@ -1746,22 +1725,13 @@ mod tests {
                 for b in 0..=2 * r {
                     for c in 0..=2 * r {
                         let ts = [20 + a - r, 20 + d + b - r, 20 + 2 * d + c - r];
-                        let proof = ClockScheduleProof::build_with_schedule(&ts, 20, d)
-                            .expect("valid jitter within strict half-period bound");
+                        let proof = ClockScheduleProof::build_with_schedule(&ts, 20, d).expect("");
                         if proof.max_error() == 0 {
-                            assert_eq!(
-                                proof.early_bits_bytes(),
-                                0,
-                                "perfectly regular schedule must omit bit array"
-                            );
+                            assert_eq!(proof.early_bits_bytes(), 0);
                         }
                         for q in 0..=60i128 {
                             if let Some(k) = proof.rank(q) {
-                                assert_eq!(
-                                    k,
-                                    ts.partition_point(|&x| (x as i128) < q),
-                                    "rank mismatch for d={d} ts={ts:?} q={q}"
-                                );
+                                assert_eq!(k, ts.partition_point(|&x| (x as i128) < q));
                             }
                             checked += 1;
                         }
@@ -1823,42 +1793,28 @@ mod tests {
             }
             let mut block_bytes = chunk
                 .seal_columnar_with_granule_size(5, 12, DEFAULT_GRANULE_SIZE)
-                .expect("seal columnar fixture");
+                .expect("");
 
             let inferred = ClockScheduleProof::infer_from_sorted(&ts);
             match mode {
                 "missing" | "duplicate" => {
-                    assert!(
-                        inferred.is_none(),
-                        "{mode} fixture must reject clock proof inference"
-                    );
-                    assert!(
-                        ClockScheduleProof::build_with_schedule(&ts, origin, period).is_none(),
-                        "{mode} fixture must reject explicit schedule build"
-                    );
+                    assert!(inferred.is_none());
+                    assert!(ClockScheduleProof::build_with_schedule(&ts, origin, period).is_none());
                 }
                 "regular" => {
-                    let p = inferred.as_ref().expect("regular fixture must infer proof");
+                    let p = inferred.as_ref().expect("");
                     assert_eq!(p.max_error(), 0);
                     assert_eq!(p.early_bits_bytes(), 0);
                     assert_eq!(p.origin(), origin);
                     assert_eq!(p.period(), period);
                 }
                 "shifted_origin" => {
-                    let p = inferred
-                        .as_ref()
-                        .expect("shifted_origin fixture must infer proof");
+                    let p = inferred.as_ref().expect("");
                     assert_eq!(p.period(), period);
-                    assert!(
-                        p.max_error() <= 22,
-                        "shifted_origin must keep Chebyshev center without distorting error: {}",
-                        p.max_error()
-                    );
+                    assert!(p.max_error() <= 22, "{}", p.max_error());
                 }
                 _ => {
-                    let p = inferred
-                        .as_ref()
-                        .expect("jittered fixture must infer proof");
+                    let p = inferred.as_ref().expect("");
                     assert_eq!(p.period(), period);
                     assert_eq!(p.origin(), origin);
                     assert_eq!(p.early_bits_bytes(), n.div_ceil(64) * 8);
@@ -1890,8 +1846,8 @@ mod tests {
                 } else {
                     ts.partition_point(|&t| t <= b) - ts.partition_point(|&t| t < a)
                 };
-                let stock = count_column_block_range(&block_bytes, a, b).expect("stock count");
-                assert_eq!(stock, expected, "stock mismatch on {mode} [{a}, {b}]");
+                let stock = count_column_block_range(&block_bytes, a, b).expect("");
+                assert_eq!(stock, expected);
 
                 let (fast, outcome) =
                     count_column_block_range_with_clock_eval(&block_bytes, a, b, false, |rows| {
@@ -1903,30 +1859,20 @@ mod tests {
                             }
                         })
                     })
-                    .expect("fast count");
-                assert_eq!(fast, expected, "fast mismatch on {mode} [{a}, {b}]");
+                    .expect("");
+                assert_eq!(fast, expected);
                 if matches!(outcome, ClockCountOutcome::ResolvedByClockProof) {
                     resolved_by_proof += 1;
                 }
             }
 
             match mode {
-                "aligned" => assert!(
-                    resolved_by_proof >= 510,
-                    "{mode} n={n} expected >= 510 proof resolutions, got {resolved_by_proof}"
-                ),
-                "regular" => assert!(
-                    resolved_by_proof >= 512,
-                    "regular expected >= 512 proof resolutions, got {resolved_by_proof}"
-                ),
-                "random" | "shifted_origin" => assert!(
-                    resolved_by_proof >= 480,
-                    "{mode} expected >= 480 proof resolutions, got {resolved_by_proof}"
-                ),
-                "ambiguous" => assert!(
-                    resolved_by_proof >= 100 && resolved_by_proof < queries.len(),
-                    "ambiguous expected partial resolution + fallback, got {resolved_by_proof}"
-                ),
+                "aligned" => assert!(resolved_by_proof >= 510),
+                "regular" => assert!(resolved_by_proof >= 512),
+                "random" | "shifted_origin" => assert!(resolved_by_proof >= 480),
+                "ambiguous" => {
+                    assert!(resolved_by_proof >= 100 && resolved_by_proof < queries.len())
+                }
                 "missing" | "duplicate" => assert_eq!(resolved_by_proof, 0),
                 _ => {}
             }
@@ -1955,17 +1901,17 @@ mod tests {
     fn clock_schedule_proof_extreme_edges_and_sparse_rejection() {
         assert!(ClockScheduleProof::infer_from_sorted(&[]).is_none());
         assert!(ClockScheduleProof::infer_from_sorted(&[20, 10, 30]).is_none());
-        let p0 = ClockScheduleProof::infer_from_sorted(&[0]).expect("single 0");
+        let p0 = ClockScheduleProof::infer_from_sorted(&[0]).expect("");
         assert_eq!(p0.early_bits_bytes(), 0);
         assert_eq!(p0.count_inclusive(0, 0), Some(1));
         assert_eq!(p0.count_inclusive(1, u64::MAX), Some(0));
 
-        let pmax = ClockScheduleProof::infer_from_sorted(&[u64::MAX]).expect("single max");
+        let pmax = ClockScheduleProof::infer_from_sorted(&[u64::MAX]).expect("");
         assert_eq!(pmax.count_inclusive(u64::MAX, u64::MAX), Some(1));
         assert_eq!(pmax.count_inclusive(0, u64::MAX - 1), Some(0));
         assert_eq!(pmax.count_inclusive(0, u64::MAX), Some(1));
         let near_max = [u64::MAX - 2000, u64::MAX - 1000, u64::MAX];
-        let p_near = ClockScheduleProof::infer_from_sorted(&near_max).expect("near max");
+        let p_near = ClockScheduleProof::infer_from_sorted(&near_max).expect("");
         assert_eq!(p_near.count_inclusive(u64::MAX - 1000, u64::MAX), Some(2));
         assert_eq!(p_near.count_inclusive(u64::MAX, u64::MAX - 1), Some(0));
         let sparse = [1u64, 10, 100, 1_000, 10_000, 100_000];
@@ -2008,10 +1954,9 @@ mod tests {
             }
             let mut block_bytes = chunk
                 .seal_columnar_with_granule_size(9, 0, DEFAULT_GRANULE_SIZE)
-                .expect("seal columnar multi-device");
+                .expect("");
 
-            let proof =
-                ClockScheduleProof::infer_from_sorted(&ts).expect("infer multi-device proof");
+            let proof = ClockScheduleProof::infer_from_sorted(&ts).expect("");
             assert_eq!(proof.multiplicity(), devices);
             assert_eq!(proof.row_count(), ticks * devices);
             if jitter_max == 0 {
@@ -2020,7 +1965,7 @@ mod tests {
             } else {
                 assert!(
                     proof.period().abs_diff(period) <= 5_000,
-                    "expected inferred period near {period}, got {}",
+                    "{period} {}",
                     proof.period()
                 );
                 assert_eq!(proof.early_bits_bytes(), ticks.div_ceil(64) * 8);
@@ -2035,16 +1980,13 @@ mod tests {
                     count_column_block_range_with_clock_eval(&block_bytes, lo, hi, false, |rows| {
                         (proof.row_count() == rows).then(|| proof.count_inclusive(lo, hi))
                     })
-                    .expect("count multi-device");
-                assert_eq!(fast, expected, "{mode} mismatch [{lo}, {hi}]");
+                    .expect("");
+                assert_eq!(fast, expected);
                 if matches!(outcome, ClockCountOutcome::ResolvedByClockProof) {
                     resolved += 1;
                 }
             }
-            assert!(
-                resolved >= 78,
-                "{mode} expected >= 78 proof resolutions, got {resolved}"
-            );
+            assert!(resolved >= 78);
             let mid = block_bytes.len() / 2;
             block_bytes[mid] ^= 1;
             assert!(matches!(
@@ -2059,8 +2001,7 @@ mod tests {
             ));
         }
         let single_tick = vec![origin; 16];
-        let p_single =
-            ClockScheduleProof::infer_from_sorted(&single_tick).expect("single-tick multi");
+        let p_single = ClockScheduleProof::infer_from_sorted(&single_tick).expect("");
         assert_eq!(p_single.multiplicity(), 16);
         assert_eq!(p_single.row_count(), 16);
         assert_eq!(p_single.count_inclusive(origin, origin), Some(16));

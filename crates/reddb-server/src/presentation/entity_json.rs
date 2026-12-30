@@ -296,7 +296,7 @@ mod tests {
             ],
             &mut document_body,
         )
-        .expect("representative document body should encode");
+        .expect("");
 
         let corpus = [
             Value::Null,
@@ -336,7 +336,7 @@ mod tests {
         for value in corpus {
             let legacy = storage_value_to_json(&value).to_string_compact();
             let keystone = value.to_json().to_string_compact();
-            assert_eq!(keystone.as_bytes(), legacy.as_bytes(), "{value:?}");
+            assert_eq!(keystone.as_bytes(), legacy.as_bytes());
         }
     }
 }

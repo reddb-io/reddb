@@ -108,23 +108,23 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     async fn classify_opening_bytes(opening: &[u8]) -> Protocol {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+        let addr = listener.local_addr().expect("");
 
         let opening = opening.to_vec();
         let client = tokio::spawn(async move {
-            let mut stream = TcpStream::connect(addr).await.expect("connect");
-            stream.write_all(&opening).await.expect("write");
-            stream.flush().await.expect("flush");
+            let mut stream = TcpStream::connect(addr).await.expect("");
+            stream.write_all(&opening).await.expect("");
+            stream.flush().await.expect("");
             stream
         });
 
-        let (server_stream, _peer) = listener.accept().await.expect("accept");
+        let (server_stream, _peer) = listener.accept().await.expect("");
         let protocol = Router::default_tcp()
             .detect(&server_stream)
             .await
-            .expect("detect");
-        let _client = client.await.expect("client task");
+            .expect("");
+        let _client = client.await.expect("");
         protocol
     }
 
@@ -163,15 +163,12 @@ mod tests {
 
     #[tokio::test]
     async fn router_tcp_stream_enables_nodelay() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let client = tokio::spawn(async move { TcpStream::connect(addr).await.expect("connect") });
-        let (server_stream, _peer) = listener.accept().await.expect("accept");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+        let addr = listener.local_addr().expect("");
+        let client = tokio::spawn(async move { TcpStream::connect(addr).await.expect("") });
+        let (server_stream, _peer) = listener.accept().await.expect("");
         super::configure_router_tcp_stream(&server_stream);
-        assert!(
-            server_stream.nodelay().expect("nodelay query"),
-            "service router must enable TCP_NODELAY on accepted sockets"
-        );
-        let _client = client.await.expect("client");
+        assert!(server_stream.nodelay().expect(""));
+        let _client = client.await.expect("");
     }
 }

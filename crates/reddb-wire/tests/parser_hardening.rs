@@ -29,7 +29,7 @@ fn parser_does_not_panic_on_adversarial_corpus() {
             assert_no_panic_on::<ConnStringParser>(&input);
         }));
         if result.is_err() {
-            panic!("adversarial corpus entry {} panicked", name);
+            panic!("{}", name);
         }
     }
 }
@@ -44,42 +44,42 @@ proptest! {
     #[test]
     fn proptest_red_roundtrips((uri, target) in conn_grammar::red_uri()) {
         harness::roundtrip_property::<ConnStringParser>(&uri);
-        let got = parse(&uri).expect("valid red:// uri");
+        let got = parse(&uri).expect("");
         prop_assert_eq!(got, target, "red:// did not round-trip: {}", uri);
     }
 
     #[test]
     fn proptest_grpc_roundtrips((uri, target) in conn_grammar::grpc_uri()) {
         harness::roundtrip_property::<ConnStringParser>(&uri);
-        let got = parse(&uri).expect("valid grpc:// uri");
+        let got = parse(&uri).expect("");
         prop_assert_eq!(got, target, "grpc:// did not round-trip: {}", uri);
     }
 
     #[test]
     fn proptest_http_roundtrips((uri, target) in conn_grammar::http_uri()) {
         harness::roundtrip_property::<ConnStringParser>(&uri);
-        let got = parse(&uri).expect("valid http:// uri");
+        let got = parse(&uri).expect("");
         prop_assert_eq!(got, target, "http:// did not round-trip: {}", uri);
     }
 
     #[test]
     fn proptest_memory_roundtrips((uri, target) in conn_grammar::memory_uri()) {
         harness::roundtrip_property::<ConnStringParser>(&uri);
-        let got = parse(&uri).expect("valid memory:// uri");
+        let got = parse(&uri).expect("");
         prop_assert_eq!(got, target, "memory:// did not round-trip: {}", uri);
     }
 
     #[test]
     fn proptest_file_roundtrips((uri, target) in conn_grammar::file_uri()) {
         harness::roundtrip_property::<ConnStringParser>(&uri);
-        let got = parse(&uri).expect("valid file:// uri");
+        let got = parse(&uri).expect("");
         prop_assert_eq!(got, target, "file:// did not round-trip: {}", uri);
     }
 
     #[test]
     fn proptest_grpc_cluster_roundtrips((uri, target) in conn_grammar::grpc_cluster_uri()) {
         harness::roundtrip_property::<ConnStringParser>(&uri);
-        let got = parse(&uri).expect("valid cluster uri");
+        let got = parse(&uri).expect("");
         prop_assert_eq!(got, target, "cluster did not round-trip: {}", uri);
     }
 
@@ -140,68 +140,68 @@ proptest! {
 
 #[test]
 fn mixed_case_red_scheme_normalises() {
-    let target = parse("Red://primary.svc:5050").expect("Red:// must parse");
+    let target = parse("Red://primary.svc:5050").expect("");
     let baseline = parse("red://primary.svc:5050").unwrap();
     assert_eq!(target, baseline);
 }
 
 #[test]
 fn upper_case_reds_scheme_normalises() {
-    let target = parse("REDS://host.example").expect("REDS:// must parse");
+    let target = parse("REDS://host.example").expect("");
     let baseline = parse("reds://host.example").unwrap();
     assert_eq!(target, baseline);
 }
 
 #[test]
 fn mixed_case_grpc_scheme_normalises() {
-    let target = parse("GrPc://primary").expect("GrPc:// must parse");
+    let target = parse("GrPc://primary").expect("");
     let baseline = parse("grpc://primary").unwrap();
     assert_eq!(target, baseline);
 }
 
 #[test]
 fn punycode_host_parses() {
-    let target = parse("red://xn--bcher-kva.example:5050").expect("punycode host must parse");
+    let target = parse("red://xn--bcher-kva.example:5050").expect("");
     match target {
         reddb_wire::ConnectionTarget::RedWire { host, .. } => {
             assert_eq!(host, "xn--bcher-kva.example");
         }
-        other => panic!("expected RedWire, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
 #[test]
 fn ipv6_loopback_parses() {
-    let target = parse("red://[::1]:5050").expect("IPv6 loopback must parse");
+    let target = parse("red://[::1]:5050").expect("");
     match target {
         reddb_wire::ConnectionTarget::RedWire { host, port, .. } => {
             assert_eq!(host, "[::1]");
             assert_eq!(port, 5050);
         }
-        other => panic!("expected RedWire, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
 #[test]
 fn ipv6_full_address_parses() {
-    let target = parse("red://[2001:db8::1]:5050").expect("IPv6 full must parse");
+    let target = parse("red://[2001:db8::1]:5050").expect("");
     match target {
         reddb_wire::ConnectionTarget::RedWire { host, port, .. } => {
             assert_eq!(host, "[2001:db8::1]");
             assert_eq!(port, 5050);
         }
-        other => panic!("expected RedWire, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
 #[test]
 fn percent_encoded_path_parses() {
-    let target = parse("file:///srv/%E4%B8%AD/data.rdb").expect("percent-encoded path must parse");
+    let target = parse("file:///srv/%E4%B8%AD/data.rdb").expect("");
     match target {
         reddb_wire::ConnectionTarget::File { path } => {
             assert_eq!(path.to_string_lossy(), "/srv/%E4%B8%AD/data.rdb");
         }
-        other => panic!("expected File, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -210,11 +210,7 @@ fn dos_uri_size_default_8kib() {
     let big = format!("red://{}", "a".repeat(9 * 1024));
     let err = parse(&big).expect_err("9 KiB URI must be refused");
     assert_eq!(err.kind, ParseErrorKind::LimitExceeded);
-    assert!(
-        err.message.contains("max_uri_bytes"),
-        "message should name the limit: {}",
-        err.message,
-    );
+    assert!(err.message.contains("max_uri_bytes"));
 }
 
 #[test]
@@ -223,11 +219,7 @@ fn dos_query_params_default_32() {
     let uri = format!("red://h?{}", qs.join("&"));
     let err = parse(&uri).expect_err("33 query params must be refused");
     assert_eq!(err.kind, ParseErrorKind::LimitExceeded);
-    assert!(
-        err.message.contains("max_query_params"),
-        "message should name the limit: {}",
-        err.message,
-    );
+    assert!(err.message.contains("max_query_params"));
 }
 
 #[test]
@@ -236,11 +228,7 @@ fn dos_cluster_hosts_default_64() {
     let uri = format!("grpc://{}", hosts.join(","));
     let err = parse(&uri).expect_err("65 cluster hosts must be refused");
     assert_eq!(err.kind, ParseErrorKind::LimitExceeded);
-    assert!(
-        err.message.contains("max_cluster_hosts"),
-        "message should name the limit: {}",
-        err.message,
-    );
+    assert!(err.message.contains("max_cluster_hosts"));
 }
 
 #[test]

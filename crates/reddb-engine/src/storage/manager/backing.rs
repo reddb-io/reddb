@@ -3511,20 +3511,11 @@ mod projected_scan_tests {
 
     impl PageStore for TestPages {
         fn read_page(&self, id: u32) -> Result<Page, PagerError> {
-            Ok(self
-                .pages
-                .lock()
-                .expect("invariant: test page store lock")
-                .get(&id)
-                .expect("invariant: allocated test page exists")
-                .clone())
+            Ok(self.pages.lock().expect("").get(&id).expect("").clone())
         }
 
         fn write_page(&self, id: u32, page: Page) -> Result<(), PagerError> {
-            self.pages
-                .lock()
-                .expect("invariant: test page store lock")
-                .insert(id, page);
+            self.pages.lock().expect("").insert(id, page);
             Ok(())
         }
 
@@ -3536,10 +3527,7 @@ mod projected_scan_tests {
         }
 
         fn free_page(&self, id: u32) -> Result<(), PagerError> {
-            self.pages
-                .lock()
-                .expect("invariant: test page store lock")
-                .remove(&id);
+            self.pages.lock().expect("").remove(&id);
             Ok(())
         }
 
@@ -3552,7 +3540,7 @@ mod projected_scan_tests {
         let mut row = RowData::new(vec![
             Value::text(format!("msg-{id:05}")),
             Value::text(format!("thread-{}", id % 4)),
-            Value::Integer(i64::try_from(id).expect("invariant: test id fits i64")),
+            Value::Integer(i64::try_from(id).expect("")),
             Value::text("{\"k\":\"v\",\"data\":\"0123456789abcdef\"}".repeat(payload_repeat)),
         ]);
         row.schema = Some(Arc::clone(schema));
@@ -3587,8 +3575,7 @@ mod projected_scan_tests {
         for id in 1u64..=64 {
             let entity = build_row(id, &schema, 250);
             let encoded = serialize_paged_entity_record(&entity, None, STORE_VERSION_CURRENT);
-            tree.insert(&id.to_be_bytes(), &encoded)
-                .expect("invariant: insert base row");
+            tree.insert(&id.to_be_bytes(), &encoded).expect("");
         }
 
         let manager = SegmentManager::new("messages");
@@ -3604,15 +3591,13 @@ mod projected_scan_tests {
         if let EntityData::Row(ref mut row) = updated.data {
             row.columns[0] = Value::text("msg-00010-updated");
         }
-        manager.update(updated).expect("invariant: overlay update");
-        assert!(manager
-            .delete(EntityId::new(20))
-            .expect("invariant: overlay delete"));
+        manager.update(updated).expect("");
+        assert!(manager.delete(EntityId::new(20)).expect(""));
         let inserted = build_row(65, &schema, 250);
-        manager.insert(inserted).expect("invariant: overlay insert");
+        manager.insert(inserted).expect("");
 
         let extract = |entity: &UnifiedEntity| {
-            let row = entity.data.as_row().expect("invariant: table row");
+            let row = entity.data.as_row().expect("");
             (
                 entity.id,
                 entity.logical_id(),
@@ -3634,14 +3619,14 @@ mod projected_scan_tests {
                 full_sorted.push((pos, extract(e)));
                 true
             })
-            .expect("invariant: full sorted scan");
+            .expect("");
         let mut proj_sorted = Vec::new();
         manager
             .try_for_each_sorted_id_projected(&sorted_ids, usize::MAX, &needed, |pos, e| {
                 proj_sorted.push((pos, extract(e)));
                 true
             })
-            .expect("invariant: projected sorted scan");
+            .expect("");
         assert_eq!(proj_sorted, full_sorted);
         let unsorted_ids: Vec<EntityId> = [65, 10, 20, 3, 44, 1, 13, 26]
             .into_iter()
@@ -3653,14 +3638,14 @@ mod projected_scan_tests {
                 full_unsorted.push((pos, extract(e)));
                 true
             })
-            .expect("invariant: full unsorted scan");
+            .expect("");
         let mut proj_unsorted = Vec::new();
         manager
             .try_for_each_id_projected(&unsorted_ids, usize::MAX, &needed, |pos, e| {
                 proj_unsorted.push((pos, extract(e)));
                 true
             })
-            .expect("invariant: projected unsorted scan");
+            .expect("");
         assert_eq!(proj_unsorted, full_unsorted);
         let mut full_all = Vec::new();
         manager
@@ -3668,14 +3653,14 @@ mod projected_scan_tests {
                 full_all.push(extract(e));
                 true
             })
-            .expect("invariant: full entity scan");
+            .expect("");
         let mut proj_all = Vec::new();
         manager
             .try_for_each_entity_projected(usize::MAX, &needed, |e| {
                 proj_all.push(extract(e));
                 true
             })
-            .expect("invariant: projected entity scan");
+            .expect("");
         assert_eq!(proj_all, full_all);
         assert_eq!(proj_all.len(), 64);
     }

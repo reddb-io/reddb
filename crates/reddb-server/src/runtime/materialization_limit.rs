@@ -44,7 +44,7 @@ mod tests {
     const RED_CONFIG_COLLECTION: &str = "red.config";
 
     fn mk_runtime() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("in-memory runtime should open")
+        RedDBRuntime::in_memory().expect("")
     }
 
     #[test]
@@ -66,7 +66,7 @@ mod tests {
                 assert_eq!(limit, 10);
                 assert_eq!(current, 11);
             }
-            other => panic!("expected MaterializationLimitExceeded, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -74,7 +74,7 @@ mod tests {
     fn default_applies_when_key_absent() {
         let rt = mk_runtime();
         assert_eq!(
-            max_materialized_rows(&rt.db()).expect("default limit"),
+            max_materialized_rows(&rt.db()).expect(""),
             DEFAULT_MAX_MATERIALIZED_ROWS
         );
     }
@@ -83,10 +83,7 @@ mod tests {
     fn configured_value_is_read_back() {
         let rt = mk_runtime();
         rt.exec("SET CONFIG stream.executor.max_materialized_rows = 42");
-        assert_eq!(
-            max_materialized_rows(&rt.db()).expect("configured limit"),
-            42
-        );
+        assert_eq!(max_materialized_rows(&rt.db()).expect(""), 42);
     }
 
     #[test]
@@ -103,11 +100,7 @@ mod tests {
                 "SET CONFIG stream.executor.max_materialized_rows = {value}"
             ));
             for _ in 0..2 {
-                assert_eq!(
-                    max_materialized_rows(&rt.db()).expect("limit"),
-                    expected,
-                    "{value}"
-                );
+                assert_eq!(max_materialized_rows(&rt.db()).expect(""), expected);
             }
         }
     }
@@ -116,33 +109,30 @@ mod tests {
     fn zero_means_unbounded() {
         let rt = mk_runtime();
         rt.exec("SET CONFIG stream.executor.max_materialized_rows = 0");
-        assert_eq!(
-            max_materialized_rows(&rt.db()).expect("unbounded config"),
-            usize::MAX
-        );
+        assert_eq!(max_materialized_rows(&rt.db()).expect(""), usize::MAX);
     }
 
     #[test]
     fn a_join_stops_at_the_limit() {
         let rt = mk_runtime();
         let run = |sql: &str| rt.execute_query(sql).map(|_| ());
-        run("CREATE TABLE many (id INT, grp INT)").expect("table");
+        run("CREATE TABLE many (id INT, grp INT)").expect("");
         let rows: Vec<_> = (0..300).map(|id| format!("({id}, 1)")).collect();
         run(&format!(
             "INSERT INTO many (id, grp) VALUES {}",
             rows.join(", ")
         ))
-        .expect("rows");
-        run("SET CONFIG stream.executor.max_materialized_rows = 5000").expect("limit");
+        .expect("");
+        run("SET CONFIG stream.executor.max_materialized_rows = 5000").expect("");
 
         let join = "SELECT a.id, b.id FROM many a JOIN many b ON a.grp = b.grp";
         match run(join) {
             Err(RedDBError::MaterializationLimitExceeded { current, .. }) => {
-                assert!(current < 10_000, "{current} rows before it stopped")
+                assert!(current < 10_000)
             }
-            other => panic!("expected MaterializationLimitExceeded, got {other:?}"),
+            other => panic!("{other:?}"),
         }
-        run("SET CONFIG stream.executor.max_materialized_rows = 90000").expect("limit");
+        run("SET CONFIG stream.executor.max_materialized_rows = 90000").expect("");
         let answer = rt.exec(join);
         assert_eq!(answer.result.records.len(), 90_000);
     }
@@ -179,7 +169,7 @@ mod tests {
         limit(500);
         let count = rows(&format!("SELECT COUNT(*) AS n {join}"));
         assert_eq!(count.len(), 1);
-        assert!(format!("{count:?}").contains("10000"), "{count:?}");
+        assert!(format!("{count:?}").contains("10000"));
         assert_eq!(rows(&format!("SELECT a.id, b.id {join} LIMIT 5")).len(), 5);
         assert_eq!(
             rows(&format!(
@@ -191,14 +181,14 @@ mod tests {
     }
 
     fn cold_limit_fixture() -> (tempfile::TempDir, crate::RedDBOptions, RedDBRuntime) {
-        let directory = tempfile::tempdir().expect("cold limit fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("limits.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
+            .expect("");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
         for sql in [
             "CREATE TABLE limit_groups (cohort INTEGER)",
             "INSERT INTO limit_groups (cohort) VALUES (1), (2), (3)",
@@ -207,14 +197,14 @@ mod tests {
         ] {
             runtime.exec(sql);
         }
-        runtime.flush().expect("persist configured limit");
+        runtime.flush().expect("");
         drop(runtime);
         let runtime = cold_open(&options);
         assert!(runtime
             .db()
             .store()
             .get_collection(RED_CONFIG_COLLECTION)
-            .expect("config collection")
+            .expect("")
             .has_backing());
         (directory, options, runtime)
     }
@@ -223,7 +213,7 @@ mod tests {
         crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options.clone())
         })
-        .expect("cold runtime")
+        .expect("")
     }
 
     #[test]
@@ -231,20 +221,17 @@ mod tests {
         let (_directory, options, runtime) = cold_limit_fixture();
         let sql = "SELECT cohort, COUNT(*) FROM limit_groups GROUP BY cohort";
         let error = runtime.exec_err(sql);
-        assert!(
-            matches!(
-                error,
-                RedDBError::MaterializationLimitExceeded {
-                    executor: "aggregation",
-                    limit: 2,
-                    current: 3,
-                }
-            ),
-            "{error:?}"
-        );
+        assert!(matches!(
+            error,
+            RedDBError::MaterializationLimitExceeded {
+                executor: "aggregation",
+                limit: 2,
+                current: 3,
+            }
+        ));
         runtime.exec("SET CONFIG stream.executor.max_materialized_rows = 4");
         assert_eq!(runtime.exec(sql).result.records.len(), 3);
-        runtime.flush().expect("persist new limit");
+        runtime.flush().expect("");
         drop(runtime);
         let reopened = cold_open(&options);
         assert_eq!(reopened.exec(sql).result.records.len(), 3);
@@ -257,31 +244,26 @@ mod tests {
         let store = runtime.db().store();
         let root = store
             .get_collection(RED_CONFIG_COLLECTION)
-            .expect("config")
+            .expect("")
             .backing_root_page()
-            .expect("config root");
-        let pager = store.pager().expect("fixture pager");
-        let original = pager.read_page(root).expect("config page");
+            .expect("");
+        let pager = store.pager().expect("");
+        let original = pager.read_page(root).expect("");
         pager
             .write_page(root, Page::new(PageType::Overflow, root))
-            .expect("inject page failure");
+            .expect("");
         let result = guard(&runtime.db(), "aggregation", 1);
-        pager
-            .write_page(root, original)
-            .expect("restore fixture before assertions");
+        pager.write_page(root, original).expect("");
         let error = result.expect_err("unreadable config must not select the default ceiling");
-        assert!(
-            !matches!(error, RedDBError::MaterializationLimitExceeded { .. }),
-            "{error:?}"
-        );
+        assert!(!matches!(
+            error,
+            RedDBError::MaterializationLimitExceeded { .. }
+        ));
         let fenced = guard(&runtime.db(), "aggregation", 1).expect_err("proof failed");
-        assert!(
-            fenced.to_string().contains("proof mutation failed"),
-            "{fenced}"
-        );
+        assert!(fenced.to_string().contains("proof mutation failed"));
         drop(store);
         drop(runtime);
         let runtime = cold_open(&options);
-        guard(&runtime.db(), "aggregation", 1).expect("restored config read");
+        guard(&runtime.db(), "aggregation", 1).expect("");
     }
 }

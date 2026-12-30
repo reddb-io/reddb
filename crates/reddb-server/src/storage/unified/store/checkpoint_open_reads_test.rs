@@ -15,7 +15,7 @@ fn open(path: &Path) -> RedDBRuntime {
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
             .with_auto_checkpoint(0),
     )
-    .expect("open store");
+    .expect("");
     runtime.stop_background_tasks_for_test();
     runtime
 }
@@ -61,20 +61,20 @@ fn team_index(runtime: &RedDBRuntime, table: &str) -> Arc<super::BTree> {
         .secondary
         .iter()
         .find(|(name, _)| name.contains(&format!("{table}_team")))
-        .expect("a published index");
+        .expect("");
     Arc::clone(&index.tree)
 }
 
 #[test]
 fn a_point_read_does_not_wait_for_a_save() {
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory.path().join("open.rdb"));
     load(&runtime, "scores", 6_000);
     assert_eq!(
         rows(&runtime, "SELECT id, score FROM scores WHERE id = 1").len(),
         1
     );
-    runtime.checkpoint().expect("first save");
+    runtime.checkpoint().expect("");
     for sql in [
         "UPDATE scores SET score = 7 WHERE id < 100",
         "DELETE FROM scores WHERE id >= 200 AND id < 300",
@@ -95,31 +95,30 @@ fn a_point_read_does_not_wait_for_a_save() {
                     )
                 }));
             });
-            *found.lock().expect("found rows") = receive.recv_timeout(LIMIT).ok();
+            *found.lock().expect("") = receive.recv_timeout(LIMIT).ok();
         }
     };
     set_checkpoint_hook(hook);
-    runtime.checkpoint().expect("save beside reads");
+    runtime.checkpoint().expect("");
     assert_eq!(
-        found.lock().expect("found rows").take(),
-        Some([vec![(5_000, 0)], vec![(50, 7)], vec![]]),
-        "a point read waited for the save, or found other rows"
+        found.lock().expect("").take(),
+        Some([vec![(5_000, 0)], vec![(50, 7)], vec![]])
     );
 }
 
 #[test]
 fn an_index_stays_readable_while_its_proof_is_sealed() {
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory.path().join("seal.rdb"));
     load(&runtime, "scores", 6_000);
-    runtime.checkpoint().expect("first save");
+    runtime.checkpoint().expect("");
     for turn in 1..=3 {
         runtime.exec(&format!("UPDATE scores SET score = {turn} WHERE id < 2000"));
         let before = {
             let tree = team_index(&runtime, "scores");
             (
                 Arc::as_ptr(&tree) as usize,
-                tree.sealed_primary_image().expect("a sealed index"),
+                tree.sealed_primary_image().expect(""),
             )
         };
         let done = Arc::new(AtomicBool::new(false));
@@ -128,19 +127,19 @@ fn an_index_stays_readable_while_its_proof_is_sealed() {
             let (done, reader, saved) = (Arc::clone(&done), Arc::clone(&reader), runtime.clone());
             move || {
                 let tree = team_index(&saved, "scores");
-                assert_eq!(Arc::as_ptr(&tree) as usize, before.0, "a copy");
-                assert!(tree.sealed_primary_image().is_none(), "already sealed");
+                assert_eq!(Arc::as_ptr(&tree) as usize, before.0);
+                assert!(tree.sealed_primary_image().is_none());
                 let (entered, waiting) = mpsc::channel();
                 let thread = std::thread::spawn(move || {
                     let mut walks = Vec::new();
                     loop {
                         let last = done.load(Ordering::Acquire);
-                        let mut cursor = tree.cursor_first().expect("cursor");
+                        let mut cursor = tree.cursor_first().expect("");
                         let mut entries = 0;
-                        while cursor.next().expect("an entry").is_some() {
+                        while cursor.next().expect("").is_some() {
                             entries += 1;
                             if walks.is_empty() && entries == 1 {
-                                entered.send(()).expect("the save waits");
+                                entered.send(()).expect("");
                                 std::thread::sleep(Duration::from_millis(5));
                             }
                         }
@@ -150,38 +149,24 @@ fn an_index_stays_readable_while_its_proof_is_sealed() {
                         }
                     }
                 });
-                waiting.recv_timeout(LIMIT).expect("the walk began");
-                *reader.lock().expect("reader") = Some(thread);
+                waiting.recv_timeout(LIMIT).expect("");
+                *reader.lock().expect("") = Some(thread);
             }
         };
         set_checkpoint_hook(hook);
-        runtime.checkpoint().expect("save beside a walk");
+        runtime.checkpoint().expect("");
         done.store(true, Ordering::Release);
-        let walks = reader
-            .lock()
-            .expect("reader")
-            .take()
-            .expect("the hook ran")
-            .join()
-            .expect("walk of the index");
+        let walks = reader.lock().expect("").take().expect("").join().expect("");
         let tree = team_index(&runtime, "scores");
-        assert_eq!(Arc::as_ptr(&tree) as usize, before.0, "turn {turn}: a copy");
-        assert_ne!(
-            tree.sealed_primary_image().expect("sealed again"),
-            before.1,
-            "turn {turn}: the save did not change the index"
-        );
+        assert_eq!(Arc::as_ptr(&tree) as usize, before.0);
+        assert_ne!(tree.sealed_primary_image().expect(""), before.1);
         drop(tree);
-        assert!(walks.len() >= 2, "no walk after the save");
-        assert!(
-            walks.iter().all(|entries| *entries == walks[0]),
-            "turn {turn}: the index changed under its reader: {walks:?}"
-        );
-        assert!(walks[0] >= 6_000, "turn {turn}: {} entries", walks[0]);
+        assert!(walks.len() >= 2);
+        assert!(walks.iter().all(|entries| *entries == walks[0]));
+        assert!(walks[0] >= 6_000);
         assert_eq!(
             rows(&runtime, "SELECT id, score FROM scores WHERE team = 3").len(),
-            100,
-            "turn {turn}: the index after the save"
+            100
         );
     }
 }
@@ -198,12 +183,12 @@ fn reads_beside_many_saves_find_the_right_rows() {
             std::process::abort();
         }
     });
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory.path().join("many.rdb"));
     for table in 0..TABLES {
         load(&runtime, &format!("t{table}"), ROWS);
     }
-    runtime.checkpoint().expect("first save");
+    runtime.checkpoint().expect("");
 
     let stop = Arc::new(AtomicBool::new(false));
     let reads = Arc::new(AtomicU64::new(0));
@@ -247,13 +232,13 @@ fn reads_beside_many_saves_find_the_right_rows() {
                 let id = 1_000 + (turn * 101 + reader * 13) % 2_000;
                 let point = format!("SELECT id, score FROM t{table} WHERE id = {id}");
                 let found = rows(&runtime, &point);
-                assert!(found.len() == 1 && found[0].0 == id, "{point}: {found:?}");
+                assert!(found.len() == 1 && found[0].0 == id);
 
                 let gone = removed[table].load(Ordering::Acquire) - 1;
                 if gone >= 0 {
                     let point = format!("SELECT id, score FROM t{table} WHERE id = {gone}");
                     let found = rows(&runtime, &point);
-                    assert!(found.is_empty(), "{point}: removed, found {found:?}");
+                    assert!(found.is_empty());
                 }
 
                 let team = 10 + turn % 19;
@@ -274,7 +259,7 @@ fn reads_beside_many_saves_find_the_right_rows() {
                 ] {
                     let found: Vec<i64> = rows(&runtime, &sql).iter().map(|row| row.0).collect();
                     let expected: Vec<i64> = (first..first + count).collect();
-                    assert_eq!(found, expected, "{sql}");
+                    assert_eq!(found, expected);
                 }
                 reads.fetch_add(1, Ordering::Relaxed);
             }
@@ -303,12 +288,12 @@ fn reads_beside_many_saves_find_the_right_rows() {
     }
     stop.store(true, Ordering::Release);
     for thread in threads {
-        thread.join().expect("reader or writer");
+        thread.join().expect("");
     }
     let reads = reads.load(Ordering::Relaxed);
     println!("{reads} rounds of reads, {in_place} indexes changed in place");
-    assert!(reads > 0, "no read ran");
-    assert!(in_place > 0, "no save changed an index in place");
-    runtime.graceful_shutdown(false).expect("shutdown");
+    assert!(reads > 0);
+    assert!(in_place > 0);
+    runtime.graceful_shutdown(false).expect("");
     drop(finished);
 }

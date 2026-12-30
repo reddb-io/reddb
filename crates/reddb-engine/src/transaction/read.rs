@@ -295,10 +295,7 @@ mod branch_tests {
         assert!(entity_visibility_check(&second, &base));
         base.set_branch_xmax(2, 50);
         base.set_branch_xmax(1, 0);
-        assert!(
-            entity_visibility_check(&first, &base),
-            "rollback only revives its branch"
-        );
+        assert!(entity_visibility_check(&first, &base));
         assert!(!entity_visibility_check(&second, &base));
         let mut replacement = base.clone();
         replacement.set_branch_origin(1);
@@ -316,10 +313,10 @@ mod branch_tests {
         entity.set_xmin(10);
         entity.set_branch_xmax(1, 40);
         let mut reader = context(1, 20);
-        Arc::make_mut(reader.branch.as_mut().expect("view"))
+        Arc::make_mut(reader.branch.as_mut().expect(""))
             .epochs
             .get_mut(&1)
-            .expect("writer epoch")
+            .expect("")
             .in_progress
             .insert(40);
         assert!(entity_visibility_check(&reader, &entity));

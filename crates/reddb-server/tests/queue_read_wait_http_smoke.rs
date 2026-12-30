@@ -12,10 +12,10 @@ struct ServerHandle {
 }
 
 fn start_server() -> ServerHandle {
-    let runtime = RedDBRuntime::in_memory().expect("runtime boots");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let server = RedDBServer::new(runtime);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let addr = listener.local_addr().expect("server addr");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("");
     let join = server.serve_in_background_on(listener);
     ServerHandle {
         addr,
@@ -31,25 +31,25 @@ fn post_query(addr: std::net::SocketAddr, sql: &str) -> (u16, String) {
         body.len(),
         body
     );
-    let mut stream = TcpStream::connect(addr).expect("connect");
+    let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("set read timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.shutdown(Shutdown::Write).expect("shutdown write");
+        .expect("");
+    stream.write_all(request.as_bytes()).expect("");
+    stream.shutdown(Shutdown::Write).expect("");
     let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read response");
+    stream.read_to_string(&mut response).expect("");
     parse_http_response(&response)
 }
 
 fn parse_http_response(raw: &str) -> (u16, String) {
-    let (head, body) = raw.split_once("\r\n\r\n").expect("http framing");
-    let status_line = head.lines().next().expect("status line");
+    let (head, body) = raw.split_once("\r\n\r\n").expect("");
+    let status_line = head.lines().next().expect("");
     let status: u16 = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse().ok())
-        .expect("parse status");
+        .expect("");
     (status, body.to_string())
 }
 
@@ -108,20 +108,10 @@ fn http_wait_returns_empty_after_budget_when_queue_stays_empty() {
         "QUEUE READ qhttp_empty GROUP workers CONSUMER c1 COUNT 1 WAIT 800ms",
     );
     let elapsed = started.elapsed();
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(
-        records_count(&body),
-        0,
-        "WAIT timeout should deliver an empty projection over HTTP, body={body}"
-    );
-    assert!(
-        elapsed >= Duration::from_millis(750),
-        "round-trip should park at least ~the WAIT budget, elapsed={elapsed:?}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(3),
-        "round-trip should not stall past the budget, elapsed={elapsed:?}"
-    );
+    assert_eq!(status, 200);
+    assert_eq!(records_count(&body), 0);
+    assert!(elapsed >= Duration::from_millis(750));
+    assert!(elapsed < Duration::from_secs(3));
 }
 
 #[test]
@@ -144,23 +134,13 @@ fn http_enqueue_during_wait_delivers_message_to_waiter() {
         "QUEUE READ qhttp_wake GROUP workers CONSUMER c1 COUNT 1 WAIT 5s",
     );
     let elapsed = started.elapsed();
-    let (push_status, _) = producer.join().expect("producer join");
+    let (push_status, _) = producer.join().expect("");
 
     assert_eq!(push_status, 200);
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(
-        records_count(&body),
-        1,
-        "committed enqueue must wake the waiter and deliver, body={body}"
-    );
-    assert!(
-        body.contains("wakeup"),
-        "delivered payload should round-trip in the response body, body={body}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(3),
-        "post-commit notify should wake well before the 5s budget (elapsed={elapsed:?})"
-    );
+    assert_eq!(status, 200);
+    assert_eq!(records_count(&body), 1);
+    assert!(body.contains("wakeup"));
+    assert!(elapsed < Duration::from_secs(3));
 }
 
 #[test]
@@ -178,22 +158,10 @@ fn http_wait_above_cap_is_rejected_with_explicit_error() {
     );
     let elapsed = started.elapsed();
 
-    assert_eq!(
-        status, 400,
-        "WAIT > cap should reject with 400, body={body}"
-    );
-    assert!(
-        body.contains("queue.max_wait_ms"),
-        "rejection should name the cap key over HTTP, body={body}"
-    );
-    assert!(
-        body.contains("60000"),
-        "rejection should name the active cap value (default 60000ms), body={body}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(1),
-        "cap rejection must not park before refusing, elapsed={elapsed:?}"
-    );
+    assert_eq!(status, 400);
+    assert!(body.contains("queue.max_wait_ms"));
+    assert!(body.contains("60000"));
+    assert!(elapsed < Duration::from_secs(1));
 }
 
 #[test]
@@ -213,15 +181,9 @@ fn http_wait_cancellation_returns_explicit_error_not_empty_timeout() {
         h.addr,
         "QUEUE READ qhttp_cancel GROUP workers CONSUMER c1 COUNT 1 WAIT 5s",
     );
-    canceler.join().expect("canceler join");
+    canceler.join().expect("");
 
-    assert_eq!(
-        status, 400,
-        "cancellation must surface as an HTTP error, not a 200 empty projection, body={body}"
-    );
-    assert!(
-        body.contains("WAIT cancelled") || body.contains("shutting down"),
-        "cancellation error should be explicit over HTTP, body={body}"
-    );
+    assert_eq!(status, 400);
+    assert!(body.contains("WAIT cancelled") || body.contains("shutting down"));
     h.server.runtime().queue_wait_registry().reset_cancelled();
 }

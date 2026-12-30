@@ -932,10 +932,7 @@ mod tests {
             let acc = make_accounting(bytes, profile);
             let pool = acc.elastic_slab_pool();
             let stats = pool.stats();
-            assert!(
-                !stats.enabled,
-                "{profile:?} @ {bytes} must disable elastic pool"
-            );
+            assert!(!stats.enabled);
             assert_eq!(stats.max_cap_bytes, 0);
             assert!(pool
                 .try_acquire_tile(ElasticBoundaryTag::new(ElasticModelKind::Sql, 1))
@@ -954,7 +951,7 @@ mod tests {
             .map(|b| compute_elastic_max_cap_bytes(b, true))
             .collect();
         for pair in caps.windows(2) {
-            assert!(pair[1] > pair[0], "caps must grow monotonically: {caps:?}");
+            assert!(pair[1] > pair[0]);
         }
 
         let acc = make_accounting(4 * GIB, DeployProfile::Cluster);
@@ -966,7 +963,7 @@ mod tests {
         let batch = 64usize;
         let mut active = Vec::with_capacity(batch);
         for _ in 0..batch {
-            let mut tile = pool.try_acquire_tile(sql_tenant_a).expect("initial tile");
+            let mut tile = pool.try_acquire_tile(sql_tenant_a).expect("");
             tile.as_mut_slice().fill(0x5A);
             active.push(tile.freeze());
         }
@@ -983,11 +980,8 @@ mod tests {
                 sql_tenant_a
             };
             for _ in 0..batch {
-                let mut tile = pool.try_acquire_tile(boundary).expect("reused tile");
-                assert!(
-                    tile.as_slice().iter().all(|&b| b == 0),
-                    "cross-boundary slab must be zero-wiped before reuse"
-                );
+                let mut tile = pool.try_acquire_tile(boundary).expect("");
+                assert!(tile.as_slice().iter().all(|&b| b == 0));
                 tile.as_mut_slice().fill((cycle as u8).wrapping_add(1));
                 active.push(tile.freeze());
             }
@@ -1027,9 +1021,9 @@ mod tests {
         assert!(start_cap < pool.stats().max_cap_bytes);
 
         let tag = ElasticBoundaryTag::new(ElasticModelKind::Sql, 7);
-        let t1 = pool.try_acquire_tile(tag).expect("tile 1").freeze();
+        let t1 = pool.try_acquire_tile(tag).expect("").freeze();
         pool.retire_tile(t1);
-        let t2 = pool.try_acquire_tile(tag).expect("reused tile").freeze();
+        let t2 = pool.try_acquire_tile(tag).expect("").freeze();
         assert!(pool.stats().tile_reuses >= 1);
         pool.apply_pressure(4, Some((512 * MIB, 4 * GIB)), false, false);
         assert_eq!(pool.stats().current_cap_bytes, start_cap);
@@ -1045,7 +1039,7 @@ mod tests {
     fn aux_guard_charges_before_use_shrinks_and_releases_exact_once() {
         let acc = make_accounting(2 * GIB, DeployProfile::Embedded);
         let pool = acc.elastic_slab_pool();
-        let mut guard = pool.try_reserve_aux_bytes(128 * 1024).expect("aux reserve");
+        let mut guard = pool.try_reserve_aux_bytes(128 * 1024).expect("");
         assert_eq!(acc.elastic_accel_bytes(), 128 * 1024);
         assert_eq!(pool.stats().aux_charged_bytes, 128 * 1024);
 
@@ -1066,7 +1060,7 @@ mod tests {
 
         let mut active = Vec::new();
         for i in 0..8u8 {
-            let mut tile = pool.try_acquire_tile(tag).expect("tile");
+            let mut tile = pool.try_acquire_tile(tag).expect("");
             tile.as_mut_slice().fill(i + 1);
             active.push(tile.freeze());
         }
@@ -1081,10 +1075,7 @@ mod tests {
         assert_eq!(after.free_tiles, 0);
         assert_eq!(after.live_tiles, 4);
         assert_eq!(after.file_refault_sheds, 1);
-        assert!(
-            !after.frozen,
-            "file refault give-back keeps live pool unfrozen"
-        );
+        assert!(!after.frozen);
         assert_eq!(acc.elastic_accel_bytes(), 4 * ELASTIC_TILE_CHARGE_BYTES);
         for (i, tile) in active.iter().enumerate() {
             assert_eq!(tile.as_slice()[0], (i as u8) + 1);
@@ -1103,7 +1094,7 @@ mod tests {
 
         let mut active = Vec::with_capacity(24);
         for _ in 0..24 {
-            active.push(pool.try_acquire_tile(tag).expect("tile").freeze());
+            active.push(pool.try_acquire_tile(tag).expect("").freeze());
         }
         assert_eq!(pool.stats().live_tiles, 24);
         pool.apply_pressure(1, Some((95, 100)), true, false);

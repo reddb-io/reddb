@@ -33,7 +33,7 @@ fn pairs(result: RuntimeQueryResult) -> Vec<Row> {
         None | Some(Value::Null) => None,
         Some(Value::Integer(value) | Value::BigInt(value)) => Some(*value),
         Some(Value::UnsignedInteger(value)) => Some(*value as i64),
-        other => panic!("expected a number, found {other:?}"),
+        other => panic!("{other:?}"),
     };
     let mut rows: Vec<Row> = result
         .result
@@ -46,7 +46,7 @@ fn pairs(result: RuntimeQueryResult) -> Vec<Row> {
 }
 
 fn database(index: bool, hidden: &[(&str, &str)], delete: bool) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for (table, ids) in [("l", 1..=4), ("r", 2..=5), ("x", 2..=3)] {
         root(
             &runtime,
@@ -111,7 +111,7 @@ fn the_row_without_a_visible_partner_stays() {
             ("l JOIN r ON l.n = r.n", vec![(Some(3), Some(3))]),
         ] {
             let sql = format!("SELECT l.id AS a, r.id AS b FROM {join}");
-            assert_eq!(pairs(as_clerk(&runtime, &sql)), expected, "{sql} {index}");
+            assert_eq!(pairs(as_clerk(&runtime, &sql)), expected);
         }
     }
 }
@@ -154,11 +154,7 @@ fn a_hidden_row_is_the_same_as_a_missing_row() {
             let protected = database(index, hidden, false);
             let deleted = database(index, hidden, true);
             for sql in &queries {
-                assert_eq!(
-                    pairs(as_clerk(&protected, sql)),
-                    pairs(root(&deleted, sql)),
-                    "{sql} with {hidden:?}, index {index}"
-                );
+                assert_eq!(pairs(as_clerk(&protected, sql)), pairs(root(&deleted, sql)));
             }
         }
     }
@@ -177,7 +173,7 @@ fn a_table_without_a_policy_for_the_caller_is_an_empty_side() {
             ("l JOIN r ON l.n = r.n", vec![]),
         ] {
             let sql = format!("SELECT l.id AS a, r.id AS b FROM {join}");
-            assert_eq!(pairs(as_clerk(&runtime, &sql)), expected, "{sql} {index}");
+            assert_eq!(pairs(as_clerk(&runtime, &sql)), expected);
         }
     }
 }
@@ -201,13 +197,13 @@ fn assert_only_row_3(runtime: &RedDBRuntime, read: impl Fn(&str) -> RuntimeQuery
             ("FULL OUTER JOIN", &left),
         ] {
             let sql = format!("SELECT l.id AS a, r.id AS b FROM l {kind} r ON l.n = r.n");
-            assert_eq!(&pairs(read(&sql)), expected, "{sql}, index {index}");
+            assert_eq!(&pairs(read(&sql)), expected);
         }
     }
 }
 
 fn with_left(statements: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     root(&runtime, "CREATE TABLE l (id INT PRIMARY KEY, n INT)");
     root(
         &runtime,
@@ -257,7 +253,7 @@ fn a_masked_column_of_the_optional_side_stays_masked() {
         for columns in ["l.id, r.pin", "*"] {
             let sql = format!("SELECT {columns} FROM l {kind} r ON l.n = r.n");
             let rows = format!("{:?}", as_clerk(&runtime, &sql).result.records);
-            assert!(!rows.contains("S3"), "{sql}: {rows}");
+            assert!(!rows.contains("S3"));
         }
         let guess = |pin: &str| {
             pairs(as_clerk(
@@ -267,6 +263,6 @@ fn a_masked_column_of_the_optional_side_stays_masked() {
                 ),
             ))
         };
-        assert_eq!(guess("S3TWO"), guess("S3NONE"), "{kind}");
+        assert_eq!(guess("S3TWO"), guess("S3NONE"));
     }
 }

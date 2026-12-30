@@ -186,7 +186,7 @@ mod tests {
     }
 
     fn input(payload: &str, operations: &[(&str, &str)]) -> PatchEntityInput {
-        let json = |text: &str| crate::json::from_str::<JsonValue>(text).expect("json");
+        let json = |text: &str| crate::json::from_str::<JsonValue>(text).expect("");
         PatchEntityInput {
             collection: "t".to_string(),
             id: EntityId::new(1),
@@ -212,7 +212,7 @@ mod tests {
         assert_eq!(replaced(r#"{"body":{"a":{"b":1}}}"#), ["a.b"]);
         for lifetime in [r#""ttl":"30m""#, r#""ttl_ms":5,"expires_at":9"#] {
             let names = replaced(&format!(r#"{{"body":{{"a":{{"b":1}}}},{lifetime}}}"#));
-            assert!(names.contains(&"a.b".to_string()), "{lifetime}: {names:?}");
+            assert!(names.contains(&"a.b".to_string()));
         }
         assert_eq!(replaced(r#"{"a":1,"ttl":5}"#), ["a", "ttl"]);
         assert!(replaced(r#"{"body":5,"ttl":5}"#).contains(&"body".to_string()));
@@ -275,18 +275,15 @@ mod tests {
             let input = input(payload, &[]);
             let named = replaced_fields(&input, true);
             for document in documents {
-                let stored: JsonValue = crate::json::from_str(document).expect("json");
+                let stored: JsonValue = crate::json::from_str(document).expect("");
                 let orders = lifetime_orders(&input.payload, &stored);
                 let mut changed = BTreeSet::new();
                 add_merged(&mut changed, "", &document_fields(&input.payload, &orders));
                 changes += changed.len();
-                assert!(
-                    changed.is_subset(&named),
-                    "{payload} on {document}: {changed:?} is not all in {named:?}"
-                );
+                assert!(changed.is_subset(&named));
             }
         }
-        assert!(changes > 0, "no payload changed a field");
+        assert!(changes > 0);
     }
 
     #[test]
@@ -302,10 +299,7 @@ mod tests {
         for (payload, operations) in cases {
             let names = names(payload, operations, true);
             for name in ["a", "a.b", "body.a", "body.a.b"] {
-                assert!(
-                    names.iter().any(|found| found == name),
-                    "{payload} {operations:?}: {name} is not in {names:?}"
-                );
+                assert!(names.iter().any(|found| found == name));
             }
         }
     }

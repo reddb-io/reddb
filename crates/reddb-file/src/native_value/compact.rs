@@ -404,13 +404,11 @@ mod tests {
         let mut w = StorageValueWriter::default();
         let mut seen = Vec::new();
         for name in ["items", "id", "org_id", "score", "title", "payload"] {
-            let off = w
-                .intern_name_bounded(name, 127)
-                .expect("fits compact budget");
+            let off = w.intern_name_bounded(name, 127).expect("");
             seen.push((name, off));
         }
-        assert!(w.heap_names.is_empty(), "must not spill to heap_names");
-        assert!(w.other.is_none(), "must not allocate HashMap");
+        assert!(w.heap_names.is_empty());
+        assert!(w.other.is_none());
         for (name, expected_off) in &seen {
             assert_eq!(w.intern_name_bounded(name, 127), Some(*expected_off));
         }
@@ -420,13 +418,13 @@ mod tests {
         let decoded = NativeReader::new(&out, &mut pos)
             .with_reference_names(w.names())
             .value()
-            .expect("decode inline rowref");
+            .expect("");
         assert_eq!(decoded, Value::RowRef("items".into(), 42));
         let mut wide = StorageValueWriter::default();
         let mut wide_offsets = Vec::new();
         for i in 0..24 {
             let name = format!("wide_column_identifier_{i:02}");
-            let off = wide.intern(&name).expect("wide intern");
+            let off = wide.intern(&name).expect("");
             wide_offsets.push((name, off));
         }
         assert!(!wide.heap_names.is_empty());
@@ -443,7 +441,7 @@ mod tests {
         let decoded_wide = NativeReader::new(&wide_out, &mut pos)
             .with_reference_names(wide.names())
             .value()
-            .expect("decode spilled rowref");
+            .expect("");
         assert_eq!(
             decoded_wide,
             Value::RowRef("wide_column_identifier_23".into(), 99)

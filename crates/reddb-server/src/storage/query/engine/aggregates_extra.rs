@@ -314,7 +314,7 @@ mod tests {
         }
         let est = u.estimate();
         let err = ((est as f64 - 10_000.0).abs() / 10_000.0) * 100.0;
-        assert!(err < 5.0, "uniq error {err}% est={est}");
+        assert!(err < 5.0);
     }
 
     #[test]
@@ -330,7 +330,7 @@ mod tests {
         a.merge(&b);
         let est = a.estimate();
         let err = ((est as f64 - 7500.0).abs() / 7500.0) * 100.0;
-        assert!(err < 5.0, "uniq merge error {err}% est={est}");
+        assert!(err < 5.0);
     }
 
     #[test]
@@ -340,7 +340,7 @@ mod tests {
             q.add(i as f64);
         }
         let m = q.quantile(0.5);
-        assert!(m > 2000.0 && m < 8000.0, "median was {m}");
+        assert!(m > 2000.0 && m < 8000.0);
     }
 
     #[test]
@@ -350,7 +350,7 @@ mod tests {
             c.add(i as f64, 2.0 * i as f64 + 3.0);
         }
         let r = c.corr();
-        assert!((r - 1.0).abs() < 1e-9, "corr = {r}");
+        assert!((r - 1.0).abs() < 1e-9);
     }
 
     #[test]
@@ -360,7 +360,7 @@ mod tests {
             c.add(i as f64, -3.0 * i as f64 + 5.0);
         }
         let r = c.corr();
-        assert!((r + 1.0).abs() < 1e-9, "corr = {r}");
+        assert!((r + 1.0).abs() < 1e-9);
     }
 
     #[test]

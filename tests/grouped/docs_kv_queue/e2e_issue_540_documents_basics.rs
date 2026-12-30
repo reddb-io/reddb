@@ -15,7 +15,7 @@ use support::{checkpoint_and_reopen, PersistentDbPath};
 fn text_field<'a>(row: &'a UnifiedRecord, field: &str) -> &'a str {
     match row.get(field) {
         Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected text {field}, got {other:?} in {row:?}"),
+        other => panic!("{field} {other:?} {row:?}"),
     }
 }
 
@@ -23,7 +23,7 @@ fn number_field(row: &UnifiedRecord, field: &str) -> f64 {
     match row.get(field) {
         Some(Value::Integer(value)) => *value as f64,
         Some(Value::Float(value)) => *value,
-        other => panic!("expected number {field}, got {other:?} in {row:?}"),
+        other => panic!("{field} {other:?} {row:?}"),
     }
 }
 
@@ -31,15 +31,15 @@ fn rid_field(row: &UnifiedRecord) -> u64 {
     match row.get("rid") {
         Some(Value::Integer(value)) => *value as u64,
         Some(Value::UnsignedInteger(value)) => *value,
-        other => panic!("expected rid integer, got {other:?} in {row:?}"),
+        other => panic!("{other:?} {row:?}"),
     }
 }
 
 fn spawn_http_server() -> (support::TempDbFile, RedDBRuntime, String) {
     let (db, rt) = support::persistent_runtime("documents-basics-http");
     let server = RedDBServer::new(rt.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("local addr").to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("").to_string();
     server.serve_in_background_on(listener);
     (db, rt, addr)
 }
@@ -51,11 +51,7 @@ fn create_document_ddl_registers_document_model_collection() {
 
     let catalog = rt.exec("SELECT name, model FROM red.collections WHERE name = 'issue540_events'");
     assert_eq!(catalog.result.records.len(), 1);
-    assert_eq!(
-        text_field(&catalog.result.records[0], "model"),
-        "document",
-        "CREATE DOCUMENT must register a document-model collection",
-    );
+    assert_eq!(text_field(&catalog.result.records[0], "model"), "document");
 }
 
 #[test]
@@ -83,13 +79,13 @@ fn sql_insert_stores_json_document_and_get_by_id_returns_it() {
 
 #[test]
 fn paged_document_join_preserves_duplicates_and_qualifier_shadowing() {
-    let directory = tempfile::tempdir().expect("fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("join.rdb");
     let open = || {
         RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
         )
-        .expect("bounded runtime")
+        .expect("")
     };
     let runtime = open();
     for sql in [
@@ -123,7 +119,7 @@ fn paged_document_join_preserves_duplicates_and_qualifier_shadowing() {
     assert_eq!(expected.len(), 5);
     assert_eq!(expected[4].0, "c");
     assert!(matches!(expected[4].1, None | Some(Value::Null)));
-    runtime.db().store().persist().expect("publish index");
+    runtime.db().store().persist().expect("");
     drop(runtime);
     let runtime = open();
     assert_eq!(read(&runtime), expected);
@@ -132,24 +128,20 @@ fn paged_document_join_preserves_duplicates_and_qualifier_shadowing() {
     let with_shadow = read(&runtime);
     assert_eq!(with_shadow.len(), 5);
     assert_eq!(with_shadow[4], ("c".to_string(), Some(Value::Integer(13))));
-    runtime
-        .db()
-        .store()
-        .persist()
-        .expect("publish uncovered generation");
+    runtime.db().store().persist().expect("");
     drop(runtime);
     assert_eq!(read(&open()), with_shadow);
 }
 
 #[test]
 fn paged_document_text_join_preserves_exact_keys_after_reopen() {
-    let directory = tempfile::tempdir().expect("fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("join.rdb");
     let open = || {
         RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
         )
-        .expect("bounded runtime")
+        .expect("")
     };
     let runtime = open();
     for sql in [
@@ -198,7 +190,7 @@ fn paged_document_text_join_preserves_exact_keys_after_reopen() {
     ]
     .map(|(label, seq)| (label.to_owned(), seq.map_or(Value::Null, Value::Integer)));
     assert_eq!(rows(&runtime), expected);
-    runtime.db().store().persist().expect("publish index");
+    runtime.db().store().persist().expect("");
     drop(runtime);
     let runtime = open();
     assert_eq!(rows(&runtime), expected);
@@ -257,9 +249,9 @@ fn http_post_stores_document_and_http_get_by_id_returns_it() {
             }
         })),
     );
-    assert_eq!(status, 200, "created={created}");
+    assert_eq!(status, 200);
     assert_eq!(created["ok"].as_bool(), Some(true));
-    let id = created["id"].as_u64().expect("created id");
+    let id = created["id"].as_u64().expect("");
 
     let (status, fetched) = http_request(
         &addr,
@@ -267,7 +259,7 @@ fn http_post_stores_document_and_http_get_by_id_returns_it() {
         &format!("/collections/issue540_http_events/entities/{id}"),
         None,
     );
-    assert_eq!(status, 200, "fetched={fetched}");
+    assert_eq!(status, 200);
     assert_eq!(fetched["data"]["named"]["event_type"], json!("logout"));
     assert_eq!(
         fetched["data"]["named"]["body"]["meta"]["ip"],
@@ -331,38 +323,17 @@ fn issue_1706_documents_docs_do_not_teach_reserved_body_field_names() {
     ];
 
     for (path, content) in docs {
-        assert!(
-            !content.contains(r#"{"kind":"signup""#),
-            "{path} must not use reserved `kind` as a top-level document body field",
-        );
-        assert!(
-            !content.contains("body->>'kind'"),
-            "{path} must not teach generated columns over reserved `kind`",
-        );
-        assert!(
-            !content.contains("SELECT kind FROM events"),
-            "{path} must not teach collection-scoped projection of reserved `kind` as user data",
-        );
+        assert!(!content.contains(r#"{"kind":"signup""#));
+        assert!(!content.contains("body->>'kind'"));
+        assert!(!content.contains("SELECT kind FROM events"));
     }
 
     let documents_walkthrough = docs[0].1;
-    assert!(
-        documents_walkthrough.contains("## Reserved field names"),
-        "Documents walkthrough must have a reserved field names section",
-    );
-    assert!(
-        documents_walkthrough
-            .contains("`rid`, `collection`, `kind`, `tenant`, `created_at`, and `updated_at`"),
-        "Documents walkthrough must name the reserved envelope set",
-    );
-    assert!(
-        documents_walkthrough.contains("rejected at write time"),
-        "Documents walkthrough must document write-time rejection",
-    );
-    assert!(
-        documents_walkthrough.contains("ADR 0066"),
-        "Documents walkthrough must point to ADR 0066",
-    );
+    assert!(documents_walkthrough.contains("## Reserved field names"));
+    assert!(documents_walkthrough
+        .contains("`rid`, `collection`, `kind`, `tenant`, `created_at`, and `updated_at`"));
+    assert!(documents_walkthrough.contains("rejected at write time"));
+    assert!(documents_walkthrough.contains("ADR 0066"));
 }
 
 #[test]
@@ -379,21 +350,18 @@ fn issue_1706_corrected_signup_example_runs_over_http_query() {
     for statement in statements {
         let (status, body) =
             http_request(&addr, "POST", "/query", Some(json!({ "query": statement })));
-        assert_eq!(status, 200, "statement failed: {statement}; body={body}");
+        assert_eq!(status, 200);
         last = body;
     }
 
     let records = last["data"]["records"]
         .as_array()
         .or_else(|| last["result"]["records"].as_array())
-        .expect("query response should contain records");
-    assert_eq!(records.len(), 1, "last={last}");
-    let values = records[0].get("values").unwrap_or_else(|| {
-        panic!(
-            "query response record should contain values: {}",
-            records[0]
-        )
-    });
+        .expect("");
+    assert_eq!(records.len(), 1);
+    let values = records[0]
+        .get("values")
+        .unwrap_or_else(|| panic!("{}", records[0]));
     assert_eq!(values["event_type"], json!("signup"));
     assert_eq!(values["user_id"], json!("u_abc123"));
 }

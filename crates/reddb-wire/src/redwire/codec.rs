@@ -308,7 +308,7 @@ mod tests {
 
     fn round_trip(frame: Frame) {
         let bytes = encode_frame(&frame);
-        let (decoded, consumed) = decode_frame(&bytes).expect("decode");
+        let (decoded, consumed) = decode_frame(&bytes).expect("");
         assert_eq!(consumed, bytes.len());
         assert_eq!(decoded, frame);
     }
@@ -350,7 +350,7 @@ mod tests {
         header.copy_from_slice(&bytes[..FRAME_HEADER_SIZE]);
         let payload = &bytes[FRAME_HEADER_SIZE..];
 
-        let decoded = decode_frame_parts(&header, payload).expect("decode parts");
+        let decoded = decode_frame_parts(&header, payload).expect("");
         assert_eq!(decoded, frame);
     }
 
@@ -409,7 +409,7 @@ mod tests {
                 assert_eq!(kind, MessageKind::Ping as u8);
                 assert_eq!(flags, Flags::COMPRESSED.bits());
             }
-            other => panic!("expected FlagsNotAllowedForKind, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -431,13 +431,8 @@ mod tests {
         let frame =
             Frame::new(MessageKind::Result, 7, payload.clone()).with_flags(Flags::COMPRESSED);
         let bytes = encode_frame(&frame);
-        assert!(
-            bytes.len() < FRAME_HEADER_SIZE + payload.len(),
-            "compressed frame ({}) must be smaller than plaintext payload ({})",
-            bytes.len(),
-            payload.len(),
-        );
-        let (decoded, _) = decode_frame(&bytes).expect("decode compressed");
+        assert!(bytes.len() < FRAME_HEADER_SIZE + payload.len());
+        let (decoded, _) = decode_frame(&bytes).expect("");
         assert_eq!(decoded.payload, payload);
         assert!(decoded.flags.contains(Flags::COMPRESSED));
     }
@@ -578,11 +573,8 @@ mod tests {
     #[test]
     fn compressed_payload_that_inflates_past_the_cap_is_refused() {
         let plain = vec![0u8; MAX_DECOMPRESSED_PAYLOAD + 1024];
-        let compressed = zstd::stream::encode_all(plain.as_slice(), 1).expect("compress");
-        assert!(
-            compressed.len() < MAX_FRAME_SIZE as usize,
-            "the bomb must fit in one legal frame to be a realistic attack"
-        );
+        let compressed = zstd::stream::encode_all(plain.as_slice(), 1).expect("");
+        assert!(compressed.len() < MAX_FRAME_SIZE as usize);
 
         let total = (FRAME_HEADER_SIZE + compressed.len()) as u32;
         let mut bytes = Vec::with_capacity(total as usize);
@@ -597,7 +589,7 @@ mod tests {
             Err(FrameError::DecompressedTooLarge { limit }) => {
                 assert_eq!(limit as usize, MAX_DECOMPRESSED_PAYLOAD);
             }
-            other => panic!("expected DecompressedTooLarge, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 }

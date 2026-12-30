@@ -81,7 +81,7 @@ impl MockAiProvider {
                         server_state
                             .request_latencies_us
                             .lock()
-                            .expect("latency lock")
+                            .expect("")
                             .push(start.elapsed().as_micros() as u64);
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -108,22 +108,12 @@ impl MockAiProvider {
         MockAiProviderCounters {
             total_requests: self.state.total_requests.load(Ordering::Relaxed),
             total_inputs: self.state.total_inputs.load(Ordering::Relaxed),
-            unique_inputs: self
-                .state
-                .unique_inputs
-                .lock()
-                .expect("unique input lock")
-                .len() as u64,
+            unique_inputs: self.state.unique_inputs.lock().expect("").len() as u64,
         }
     }
 
     pub fn latency(&self) -> MockAiProviderLatency {
-        let mut samples = self
-            .state
-            .request_latencies_us
-            .lock()
-            .expect("latency lock")
-            .clone();
+        let mut samples = self.state.request_latencies_us.lock().expect("").clone();
         samples.sort_unstable();
         MockAiProviderLatency {
             sample_count: samples.len(),
@@ -304,7 +294,7 @@ fn embedding_response(body: &[u8], dup_text_count: usize, state: &MockAiProvider
         .total_inputs
         .fetch_add(inputs.len() as u64, Ordering::Relaxed);
     {
-        let mut unique = state.unique_inputs.lock().expect("unique input lock");
+        let mut unique = state.unique_inputs.lock().expect("");
         for input in &inputs {
             unique.insert(input.clone());
         }

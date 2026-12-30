@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn empty_snapshot_still_sends_one_reset_and_final() {
-        let batches = prepare(vec![], header(), 1024).expect("empty snapshot fits");
+        let batches = prepare(vec![], header(), 1024).expect("");
         assert_eq!(batches.len(), 1);
         let req = &batches[0];
         assert!(req.is_range_snapshot && req.reset_range_before_apply && req.snapshot_final);
@@ -244,7 +244,7 @@ mod tests {
                 ..header()
             };
             let limit = expected.encode_to_vec().len();
-            let batches = prepare(rows.clone(), header(), limit).expect("exact fit");
+            let batches = prepare(rows.clone(), header(), limit).expect("");
             assert_eq!(batches, [expected]);
             let error = prepare(rows, header(), limit - 1).expect_err("one byte over");
             assert!(error.to_string().contains("attachments/42 chunk 0"));
@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn split_before_limit_preserves_order_and_flags_on_retry() {
         let rows: Vec<_> = (1..=5).map(|lsn| row(lsn, 256)).collect();
-        let batches = prepare(rows.clone(), header(), 1024).expect("bounded messages");
+        let batches = prepare(rows.clone(), header(), 1024).expect("");
         assert_eq!(batches.len(), 3);
         let mut received = Vec::new();
         for (index, request) in batches.iter().enumerate() {
@@ -263,11 +263,11 @@ mod tests {
             assert_eq!(request.snapshot_final, index + 1 == batches.len());
             assert!(request.is_range_snapshot);
             assert_eq!(request.snapshot_watermark_lsn, 10_000);
-            let chunk = decode_change_batch_binary(&request.change_records_binary).expect("RDCB");
+            let chunk = decode_change_batch_binary(&request.change_records_binary).expect("");
             received.extend(chunk.into_iter().map(|record| record.lsn));
         }
         assert_eq!(received, [1, 2, 3, 4, 5]);
-        assert_eq!(prepare(rows, header(), 1024).expect("retry"), batches);
+        assert_eq!(prepare(rows, header(), 1024).expect(""), batches);
     }
 
     #[test]
@@ -292,12 +292,12 @@ mod tests {
         let mut rows: Vec<_> = (1..=513).map(|lsn| row(lsn, 1)).collect();
         rows.push(row(514, TARGET_BYTES / 2));
         rows.push(row(515, TARGET_BYTES / 2));
-        let batches = prepare(rows, header(), 32 * 1024 * 1024).expect("compressed snapshots");
+        let batches = prepare(rows, header(), 32 * 1024 * 1024).expect("");
         let sizes: Vec<_> = batches
             .iter()
             .map(|req| {
                 decode_change_batch_binary(&req.change_records_binary)
-                    .expect("RDCB")
+                    .expect("")
                     .len()
             })
             .collect();
@@ -307,17 +307,17 @@ mod tests {
     #[test]
     fn lazy_stream_matches_prepare_and_validates_before_first_chunk() {
         let rows: Vec<_> = (1..=515).map(|lsn| row(lsn, 32)).collect();
-        let expected = prepare(rows.clone(), header(), 64 * 1024).expect("prepare");
-        let mut iter = stream(rows, header(), 64 * 1024).expect("stream");
+        let expected = prepare(rows.clone(), header(), 64 * 1024).expect("");
+        let mut iter = stream(rows, header(), 64 * 1024).expect("");
         let mut streamed = Vec::new();
         while let Some(batch) = iter.next() {
-            streamed.push(batch.expect("chunk"));
+            streamed.push(batch.expect(""));
         }
         assert_eq!(streamed, expected);
         assert!(iter.next().is_none());
         let err = stream(vec![row(1, 20), row(2, 1024)], header(), 1024)
             .err()
-            .expect("oversized late row must reject before chunk 0");
+            .expect("");
         assert!(err.to_string().contains("attachments/42 chunk 1"));
     }
 }

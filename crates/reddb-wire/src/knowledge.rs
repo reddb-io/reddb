@@ -108,9 +108,8 @@ mod tests {
     #[test]
     fn supported_scheme_examples_parse() {
         for scheme in SUPPORTED_SCHEMES {
-            crate::conn_string::parse(scheme.example()).unwrap_or_else(|err| {
-                panic!("{} example did not parse: {err}", scheme.uri_prefix())
-            });
+            crate::conn_string::parse(scheme.example())
+                .unwrap_or_else(|err| panic!("{} {err}", scheme.uri_prefix()));
         }
     }
 
@@ -119,7 +118,7 @@ mod tests {
         let markdown = connection_reference_markdown();
         for scheme in SUPPORTED_SCHEMES {
             let needle = format!("`{}`", scheme.uri_prefix());
-            assert!(markdown.contains(&needle), "missing {needle}");
+            assert!(markdown.contains(&needle));
         }
     }
 
@@ -129,11 +128,7 @@ mod tests {
         assert!(markdown.contains("principal transport"));
         assert!(markdown.contains("RedWire (`red://` / `reds://`)"));
         for topology in TOPOLOGIES {
-            assert!(
-                markdown.contains(topology.name),
-                "missing {}",
-                topology.name
-            );
+            assert!(markdown.contains(topology.name));
         }
     }
 

@@ -17,14 +17,14 @@ const DATA_B: &str = "CN=data-b,O=reddb";
 const WITNESS: &str = "CN=witness-1,O=reddb";
 
 fn identity(subject: &str) -> NodeIdentity {
-    NodeIdentity::from_certificate_subject(subject).expect("non-empty subject")
+    NodeIdentity::from_certificate_subject(subject).expect("")
 }
 
 fn temp_dir(tag: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix(&format!("reddb-test-witness-e2e-{tag}-"))
         .tempdir()
-        .expect("temp dir")
+        .expect("")
 }
 
 struct WitnessCluster {
@@ -89,17 +89,14 @@ impl ElectionTransport for WitnessCluster {
             if !self.witness_reachable {
                 return unreachable_refusal(req);
             }
-            return self
-                .witness
-                .consider_vote(req, self.watermark)
-                .expect("memory store infallible");
+            return self.witness.consider_vote(req, self.watermark).expect("");
         }
-        let (path, reachable) = self.data.get(peer_id).expect("known data peer");
+        let (path, reachable) = self.data.get(peer_id).expect("");
         if !reachable {
             return unreachable_refusal(req);
         }
         let voter = Voter::new(peer_id, FileLastVoteStore::new(path));
-        voter.consider(req, self.watermark).expect("durable store")
+        voter.consider(req, self.watermark).expect("")
     }
 
     fn elapsed(&self) -> Duration {
@@ -150,30 +147,18 @@ fn two_data_plus_witness_elects_surviving_node_on_primary_loss() {
             term: 5,
             votes: 2,
             needed: 2,
-        },
-        "the witness vote completes the majority after primary loss",
+        }
     );
-    assert_eq!(
-        cluster.promoted,
-        Some(5),
-        "the surviving data node is promoted"
-    );
-    assert_eq!(
-        cluster.bumped,
-        vec![5],
-        "the real election bumped exactly one term"
-    );
+    assert_eq!(cluster.promoted, Some(5));
+    assert_eq!(cluster.bumped, vec![5]);
 }
 
 #[test]
 fn witness_holds_no_data_and_is_never_electable() {
     let witness = WitnessSupervisor::new(identity(WITNESS), MemoryLastVoteStore::new());
     assert_eq!(witness.profile(), RuntimeProfile::Witness);
-    assert!(!witness.boots_data_plane(), "a witness boots no data plane");
-    assert!(
-        !witness.member().is_electable(),
-        "a witness can never be promoted to primary",
-    );
+    assert!(!witness.boots_data_plane());
+    assert!(!witness.member().is_electable());
     assert!(witness.member().is_voter());
     assert_eq!(witness.identity(), &identity(WITNESS));
 }
@@ -188,18 +173,15 @@ fn two_data_alone_cannot_elect_when_the_witness_is_also_down() {
 
     let outcome = ElectionCoordinator::run(&req, &mut cluster, LONG);
 
-    assert!(
-        matches!(
-            outcome,
-            ElectionOutcome::ProbeFailed {
-                votes: 1,
-                needed: 2
-            }
-        ),
-        "no majority without the witness, got {outcome:?}",
-    );
-    assert!(cluster.bumped.is_empty(), "a failed probe burns no term");
-    assert_eq!(cluster.promoted, None, "no minority primary");
+    assert!(matches!(
+        outcome,
+        ElectionOutcome::ProbeFailed {
+            votes: 1,
+            needed: 2
+        }
+    ));
+    assert!(cluster.bumped.is_empty());
+    assert_eq!(cluster.promoted, None);
 }
 
 #[test]

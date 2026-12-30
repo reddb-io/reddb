@@ -368,14 +368,9 @@ mod tests {
             for value in [&encoded, &native] {
                 assert_eq!(
                     resolve_runtime_document_path_from_value(value, &segments),
-                    expected,
-                    "{path}"
+                    expected
                 );
-                assert_eq!(
-                    resolve_document_value_path(value, &compiled),
-                    expected,
-                    "{path}"
-                );
+                assert_eq!(resolve_document_value_path(value, &compiled), expected);
             }
         }
     }

@@ -132,7 +132,7 @@ mod tests {
             "UPDATE t SET n = n + 5 WHERE id = 1",
             "DELETE FROM t WHERE id = 5",
         ] {
-            assert!(reusable(sql), "{sql}");
+            assert!(reusable(sql));
         }
     }
 
@@ -153,7 +153,7 @@ mod tests {
             "SELECT DISTINCT ON (n % 20) id FROM t WHERE n > 5",
             "SELECT DISTINCT ON (n % 5) id FROM t WHERE n > 5",
         ] {
-            assert!(!reusable(sql), "{sql}");
+            assert!(!reusable(sql));
         }
     }
 
@@ -200,19 +200,19 @@ mod tests {
                 "SELECT a.id + 5 AS v FROM a JOIN b ON a.id = b.id WHERE b.n = 6 ORDER BY 1",
             ),
         ] {
-            assert_eq!(asks(sql), values, "{sql}");
+            assert_eq!(asks(sql), values);
         }
     }
 
     #[test]
     fn values_of_another_kind_need_their_own_statement() {
-        let select = parse_multi("SELECT id FROM t WHERE n NOT IN (1, 2)").expect("select");
-        let insert = parse_multi("INSERT INTO t (id, n) VALUES (1, 2)").expect("insert");
+        let select = parse_multi("SELECT id FROM t WHERE n NOT IN (1, 2)").expect("");
+        let insert = parse_multi("INSERT INTO t (id, n) VALUES (1, 2)").expect("");
         let values = |sql: &str| normalize_and_extract(sql).1;
         let first = values("1, 2");
         assert!(same_kinds(&select, &first, &values("3, 4")));
         for other in ["3, NULL", "3, 'a'", "3, true", "3, 4.5", "3"] {
-            assert!(!same_kinds(&select, &first, &values(other)), "{other}");
+            assert!(!same_kinds(&select, &first, &values(other)));
         }
         assert!(same_kinds(&insert, &first, &values("3, NULL")));
         assert!(same_kinds(&insert, &first, &values("3, 'a'")));

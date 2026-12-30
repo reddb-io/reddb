@@ -2439,7 +2439,7 @@ mod tests {
     fn parse_source_mode_defaults_to_row() {
         let payload = JsonValue::Object(Map::new());
         assert_eq!(
-            parse_source_mode(&payload).expect("mode"),
+            parse_source_mode(&payload).expect(""),
             AiQuerySourceMode::Row
         );
     }
@@ -2447,14 +2447,11 @@ mod tests {
     #[test]
     fn parse_ai_provider_accepts_openai_and_anthropic() {
         let openai = crate::json!({ "provider": "openai" });
-        assert_eq!(
-            parse_ai_provider(&openai).expect("provider"),
-            AiProvider::OpenAi
-        );
+        assert_eq!(parse_ai_provider(&openai).expect(""), AiProvider::OpenAi);
 
         let anthropic = crate::json!({ "provider": "anthropic" });
         assert_eq!(
-            parse_ai_provider(&anthropic).expect("provider"),
+            parse_ai_provider(&anthropic).expect(""),
             AiProvider::Anthropic
         );
     }
@@ -2495,16 +2492,14 @@ mod tests {
         );
         assert_eq!(
             server.runtime.db().store().get_config("auth.enabled"),
-            Some(Value::Boolean(false)),
-            "a rejected legacy key must not overwrite the canonical default"
+            Some(Value::Boolean(false))
         );
 
         assert_eq!(
             server
                 .handle_config_set_key("red", br#"{"value":true}"#.to_vec())
                 .status,
-            200,
-            "the exact key `red` does not contain the redundant `red.` prefix"
+            200
         );
         assert_eq!(
             server.runtime.db().store().get_config("red"),
@@ -2516,14 +2511,13 @@ mod tests {
 
     #[test]
     fn config_http_reads_persisted_keys_after_cold_reopen() {
-        let directory = tempfile::tempdir().expect("cold config HTTP fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("config-http-cold.rdb");
         let options = RedDBOptions::persistent(&path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
         {
-            let runtime =
-                RedDBRuntime::with_options(options.clone()).expect("create config fixture");
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("");
             assert_eq!(
                 runtime
                     .db()
@@ -2531,38 +2525,21 @@ mod tests {
                     .set_config_tree("incident.cold_probe", &crate::serde_json::json!("survives")),
                 1
             );
-            runtime
-                .db()
-                .store()
-                .persist()
-                .expect("publish config fixture");
+            runtime.db().store().persist().expect("");
         }
 
         for reopen in 1..=2 {
             let runtime = RedDBRuntime::with_options(options.clone())
-                .unwrap_or_else(|error| panic!("cold reopen {reopen}: {error}"));
+                .unwrap_or_else(|error| panic!("{reopen} {error}"));
             let server = RedDBServer::new(runtime);
 
             let response = server.handle_config_get_key("incident.cold_probe");
-            assert_eq!(
-                response.status,
-                200,
-                "cold reopen {reopen}: {}",
-                String::from_utf8_lossy(&response.body)
-            );
-            assert!(
-                String::from_utf8_lossy(&response.body).contains("survives"),
-                "cold reopen {reopen}: {}",
-                String::from_utf8_lossy(&response.body)
-            );
+            assert_eq!(response.status, 200);
+            assert!(String::from_utf8_lossy(&response.body).contains("survives"));
 
             let response = server.handle_config_export();
             assert_eq!(response.status, 200);
-            assert!(
-                String::from_utf8_lossy(&response.body).contains("cold_probe"),
-                "cold reopen {reopen}: {}",
-                String::from_utf8_lossy(&response.body)
-            );
+            assert!(String::from_utf8_lossy(&response.body).contains("cold_probe"));
         }
     }
 
@@ -2577,14 +2554,11 @@ mod tests {
                 let body = format!(r#"{{"provider":"{provider}",{fields}}}"#);
                 let response = server.handle_ai_credentials(body.into_bytes());
                 assert_eq!(response.status, 400);
-                let body = String::from_utf8(response.body.to_vec()).expect("body");
-                assert!(
-                    body.contains("api_key") && body.contains("endpoint"),
-                    "{body}"
-                );
+                let body = String::from_utf8(response.body.to_vec()).expect("");
+                assert!(body.contains("api_key") && body.contains("endpoint"));
                 assert!(server
                     .red_config_kv(&format!("ai.providers.{provider}.base_url"))
-                    .expect("read config")
+                    .expect("")
                     .is_none());
             }
         }
@@ -2617,16 +2591,16 @@ mod tests {
             (Some("acme"), "other", NO_OPENAI),
         ] {
             auth.create_user_in_tenant(tenant, name, "pw", Role::Write)
-                .expect("user");
+                .expect("");
             let id = format!("{}_{name}", tenant.unwrap_or("none"));
             let policy = format!(r#"{{"id":"{id}","version":1,"statements":[{ALL},{denied}]}}"#);
-            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-                .expect("save policy");
+            auth.put_policy(Policy::from_json_str(&policy).expect(""))
+                .expect("");
             auth.attach_policy(PrincipalRef::User(UserId::from_parts(tenant, name)), &id)
-                .expect("attach policy");
+                .expect("");
             let key = auth
                 .create_api_key_in_tenant(tenant, name, "key", Role::Write)
-                .expect("key")
+                .expect("")
                 .key;
             users.push((id, key, name == "banned"));
         }
@@ -2656,12 +2630,12 @@ mod tests {
                     let text = String::from_utf8_lossy(&response.body).to_string();
                     let case = format!("{path} {input} {user}: {} {text}", response.status);
                     if *banned {
-                        assert_eq!(response.status, 400, "{case}");
-                        assert!(text.contains("not allowed to use AI provider"), "{case}");
-                        assert_eq!(requests(), before, "nothing was sent: {case}");
+                        assert_eq!(response.status, 400);
+                        assert!(text.contains("not allowed to use AI provider"));
+                        assert_eq!(requests(), before);
                     } else {
-                        assert_eq!(response.status, 200, "{case}");
-                        assert_eq!(requests(), before + 1, "{case}");
+                        assert_eq!(response.status, 200);
+                        assert_eq!(requests(), before + 1);
                     }
                 }
             }
@@ -2673,7 +2647,7 @@ mod tests {
         let mut path = std::env::temp_dir();
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("clock")
+            .expect("")
             .as_nanos();
         path.push(format!(
             "reddb_ai_credentials_vault_{}_{}",
@@ -2683,11 +2657,11 @@ mod tests {
 
         let options = RedDBOptions::persistent(&path)
             .with_storage_profile(crate::StorageDeployPreset::Serverless.selection())
-            .expect("serverless storage profile should expose pager");
-        let rt = RedDBRuntime::with_options(options).expect("runtime opens");
+            .expect("");
+        let rt = RedDBRuntime::with_options(options).expect("");
         let db = rt.db();
         let store = db.store();
-        let pager = store.pager().expect("persistent runtime has pager");
+        let pager = store.pager().expect("");
         const TEST_CERTIFICATE: &str =
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
         let auth = Arc::new(
@@ -2696,7 +2670,7 @@ mod tests {
                 Arc::clone(pager),
                 TEST_CERTIFICATE,
             )
-            .expect("vault opens"),
+            .expect(""),
         );
         let server = RedDBServer::new(rt).with_auth(Arc::clone(&auth));
 
@@ -2705,11 +2679,8 @@ mod tests {
             format!(r#"{{"provider":"openai","alias":"{alias}","api_key":"sk_test_vault"}}"#);
         let response = server.handle_ai_credentials(body_json.into_bytes());
         assert_eq!(response.status, 200);
-        let body = String::from_utf8(response.body.to_vec()).expect("json body");
-        assert!(
-            !body.contains("sk_test_vault"),
-            "credential response must not echo plaintext: {body}"
-        );
+        let body = String::from_utf8(response.body.to_vec()).expect("");
+        assert!(!body.contains("sk_test_vault"));
 
         let secret_path = crate::ai::ai_api_secret_path(&AiProvider::OpenAi, &alias);
         assert_eq!(
@@ -2718,28 +2689,18 @@ mod tests {
         );
 
         let ref_key = crate::ai::ai_api_secret_ref_config_key(&AiProvider::OpenAi, &alias);
-        let ref_value = server
-            .red_config_kv(&ref_key)
-            .expect("read ref")
-            .expect("ref exists")
-            .0;
+        let ref_value = server.red_config_kv(&ref_key).expect("").expect("").0;
         assert_eq!(ref_value, Value::Text(secret_path.clone().into()));
 
         let removed_legacy = format!("ai.openai.{alias}.key");
-        assert!(
-            server
-                .red_config_kv(&removed_legacy)
-                .expect("read legacy")
-                .is_none(),
-            "legacy plaintext config key must not be written"
-        );
+        assert!(server.red_config_kv(&removed_legacy).expect("").is_none());
 
         let resolved = crate::ai::resolve_api_key_from_runtime(
             &AiProvider::OpenAi,
             Some(&alias),
             server.runtime(),
         )
-        .expect("resolve from vault");
+        .expect("");
         assert_eq!(resolved, "sk_test_vault");
 
         let _ = std::fs::remove_file(path);
@@ -2770,7 +2731,7 @@ mod tests {
     fn fresh_runtime_path(label: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("clock")
+            .expect("")
             .as_nanos();
         std::env::temp_dir().join(format!(
             "reddb_local_emb_{label}_{}_{}.rdb",
@@ -2781,8 +2742,7 @@ mod tests {
 
     fn make_server(label: &str) -> (RedDBServer, std::path::PathBuf) {
         let path = fresh_runtime_path(label);
-        let rt =
-            RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime opens");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         (RedDBServer::new(rt), path)
     }
 
@@ -2799,35 +2759,27 @@ mod tests {
             }}"#
         );
         let response = server.handle_ai_model_register(body.into_bytes());
-        assert_eq!(
-            response.status,
-            201,
-            "register failed: {}",
-            String::from_utf8_lossy(&response.body)
-        );
+        assert_eq!(response.status, 201);
     }
 
     fn stamp_installed_in_registry(server: &RedDBServer, name: &str) {
         let key = format!("ai.models.{name}");
-        let entry = server
-            .red_config_kv(&key)
-            .expect("read")
-            .expect("registered");
+        let entry = server.red_config_kv(&key).expect("").expect("");
         let raw = match entry.0 {
             Value::Text(s) => s.to_string(),
-            other => panic!("unexpected value: {other:?}"),
+            other => panic!("{other:?}"),
         };
-        let mut parsed: JsonValue = crate::json::parse_json(&raw).expect("parse").into();
+        let mut parsed: JsonValue = crate::json::parse_json(&raw).expect("").into();
         if let JsonValue::Object(ref mut object) = parsed {
             object.insert("status".to_string(), JsonValue::String("installed".into()));
         }
-        let encoded = crate::json::to_string(&parsed).expect("re-encode");
+        let encoded = crate::json::to_string(&parsed).expect("");
         server
             .runtime
             .db()
             .store()
             .try_set_config_tree(&key, &JsonValue::String(encoded))
-            .expect("stamp installed");
+            .expect("");
     }
 
     fn install_fake_backend() -> std::sync::MutexGuard<'static, ()> {
@@ -2845,8 +2797,8 @@ mod tests {
     }
 
     fn parse_json_body(body: &[u8]) -> JsonValue {
-        let text = std::str::from_utf8(body).expect("utf8");
-        crate::json::parse_json(text).expect("body json").into()
+        let text = std::str::from_utf8(body).expect("");
+        crate::json::parse_json(text).expect("").into()
     }
 
     #[test]
@@ -2858,13 +2810,7 @@ mod tests {
 
         let body = br#"{"provider":"local","model":"mini","inputs":["hello","world"]}"#.to_vec();
         let response = server.handle_ai_embeddings(body);
-        assert_eq!(
-            response.status,
-            200,
-            "expected 200, got {} body={}",
-            response.status,
-            String::from_utf8_lossy(&response.body)
-        );
+        assert_eq!(response.status, 200);
         let payload = parse_json_body(&response.body);
         assert_eq!(
             payload.get("provider").and_then(JsonValue::as_str),
@@ -2882,10 +2828,10 @@ mod tests {
         let embeddings = payload
             .get("embeddings")
             .and_then(JsonValue::as_array)
-            .expect("embeddings array");
+            .expect("");
         assert_eq!(embeddings.len(), 2);
         for row in embeddings {
-            let row = row.as_array().expect("row");
+            let row = row.as_array().expect("");
             assert_eq!(row.len(), 8);
         }
         let response2 = server.handle_ai_embeddings(
@@ -2909,21 +2855,13 @@ mod tests {
         let (server, path) = make_server("http_missing");
         let body = br#"{"provider":"local","model":"ghost","inputs":["x"]}"#.to_vec();
         let response = server.handle_ai_embeddings(body);
-        assert_eq!(
-            response.status,
-            404,
-            "body={}",
-            String::from_utf8_lossy(&response.body)
-        );
+        assert_eq!(response.status, 404);
         let payload = parse_json_body(&response.body);
         let err = payload
             .get("error")
             .and_then(JsonValue::as_str)
             .unwrap_or("");
-        assert!(
-            err.contains("'ghost' is not registered"),
-            "unexpected error: {err}"
-        );
+        assert!(err.contains("'ghost' is not registered"));
         let _ = std::fs::remove_file(path);
     }
 
@@ -2940,10 +2878,7 @@ mod tests {
             .get("error")
             .and_then(JsonValue::as_str)
             .unwrap_or("");
-        assert!(
-            err.contains("not installed") && err.contains("pull"),
-            "unexpected error: {err}"
-        );
+        assert!(err.contains("not installed") && err.contains("pull"));
         let _ = std::fs::remove_file(path);
     }
 
@@ -2968,13 +2903,7 @@ mod tests {
         stamp_installed_in_registry(&server, "mini");
         let body = br#"{"provider":"local","model":"mini","inputs":["x"]}"#.to_vec();
         let response = server.handle_ai_embeddings(body);
-        assert_eq!(
-            response.status,
-            501,
-            "expected 501 feature-not-enabled, got {} body={}",
-            response.status,
-            String::from_utf8_lossy(&response.body)
-        );
+        assert_eq!(response.status, 501);
         let _ = std::fs::remove_file(path);
     }
 
@@ -2987,16 +2916,13 @@ mod tests {
         std::env::remove_var("REDDB_HUGGINGFACE_API_KEY");
         let body = br#"{"provider":"huggingface","model":"mini","inputs":["x"]}"#.to_vec();
         let response = server.handle_ai_embeddings(body);
-        assert_ne!(response.status, 200, "HF without key must not succeed");
+        assert_ne!(response.status, 200);
         let payload = parse_json_body(&response.body);
         let err = payload
             .get("error")
             .and_then(JsonValue::as_str)
             .unwrap_or("");
-        assert!(
-            !err.to_ascii_lowercase().contains("local model"),
-            "HF path leaked local routing: {err}"
-        );
+        assert!(!err.to_ascii_lowercase().contains("local model"));
         let _ = std::fs::remove_file(path);
     }
 
@@ -3008,9 +2934,8 @@ mod tests {
         stamp_installed_in_registry(&server, "mini");
 
         let payload_text = r#"{"provider":"local","model":"mini","inputs":["a","b"]}"#;
-        let payload: JsonValue = crate::json::parse_json(payload_text).expect("parse").into();
-        let response = crate::ai::grpc_embeddings(server.runtime(), &payload)
-            .expect("grpc embeddings succeeds");
+        let payload: JsonValue = crate::json::parse_json(payload_text).expect("").into();
+        let response = crate::ai::grpc_embeddings(server.runtime(), &payload).expect("");
         assert_eq!(
             response.get("provider").and_then(JsonValue::as_str),
             Some("local")
@@ -3034,7 +2959,7 @@ mod tests {
         let embeddings = response
             .get("embeddings")
             .and_then(JsonValue::as_array)
-            .expect("embeddings");
+            .expect("");
         assert_eq!(embeddings.len(), 2);
         for row in embeddings {
             assert_eq!(row.as_array().unwrap().len(), 6);
@@ -3048,12 +2973,12 @@ mod tests {
         let (server, path) = make_server("grpc_missing");
         let payload: JsonValue =
             crate::json::parse_json(r#"{"provider":"local","model":"ghost","inputs":["a"]}"#)
-                .expect("parse")
+                .expect("")
                 .into();
         let err =
             crate::ai::grpc_embeddings(server.runtime(), &payload).expect_err("should not succeed");
         let msg = err.to_string();
-        assert!(msg.contains("'ghost' is not registered"), "got: {msg}");
+        assert!(msg.contains("'ghost' is not registered"));
         assert!(matches!(err, crate::RedDBError::NotFound(_)));
         let _ = std::fs::remove_file(path);
     }
@@ -3065,15 +2990,12 @@ mod tests {
         register_local_model(&server, "mini", 4);
         let payload: JsonValue =
             crate::json::parse_json(r#"{"provider":"local","model":"mini","inputs":["a"]}"#)
-                .expect("parse")
+                .expect("")
                 .into();
         let err =
             crate::ai::grpc_embeddings(server.runtime(), &payload).expect_err("should not succeed");
         let msg = err.to_string();
-        assert!(
-            msg.contains("not installed") && msg.contains("pull"),
-            "got: {msg}"
-        );
+        assert!(msg.contains("not installed") && msg.contains("pull"));
         assert!(matches!(err, crate::RedDBError::NotFound(_)));
         let _ = std::fs::remove_file(path);
     }
@@ -3089,7 +3011,7 @@ mod tests {
         stamp_installed_in_registry(&server, "mini");
         let payload: JsonValue =
             crate::json::parse_json(r#"{"provider":"local","model":"mini","inputs":["a"]}"#)
-                .expect("parse")
+                .expect("")
                 .into();
         let err =
             crate::ai::grpc_embeddings(server.runtime(), &payload).expect_err("should not succeed");
@@ -3121,12 +3043,9 @@ mod tests {
     fn registration_rejects_plaintext_api_key_field() {
         let (server, path) = make_server("reg_no_plain");
         let resp = register_local_model_with(&server, "mini", 4, r#", "api_key":"sk-leak""#);
-        assert_eq!(resp.status, 400, "must reject api_key in body");
+        assert_eq!(resp.status, 400);
         let body = String::from_utf8_lossy(&resp.body);
-        assert!(
-            body.contains("api_key") && body.contains("plaintext"),
-            "unhelpful error: {body}"
-        );
+        assert!(body.contains("api_key") && body.contains("plaintext"));
         let _ = std::fs::remove_file(path);
     }
 
@@ -3136,7 +3055,7 @@ mod tests {
         let resp = register_local_model_with(&server, "mini", 4, r#", "hf_token":"hf_leak""#);
         assert_eq!(resp.status, 400);
         let body = String::from_utf8_lossy(&resp.body);
-        assert!(body.contains("hf_token"), "unhelpful error: {body}");
+        assert!(body.contains("hf_token"));
         let _ = std::fs::remove_file(path);
     }
 
@@ -3145,24 +3064,13 @@ mod tests {
         let (server, path) = make_server("reg_with_alias");
         let resp =
             register_local_model_with(&server, "mini", 4, r#", "credential_alias":"hf_prod""#);
-        assert_eq!(
-            resp.status,
-            201,
-            "register failed: {}",
-            String::from_utf8_lossy(&resp.body)
-        );
+        assert_eq!(resp.status, 201);
         let key = format!("ai.models.mini");
-        let (value, _) = server
-            .red_config_kv(&key)
-            .expect("read")
-            .expect("registered");
+        let (value, _) = server.red_config_kv(&key).expect("").expect("");
         let Value::Text(raw) = value else {
-            panic!("not text");
+            panic!();
         };
-        assert!(
-            raw.contains("\"credential_alias\":\"hf_prod\""),
-            "alias not stored: {raw}"
-        );
+        assert!(raw.contains("\"credential_alias\":\"hf_prod\""));
         for forbidden in &[
             "api_key",
             "hf_token",
@@ -3170,10 +3078,7 @@ mod tests {
             "secret",
             "password",
         ] {
-            assert!(
-                !raw.contains(&format!("\"{forbidden}\":")),
-                "plaintext credential leaked into model entry as '{forbidden}': {raw}"
-            );
+            assert!(!raw.contains(&format!("\"{forbidden}\":")));
         }
         let _ = std::fs::remove_file(path);
     }
@@ -3187,12 +3092,7 @@ mod tests {
                 r#"{{"name":"m_{canonical}","provider":"local","source":"s/r","task":"embedding","revision":"main","engine":"candle","dimensions":4{extra}}}"#
             );
             let resp = server.handle_ai_model_register(body.into_bytes());
-            assert_eq!(
-                resp.status,
-                201,
-                "canonical '{canonical}' rejected: {}",
-                String::from_utf8_lossy(&resp.body)
-            );
+            assert_eq!(resp.status, 201);
         }
         for (legacy, canonical) in &[
             ("manual", "never"),
@@ -3204,17 +3104,14 @@ mod tests {
                 r#"{{"name":"m_{legacy}","provider":"local","source":"s/r","task":"embedding","revision":"main","engine":"candle","dimensions":4{extra}}}"#
             );
             let resp = server.handle_ai_model_register(body.into_bytes());
-            assert_eq!(resp.status, 201, "legacy '{legacy}' rejected");
+            assert_eq!(resp.status, 201);
             let parsed = parse_json_body(&resp.body);
             let stored = parsed
                 .get("model")
                 .and_then(|m| m.get("pull_policy"))
                 .and_then(JsonValue::as_str)
                 .unwrap_or("");
-            assert_eq!(
-                stored, *canonical,
-                "legacy '{legacy}' must normalise to '{canonical}', got '{stored}'"
-            );
+            assert_eq!(stored, *canonical);
         }
         let _ = std::fs::remove_file(path);
     }
@@ -3225,33 +3122,28 @@ mod tests {
         let resp = register_local_model_with(&server, "mini", 4, r#", "pull_policy":"sometimes""#);
         assert_eq!(resp.status, 400);
         let body = String::from_utf8_lossy(&resp.body);
-        assert!(body.contains("sometimes"), "expected echo: {body}");
+        assert!(body.contains("sometimes"));
         let _ = std::fs::remove_file(path);
     }
 
     fn stamp_policy_on_entry(server: &RedDBServer, name: &str, policy: &str) {
         let key = format!("ai.models.{name}");
-        let (value, _) = server
-            .red_config_kv(&key)
-            .expect("read")
-            .expect("registered");
-        let Value::Text(raw) = value else {
-            panic!("not text")
-        };
-        let mut parsed: JsonValue = crate::json::parse_json(&raw).expect("parse").into();
+        let (value, _) = server.red_config_kv(&key).expect("").expect("");
+        let Value::Text(raw) = value else { panic!() };
+        let mut parsed: JsonValue = crate::json::parse_json(&raw).expect("").into();
         if let JsonValue::Object(ref mut obj) = parsed {
             obj.insert(
                 "pull_policy".to_string(),
                 JsonValue::String(policy.to_string()),
             );
         }
-        let encoded = crate::json::to_string(&parsed).expect("re-encode");
+        let encoded = crate::json::to_string(&parsed).expect("");
         server
             .runtime
             .db()
             .store()
             .try_set_config_tree(&key, &JsonValue::String(encoded))
-            .expect("stamp policy");
+            .expect("");
     }
 
     #[test]
@@ -3262,25 +3154,18 @@ mod tests {
         stamp_policy_on_entry(&server, "mini", "never");
         let body = br#"{"provider":"local","model":"mini","inputs":["x"]}"#.to_vec();
         let response = server.handle_ai_embeddings(body);
-        assert_eq!(response.status, 404, "expected 404 missing-artifact");
+        assert_eq!(response.status, 404);
         let payload = parse_json_body(&response.body);
         let err = payload
             .get("error")
             .and_then(JsonValue::as_str)
             .unwrap_or("");
-        assert!(
-            err.contains("pull_policy='never'") && err.contains("forbids"),
-            "policy not surfaced: {err}"
-        );
-        assert!(
-            err.contains("POST /ai/models/mini/pull"),
-            "no remediation: {err}"
-        );
+        assert!(err.contains("pull_policy='never'") && err.contains("forbids"));
+        assert!(err.contains("POST /ai/models/mini/pull"));
         assert!(
             !err.to_ascii_lowercase().contains("falling back")
                 && !err.to_ascii_lowercase().contains("openai")
-                && !err.to_ascii_lowercase().contains("huggingface"),
-            "silent remote fallback hinted in error: {err}"
+                && !err.to_ascii_lowercase().contains("huggingface")
         );
         let _ = std::fs::remove_file(path);
     }
@@ -3300,8 +3185,7 @@ mod tests {
             .and_then(JsonValue::as_str)
             .unwrap_or("");
         assert!(
-            err.contains("pull_policy='if_missing'") && err.contains("POST /ai/models/mini/pull"),
-            "policy not surfaced or remediation missing: {err}"
+            err.contains("pull_policy='if_missing'") && err.contains("POST /ai/models/mini/pull")
         );
         let _ = std::fs::remove_file(path);
     }
@@ -3320,10 +3204,7 @@ mod tests {
             .get("error")
             .and_then(JsonValue::as_str)
             .unwrap_or("");
-        assert!(
-            err.contains("pull_policy='always'") && err.contains("refresh"),
-            "policy not surfaced: {err}"
-        );
+        assert!(err.contains("pull_policy='always'") && err.contains("refresh"));
         let _ = std::fs::remove_file(path);
     }
 
@@ -3337,21 +3218,14 @@ mod tests {
         let body = br#"{"provider":"local","model":"mini","inputs":["x"]}"#.to_vec();
         let response = server.handle_ai_embeddings(body);
         std::env::remove_var("REDDB_HUGGINGFACE_API_KEY");
-        assert!(
-            (400..500).contains(&response.status),
-            "unexpected success-or-5xx status: {}",
-            response.status
-        );
+        assert!((400..500).contains(&response.status));
         let payload = parse_json_body(&response.body);
         let err = payload
             .get("error")
             .and_then(JsonValue::as_str)
             .unwrap_or("")
             .to_ascii_lowercase();
-        assert!(
-            !err.contains("openai") && !err.contains("huggingface api"),
-            "remote provider mentioned in local-failure error: {err}"
-        );
+        assert!(!err.contains("openai") && !err.contains("huggingface api"));
         let _ = std::fs::remove_file(path);
     }
 
@@ -3361,12 +3235,9 @@ mod tests {
         register_local_model(&server, "mini", 4);
         let body = br#"{"api_key":"sk-leak"}"#.to_vec();
         let resp = server.handle_ai_model_pull("mini", body);
-        assert_eq!(resp.status, 400, "pull must reject plaintext api_key");
+        assert_eq!(resp.status, 400);
         let body = String::from_utf8_lossy(&resp.body);
-        assert!(
-            body.contains("api_key") && body.contains("plaintext"),
-            "unhelpful error: {body}"
-        );
+        assert!(body.contains("api_key") && body.contains("plaintext"));
         let _ = std::fs::remove_file(path);
     }
 
@@ -3380,12 +3251,11 @@ mod tests {
         std::env::remove_var("REDDB_HUGGINGFACE_API_KEY_HF_PROD");
         std::env::remove_var("REDDB_HUGGINGFACE_API_KEY");
         let resp = server.handle_ai_model_pull("mini", Vec::new());
-        assert_eq!(resp.status, 400, "expected 400 missing-credential");
+        assert_eq!(resp.status, 400);
         let body = String::from_utf8_lossy(&resp.body);
         assert!(
             body.contains("hf_prod")
-                && body.contains("red.secret.ai.providers.huggingface.tokens.hf_prod"),
-            "vault remediation missing: {body}"
+                && body.contains("red.secret.ai.providers.huggingface.tokens.hf_prod")
         );
         let _ = std::fs::remove_file(path);
     }
@@ -3403,22 +3273,11 @@ mod tests {
         std::env::remove_var("REDDB_HUGGINGFACE_API_KEY_HF_PROD");
         assert_eq!(resp.status, 400);
         let body = String::from_utf8_lossy(&resp.body);
-        assert!(
-            body.contains("fixture_dir") || body.contains("no artifact source"),
-            "expected fixture-stage error after successful credential resolution: {body}"
-        );
+        assert!(body.contains("fixture_dir") || body.contains("no artifact source"));
         let key = format!("ai.models.mini");
-        let (value, _) = server
-            .red_config_kv(&key)
-            .expect("read")
-            .expect("registered");
-        let Value::Text(raw) = value else {
-            panic!("not text")
-        };
-        assert!(
-            !raw.contains("hf_real_token"),
-            "resolved token leaked into registry entry: {raw}"
-        );
+        let (value, _) = server.red_config_kv(&key).expect("").expect("");
+        let Value::Text(raw) = value else { panic!() };
+        assert!(!raw.contains("hf_real_token"));
         let _ = std::fs::remove_file(path);
     }
 }

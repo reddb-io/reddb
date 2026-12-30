@@ -262,16 +262,16 @@ mod tests {
     fn open(directory: &Path) -> RedDBRuntime {
         let options = RedDBOptions::persistent(directory.join("data.rdb"))
             .with_durability_mode(DurabilityMode::WalDurableGrouped);
-        RedDBRuntime::with_options(options).expect("open")
+        RedDBRuntime::with_options(options).expect("")
     }
 
     fn killed(directory: &Path) -> tempfile::TempDir {
-        let copy = tempfile::tempdir().expect("directory");
-        for entry in std::fs::read_dir(directory).expect("files") {
-            let entry = entry.expect("file");
-            if entry.file_type().expect("type").is_file() {
+        let copy = tempfile::tempdir().expect("");
+        for entry in std::fs::read_dir(directory).expect("") {
+            let entry = entry.expect("");
+            if entry.file_type().expect("").is_file() {
                 let target = copy.path().join(entry.file_name());
-                std::fs::copy(entry.path(), target).expect("copy");
+                std::fs::copy(entry.path(), target).expect("");
             }
         }
         copy
@@ -295,46 +295,46 @@ mod tests {
     }
 
     fn holds(store: &UnifiedStore, location: PageLocation, block: &[u8]) -> bool {
-        let pager = store.pager().expect("pager");
+        let pager = store.pager().expect("");
         block_page_range(location)
             .zip(block.chunks(CONTENT_SIZE))
             .all(|(id, part)| {
-                let page = pager.read_page_decrypted(id).expect("page");
+                let page = pager.read_page_decrypted(id).expect("");
                 &page.content()[..part.len()] == part
             })
     }
 
     fn free_pages(store: &UnifiedStore) -> std::collections::HashSet<u32> {
         for _ in 0..3 {
-            store.flush_paged_registry().expect("publication");
+            store.flush_paged_registry().expect("");
         }
-        let pager = store.pager().expect("pager");
-        assert_eq!(pager.held_pages().expect("held"), Vec::<u32>::new());
-        let free = pager.reserve_free_pages(usize::MAX).expect("free pages");
+        let pager = store.pager().expect("");
+        assert_eq!(pager.held_pages().expect(""), Vec::<u32>::new());
+        let free = pager.reserve_free_pages(usize::MAX).expect("");
         free.into_iter().collect()
     }
 
     #[test]
     fn a_kill_beside_the_row_leaves_every_page_with_one_owner() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let rt = open(directory.path());
-        rt.checkpoint().expect("checkpoint");
+        rt.checkpoint().expect("");
         let store = rt.db().store();
         let old_blocks = [block(1, 1), block(2, 3), block(3, 1)];
-        let mut writer = store.block_pages().expect("paged");
-        let old = writer.write(&old_blocks, &[]).expect("old blocks");
+        let mut writer = store.block_pages().expect("");
+        let old = writer.write(&old_blocks, &[]).expect("");
         assert_eq!(pages(&old).len(), 5);
         let without_a_row = killed(directory.path());
         writer
             .publish(|| store_row(&store, &pages(&old)))
-            .expect("old row");
-        rt.checkpoint().expect("checkpoint");
+            .expect("");
+        rt.checkpoint().expect("");
 
         let new_blocks = [block(4, 2), block(5, 1)];
-        let mut writer = store.block_pages().expect("paged");
-        let new = writer.write(&new_blocks, &pages(&old)).expect("new blocks");
-        store.flush_paged_registry().expect("publication");
-        rt.checkpoint().expect("checkpoint");
+        let mut writer = store.block_pages().expect("");
+        let new = writer.write(&new_blocks, &pages(&old)).expect("");
+        store.flush_paged_registry().expect("");
+        rt.checkpoint().expect("");
         let before = killed(directory.path());
         let mut after = None;
         writer
@@ -343,9 +343,9 @@ mod tests {
                 after = Some(killed(directory.path()));
                 Ok::<_, StoreError>(())
             })
-            .expect("new row");
-        let after = after.expect("the row was stored");
-        rt.checkpoint().expect("checkpoint");
+            .expect("");
+        let after = after.expect("");
+        rt.checkpoint().expect("");
         let later = killed(directory.path());
 
         let first = open(without_a_row.path());
@@ -359,55 +359,52 @@ mod tests {
             let rt = open(files.path());
             let store = rt.db().store();
             for (location, block) in named.iter().zip(blocks) {
-                assert!(holds(&store, *location, block), "{location:?}");
+                assert!(holds(&store, *location, block));
             }
             let free = free_pages(&store);
             assert!(pages(named).iter().all(|page| !free.contains(page)));
-            assert!(
-                pages(lost).iter().all(|page| free.contains(page)),
-                "lost: {lost:?}, free: {free:?}"
-            );
+            assert!(pages(lost).iter().all(|page| free.contains(page)));
         }
     }
 
     #[test]
     fn a_writer_that_gives_up_frees_the_new_blocks_and_keeps_the_old_ones() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let rt = open(directory.path());
         let store = rt.db().store();
         let blocks = [block(1, 1), block(2, 2)];
-        let mut writer = store.block_pages().expect("paged");
-        let old = writer.write(&blocks, &[]).expect("old blocks");
+        let mut writer = store.block_pages().expect("");
+        let old = writer.write(&blocks, &[]).expect("");
         writer
             .publish(|| store_row(&store, &pages(&old)))
-            .expect("row");
-        let mut writer = store.block_pages().expect("paged");
-        let new = writer.write(&blocks, &pages(&old)).expect("new blocks");
+            .expect("");
+        let mut writer = store.block_pages().expect("");
+        let new = writer.write(&blocks, &pages(&old)).expect("");
         drop(writer);
         let free = free_pages(&store);
         assert!(pages(&new).iter().all(|page| free.contains(page)));
         assert!(pages(&old).iter().all(|page| !free.contains(page)));
         for (location, block) in old.iter().zip(&blocks) {
-            assert!(holds(&store, *location, block), "{location:?}");
+            assert!(holds(&store, *location, block));
         }
     }
 
     #[test]
     fn four_kills_in_the_same_save_need_no_more_room_than_one() {
         let blocks: Vec<_> = (0..200).map(|n| block(n as u8, 1)).collect();
-        let mut files = tempfile::tempdir().expect("directory");
+        let mut files = tempfile::tempdir().expect("");
         let mut sizes = Vec::new();
         for _ in 0..4 {
             let rt = open(files.path());
             let store = rt.db().store();
-            let mut writer = store.block_pages().expect("paged");
+            let mut writer = store.block_pages().expect("");
             for group in blocks.chunks(64) {
-                writer.write(group, &[]).expect("blocks");
+                writer.write(group, &[]).expect("");
             }
-            sizes.push(store.pager().expect("pager").page_count().expect("size"));
+            sizes.push(store.pager().expect("").page_count().expect(""));
             files = killed(files.path());
         }
-        assert!(sizes[0] > 200, "{sizes:?}");
-        assert!(sizes[3] <= sizes[0] + 16, "{sizes:?}");
+        assert!(sizes[0] > 200);
+        assert!(sizes[3] <= sizes[0] + 16);
     }
 }

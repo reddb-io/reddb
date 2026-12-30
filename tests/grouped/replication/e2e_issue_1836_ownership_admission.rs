@@ -18,7 +18,7 @@ fn deposed_primary_write_is_rejected_below_routing() {
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary().with_term(7)),
     )
-    .expect("primary runtime boots");
+    .expect("");
 
     runtime.exec("CREATE TABLE ownership_gate_items (id INT, name TEXT)");
     runtime.exec("INSERT INTO ownership_gate_items (id, name) VALUES (1, 'before')");
@@ -26,19 +26,19 @@ fn deposed_primary_write_is_rejected_below_routing() {
     runtime
         .write_gate_arc()
         .promote_primary_replica_owner("CN=node-b,O=reddb", 8)
-        .expect("promotion advances ownership");
+        .expect("");
 
     let err = runtime.exec_err("INSERT INTO ownership_gate_items (id, name) VALUES (2, 'after')");
     let msg = err.to_string();
-    assert!(msg.contains("ownership_fenced"), "{msg}");
-    assert!(msg.contains("reason=stale_ownership"), "{msg}");
-    assert!(msg.contains("current_epoch=2"), "{msg}");
-    assert!(msg.contains("range=system.global/0"), "{msg}");
+    assert!(msg.contains("ownership_fenced"));
+    assert!(msg.contains("reason=stale_ownership"));
+    assert!(msg.contains("current_epoch=2"));
+    assert!(msg.contains("range=system.global/0"));
 }
 
 #[test]
 fn standalone_single_node_write_is_not_range_gated() {
-    let runtime = RedDBRuntime::in_memory().expect("standalone runtime boots");
+    let runtime = RedDBRuntime::in_memory().expect("");
 
     runtime.exec("CREATE TABLE standalone_items (id INT, name TEXT)");
     runtime.exec("INSERT INTO standalone_items (id, name) VALUES (1, 'ok')");
@@ -49,24 +49,24 @@ fn cooperative_handoff_refuses_hot_mirror_below_commit_watermark() {
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary().with_term(7)),
     )
-    .expect("primary runtime boots");
+    .expect("");
 
     runtime.exec("CREATE TABLE handoff_refusal_items (id INT, name TEXT)");
     runtime.exec("INSERT INTO handoff_refusal_items (id, name) VALUES (1, 'before')");
     let watermark = runtime.cdc_current_lsn();
-    assert!(watermark > 0, "test needs an acknowledged write watermark");
+    assert!(watermark > 0);
 
     runtime
         .write_gate_arc()
         .register_primary_replica_hot_mirror("CN=node-b,O=reddb")
-        .expect("target registered as hot mirror");
+        .expect("");
     let err = runtime
         .write_gate_arc()
         .cooperative_handoff_primary_replica_owner("CN=node-b,O=reddb", 8, watermark - 1, watermark)
         .expect_err("target behind the watermark must be refused");
     let msg = err.to_string();
-    assert!(msg.contains("cooperative_handoff_refused"), "{msg}");
-    assert!(msg.contains("reason=watermark_not_covered"), "{msg}");
+    assert!(msg.contains("cooperative_handoff_refused"));
+    assert!(msg.contains("reason=watermark_not_covered"));
 }
 
 #[test]
@@ -74,7 +74,7 @@ fn cooperative_handoff_promotes_without_lease_expiry_and_fences_old_owner() {
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary().with_term(7)),
     )
-    .expect("primary runtime boots");
+    .expect("");
 
     runtime.exec("CREATE TABLE handoff_items (id INT, name TEXT)");
     runtime.exec("INSERT INTO handoff_items (id, name) VALUES (1, 'before')");
@@ -84,19 +84,16 @@ fn cooperative_handoff_promotes_without_lease_expiry_and_fences_old_owner() {
     runtime
         .write_gate_arc()
         .register_primary_replica_hot_mirror("CN=node-b,O=reddb")
-        .expect("target registered as hot mirror");
+        .expect("");
 
     let started = Instant::now();
     let outcome = runtime
         .write_gate_arc()
         .cooperative_handoff_primary_replica_owner("CN=node-b,O=reddb", 8, watermark, watermark)
-        .expect("caught-up hot mirror promotes");
+        .expect("");
     let write_gap = started.elapsed();
 
-    assert!(
-        write_gap < Duration::from_millis(50),
-        "planned handoff must not wait for lease expiry/election; gap={write_gap:?}"
-    );
+    assert!(write_gap < Duration::from_millis(50));
     assert_eq!(outcome.range_identity, "system.global/0");
     assert_eq!(outcome.previous_epoch, 1);
     assert_eq!(outcome.new_epoch, 2);
@@ -105,9 +102,9 @@ fn cooperative_handoff_promotes_without_lease_expiry_and_fences_old_owner() {
 
     let err = runtime.exec_err("INSERT INTO handoff_items (id, name) VALUES (3, 'after')");
     let msg = err.to_string();
-    assert!(msg.contains("ownership_fenced"), "{msg}");
-    assert!(msg.contains("reason=stale_ownership"), "{msg}");
-    assert!(msg.contains("current_epoch=2"), "{msg}");
+    assert!(msg.contains("ownership_fenced"));
+    assert!(msg.contains("reason=stale_ownership"));
+    assert!(msg.contains("current_epoch=2"));
 
     let rows = runtime.exec("SELECT id FROM handoff_items");
     let mut ids = rows
@@ -120,7 +117,7 @@ fn cooperative_handoff_promotes_without_lease_expiry_and_fences_old_owner() {
         })
         .collect::<Vec<_>>();
     ids.sort_unstable();
-    assert_eq!(ids, vec![1, 2], "acked writes must survive once each");
+    assert_eq!(ids, vec![1, 2]);
 }
 
 #[test]
@@ -171,17 +168,14 @@ fn signal_plane_catalog_hint_refreshes_routing_after_ownership_transition() {
         plane.advance_round();
         drain_signal_refreshes(&mut clients, &mut refreshes, &mut plane, &fresh);
     }
-    assert!(
-        refreshes.values().all(|count| *count == 0),
-        "stale catalog-version hints must not trigger refresh"
-    );
+    assert!(refreshes.values().all(|count| *count == 0));
 
     let mut stale_route_client = clients.get("node-a").unwrap().clone();
     let request = RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::Transaction);
     let hint = match catalog.plan_route(&ident("CN=node-a"), &request, &RoutingPolicy::forwarding())
     {
         RouteDecision::Redirect { hint, .. } => hint,
-        other => panic!("expected stale-ownership redirect, got {other:?}"),
+        other => panic!("{other:?}"),
     };
     assert_eq!(stale_route_client.apply_hint(&hint), HintOutcome::Corrected);
     assert_eq!(
@@ -206,17 +200,12 @@ fn signal_plane_catalog_hint_refreshes_routing_after_ownership_transition() {
     }
 
     for (member, client) in &clients {
-        assert_eq!(
-            client.resolve(&orders, b"k").unwrap(),
-            &ident("CN=node-b"),
-            "{member} did not converge from signal-plane hint"
-        );
-        assert!(!client.needs_refresh(), "{member} should be authoritative");
+        assert_eq!(client.resolve(&orders, b"k").unwrap(), &ident("CN=node-b"));
+        assert!(!client.needs_refresh());
     }
     assert_eq!(
         refreshes.values().copied().collect::<Vec<_>>(),
-        vec![1, 1, 1],
-        "happy path refreshes once per member after the newer hint, not periodically"
+        vec![1, 1, 1]
     );
 }
 
@@ -281,9 +270,6 @@ fn drain_signal_refreshes(
             *refreshes.get_mut(member).unwrap() += 1;
             fresh.clone()
         });
-        assert!(
-            !matches!(outcome, Some(RefreshOutcome::Ignored)),
-            "newer signal should not fetch a stale topology snapshot"
-        );
+        assert!(!matches!(outcome, Some(RefreshOutcome::Ignored)));
     }
 }

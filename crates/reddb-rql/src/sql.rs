@@ -220,8 +220,7 @@ mod tests {
     use reddb_types::catalog::CollectionModel;
 
     fn frontend(input: &str) -> FrontendStatement {
-        parse_frontend(input)
-            .unwrap_or_else(|err| panic!("failed to parse frontend {input:?}: {err:?}"))
+        parse_frontend(input).unwrap_or_else(|err| panic!("{input:?} {err:?}"))
     }
 
     fn expr(input: &str) -> QueryExpr {
@@ -229,8 +228,7 @@ mod tests {
     }
 
     fn sql_command(input: &str) -> SqlCommand {
-        sql_command_result(input)
-            .unwrap_or_else(|err| panic!("failed to parse SQL command {input:?}: {err:?}"))
+        sql_command_result(input).unwrap_or_else(|err| panic!("{input:?} {err:?}"))
     }
 
     fn sql_command_result(input: &str) -> Result<SqlCommand, ParseError> {
@@ -242,11 +240,11 @@ mod tests {
     fn temporary_table_as_select_keeps_a_typed_source() {
         let sql = "CREATE TEMPORARY TABLE IF NOT EXISTS copied AS SELECT $1::INT AS value";
         let QueryExpr::CreateTable(table) = expr(sql) else {
-            panic!("expected a CREATE TABLE statement");
+            panic!();
         };
         assert!(table.temporary && table.if_not_exists);
         assert!(table.columns.is_empty());
-        let source = table.as_select.expect("expected a CTAS source");
+        let source = table.as_select.expect("");
         assert_eq!(source.sql, "SELECT $1::INT AS value");
         assert!(matches!(*source.query, QueryExpr::Table(_)));
     }
@@ -254,7 +252,7 @@ mod tests {
     fn assert_text(value: &Value, expected: &str) {
         match value {
             Value::Text(text) => assert_eq!(text.as_ref(), expected),
-            other => panic!("expected text {expected:?}, got {other:?}"),
+            other => panic!("{expected:?} {other:?}"),
         }
     }
 
@@ -263,39 +261,39 @@ mod tests {
         let FrontendStatement::Sql(SqlStatement::Query(SqlQuery::Select(query))) =
             frontend("SELECT * FROM users")
         else {
-            panic!("SELECT should route to SqlStatement::Query::Select");
+            panic!();
         };
         assert_eq!(query.table, "users");
 
         let QueryExpr::Insert(query) = expr("INSERT INTO users (id, name) VALUES (1, 'ada')")
         else {
-            panic!("INSERT should lower through the SQL frontend");
+            panic!();
         };
         assert_eq!(query.table, "users");
         assert_eq!(query.columns, vec!["id", "name"]);
         assert_eq!(query.values.len(), 1);
 
         let QueryExpr::Update(query) = expr("UPDATE users SET name = 'ada' WHERE id = 1") else {
-            panic!("UPDATE should lower through the SQL frontend");
+            panic!();
         };
         assert_eq!(query.table, "users");
         assert_eq!(query.assignments[0].0, "name");
 
         let QueryExpr::Delete(query) = expr("DELETE FROM users WHERE id = 1") else {
-            panic!("DELETE should lower through the SQL frontend");
+            panic!();
         };
         assert_eq!(query.table, "users");
         assert!(query.filter.is_some());
 
         let QueryExpr::CreateTable(query) = expr("CREATE TABLE users (id INT, name TEXT)") else {
-            panic!("CREATE TABLE should lower through the SQL frontend");
+            panic!();
         };
         assert_eq!(query.collection_model, CollectionModel::TABLE);
         assert_eq!(query.name, "users");
         assert_eq!(query.columns[0].name, "id");
 
         let QueryExpr::DropTable(query) = expr("DROP TABLE IF EXISTS users") else {
-            panic!("DROP TABLE should lower through the SQL frontend");
+            panic!();
         };
         assert_eq!(query.name, "users");
         assert!(query.if_exists);
@@ -304,13 +302,13 @@ mod tests {
     #[test]
     fn parse_frontend_routes_admin_and_catalog_sql() {
         let QueryExpr::Table(query) = expr("SHOW COLLECTIONS") else {
-            panic!("SHOW COLLECTIONS should become a red.collections table query");
+            panic!();
         };
         assert_eq!(query.table, "red.collections");
         assert!(query.filter.is_some());
 
         let QueryExpr::Table(query) = expr("SHOW TABLES LIMIT 5") else {
-            panic!("SHOW TABLES should become a filtered red.collections table query");
+            panic!();
         };
         assert_eq!(query.table, "red.collections");
         assert_eq!(query.limit, Some(5));
@@ -341,14 +339,14 @@ mod tests {
 
         let QueryExpr::SetConfig { key, value } = expr("SET CONFIG durability.mode = 'sync'")
         else {
-            panic!("SET CONFIG should stay on the SQL admin surface");
+            panic!();
         };
         assert_eq!(key, "durability.mode");
         assert_text(&value, "sync");
 
         let QueryExpr::SetSecret { key, value } = expr("SET SECRET provider.api_key = 'sk_test'")
         else {
-            panic!("SET SECRET should stay on the SQL admin surface");
+            panic!();
         };
         assert_eq!(key, "provider.api_key");
         assert_text(&value, "sk_test");
@@ -415,10 +413,7 @@ mod tests {
                 "timeseries.default_chunk_size",
             ),
         ] {
-            assert!(
-                matches!(expr(query), QueryExpr::SetConfig { key, .. } if key == expected),
-                "failed to preserve reserved first segment in {query:?}"
-            );
+            assert!(matches!(expr(query), QueryExpr::SetConfig { key, .. } if key == expected));
         }
 
         assert!(matches!(
@@ -465,7 +460,7 @@ mod tests {
         let QueryExpr::CopyFrom(copy) = expr(
             "COPY users FROM '/tmp/u.csv' WITH (FORMAT = csv, HEADER = true, DELIMITER = ';')",
         ) else {
-            panic!("COPY should lower through SQL frontend");
+            panic!();
         };
         assert_eq!(copy.table, "users");
         assert_eq!(copy.path, "/tmp/u.csv");
@@ -477,7 +472,7 @@ mod tests {
             "CREATE MATERIALIZED VIEW IF NOT EXISTS mv WITH RETENTION 1 h \
              AS SELECT id FROM users REFRESH EVERY 5 s",
         ) else {
-            panic!("CREATE MATERIALIZED VIEW should lower through SQL frontend");
+            panic!();
         };
         assert_eq!(view.name, "mv");
         assert!(view.materialized);
@@ -505,7 +500,7 @@ mod tests {
         let QueryExpr::CreateServer(server) = expr(
             "CREATE SERVER IF NOT EXISTS csvsrv FOREIGN DATA WRAPPER csv OPTIONS (path '/data')",
         ) else {
-            panic!("CREATE SERVER should lower through SQL frontend");
+            panic!();
         };
         assert_eq!(server.name, "csvsrv");
         assert_eq!(server.wrapper, "csv");
@@ -519,7 +514,7 @@ mod tests {
             "CREATE FOREIGN TABLE IF NOT EXISTS ext_users \
              (id INT, name TEXT) SERVER csvsrv OPTIONS (file 'users.csv')",
         ) else {
-            panic!("CREATE FOREIGN TABLE should lower through SQL frontend");
+            panic!();
         };
         assert_eq!(table.name, "ext_users");
         assert_eq!(table.server, "csvsrv");
@@ -546,7 +541,7 @@ mod tests {
         let QueryExpr::CreatePolicy(policy) = expr(
             "CREATE POLICY readonly ON NODES OF mygraph FOR SELECT TO analytics USING (public = 1)",
         ) else {
-            panic!("CREATE POLICY should lower through SQL frontend");
+            panic!();
         };
         assert_eq!(policy.name, "readonly");
         assert_eq!(policy.table, "mygraph");
@@ -636,10 +631,10 @@ mod tests {
         ];
 
         for (input, expected) in cases {
-            let mut parser = Parser::new(input).expect("lexer");
+            let mut parser = Parser::new(input).expect("");
             let statement = parser
                 .parse_sql_statement()
-                .unwrap_or_else(|err| panic!("failed to parse {input:?}: {err:?}"));
+                .unwrap_or_else(|err| panic!("{input:?} {err:?}"));
             let matched = match expected {
                 Expected::Select => matches!(statement, SqlStatement::Query(SqlQuery::Select(_))),
                 Expected::Insert => {
@@ -656,7 +651,7 @@ mod tests {
                     )
                 }
             };
-            assert!(matched, "{input}");
+            assert!(matched);
         }
     }
 
@@ -668,7 +663,7 @@ mod tests {
             key,
         }) = expr("KV GET settings.feature")
         else {
-            panic!("KV GET should route to FrontendStatement::KvCommand");
+            panic!();
         };
         assert_eq!(model, CollectionModel::KV);
         assert_eq!(collection, "settings");
@@ -681,7 +676,7 @@ mod tests {
             from_lsn,
         }) = expr("WATCH CONFIG app PREFIX feature FROM LSN 7")
         else {
-            panic!("WATCH CONFIG should route to FrontendStatement::ConfigCommand");
+            panic!();
         };
         assert_eq!(collection, "app");
         assert_eq!(key, "feature");
@@ -695,7 +690,7 @@ mod tests {
             offset,
         }) = expr("LIST CONFIG app PREFIX feature LIMIT 3 OFFSET 1")
         else {
-            panic!("LIST CONFIG should route to FrontendStatement::ConfigCommand");
+            panic!();
         };
         assert_eq!(collection, "app");
         assert_eq!(prefix.as_deref(), Some("feature"));
@@ -711,7 +706,7 @@ mod tests {
             as_json,
         }) = expr("KV LIST settings PREFIX 'feature.' LIMIT 10 OFFSET 2")
         else {
-            panic!("KV LIST should route to FrontendStatement::KvCommand");
+            panic!();
         };
         assert_eq!(model, CollectionModel::KV);
         assert_eq!(collection, "settings");
@@ -729,7 +724,7 @@ mod tests {
             as_json,
         }) = expr("LIST KV settings PREFIX feature LIMIT 10 OFFSET 2")
         else {
-            panic!("LIST KV should route to FrontendStatement::KvCommand");
+            panic!();
         };
         assert_eq!(model, CollectionModel::KV);
         assert_eq!(collection, "settings");
@@ -746,7 +741,7 @@ mod tests {
             ..
         }) = expr("KV LIST settings PREFIX feature AS JSON")
         else {
-            panic!("KV LIST AS JSON should route to FrontendStatement::KvCommand");
+            panic!();
         };
         assert_eq!(model, CollectionModel::KV);
         assert_eq!(collection, "settings");
@@ -761,7 +756,7 @@ mod tests {
             from_lsn,
         }) = expr("WATCH sessions.user.* FROM LSN 3")
         else {
-            panic!("bare WATCH should route to FrontendStatement::KvCommand");
+            panic!();
         };
         assert_eq!(model, CollectionModel::KV);
         assert_eq!(collection, "sessions");
@@ -777,7 +772,7 @@ mod tests {
             from_lsn,
         }) = expr("WATCH VAULT secrets PREFIX api FROM LSN 7")
         else {
-            panic!("WATCH VAULT should route to FrontendStatement::KvCommand");
+            panic!();
         };
         assert_eq!(model, CollectionModel::VAULT);
         assert_eq!(collection, "secrets");
@@ -794,7 +789,7 @@ mod tests {
             as_json,
         }) = expr("LIST VAULT secrets PREFIX api LIMIT 10 OFFSET 2")
         else {
-            panic!("LIST VAULT should route to FrontendStatement::KvCommand");
+            panic!();
         };
         assert_eq!(model, CollectionModel::VAULT);
         assert_eq!(collection, "secrets");
@@ -820,7 +815,7 @@ mod tests {
         let QueryExpr::EventsBackfill(query) =
             expr("EVENTS BACKFILL users WHERE status = 'active' TO audit LIMIT 10")
         else {
-            panic!("EVENTS BACKFILL should route to FrontendStatement::EventsBackfill");
+            panic!();
         };
         assert_eq!(query.collection, "users");
         assert_eq!(query.where_filter.as_deref(), Some("status = 'active'"));
@@ -828,7 +823,7 @@ mod tests {
         assert_eq!(query.limit, Some(10));
 
         let QueryExpr::Table(query) = expr("EVENTS STATUS users LIMIT 2") else {
-            panic!("EVENTS STATUS should route through the SQL select surface");
+            panic!();
         };
         assert_eq!(query.table, "red.subscriptions");
         assert_eq!(query.limit, Some(2));
@@ -869,10 +864,7 @@ mod tests {
             QueryExpr::RankRange(RankRangeQuery { ranking, lo, hi })
                 if ranking == "page_rank" && lo == 1 && hi == 4
         ));
-        assert!(
-            parse_frontend("RANK RANGE 3 TO 1 IN page_rank").is_err(),
-            "rank range must reject reversed bounds"
-        );
+        assert!(parse_frontend("RANK RANGE 3 TO 1 IN page_rank").is_err());
     }
 
     #[test]
@@ -926,22 +918,16 @@ mod tests {
         macro_rules! assert_command_round_trip {
             ($input:expr, $pattern:pat) => {{
                 let command = sql_command($input);
-                assert!(matches!(command, $pattern), "unexpected command for {}", $input);
+                assert!(matches!(command, $pattern));
 
                 let statement = sql_command($input).into_statement();
                 let command = statement.into_command();
                 assert!(
-                    matches!(command, $pattern),
-                    "statement round trip changed command for {}",
-                    $input
-                );
+                    matches!(command, $pattern));
 
                 let expr = sql_command($input).into_query_expr();
                 assert!(
-                    !matches!(expr, QueryExpr::Table(TableQuery { table, .. }) if table.is_empty()),
-                    "lowering produced an empty table placeholder for {}",
-                    $input
-                );
+                    !matches!(expr, QueryExpr::Table(TableQuery { table, .. }) if table.is_empty()));
             }};
         }
 
@@ -1052,17 +1038,9 @@ mod tests {
         macro_rules! assert_command_round_trip {
             ($input:expr, $pattern:pat) => {{
                 let command = sql_command($input);
-                assert!(
-                    matches!(command, $pattern),
-                    "unexpected command for {}",
-                    $input
-                );
+                assert!(matches!(command, $pattern));
                 let statement = sql_command($input).into_statement();
-                assert!(
-                    matches!(statement.into_command(), $pattern),
-                    "statement round trip changed command for {}",
-                    $input
-                );
+                assert!(matches!(statement.into_command(), $pattern));
             }};
         }
 
@@ -1179,10 +1157,7 @@ mod tests {
             "SHOW KV",
             "SHOW SCHEMA public.users",
         ] {
-            assert!(
-                matches!(sql_command(input), SqlCommand::Select(_)),
-                "{input}"
-            );
+            assert!(matches!(sql_command(input), SqlCommand::Select(_)));
         }
 
         for input in [
@@ -1195,16 +1170,13 @@ mod tests {
             "TRUNCATE QUEUE tasks",
             "TRUNCATE COLLECTION docs",
         ] {
-            assert!(
-                matches!(sql_command(input), SqlCommand::Truncate(_)),
-                "{input}"
-            );
+            assert!(matches!(sql_command(input), SqlCommand::Truncate(_)));
         }
         assert!(sql_command_result("TRUNCATE UNKNOWN users").is_err());
 
         let SqlCommand::CopyFrom(copy) = sql_command("COPY users FROM '/tmp/u.csv' WITH (HEADER)")
         else {
-            panic!("expected COPY");
+            panic!();
         };
         assert!(copy.has_header);
         assert_eq!(copy.delimiter, None);
@@ -1212,14 +1184,14 @@ mod tests {
         let SqlCommand::CopyFrom(copy) =
             sql_command("COPY users FROM '/tmp/u.csv' WITH (HEADER = false)")
         else {
-            panic!("expected COPY");
+            panic!();
         };
         assert!(!copy.has_header);
 
         let SqlCommand::CopyFrom(copy) =
             sql_command("COPY users FROM '/tmp/u.csv' DELIMITER '|' HEADER")
         else {
-            panic!("expected COPY");
+            panic!();
         };
         assert_eq!(copy.delimiter, Some('|'));
         assert!(copy.has_header);
@@ -1239,14 +1211,14 @@ mod tests {
         assert!(parse_frontend("ZRANGE page_rank 3 1").is_err());
 
         let QueryExpr::Table(query) = expr("EVENTS STATUS 'users' WHERE active = true") else {
-            panic!("EVENTS STATUS should accept a quoted collection");
+            panic!();
         };
         assert_eq!(query.table, "red.subscriptions");
         assert!(query.filter.is_some());
         assert!(query.where_expr.is_some());
 
         let QueryExpr::EventsBackfill(query) = expr("EVENTS BACKFILL users TO audit") else {
-            panic!("EVENTS BACKFILL should allow omitted filter and limit");
+            panic!();
         };
         assert_eq!(query.collection, "users");
         assert_eq!(query.where_filter, None);
@@ -1260,7 +1232,7 @@ mod tests {
         for head in ["ANALYTICS", "EVENT", "COHORT", "FUNNEL", "SLA", "ADAPTER"] {
             let err = sql_command_result(&format!("CREATE {head} demo"))
                 .expect_err("analytics v0 non-goal should be rejected");
-            assert!(err.to_string().contains(&format!("CREATE {head}")), "{err}");
+            assert!(err.to_string().contains(&format!("CREATE {head}")));
         }
     }
 
@@ -1288,14 +1260,11 @@ mod tests {
                 IsolationLevel::Serializable,
             ),
         ] {
-            assert!(
-                matches!(
-                    sql_command(input),
-                    SqlCommand::TransactionControl(TxnControl::Begin(Some(level)))
-                        if level == expected
-                ),
-                "{input}"
-            );
+            assert!(matches!(
+                sql_command(input),
+                SqlCommand::TransactionControl(TxnControl::Begin(Some(level)))
+                    if level == expected
+            ));
         }
 
         assert!(sql_command_result("BEGIN ISOLATION LEVEL READ").is_err());
@@ -1364,7 +1333,7 @@ mod tests {
     #[test]
     fn parse_sql_command_covers_store_fork_promotion() {
         let SqlCommand::PromoteFork(query) = sql_command("PROMOTE FORK exp") else {
-            panic!("PROMOTE FORK should parse as a store fork promotion");
+            panic!();
         };
         assert_eq!(query.name, "exp");
     }
@@ -1417,10 +1386,7 @@ mod tests {
     fn parse_frontend_rejects_trailing_tokens() {
         let err = parse_frontend("SET TENANT 'acme' junk")
             .expect_err("parse_frontend should reject trailing tokens");
-        assert!(
-            err.to_string().contains("Unexpected token after query"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("Unexpected token after query"));
     }
 }
 

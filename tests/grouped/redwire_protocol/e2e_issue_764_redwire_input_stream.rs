@@ -1,5 +1,4 @@
-use crate::runtime_ext::read_frame;
-use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{read_frame, RuntimeTestExt};
 use std::sync::Arc;
 
 use reddb::api::RedDBOptions;
@@ -12,7 +11,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 async fn start_server() -> (std::net::SocketAddr, Arc<RedDBRuntime>) {
-    start_server_with_runtime(Arc::new(RedDBRuntime::in_memory().expect("rt"))).await
+    start_server_with_runtime(Arc::new(RedDBRuntime::in_memory().expect(""))).await
 }
 
 async fn start_server_with_runtime(
@@ -20,16 +19,14 @@ async fn start_server_with_runtime(
 ) -> (std::net::SocketAddr, Arc<RedDBRuntime>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind redwire");
-    let addr = listener.local_addr().expect("local_addr");
+        .expect("");
+    let addr = listener.local_addr().expect("");
 
     runtime.exec("CREATE TABLE sink (id INTEGER, name TEXT)");
 
     let rt = Arc::clone(&runtime);
     tokio::spawn(async move {
-        start_redwire_listener_on(listener, rt)
-            .await
-            .expect("RedWire server");
+        start_redwire_listener_on(listener, rt).await.expect("");
     });
     (addr, runtime)
 }
@@ -42,11 +39,11 @@ async fn handshake_anonymous(sock: &mut TcpStream) {
     let hello = Frame::new(MessageKind::Hello, 1, hello_body);
     sock.write_all(&encode_frame(&hello)).await.unwrap();
     let ack = read_frame(sock).await;
-    assert_eq!(ack.kind, MessageKind::HelloAck, "expected HelloAck");
+    assert_eq!(ack.kind, MessageKind::HelloAck);
     let resp = Frame::new(MessageKind::AuthResponse, 2, b"{}".to_vec());
     sock.write_all(&encode_frame(&resp)).await.unwrap();
     let ok = read_frame(sock).await;
-    assert_eq!(ok.kind, MessageKind::AuthOk, "expected AuthOk");
+    assert_eq!(ok.kind, MessageKind::AuthOk);
 }
 
 fn open_input_frame(corr: u64, stream_id: u16) -> Frame {
@@ -93,13 +90,13 @@ fn open_output_frame(corr: u64, stream_id: u16, sql: &str) -> Frame {
 async fn streams_check_their_own_connections_transaction() {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let (addr, runtime) = start_server().await;
-        let mut transaction = TcpStream::connect(addr).await.expect("transaction socket");
+        let mut transaction = TcpStream::connect(addr).await.expect("");
         handshake_anonymous(&mut transaction).await;
-        let begin = reddb_wire::redwire::build_query_frame(3, "BEGIN").expect("BEGIN frame");
+        let begin = reddb_wire::redwire::build_query_frame(3, "BEGIN").expect("");
         transaction
             .write_all(&encode_frame(&begin))
             .await
-            .expect("send BEGIN");
+            .expect("");
         assert_eq!(read_frame(&mut transaction).await.kind, MessageKind::Result);
 
         for frame in [
@@ -109,20 +106,19 @@ async fn streams_check_their_own_connections_transaction() {
             transaction
                 .write_all(&encode_frame(&frame))
                 .await
-                .expect("open stream in transaction");
+                .expect("");
             let error = read_frame(&mut transaction).await;
             assert_eq!(error.kind, MessageKind::StreamError);
             assert_eq!(error.stream_id, frame.stream_id);
-            let body: serde_json::Value =
-                serde_json::from_slice(&error.payload).expect("stream error");
+            let body: serde_json::Value = serde_json::from_slice(&error.payload).expect("");
             assert_eq!(body["code"], "stream_in_transaction_unsupported");
         }
-        let mut observer = TcpStream::connect(addr).await.expect("observer socket");
+        let mut observer = TcpStream::connect(addr).await.expect("");
         handshake_anonymous(&mut observer).await;
         observer
             .write_all(&encode_frame(&open_input_frame(6, 7)))
             .await
-            .expect("open observer input stream");
+            .expect("");
         assert_eq!(read_frame(&mut observer).await.kind, MessageKind::OpenAck);
         observer
             .write_all(&encode_frame(&chunk_frame(
@@ -133,7 +129,7 @@ async fn streams_check_their_own_connections_transaction() {
                 true,
             )))
             .await
-            .expect("observer input chunk");
+            .expect("");
         assert_eq!(read_frame(&mut observer).await.kind, MessageKind::StreamEnd);
         assert_eq!(runtime.exec("SELECT * FROM sink").result.records.len(), 1);
         observer
@@ -143,24 +139,24 @@ async fn streams_check_their_own_connections_transaction() {
                 "SELECT * FROM sink",
             )))
             .await
-            .expect("open observer output stream");
+            .expect("");
         assert_eq!(read_frame(&mut observer).await.kind, MessageKind::OpenAck);
         let chunk = read_frame(&mut observer).await;
         assert_eq!(chunk.kind, MessageKind::StreamChunk);
-        let body: serde_json::Value = serde_json::from_slice(&chunk.payload).expect("streamed row");
-        assert_eq!(body["rows"].as_array().expect("rows").len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&chunk.payload).expect("");
+        assert_eq!(body["rows"].as_array().expect("").len(), 1);
         assert_eq!(read_frame(&mut observer).await.kind, MessageKind::StreamEnd);
         observer
             .write_all(&encode_frame(&open_input_frame(8, 11)))
             .await
-            .expect("open input before BEGIN");
+            .expect("");
         assert_eq!(read_frame(&mut observer).await.kind, MessageKind::OpenAck);
         observer
             .write_all(&encode_frame(
-                &reddb_wire::redwire::build_query_frame(9, "BEGIN").expect("observer BEGIN"),
+                &reddb_wire::redwire::build_query_frame(9, "BEGIN").expect(""),
             ))
             .await
-            .expect("BEGIN after open");
+            .expect("");
         assert_eq!(read_frame(&mut observer).await.kind, MessageKind::Result);
         observer
             .write_all(&encode_frame(&chunk_frame(
@@ -171,22 +167,21 @@ async fn streams_check_their_own_connections_transaction() {
                 true,
             )))
             .await
-            .expect("chunk after BEGIN");
+            .expect("");
         let error = read_frame(&mut observer).await;
         assert_eq!(error.kind, MessageKind::StreamError);
-        let body: serde_json::Value = serde_json::from_slice(&error.payload).expect("chunk error");
+        let body: serde_json::Value = serde_json::from_slice(&error.payload).expect("");
         assert_eq!(body["code"], "stream_in_transaction_unsupported");
         assert_eq!(runtime.exec("SELECT * FROM sink").result.records.len(), 1);
-        let rollback =
-            reddb_wire::redwire::build_query_frame(8, "ROLLBACK").expect("ROLLBACK frame");
+        let rollback = reddb_wire::redwire::build_query_frame(8, "ROLLBACK").expect("");
         transaction
             .write_all(&encode_frame(&rollback))
             .await
-            .expect("send ROLLBACK");
+            .expect("");
         assert_eq!(read_frame(&mut transaction).await.kind, MessageKind::Result);
     })
     .await
-    .expect("stream transaction test deadline");
+    .expect("");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -195,7 +190,7 @@ async fn disconnect_with_backpressured_output_stream_rolls_back_the_session() {
     use reddb::{EntityId, UnifiedEntity};
     use reddb_types::Value;
 
-    let directory = tempfile::tempdir().expect("stream directory");
+    let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("stream.rdb"))
         .with_storage_profile(reddb::storage::StorageProfileSelection {
             deploy_profile: reddb::storage::DeployProfile::Embedded,
@@ -204,18 +199,18 @@ async fn disconnect_with_backpressured_output_stream_rolls_back_the_session() {
             managed_backup: false,
             wal_retention: false,
         })
-        .expect("paged stream store");
-    let runtime = Arc::new(RedDBRuntime::with_options(options).expect("stream runtime"));
+        .expect("");
+    let runtime = Arc::new(RedDBRuntime::with_options(options).expect(""));
     let auth = Arc::new(
         reddb::auth::AuthStore::with_vault_passphrase(
             reddb::auth::AuthConfig {
                 vault_enabled: true,
                 ..reddb::auth::AuthConfig::default()
             },
-            runtime.db().store().pager().expect("stream pager").clone(),
+            runtime.db().store().pager().expect("").clone(),
             "synthetic-stream-password",
         )
-        .expect("unsealed stream vault"),
+        .expect(""),
     );
     auth.ensure_vault_secret_key();
     runtime.set_auth_store(auth);
@@ -228,15 +223,15 @@ async fn disconnect_with_backpressured_output_stream_rolls_back_the_session() {
             UnifiedEntity::table_row(
                 EntityId::new(0),
                 "sink",
-                u64::try_from(id).expect("positive row ID"),
+                u64::try_from(id).expect(""),
                 vec![Value::Integer(id), Value::text(payload.clone())],
             )
         })
         .collect();
-    let inserted = store.bulk_insert("sink", rows).expect("stream rows");
+    let inserted = store.bulk_insert("sink", rows).expect("");
     assert_eq!(inserted.len(), 1024);
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        let mut socket = TcpStream::connect(addr).await.expect("stream socket");
+        let mut socket = TcpStream::connect(addr).await.expect("");
         handshake_anonymous(&mut socket).await;
         for frame in [
             open_output_frame(
@@ -244,14 +239,10 @@ async fn disconnect_with_backpressured_output_stream_rolls_back_the_session() {
                 7,
                 "SELECT * FROM sink WHERE $secrets.default.token = 'original'",
             ),
-            reddb_wire::redwire::build_query_frame(21, "BEGIN").expect("BEGIN"),
-            reddb_wire::redwire::build_query_frame(22, "SET SECRET token = 'abandoned'")
-                .expect("pending write"),
+            reddb_wire::redwire::build_query_frame(21, "BEGIN").expect(""),
+            reddb_wire::redwire::build_query_frame(22, "SET SECRET token = 'abandoned'").expect(""),
         ] {
-            socket
-                .write_all(&encode_frame(&frame))
-                .await
-                .expect("send stream and transaction");
+            socket.write_all(&encode_frame(&frame)).await.expect("");
         }
         let mut transaction_results = 0;
         while transaction_results < 2 {
@@ -266,8 +257,7 @@ async fn disconnect_with_backpressured_output_stream_rolls_back_the_session() {
                 .health()
                 .diagnostics
                 .get("runtime.active_connections"),
-            Some(&"2".to_string()),
-            "session and stream worker must each own a lease"
+            Some(&"2".to_string())
         );
         drop(socket);
         loop {
@@ -299,12 +289,12 @@ async fn disconnect_with_backpressured_output_stream_rolls_back_the_session() {
                 .with_auth(reddb_client::redwire::Auth::Anonymous),
         )
         .await
-        .expect("reused session");
-        reused.query("BEGIN").await.expect("fresh transaction");
+        .expect("");
+        reused.query("BEGIN").await.expect("");
         let revealed = reused
             .query("VAULT REVEAL red.vault.token")
             .await
-            .expect("recycled ID has no pending writes");
+            .expect("");
         assert_eq!(
             revealed.rows[0]
                 .iter()
@@ -312,11 +302,11 @@ async fn disconnect_with_backpressured_output_stream_rolls_back_the_session() {
                 .map(|(_, value)| value),
             Some(&reddb_client::ValueOut::String("original".into()))
         );
-        reused.query("COMMIT").await.expect("empty commit");
-        reused.close().await.expect("close recycled session");
+        reused.query("COMMIT").await.expect("");
+        reused.close().await.expect("");
     })
     .await
-    .expect("backpressured stream disconnect deadline");
+    .expect("");
 }
 
 #[tokio::test]
@@ -368,7 +358,7 @@ async fn ac1_open_input_write_chunks_then_stream_end() {
     assert_eq!(v["stats"]["cancelled"].as_bool(), Some(false));
     let snap = v["stats"]["snapshot_lsn"].as_u64().unwrap();
     let committed = v["stats"]["committed_rid"].as_u64().unwrap();
-    assert!(committed >= snap, "committed_rid must not precede snapshot");
+    assert!(committed >= snap);
     let qr = runtime.exec("SELECT name FROM sink ORDER BY id ASC");
     assert_eq!(qr.result.records.len(), 4);
 }
@@ -408,20 +398,16 @@ async fn ac2_input_and_output_stream_coexist() {
     let mut saw_output_chunk = false;
     while !(input_ended && output_ended) {
         let f = read_frame(&mut sock).await;
-        assert!(
-            f.stream_id == 7 || f.stream_id == 9,
-            "unexpected stream_id {}",
-            f.stream_id
-        );
+        assert!(f.stream_id == 7 || f.stream_id == 9);
         match (f.stream_id, f.kind) {
             (_, MessageKind::OpenAck) => {}
             (9, MessageKind::StreamChunk) => saw_output_chunk = true,
             (9, MessageKind::StreamEnd) => output_ended = true,
             (7, MessageKind::StreamEnd) => input_ended = true,
-            (sid, kind) => panic!("unexpected envelope on stream {sid}: {kind:?}"),
+            (sid, kind) => panic!("{sid} {kind:?}"),
         }
     }
-    assert!(saw_output_chunk, "output stream must emit chunks");
+    assert!(saw_output_chunk);
     let qr = runtime.exec("SELECT id FROM sink WHERE id = 100");
     assert_eq!(qr.result.records.len(), 1);
 }

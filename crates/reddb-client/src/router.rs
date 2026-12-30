@@ -457,7 +457,7 @@ mod tests {
         assert_eq!(hits.get(&0).copied().unwrap_or(0), 0);
         for idx in 1..=3 {
             let n = hits.get(&idx).copied().unwrap_or(0);
-            assert!(n > 800 && n < 1200, "replica {idx} got {n} hits");
+            assert!(n > 800 && n < 1200);
         }
     }
 
@@ -566,10 +566,7 @@ mod tests {
         let fast = hits.get(&1).copied().unwrap_or(0) as f64;
         let slow = hits.get(&2).copied().unwrap_or(0) as f64;
         let ratio = fast / slow;
-        assert!(
-            (9.0..=11.0).contains(&ratio),
-            "expected ~10:1 fast/slow ratio, got {ratio}"
-        );
+        assert!((9.0..=11.0).contains(&ratio));
     }
 
     fn run_stats(picks: &[usize], replica_count: usize) -> (Vec<usize>, usize, usize) {
@@ -578,7 +575,7 @@ mod tests {
         let mut run = 0usize;
         let mut max_run = 0usize;
         for &id in picks {
-            assert!(id >= 1 && id <= replica_count, "unexpected index {id}");
+            assert!(id >= 1 && id <= replica_count);
             counts[id - 1] += 1;
             run = if id == last { run + 1 } else { 1 };
             last = id;
@@ -602,9 +599,9 @@ mod tests {
                 picks.push(idx);
             }
             let (counts, max_run, first64_r1) = run_stats(&picks, 2);
-            assert_eq!(counts, vec![5_000, 5_000], "warm_{us}us counts");
-            assert_eq!(max_run, 1, "warm_{us}us max_run");
-            assert_eq!(first64_r1, 32, "warm_{us}us first64");
+            assert_eq!(counts, vec![5_000, 5_000]);
+            assert_eq!(max_run, 1);
+            assert_eq!(first64_r1, 32);
         }
     }
 
@@ -618,9 +615,9 @@ mod tests {
             picks.push(idx);
         }
         let (counts, max_run, first64_r1) = run_stats(&picks, 2);
-        assert_eq!(counts, vec![128, 128], "cold_1000us must split 128/128");
-        assert_eq!(max_run, 1, "cold_1000us max_run must be 1");
-        assert_eq!(first64_r1, 32, "cold_1000us first64");
+        assert_eq!(counts, vec![128, 128]);
+        assert_eq!(max_run, 1);
+        assert_eq!(first64_r1, 32);
         let router3 =
             HealthAwareRouter::new(membership("p", &["r1", "r2", "r3"])).with_phase_offset(0);
         let mut picks3 = Vec::with_capacity(300);
@@ -647,9 +644,9 @@ mod tests {
             picks.push(idx);
         }
         let (counts, max_run, first64_r1) = run_stats(&picks, 2);
-        assert_eq!(counts, vec![4_000, 2_000], "warm_1ms_2ms must split 2:1");
-        assert!(max_run <= 2, "warm_1ms_2ms max_run={max_run} must be <= 2");
-        assert_eq!(first64_r1, 43, "warm_1ms_2ms first64");
+        assert_eq!(counts, vec![4_000, 2_000]);
+        assert!(max_run <= 2);
+        assert_eq!(first64_r1, 43);
     }
 
     #[test]
@@ -669,15 +666,9 @@ mod tests {
         }
         let (counts, max_run, first64_r1) = run_stats(&picks, 2);
         let diff = counts[0].abs_diff(counts[1]);
-        assert!(
-            diff <= 200,
-            "jitter_1ms should stay balanced: counts={counts:?}"
-        );
-        assert!(max_run <= 2, "jitter_1ms max_run={max_run} must be <= 2");
-        assert!(
-            (28..=36).contains(&first64_r1),
-            "jitter_1ms first64_r1={first64_r1}"
-        );
+        assert!(diff <= 200);
+        assert!(max_run <= 2);
+        assert!((28..=36).contains(&first64_r1));
     }
 
     #[test]
@@ -698,8 +689,8 @@ mod tests {
                     .map(|_| router.pick_read_index_where(|url| matches!(url, "r1" | "r2")))
                     .collect();
                 let (counts, max_run, _) = run_stats(&picks, 3);
-                assert_eq!(counts, expected, "RTTs {east_1}/{east_2}, phase {phase}");
-                assert_eq!(max_run, longest, "RTTs {east_1}/{east_2}, phase {phase}");
+                assert_eq!(counts, expected);
+                assert_eq!(max_run, longest);
             }
         }
     }
@@ -718,13 +709,9 @@ mod tests {
             picks.push(idx);
         }
         let (counts, max_run, first64_r1) = run_stats(&picks, 3);
-        assert_eq!(
-            counts,
-            vec![3_000, 3_000, 0],
-            "two_of_three must split 50/50 without remapping skew"
-        );
-        assert_eq!(max_run, 1, "two_of_three max_run must be 1");
-        assert_eq!(first64_r1, 32, "two_of_three first64");
+        assert_eq!(counts, vec![3_000, 3_000, 0]);
+        assert_eq!(max_run, 1);
+        assert_eq!(first64_r1, 32);
         let router2 = HealthAwareRouter::new(membership("p", &["r1", "r2"])).with_phase_offset(0);
         router2.observe_index(1, Outcome::Rtt(Duration::from_micros(1_000)));
         router2.observe_index(2, Outcome::Rtt(Duration::from_micros(1_000)));
@@ -776,10 +763,7 @@ mod tests {
             assert!(first == 1 || first == 2);
             two_counts[first - 1] += 1;
         }
-        assert!(
-            two_counts[0] >= 5 && two_counts[1] >= 5,
-            "independent routers must stagger initial picks across 2 replicas: {two_counts:?}"
-        );
+        assert!(two_counts[0] >= 5 && two_counts[1] >= 5);
 
         let mut four_counts = [0usize; 4];
         for _ in 0..16 {
@@ -788,10 +772,7 @@ mod tests {
             assert!((1..=4).contains(&first));
             four_counts[first - 1] += 1;
         }
-        assert!(
-            four_counts.iter().all(|&c| c >= 2),
-            "independent routers must stagger initial picks across 4 replicas: {four_counts:?}"
-        );
+        assert!(four_counts.iter().all(|&c| c >= 2));
     }
 
     struct FakeClockHandle(std::sync::Arc<FakeClock>);

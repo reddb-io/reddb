@@ -2393,7 +2393,7 @@ mod tests {
                 .with_durability_mode(mode)
                 .with_auto_checkpoint(0),
         )
-        .expect("open disk runtime");
+        .expect("");
         rt.stop_background_tasks_for_test();
         rt
     }
@@ -2413,24 +2413,17 @@ mod tests {
     }
 
     fn assert_scrub_clean(path: &std::path::Path, context: &str) {
-        let scrub = crate::storage::compact::scrub_paged(path).expect("offline scrub");
-        assert!(
-            scrub.trees.findings.is_empty(),
-            "{context}: scrub findings: {:?}",
-            scrub.trees.findings
-        );
-        assert!(scrub.assets_verified, "{context}: assets not verified");
-        assert_eq!(
-            scrub.unclassified_pages, 0,
-            "{context}: leaked unclassified pages"
-        );
+        let scrub = crate::storage::compact::scrub_paged(path).expect("");
+        assert!(scrub.trees.findings.is_empty());
+        assert!(scrub.assets_verified);
+        assert_eq!(scrub.unclassified_pages, 0);
     }
 
     fn run_with_server_stack(f: impl FnOnce() + Send + 'static) {
         std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn(f)
-            .expect("spawn test thread")
+            .expect("")
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     }
@@ -2462,7 +2455,7 @@ mod tests {
                 }
             }
         }
-        assert!(failed.is_empty(), "{failed:#?}");
+        assert!(failed.is_empty());
     }
 
     fn checkpoint_between_log_and_commit(
@@ -2484,11 +2477,11 @@ mod tests {
                         .with_durability_mode(mode)
                         .with_auto_checkpoint(0),
                 )
-                .expect("open disk runtime");
+                .expect("");
                 rt.stop_background_tasks_for_test();
                 rt
             };
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let rt = open(&dir.path().join("logged.rdb"));
             assert_eq!(rt.db().store().is_paged(), !single_file);
             set_current_connection_id(1);
@@ -2516,8 +2509,8 @@ mod tests {
                 "INSERT INTO logged (id, grp, val, n) VALUES {}",
                 rows.join(",")
             ));
-            rt.checkpoint().expect("publish the table");
-            rt.checkpoint().expect("publish its indexes");
+            rt.checkpoint().expect("");
+            rt.checkpoint().expect("");
             let (id, engine, condition) = if fast {
                 (7, "runtime-dml-fast", "id = 7")
             } else {
@@ -2540,10 +2533,10 @@ mod tests {
             let (go_on, may_go_on) = mpsc::channel::<()>();
             let may_go_on = Mutex::new(may_go_on);
             let pause = move || {
-                logged.send(()).expect("test waits");
-                let _ = may_go_on.lock().expect("receiver").recv_timeout(wait);
+                logged.send(()).expect("");
+                let _ = may_go_on.lock().expect("").recv_timeout(wait);
             };
-            let copy = tempfile::tempdir().expect("copy directory");
+            let copy = tempfile::tempdir().expect("");
             let update =
                 || rt.execute_query(&format!("UPDATE logged SET n = n + 1 WHERE {condition}"));
             std::thread::scope(|scope| {
@@ -2564,7 +2557,7 @@ mod tests {
                     scope.spawn(&update)
                 };
                 if is_logged.recv_timeout(wait).is_err() {
-                    panic!("the test did not reach the update it is for: {engine}");
+                    panic!("{engine}");
                 }
                 if engine == "runtime-dml-fast" {
                     begin_reader();
@@ -2574,48 +2567,39 @@ mod tests {
                 } else {
                     rt.checkpoint()
                 }
-                .expect("checkpoint in between");
-                for file in std::fs::read_dir(dir.path()).expect("list files") {
-                    let file = file.expect("file");
-                    if file.file_type().expect("file type").is_file() {
-                        std::fs::copy(file.path(), copy.path().join(file.file_name()))
-                            .expect("copy");
+                .expect("");
+                for file in std::fs::read_dir(dir.path()).expect("") {
+                    let file = file.expect("");
+                    if file.file_type().expect("").is_file() {
+                        std::fs::copy(file.path(), copy.path().join(file.file_name())).expect("");
                     }
                 }
                 assert_eq!(numbers(&rt, &row), [0]);
                 assert_eq!(numbers(&rt, "").len(), 100);
                 assert_eq!(old_reader("SELECT 1"), [0]);
-                go_on.send(()).expect("writer waits");
-                let result = writer.join().expect("writer").expect("update");
+                go_on.send(()).expect("");
+                let result = writer.join().expect("").expect("");
                 assert_eq!((result.engine, result.affected_rows), (engine, 1));
             });
             rt.index_store_ref().set_mutation_test_hook(None);
 
             let reopened = open(&copy.path().join("logged.rdb"));
             let check = |runtime: &RedDBRuntime, when: &str| {
-                assert_eq!(numbers(runtime, "").len(), 100, "{when}: rows");
+                assert_eq!(numbers(runtime, "").len(), 100);
                 for column in ["id = ", "grp = ", "val = 'v-"] {
                     let quote = if column.ends_with("'v-") { "'" } else { "" };
-                    assert_eq!(
-                        numbers(runtime, &format!("WHERE {column}{id}{quote}")),
-                        [1],
-                        "{when}: {mode:?}, {engine}, {single_file}, {automatic}, {column}{id}"
-                    );
+                    assert_eq!(numbers(runtime, &format!("WHERE {column}{id}{quote}")), [1]);
                 }
                 if !single_file {
-                    let findings = runtime.verify_persisted_indexes("logged").expect("compare");
-                    assert!(findings.is_empty(), "{when}: {findings:?}");
+                    let findings = runtime.verify_persisted_indexes("logged").expect("");
+                    assert!(findings.is_empty());
                 }
             };
             check(&reopened, "after a kill");
             check(&rt, "in the running server");
-            rt.checkpoint().expect("next checkpoint");
+            rt.checkpoint().expect("");
             check(&rt, "after the next checkpoint");
-            assert_eq!(
-                old_reader("SELECT 1"),
-                [0],
-                "a transaction that began before"
-            );
+            assert_eq!(old_reader("SELECT 1"), [0]);
             assert_eq!(old_reader("COMMIT"), [1]);
         });
     }
@@ -2634,7 +2618,7 @@ mod tests {
             use crate::runtime::MutationTestPhase;
             use std::sync::{mpsc, Arc, Mutex};
             let case = format!("row {id}, prepared at {prepare}, published at {publish}");
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let mode = DurabilityMode::WalDurableGrouped;
             let rt = open_disk_runtime_with(&dir.path().join("logged.rdb"), mode);
             for sql in [
@@ -2645,8 +2629,8 @@ mod tests {
                 rt.execute_query(sql).expect(sql);
             }
             insert_rows(&rt, "logged", 0..2_048);
-            rt.checkpoint().expect("publish the table");
-            rt.checkpoint().expect("publish its indexes");
+            rt.checkpoint().expect("");
+            rt.checkpoint().expect("");
             insert_rows(&rt, "logged", 2_048..3_072);
 
             let wait = Duration::from_secs(60);
@@ -2656,20 +2640,18 @@ mod tests {
             rt.index_store_ref()
                 .set_mutation_test_hook(Some(Arc::new(move |_, phase| {
                     if phase == MutationTestPhase::LoggedBeforeCommit {
-                        logged.send(()).expect("test waits");
-                        let _ = may_go_on.lock().expect("receiver").recv_timeout(wait);
+                        logged.send(()).expect("");
+                        let _ = may_go_on.lock().expect("").recv_timeout(wait);
                     }
                 })));
             let store = rt.db().store();
-            let copy = tempfile::tempdir().expect("copy directory");
+            let copy = tempfile::tempdir().expect("");
             let mut prepared = None;
             let mut step = |now: usize| {
                 if now == prepare {
-                    prepared = store
-                        .prepare_paced_primary(16 * 1024 * 1024)
-                        .expect("prepare");
-                    let prepared = prepared.as_ref().expect("prepared work");
-                    assert!(prepared.sparse_delta("logged").is_some(), "{case}");
+                    prepared = store.prepare_paced_primary(16 * 1024 * 1024).expect("");
+                    let prepared = prepared.as_ref().expect("");
+                    assert!(prepared.sparse_delta("logged").is_some());
                 }
                 if now == publish {
                     let consumed = store.volume_delta_telemetry().off_lock_consumed;
@@ -2681,17 +2663,16 @@ mod tests {
                             None,
                             &HashMap::new(),
                         )
-                        .expect("publication");
+                        .expect("");
                     assert_eq!(
                         store.volume_delta_telemetry().off_lock_consumed,
-                        consumed + 1,
-                        "{case}: the prepared work was thrown away"
+                        consumed + 1
                     );
-                    for file in std::fs::read_dir(dir.path()).expect("list files") {
-                        let file = file.expect("file");
-                        if file.file_type().expect("file type").is_file() {
+                    for file in std::fs::read_dir(dir.path()).expect("") {
+                        let file = file.expect("");
+                        if file.file_type().expect("").is_file() {
                             std::fs::copy(file.path(), copy.path().join(file.file_name()))
-                                .expect("copy");
+                                .expect("");
                         }
                     }
                 }
@@ -2701,10 +2682,10 @@ mod tests {
                 let writer = scope.spawn(|| {
                     rt.execute_query(&format!("UPDATE logged SET grp = 99 WHERE val = 'v-{id}'"))
                 });
-                is_logged.recv_timeout(wait).expect("the update is logged");
+                is_logged.recv_timeout(wait).expect("");
                 step(1);
-                go_on.send(()).expect("writer waits");
-                let result = writer.join().expect("writer").expect("update");
+                go_on.send(()).expect("");
+                let result = writer.join().expect("").expect("");
                 assert_eq!((result.engine, result.affected_rows), ("runtime-dml", 1));
             });
             rt.index_store_ref().set_mutation_test_hook(None);
@@ -2721,12 +2702,12 @@ mod tests {
                         .records
                         .len()
                 };
-                assert_eq!(rows(""), 3_072, "{case}, {when}");
-                assert_eq!(rows("WHERE grp = 99"), 1, "{case}, {when}");
+                assert_eq!(rows(""), 3_072);
+                assert_eq!(rows("WHERE grp = 99"), 1);
                 let both = format!("WHERE val = 'v-{id}' AND grp = 99");
-                assert_eq!(rows(&both), 1, "{case}, {when}");
-                let findings = runtime.verify_persisted_indexes("logged").expect("compare");
-                assert!(findings.is_empty(), "{case}, {when}: {findings:?}");
+                assert_eq!(rows(&both), 1);
+                let findings = runtime.verify_persisted_indexes("logged").expect("");
+                assert!(findings.is_empty());
             }
         });
     }
@@ -2735,7 +2716,7 @@ mod tests {
     fn prepared_work_is_used_although_other_transactions_are_open() {
         run_with_server_stack(|| {
             use crate::runtime::mvcc::set_current_connection_id;
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let rt = open_disk_runtime(&dir.path().join("kept.rdb"));
             let run = |connection: u64, sql: &str| {
                 set_current_connection_id(connection);
@@ -2745,8 +2726,8 @@ mod tests {
             run(1, "CREATE UNIQUE INDEX kept_val ON kept (val)");
             run(1, "CREATE INDEX kept_grp ON kept (grp) USING BTREE");
             insert_rows(&rt, "kept", 0..2_048);
-            rt.checkpoint().expect("publish the table");
-            rt.checkpoint().expect("publish its indexes");
+            rt.checkpoint().expect("");
+            rt.checkpoint().expect("");
             insert_rows(&rt, "kept", 2_048..3_072);
             for (connection, id, val) in [(2, 5_000, "commits"), (3, 5_001, "rolls back")] {
                 run(connection, "BEGIN");
@@ -2764,9 +2745,9 @@ mod tests {
             let store = rt.db().store();
             let prepared = store
                 .prepare_paced_primary(16 * 1024 * 1024)
-                .expect("prepare")
-                .expect("prepared work");
-            assert!(prepared.sparse_delta("kept").is_some(), "no delta");
+                .expect("")
+                .expect("");
+            assert!(prepared.sparse_delta("kept").is_some());
 
             run(2, "COMMIT");
             run(3, "ROLLBACK");
@@ -2786,18 +2767,17 @@ mod tests {
                     None,
                     &HashMap::new(),
                 )
-                .expect("publication");
+                .expect("");
             let after = store.volume_delta_telemetry();
             assert_eq!(
                 (after.off_lock_consumed, after.off_lock_aborted),
-                (before.off_lock_consumed + 1, before.off_lock_aborted),
-                "the prepared work was thrown away"
+                (before.off_lock_consumed + 1, before.off_lock_aborted)
             );
-            let copy = tempfile::tempdir().expect("copy directory");
-            for file in std::fs::read_dir(dir.path()).expect("list files") {
-                let file = file.expect("file");
-                if file.file_type().expect("file type").is_file() {
-                    std::fs::copy(file.path(), copy.path().join(file.file_name())).expect("copy");
+            let copy = tempfile::tempdir().expect("");
+            for file in std::fs::read_dir(dir.path()).expect("") {
+                let file = file.expect("");
+                if file.file_type().expect("").is_file() {
+                    std::fs::copy(file.path(), copy.path().join(file.file_name())).expect("");
                 }
             }
             let reopened = open_disk_runtime(&copy.path().join("kept.rdb"));
@@ -2817,24 +2797,24 @@ mod tests {
                 assert_eq!(rows(runtime, "WHERE grp = 1"), 3_072 / 16 + 1);
                 assert_eq!(rows(runtime, "WHERE id = 2500 AND grp <> 77"), 1);
             }
-            let findings = reopened.verify_persisted_indexes("kept").expect("compare");
-            assert!(findings.is_empty(), "{findings:?}");
+            let findings = reopened.verify_persisted_indexes("kept").expect("");
+            assert!(findings.is_empty());
             for (val, free) in [("commits", false), ("v-2500", false), ("rolls back", true)] {
                 let insert = reopened.execute_query(&format!(
                     "INSERT INTO kept (id, grp, val) VALUES (6000, 1, '{val}')"
                 ));
-                assert_eq!(insert.is_ok(), free, "{val}");
+                assert_eq!(insert.is_ok(), free);
             }
 
             run(4, "ROLLBACK");
             run(5, "COMMIT");
             run(6, "COMMIT");
-            rt.checkpoint().expect("next checkpoint");
+            rt.checkpoint().expect("");
             assert_eq!(rows(&rt, ""), 3_074);
             assert_eq!(rows(&rt, "WHERE id = 2500 AND grp = 77"), 1);
             assert_eq!(rows(&rt, "WHERE val = 'began later'"), 1);
-            let findings = rt.verify_persisted_indexes("kept").expect("compare");
-            assert!(findings.is_empty(), "{findings:?}");
+            let findings = rt.verify_persisted_indexes("kept").expect("");
+            assert!(findings.is_empty());
         });
     }
 
@@ -2842,7 +2822,7 @@ mod tests {
     fn a_row_that_changes_after_the_check_is_published_with_its_change() {
         run_with_server_stack(|| {
             use crate::runtime::mvcc::set_current_connection_id;
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let path = dir.path().join("late.rdb");
             let rt = open_disk_runtime(&path);
             let run = |connection: u64, sql: &str| {
@@ -2851,17 +2831,17 @@ mod tests {
             };
             run(1, "CREATE TABLE late (id INTEGER, grp INTEGER, val TEXT)");
             insert_rows(&rt, "late", 0..2_048);
-            rt.checkpoint().expect("publish the table");
+            rt.checkpoint().expect("");
             insert_rows(&rt, "late", 2_048..3_072);
             let store = rt.db().store();
-            let manager = store.get_collection("late").expect("collection");
+            let manager = store.get_collection("late").expect("");
             let mut ids = Vec::new();
             manager
                 .try_for_each_entity(usize::MAX, |entity| {
                     ids.push(entity.id);
                     true
                 })
-                .expect("row ids");
+                .expect("");
             ids.sort_unstable();
             let loaded = [ids[0], ids[1]];
             manager
@@ -2871,25 +2851,25 @@ mod tests {
                             for id in loaded {
                                 let removed = manager
                                     .delete_batch_between_walks(&[id], Duration::from_millis(5))
-                                    .expect("removal");
-                                assert!(removed.is_empty(), "nothing was walking");
+                                    .expect("");
+                                assert!(removed.is_empty());
                             }
                         });
                     });
                     false
                 })
-                .expect("walk");
+                .expect("");
             for id in loaded {
-                assert!(manager.get_with(id, |_| ()).is_some(), "not loaded");
+                assert!(manager.get_with(id, |_| ()).is_some());
             }
             run(2, "BEGIN");
             run(2, "UPDATE late SET val = 'committed late' WHERE id = 2");
 
             let prepared = store
                 .prepare_paced_primary(16 * 1024 * 1024)
-                .expect("prepare")
-                .expect("a prepared delta");
-            assert!(prepared.get("late").is_none(), "the table was copied");
+                .expect("")
+                .expect("");
+            assert!(prepared.get("late").is_none());
 
             run(1, "UPDATE late SET val = 'updated late' WHERE id = 0");
             run(1, "DELETE FROM late WHERE id = 1");
@@ -2902,12 +2882,12 @@ mod tests {
                     None,
                     &HashMap::new(),
                 )
-                .expect("publication");
-            let copy = tempfile::tempdir().expect("copy directory");
-            for file in std::fs::read_dir(dir.path()).expect("list files") {
-                let file = file.expect("file");
-                if file.file_type().expect("file type").is_file() {
-                    std::fs::copy(file.path(), copy.path().join(file.file_name())).expect("copy");
+                .expect("");
+            let copy = tempfile::tempdir().expect("");
+            for file in std::fs::read_dir(dir.path()).expect("") {
+                let file = file.expect("");
+                if file.file_type().expect("").is_file() {
+                    std::fs::copy(file.path(), copy.path().join(file.file_name())).expect("");
                 }
             }
             let reopened = open_disk_runtime(&copy.path().join("late.rdb"));
@@ -2920,7 +2900,7 @@ mod tests {
                         .result
                         .records
                         .iter()
-                        .map(|row| row.get("v").expect("value").display_string())
+                        .map(|row| row.get("v").expect("").display_string())
                         .collect::<Vec<_>>()
                 };
                 assert_eq!(read("SELECT COUNT(*) AS v FROM late"), ["3071"]);
@@ -2940,7 +2920,7 @@ mod tests {
     #[test]
     fn paced_primary_stages_multiple_dirty_collections_off_lock_and_catches_up() {
         run_with_server_stack(|| {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let path = dir.path().join("multi.rdb");
             let rows = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as i64 + 512;
 
@@ -2956,25 +2936,17 @@ mod tests {
                 let store = rt.db().store();
                 let prepared = store
                     .prepare_paced_primary(32 * 1024 * 1024)
-                    .expect("prepare multi")
-                    .expect("expected staged collections");
+                    .expect("")
+                    .expect("");
                 assert!(
                     prepared.collections.contains_key("multi_a")
-                        && prepared.collections.contains_key("multi_b"),
-                    "both large dirty collections should be staged: {:?}",
-                    prepared.collections.keys().collect::<Vec<_>>()
+                        && prepared.collections.contains_key("multi_b")
                 );
                 for tbl in ["multi_a", "multi_b"] {
-                    let staged = prepared.get(tbl).expect("staged collection");
-                    let ki = staged
-                        .key_index
-                        .as_ref()
-                        .expect("staged key + secondary indexes");
-                    assert!(ki.indexed, "{tbl} key index should be staged");
-                    assert!(
-                        ki.secondary.contains_key(&format!("idx_{tbl}_grp")),
-                        "{tbl} secondary index should be staged"
-                    );
+                    let staged = prepared.get(tbl).expect("");
+                    let ki = staged.key_index.as_ref().expect("");
+                    assert!(ki.indexed);
+                    assert!(ki.secondary.contains_key(&format!("idx_{tbl}_grp")));
                 }
                 for tbl in ["multi_a", "multi_b"] {
                     for id in rows..rows + 64 {
@@ -2997,19 +2969,16 @@ mod tests {
                         None,
                         &HashMap::new(),
                     )
-                    .expect("final checkpoint publication");
+                    .expect("");
 
                 let serialized = super::impl_pages::CHECKPOINT_SERIALIZED_ROWS.with(|c| c.get());
-                assert!(
-                serialized < 1_000,
-                "staged collections (33,792 rows) with post-cutoff writes must catch up instead of falling back to full rebuild (serialized={serialized})"
-            );
+                assert!(serialized < 1_000);
                 let lock_hold_ms = super::impl_pages::last_checkpoint_lock_hold_ms();
                 eprintln!(
                 "paced_primary_stages_multiple_dirty_collections: final vault_publication_lock held for {lock_hold_ms} ms (serialized_small_system_rows={serialized})"
             );
 
-                rt.graceful_shutdown(false).expect("shutdown");
+                rt.graceful_shutdown(false).expect("");
             }
             {
                 let rt = open_disk_runtime(&path);
@@ -3021,35 +2990,27 @@ mod tests {
                         .get("c")
                         .unwrap()
                         .clone();
-                    assert_eq!(
-                        cnt,
-                        reddb_types::Value::Integer(rows + 64 - 10),
-                        "{tbl} count"
-                    );
+                    assert_eq!(cnt, reddb_types::Value::Integer(rows + 64 - 10));
 
                     let post_rows = rt
                         .exec(&format!("SELECT id FROM {tbl} WHERE grp = 99"))
                         .result
                         .records;
-                    assert_eq!(post_rows.len(), 64, "{tbl} post-cutoff inserts via index");
+                    assert_eq!(post_rows.len(), 64);
 
                     let updated_rows = rt
                         .exec(&format!("SELECT id, val FROM {tbl} WHERE grp = 77"))
                         .result
                         .records;
-                    assert_eq!(
-                        updated_rows.len(),
-                        10,
-                        "{tbl} post-cutoff updates via index"
-                    );
+                    assert_eq!(updated_rows.len(), 10);
 
                     let deleted_rows = rt
                         .exec(&format!("SELECT id FROM {tbl} WHERE id >= 20 AND id < 30"))
                         .result
                         .records;
-                    assert!(deleted_rows.is_empty(), "{tbl} deleted rows resurrected");
+                    assert!(deleted_rows.is_empty());
                 }
-                rt.graceful_shutdown(false).expect("shutdown");
+                rt.graceful_shutdown(false).expect("");
             }
             assert_scrub_clean(&path, "multi-collection catch-up");
         });
@@ -3058,7 +3019,7 @@ mod tests {
     #[test]
     fn paced_primary_concurrent_same_and_unrelated_writes_catch_up_and_scrub_clean() {
         run_with_server_stack(|| {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let path = dir.path().join("concurrent_hammer.rdb");
             let base_rows =
                 crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as i64 + 1_024;
@@ -3128,37 +3089,27 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
                 super::impl_pages::CHECKPOINT_SERIALIZED_ROWS.with(|c| c.set(0));
                 let cp_started = Instant::now();
-                rt.checkpoint().expect("concurrent checkpoint");
+                rt.checkpoint().expect("");
                 let cp_total_ms = cp_started.elapsed().as_millis() as u64;
                 let lock_hold_ms = super::impl_pages::last_checkpoint_lock_hold_ms();
 
                 stop.store(true, Ordering::Release);
-                let (hot_ids, hot_max_ms) =
-                    hot_writer.expect("spawn hot").join().expect("hot writer");
-                let (side_ids, side_max_ms) = side_writer
-                    .expect("spawn side")
-                    .join()
-                    .expect("side writer");
+                let (hot_ids, hot_max_ms) = hot_writer.expect("").join().expect("");
+                let (side_ids, side_max_ms) = side_writer.expect("").join().expect("");
 
                 eprintln!(
                 "concurrent_hammer: checkpoint_total={cp_total_ms}ms, final_lock_hold={lock_hold_ms}ms, hot_writes={} (max={hot_max_ms}ms), side_writes={} (max={side_max_ms}ms)",
                 hot_ids.len(),
                 side_ids.len()
             );
-                assert!(
-                    !hot_ids.is_empty() && !side_ids.is_empty(),
-                    "concurrent writers must make progress during checkpoint"
-                );
+                assert!(!hot_ids.is_empty() && !side_ids.is_empty());
                 let serialized = super::impl_pages::CHECKPOINT_SERIALIZED_ROWS.with(|c| c.get());
-                assert!(
-                serialized < 1_000,
-                "checkpoint must not abort staging of 17,408-row hot_tbl and fall back to full synchronous rebuild (serialized={serialized})"
-            );
+                assert!(serialized < 1_000);
 
                 expected_hot_inserts = hot_ids;
                 expected_side_inserts = side_ids;
 
-                rt.graceful_shutdown(false).expect("shutdown");
+                rt.graceful_shutdown(false).expect("");
             }
             {
                 let rt = open_disk_runtime(&path);
@@ -3194,7 +3145,7 @@ mod tests {
                     reddb_types::Value::Integer(expected_side_inserts.len() as i64)
                 );
 
-                rt.graceful_shutdown(false).expect("shutdown");
+                rt.graceful_shutdown(false).expect("");
             }
             assert_scrub_clean(&path, "concurrent same + unrelated writes");
         });
@@ -3205,7 +3156,7 @@ mod tests {
         run_with_server_stack(|| {
             use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let path = dir.path().join("mvcc_staged.rdb");
             let base_rows = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as i64 + 512;
 
@@ -3232,8 +3183,8 @@ mod tests {
                 let store = rt.db().store();
                 let prepared = store
                     .prepare_paced_primary(32 * 1024 * 1024)
-                    .expect("stage")
-                    .expect("expected staged mvcc_t");
+                    .expect("")
+                    .expect("");
                 assert!(prepared.collections.contains_key("mvcc_t"));
                 set_current_connection_id(101);
                 rt.exec("COMMIT");
@@ -3252,7 +3203,7 @@ mod tests {
                         None,
                         &HashMap::new(),
                     )
-                    .expect("publish checkpoint");
+                    .expect("");
                 set_current_connection_id(102);
                 rt.exec("ROLLBACK");
                 set_current_connection_id(103);
@@ -3262,22 +3213,22 @@ mod tests {
                     .exec("SELECT id FROM mvcc_t WHERE grp = 41 ORDER BY id")
                     .result
                     .records;
-                assert_eq!(c1.len(), 2, "c1 insert + update must be visible");
+                assert_eq!(c1.len(), 2);
 
                 let c2 = rt
                     .exec("SELECT id FROM mvcc_t WHERE grp = 42")
                     .result
                     .records;
-                assert!(c2.is_empty(), "rolled-back c2 must be invisible");
+                assert!(c2.is_empty());
 
                 let c3 = rt
                     .exec("SELECT id FROM mvcc_t WHERE grp = 43")
                     .result
                     .records;
-                assert_eq!(c3.len(), 1, "committed c3 must be visible");
+                assert_eq!(c3.len(), 1);
 
-                rt.checkpoint().expect("second checkpoint");
-                rt.graceful_shutdown(false).expect("shutdown");
+                rt.checkpoint().expect("");
+                rt.graceful_shutdown(false).expect("");
             }
             {
                 let rt = open_disk_runtime(&path);
@@ -3290,9 +3241,9 @@ mod tests {
                         .len();
                     by_grp.insert(grp, n);
                 }
-                assert_eq!(by_grp[&41], 2, "c1 durable");
-                assert_eq!(by_grp[&42], 0, "c2 rolled back");
-                assert_eq!(by_grp[&43], 1, "c3 durable");
+                assert_eq!(by_grp[&41], 2);
+                assert_eq!(by_grp[&42], 0);
+                assert_eq!(by_grp[&43], 1);
 
                 let total = rt.exec("SELECT COUNT(*) AS c FROM mvcc_t").result.records[0]
                     .get("c")
@@ -3300,7 +3251,7 @@ mod tests {
                     .clone();
                 assert_eq!(total, reddb_types::Value::Integer(base_rows + 2));
 
-                rt.graceful_shutdown(false).expect("shutdown");
+                rt.graceful_shutdown(false).expect("");
             }
             assert_scrub_clean(&path, "mvcc staged catch-up");
         });
@@ -3308,7 +3259,7 @@ mod tests {
 
     #[test]
     fn direct_store_persist_auto_stages_large_disk_resident_collection_off_lock() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("direct_persist.rdb");
         let rows = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as u64 + 512;
 
@@ -3318,7 +3269,7 @@ mod tests {
             ..UnifiedStoreConfig::default()
         };
         {
-            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open");
+            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("");
             let entities: Vec<_> = (1..=rows)
                 .map(|id| {
                     UnifiedEntity::table_row(
@@ -3329,23 +3280,19 @@ mod tests {
                     )
                 })
                 .collect();
-            store.bulk_insert("direct_rows", entities).expect("seed");
+            store.bulk_insert("direct_rows", entities).expect("");
 
             super::impl_pages::CHECKPOINT_SERIALIZED_ROWS.with(|c| c.set(0));
-            store.persist().expect("auto-staged persist");
+            store.persist().expect("");
             assert_eq!(
                 super::impl_pages::CHECKPOINT_SERIALIZED_ROWS.with(|c| c.get()),
-                0,
-                "direct store.persist() should auto-stage large collections off-lock"
+                0
             );
         }
         {
-            let reopened = UnifiedStore::open_with_config(&path, config).expect("reopen");
+            let reopened = UnifiedStore::open_with_config(&path, config).expect("");
             assert_eq!(
-                reopened
-                    .get_collection("direct_rows")
-                    .expect("collection")
-                    .count(),
+                reopened.get_collection("direct_rows").expect("").count(),
                 rows as usize
             );
         }
@@ -3355,7 +3302,7 @@ mod tests {
     #[test]
     fn spilled_index_postings_are_published_in_full_batches() {
         const POSTINGS: u32 = 100_000;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("spilled_postings.rdb");
         let store = UnifiedStore::open_with_config(
             &path,
@@ -3365,8 +3312,8 @@ mod tests {
                 ..UnifiedStoreConfig::default()
             },
         )
-        .expect("open");
-        let pager = store.pager.as_ref().expect("pager");
+        .expect("");
+        let pager = store.pager.as_ref().expect("");
         let batch = IndexBatch {
             postings: STAGED_INDEX_BATCH_POSTINGS_SERVER,
             bytes: STAGED_INDEX_BATCH_BYTES_SERVER,
@@ -3381,29 +3328,26 @@ mod tests {
             posting[..4].copy_from_slice(&key.to_be_bytes());
             run.push(&posting);
             if number == POSTINGS / 2 {
-                run.spill(&store, pager, batch).expect("spill");
+                run.spill(&store, pager, batch).expect("");
             }
         }
-        let tree = UnifiedStore::new_derived_btree(pager).expect("tree");
-        run.finish_into(&store, pager, &tree, batch).expect("merge");
+        let tree = UnifiedStore::new_derived_btree(pager).expect("");
+        run.finish_into(&store, pager, &tree, batch).expect("");
         let published = STAGED_PUBLICATIONS.with(std::cell::Cell::get);
-        assert_eq!(
-            published, 2,
-            "one publication for the spilled run, one for the merged index (tail merged in-memory)"
-        );
+        assert_eq!(published, 2);
 
-        let mut cursor = tree.cursor_first().expect("cursor");
+        let mut cursor = tree.cursor_first().expect("");
         for key in 0..POSTINGS {
-            let (posting, _) = cursor.next().expect("read").expect("posting");
+            let (posting, _) = cursor.next().expect("").expect("");
             assert_eq!(posting[..4], key.to_be_bytes());
         }
-        assert!(cursor.next().expect("read").is_none());
+        assert!(cursor.next().expect("").is_none());
     }
 
     #[test]
     fn m14_stage1_multipass_off_lock_catchup_converges_past_16384_ids_and_scrubs_clean() {
         run_with_server_stack(|| {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let path = dir.path().join("m14_stage1_multipass.rdb");
             let initial_rows = 33_000i64;
             let pass0_rows = 10_000i64;
@@ -3452,16 +3396,10 @@ mod tests {
                 });
 
                 let store = rt.db().store();
-                let prepared = store
-                    .prepare_paced_primary(32 * 1024 * 1024)
-                    .expect("prepare_paced_primary");
+                let prepared = store.prepare_paced_primary(32 * 1024 * 1024).expect("");
                 drop(hook);
-                let prepared = prepared.unwrap_or_else(|| {
-                    panic!(
-                        "multi-pass catch-up must converge instead of aborting past 16,384 IDs; telemetry={:?}",
-                        store.paced_primary_telemetry()
-                    )
-                });
+                let prepared =
+                    prepared.unwrap_or_else(|| panic!("{:?}", store.paced_primary_telemetry()));
                 assert!(prepared.get("accounts").is_some());
 
                 super::impl_pages::CHECKPOINT_SERIALIZED_ROWS.with(|c| c.set(0));
@@ -3473,23 +3411,14 @@ mod tests {
                         None,
                         &HashMap::new(),
                     )
-                    .expect("persist_checkpoint with multi-pass prepared tree");
+                    .expect("");
                 let serialized = super::impl_pages::CHECKPOINT_SERIALIZED_ROWS.with(|c| c.get());
-                assert!(
-                    serialized < 500,
-                    "final cut must accept staged multi-pass tree with zero full table rebuild (only small system rows); serialized={serialized}"
-                );
+                assert!(serialized < 500);
 
                 let tel = store.paced_primary_telemetry();
-                assert!(
-                    tel.catchup_passes >= 3,
-                    "expected >= 3 off-lock catch-up passes, got {tel:?}"
-                );
-                assert!(
-                    tel.catchup_rows_applied >= (pass0_rows + pass1_rows + pass2_rows) as u64,
-                    "expected >= 23,000 catch-up rows applied, got {tel:?}"
-                );
-                assert_eq!(tel.cut_accepted, 1, "expected 1 accepted cut, got {tel:?}");
+                assert!(tel.catchup_passes >= 3);
+                assert!(tel.catchup_rows_applied >= (pass0_rows + pass1_rows + pass2_rows) as u64);
+                assert_eq!(tel.cut_accepted, 1);
                 assert_eq!(tel.cut_aborted_delta_limit, 0);
                 assert_eq!(tel.cut_aborted_journal_lost, 0);
             }
@@ -3516,7 +3445,7 @@ mod tests {
                 tail.result.records[0].get("val"),
                 Some(&Value::text(format!("v-{}", total_inserted - 1)))
             );
-            reopened.checkpoint().expect("checkpoint reopened");
+            reopened.checkpoint().expect("");
             drop(reopened);
 
             assert_scrub_clean(&path, "m14 stage1 multi-pass off-lock catch-up");
@@ -3526,7 +3455,7 @@ mod tests {
     #[test]
     fn m14_stage1_single_interval_overflow_aborts_safely_and_reclaims_pages() {
         run_with_server_stack(|| {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let path = dir.path().join("m14_stage1_overflow.rdb");
             let initial_rows = 33_000i64;
             let burst_rows = 17_000i64;
@@ -3550,21 +3479,13 @@ mod tests {
                 });
 
                 let store = rt.db().store();
-                let prepared = store
-                    .prepare_paced_primary(32 * 1024 * 1024)
-                    .expect("prepare_paced_primary returns Ok(None) on single-interval overflow");
+                let prepared = store.prepare_paced_primary(32 * 1024 * 1024).expect("");
                 drop(hook);
-                assert!(
-                    prepared.is_none(),
-                    "single 17,000-ID interval must fail closed instead of publishing partial tree"
-                );
+                assert!(prepared.is_none());
                 let tel = store.paced_primary_telemetry();
-                assert!(
-                    tel.cut_aborted_delta_limit >= 1 || tel.cut_aborted_journal_lost >= 1,
-                    "expected abort telemetry counter, got {tel:?}"
-                );
+                assert!(tel.cut_aborted_delta_limit >= 1 || tel.cut_aborted_journal_lost >= 1);
                 assert!(tel.last_fallback_reason.is_some());
-                rt.checkpoint().expect("fallback authoritative checkpoint");
+                rt.checkpoint().expect("");
             }
             let reopened = open_disk_runtime(&path);
             let cnt = reopened.exec("SELECT COUNT(*) AS c FROM overflow_tbl");
@@ -3572,7 +3493,7 @@ mod tests {
                 cnt.result.records[0].get("c"),
                 Some(&Value::Integer(initial_rows + burst_rows))
             );
-            reopened.checkpoint().expect("checkpoint reopened");
+            reopened.checkpoint().expect("");
             drop(reopened);
 
             assert_scrub_clean(&path, "m14 stage1 overflow fallback reclamation");
@@ -3582,7 +3503,7 @@ mod tests {
     #[test]
     fn staged_bulk_checkpoint_coalesces_publications_and_scrubs_clean() {
         run_with_server_stack(|| {
-            let dir = tempfile::tempdir().expect("invariant: create temp dir");
+            let dir = tempfile::tempdir().expect("");
             let path = dir.path().join("coalesced_bulk.rdb");
             let total_rows = 24_576i64;
             let pad = "p".repeat(800);
@@ -3592,11 +3513,11 @@ mod tests {
                 rt.execute_query(
                     "CREATE TABLE bulk_stage (id INTEGER PRIMARY KEY, grp INTEGER, bucket INTEGER, payload TEXT)",
                 )
-                .expect("invariant: create bulk_stage");
+                .expect("");
                 rt.execute_query("CREATE INDEX idx_bulk_grp ON bulk_stage (grp)")
-                    .expect("invariant: create grp index");
+                    .expect("");
                 rt.execute_query("CREATE INDEX idx_bulk_bucket ON bulk_stage (bucket)")
-                    .expect("invariant: create bucket index");
+                    .expect("");
 
                 let ids: Vec<i64> = (0..total_rows).collect();
                 for chunk in ids.chunks(512) {
@@ -3608,26 +3529,17 @@ mod tests {
                     rt.execute_query(&format!(
                         "INSERT INTO bulk_stage (id, grp, bucket, payload) VALUES {values}"
                     ))
-                    .expect("invariant: seed bulk_stage chunk");
+                    .expect("");
                 }
                 let store = rt.db().store();
-                assert!(
-                    !store
-                        .get_collection("bulk_stage")
-                        .expect("invariant: bulk_stage exists")
-                        .has_backing(),
-                    "bulk_stage should still be uncheckpointed before prepare_paced_primary"
-                );
+                assert!(!store.get_collection("bulk_stage").expect("").has_backing());
                 STAGED_PUBLICATIONS.with(|count| count.set(0));
                 let prepared = store
                     .prepare_paced_primary(16 * 1024 * 1024)
-                    .expect("invariant: prepare_paced_primary")
-                    .expect("invariant: bulk_stage staged");
+                    .expect("")
+                    .expect("");
                 let publications = STAGED_PUBLICATIONS.with(std::cell::Cell::get);
-                assert!(
-                    (1..=3).contains(&publications),
-                    "expected ~22 MiB primary + indexes to coalesce into <= 3 publish_staged waves, got {publications}"
-                );
+                assert!((1..=3).contains(&publications));
                 assert!(prepared.get("bulk_stage").is_some());
 
                 store
@@ -3638,34 +3550,29 @@ mod tests {
                         None,
                         &HashMap::new(),
                     )
-                    .expect("invariant: persist_checkpoint with coalesced staged tree");
-                rt.graceful_shutdown(false)
-                    .expect("invariant: graceful shutdown");
+                    .expect("");
+                rt.graceful_shutdown(false).expect("");
             }
             {
                 let reopened = open_disk_runtime(&path);
                 let cnt = reopened
                     .execute_query("SELECT COUNT(*) AS c FROM bulk_stage")
-                    .expect("invariant: count after reopen");
+                    .expect("");
                 assert_eq!(
                     cnt.result.records[0].get("c"),
                     Some(&Value::Integer(total_rows))
                 );
                 let grp_rows = reopened
                     .execute_query("SELECT id FROM bulk_stage WHERE grp = 7")
-                    .expect("invariant: grp secondary index query");
+                    .expect("");
                 assert_eq!(grp_rows.result.records.len(), (total_rows / 32) as usize);
                 let bucket_rows = reopened
                     .execute_query("SELECT id FROM bulk_stage WHERE bucket = 13")
-                    .expect("invariant: bucket secondary index query");
+                    .expect("");
                 assert_eq!(bucket_rows.result.records.len(), (total_rows / 64) as usize);
-                let findings = reopened
-                    .verify_persisted_indexes("bulk_stage")
-                    .expect("invariant: verify persisted indexes");
-                assert!(findings.is_empty(), "index parity findings: {findings:?}");
-                reopened
-                    .graceful_shutdown(false)
-                    .expect("invariant: shutdown reopened");
+                let findings = reopened.verify_persisted_indexes("bulk_stage").expect("");
+                assert!(findings.is_empty());
+                reopened.graceful_shutdown(false).expect("");
             }
             assert_scrub_clean(&path, "coalesced staged bulk checkpoint");
         });
@@ -3674,7 +3581,7 @@ mod tests {
     #[test]
     fn staged_index_spill_coalesces_inside_primary_wave_and_reopens_clean() {
         run_with_server_stack(|| {
-            let dir = tempfile::tempdir().expect("invariant: create temp dir");
+            let dir = tempfile::tempdir().expect("");
             let path = dir.path().join("coalesced_spill.rdb");
             let total_rows = 25_000i64;
 
@@ -3683,13 +3590,13 @@ mod tests {
                 rt.execute_query(
                     "CREATE TABLE spill_stage (id INTEGER PRIMARY KEY, grp INTEGER, bucket INTEGER, tag TEXT)",
                 )
-                .expect("invariant: create spill_stage");
+                .expect("");
                 rt.execute_query("CREATE INDEX idx_spill_grp ON spill_stage (grp)")
-                    .expect("invariant: create grp index");
+                    .expect("");
                 rt.execute_query("CREATE INDEX idx_spill_bucket ON spill_stage (bucket)")
-                    .expect("invariant: create bucket index");
+                    .expect("");
                 rt.execute_query("CREATE INDEX idx_spill_tag ON spill_stage (tag)")
-                    .expect("invariant: create tag index");
+                    .expect("");
 
                 let ids: Vec<i64> = (0..total_rows).collect();
                 for chunk in ids.chunks(512) {
@@ -3708,19 +3615,16 @@ mod tests {
                     rt.execute_query(&format!(
                         "INSERT INTO spill_stage (id, grp, bucket, tag) VALUES {values}"
                     ))
-                    .expect("invariant: seed spill_stage chunk");
+                    .expect("");
                 }
                 let store = rt.db().store();
                 STAGED_PUBLICATIONS.with(|count| count.set(0));
                 let prepared = store
                     .prepare_paced_primary(2 * 1024 * 1024)
-                    .expect("invariant: prepare_paced_primary with tight spill budget")
-                    .expect("invariant: spill_stage staged");
+                    .expect("")
+                    .expect("");
                 let publications = STAGED_PUBLICATIONS.with(std::cell::Cell::get);
-                assert!(
-                    (1..=4).contains(&publications),
-                    "expected tight-budget spilled index staging to coalesce into <= 4 publications, got {publications}"
-                );
+                assert!((1..=4).contains(&publications));
                 assert!(prepared.get("spill_stage").is_some());
 
                 store
@@ -3731,34 +3635,29 @@ mod tests {
                         None,
                         &HashMap::new(),
                     )
-                    .expect("invariant: persist_checkpoint with spilled indexes");
-                rt.graceful_shutdown(false)
-                    .expect("invariant: graceful shutdown");
+                    .expect("");
+                rt.graceful_shutdown(false).expect("");
             }
             {
                 let reopened = open_disk_runtime(&path);
                 let cnt = reopened
                     .execute_query("SELECT COUNT(*) AS c FROM spill_stage")
-                    .expect("invariant: count spill_stage");
+                    .expect("");
                 assert_eq!(
                     cnt.result.records[0].get("c"),
                     Some(&Value::Integer(total_rows))
                 );
                 let by_tag = reopened
                     .execute_query("SELECT id FROM spill_stage WHERE tag = 'tag-012345'")
-                    .expect("invariant: tag index lookup");
+                    .expect("");
                 assert_eq!(by_tag.result.records.len(), 1);
                 assert_eq!(
                     by_tag.result.records[0].get("id"),
                     Some(&Value::Integer(12_345))
                 );
-                let findings = reopened
-                    .verify_persisted_indexes("spill_stage")
-                    .expect("invariant: verify spilled persisted indexes");
-                assert!(findings.is_empty(), "spilled index findings: {findings:?}");
-                reopened
-                    .graceful_shutdown(false)
-                    .expect("invariant: shutdown reopened");
+                let findings = reopened.verify_persisted_indexes("spill_stage").expect("");
+                assert!(findings.is_empty());
+                reopened.graceful_shutdown(false).expect("");
             }
             assert_scrub_clean(&path, "coalesced spilled index staging");
         });

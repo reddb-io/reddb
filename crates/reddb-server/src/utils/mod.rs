@@ -63,11 +63,7 @@ mod tests {
             "https://images.example:8443#made-up@other",
             "images.example:8443/made-up",
         ] {
-            assert_eq!(
-                server_of_address(address),
-                "images.example:8443",
-                "{address}"
-            );
+            assert_eq!(server_of_address(address), "images.example:8443");
         }
     }
 
@@ -91,7 +87,7 @@ mod tests {
                     .to_ascii_lowercase()
                     .contains(&word.to_ascii_lowercase());
                 let found = contains_ascii_ci(text.as_bytes(), word.as_bytes());
-                assert_eq!(found, plain, "{word:?} in {text:?}");
+                assert_eq!(found, plain);
             }
         }
     }

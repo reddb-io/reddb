@@ -47,7 +47,7 @@ struct Server {
 }
 
 fn server(login_on: bool, role: Option<Role>, setup: &[&str]) -> Server {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in setup {
         runtime.execute_query(sql).expect(sql);
     }
@@ -61,14 +61,14 @@ fn server(login_on: bool, role: Option<Role>, setup: &[&str]) -> Server {
         }));
         runtime.set_auth_store(Arc::clone(&store));
         if let Some(role) = role {
-            store.create_user("user", "password", role).expect("user");
-            let session = store.authenticate("user", "password").expect("login");
+            store.create_user("user", "password", role).expect("");
+            let session = store.authenticate("user", "password").expect("");
             login = format!("Authorization: Bearer {}\r\n", session.token);
         }
         server = server.with_auth(store);
     }
-    let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
-    let address = listener.local_addr().expect("address");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let address = listener.local_addr().expect("");
     server.serve_in_background_on(listener);
     Server {
         runtime,
@@ -79,23 +79,20 @@ fn server(login_on: bool, role: Option<Role>, setup: &[&str]) -> Server {
 
 impl Server {
     fn send(&self, method: &str, path: &str, body: &str) -> String {
-        let mut stream = TcpStream::connect(self.address).expect("connect");
+        let mut stream = TcpStream::connect(self.address).expect("");
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
-            .expect("timeout");
+            .expect("");
         write!(
             stream,
             "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             self.login,
             body.len()
         )
-        .expect("send");
+        .expect("");
         let mut answer = String::new();
-        stream.read_to_string(&mut answer).expect("answer");
-        assert!(
-            self.login.is_empty() || !answer.starts_with("HTTP/1.1 401"),
-            "the login is not accepted: {answer}"
-        );
+        stream.read_to_string(&mut answer).expect("");
+        assert!(self.login.is_empty() || !answer.starts_with("HTTP/1.1 401"));
         answer
     }
 
@@ -143,28 +140,16 @@ fn check_admin_policies(login_on: bool, role: Option<Role>, limited: bool) {
 
     for collection in COLLECTIONS {
         let answer = server.scan(collection);
-        assert_eq!(
-            answer.contains("hidden"),
-            !limited,
-            "{who}: scan of {collection}: {answer}"
-        );
+        assert_eq!(answer.contains("hidden"), !limited);
     }
     for sql in READS {
         let answer = server.query(sql);
-        assert_eq!(
-            answer.contains("hidden"),
-            !limited,
-            "{who}: {sql}: {answer}"
-        );
+        assert_eq!(answer.contains("hidden"), !limited);
     }
     for (collection, sql) in WRITES {
         let before = server.stored(collection);
         let answer = server.query(sql);
-        assert_eq!(
-            server.stored(collection) == before,
-            limited,
-            "{who}: {sql}: {answer}"
-        );
+        assert_eq!(server.stored(collection) == before, limited);
     }
 }
 
@@ -199,7 +184,7 @@ fn a_policy_for_everyone_admits_a_request_without_a_login() {
         ],
     );
     let scan = server.scan("t");
-    assert!(scan.contains("shown") && !scan.contains("hidden"), "{scan}");
+    assert!(scan.contains("shown") && !scan.contains("hidden"));
     let admitted = server.query("INSERT INTO t (id, v) VALUES (2, 'new')");
     assert_eq!(server.stored("t").len(), 3, "{admitted}");
     let refused = server.query("INSERT INTO t (id, v) VALUES (8, 'new')");
@@ -222,10 +207,7 @@ fn a_policy_to_public_is_a_policy_for_everyone() {
         for role in [None, Some(Role::Write), Some(Role::Admin)] {
             let server = server(true, role, &setup);
             let scan = server.scan("t");
-            assert!(
-                scan.contains("shown") && !scan.contains("hidden"),
-                "{words}, {role:?}: {scan}"
-            );
+            assert!(scan.contains("shown") && !scan.contains("hidden"));
             let refused = server.query("INSERT INTO t (id, v) VALUES (8, 'new')");
             assert_eq!(server.stored("t").len(), 2, "{words}, {role:?}: {refused}");
             let admitted = server.query("INSERT INTO t (id, v) VALUES (2, 'new')");
@@ -249,19 +231,16 @@ fn a_request_without_a_login_cannot_choose_a_tenant() {
         "WITHIN TENANT 'acme' INSERT INTO bills (id, v) VALUES (2, 'new')",
     ] {
         let answer = limited.query(sql);
-        assert!(!answer.starts_with("HTTP/1.1 200"), "{sql}: {answer}");
+        assert!(!answer.starts_with("HTTP/1.1 200"));
     }
     let scan = limited.scan("bills");
-    assert!(!scan.contains("hidden"), "{scan}");
+    assert!(!scan.contains("hidden"));
     let refused = limited.query("INSERT INTO bills (id, org, v) VALUES (2, 'acme', 'new')");
     assert_eq!(limited.stored("bills").len(), 1, "{refused}");
     let none = limited.query("WITHIN TENANT NULL SELECT * FROM bills");
-    assert!(
-        none.starts_with("HTTP/1.1 200") && !none.contains("hidden"),
-        "{none}"
-    );
+    assert!(none.starts_with("HTTP/1.1 200") && !none.contains("hidden"));
 
     let open = server(false, None, &setup);
     let answer = open.query("WITHIN TENANT 'acme' SELECT * FROM bills");
-    assert!(answer.contains("hidden"), "{answer}");
+    assert!(answer.contains("hidden"));
 }

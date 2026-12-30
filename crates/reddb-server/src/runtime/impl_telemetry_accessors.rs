@@ -469,9 +469,9 @@ mod tests {
 
     #[test]
     fn metrics_show_the_disk_and_what_uses_it() {
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let path = folder.path().join("data.rdb");
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         for sql in [
             "CREATE TABLE t (id INTEGER)",
             "INSERT INTO t (id) VALUES (1)",
@@ -479,22 +479,22 @@ mod tests {
             runtime.execute_query(sql).expect(sql);
         }
         let export = reddb_file::layout::physical_export_data_path(&path, "monday");
-        std::fs::write(export, [0; 1000]).expect("export");
-        std::fs::write(folder.path().join("other.export.monday.rdb"), [0; 9]).expect("other");
-        std::fs::write(reddb_file::layout::logical_wal_path(&path), [0; 300]).expect("log");
+        std::fs::write(export, [0; 1000]).expect("");
+        std::fs::write(folder.path().join("other.export.monday.rdb"), [0; 9]).expect("");
+        std::fs::write(reddb_file::layout::logical_wal_path(&path), [0; 300]).expect("");
         let segments = reddb_file::layout::primary_replica_root(&path).join("wal");
-        std::fs::create_dir_all(&segments).expect("segments");
-        std::fs::write(segments.join("1"), [0; 40]).expect("segment");
+        std::fs::create_dir_all(&segments).expect("");
+        std::fs::write(segments.join("1"), [0; 40]).expect("");
 
         let metrics = crate::server::RedDBServer::new(runtime).handle_metrics();
-        let metrics = String::from_utf8(metrics.body.to_vec()).expect("text");
+        let metrics = String::from_utf8(metrics.body.to_vec()).expect("");
         let value = |name: &str| {
             metrics
                 .lines()
                 .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
-                .unwrap_or_else(|| panic!("{name} is missing in {metrics}"))
+                .unwrap_or_else(|| panic!("{name} {metrics}"))
                 .parse::<u64>()
-                .expect("number")
+                .expect("")
         };
         assert_eq!(value("reddb_disk_used_bytes{kind=\"exports\"}"), 1000);
         assert_eq!(
@@ -511,7 +511,7 @@ mod tests {
 
     #[test]
     fn a_database_above_its_size_limit_answers_507() {
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let runtime = RedDBRuntime::with_pool_and_limits(
             RedDBOptions::persistent(folder.path().join("data.rdb")),
             crate::runtime::ConnectionPoolConfig::default(),
@@ -520,14 +520,14 @@ mod tests {
                 ..Default::default()
             },
         )
-        .expect("runtime");
+        .expect("");
         runtime.exec("CREATE TABLE t (id INTEGER)");
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         let answer = crate::server::RedDBServer::new(runtime)
             .handle_query(br#"{"query":"INSERT INTO t (id) VALUES (1)"}"#.to_vec());
         let text = String::from_utf8_lossy(&answer.body);
-        assert_eq!(answer.status, 507, "{text}");
-        assert!(text.contains("max_db_size_bytes"), "{text}");
+        assert_eq!(answer.status, 507);
+        assert!(text.contains("max_db_size_bytes"));
     }
 
     #[test]
@@ -540,7 +540,7 @@ mod tests {
                 ..Default::default()
             },
         )
-        .expect("runtime");
+        .expect("");
         runtime.exec("CREATE TABLE t (id INTEGER)");
         let server = crate::server::RedDBServer::new(runtime);
         let insert = |rows: &str| {
@@ -550,7 +550,7 @@ mod tests {
         assert_eq!(insert("(1), (2)").status, 200);
         let answer = insert("(3), (4), (5)");
         let text = String::from_utf8_lossy(&answer.body);
-        assert_eq!(answer.status, 413, "{text}");
-        assert!(text.contains("max_batch_size"), "{text}");
+        assert_eq!(answer.status, 413);
+        assert!(text.contains("max_batch_size"));
     }
 }

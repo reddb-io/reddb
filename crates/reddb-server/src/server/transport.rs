@@ -176,8 +176,7 @@ impl HttpResponse {
     #[cfg(test)]
     pub(crate) fn to_http_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
-        self.write_to(&mut bytes)
-            .expect("writing to a Vec cannot fail");
+        self.write_to(&mut bytes).expect("");
         bytes
     }
 
@@ -294,8 +293,7 @@ mod transport_tests {
         let column = format!("{}column `email` of `docs`", crate::runtime::DENIED_COLUMN);
         assert_eq!(
             map_runtime_error(&RedDBError::Query(column.clone())),
-            (403, column),
-            "a refused column is named, so the caller can leave it out"
+            (403, column)
         );
         let shared = format!(
             "permission denied: `t` has row policies or tenancy{}",
@@ -310,8 +308,7 @@ mod transport_tests {
                 "parser input says denied by IAM policy".into()
             ))
             .0,
-            400,
-            "user-controlled query text must not be reclassified as authorization"
+            400
         );
         assert_eq!(
             map_runtime_error(&RedDBError::Query(
@@ -398,7 +395,7 @@ mod transport_tests {
         }
         impl Write for PartialWriter {
             fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-                panic!("response must use the vectored writer");
+                panic!();
             }
             fn flush(&mut self) -> io::Result<()> {
                 Ok(())
@@ -429,13 +426,8 @@ mod transport_tests {
             body_pointer: response.body.as_ptr(),
             saw_owned_body: false,
         };
-        response
-            .write_to(&mut writer)
-            .expect("interrupted and short writes are retried");
-        assert!(
-            writer.saw_owned_body,
-            "transport borrows the admitted body allocation"
-        );
+        response.write_to(&mut writer).expect("");
+        assert!(writer.saw_owned_body);
         assert_eq!(writer.value, response.to_http_bytes());
         assert!(writer.value.ends_with(&response.body));
     }
@@ -448,10 +440,7 @@ mod transport_tests {
         let resp = json_ok("hello").with_header("Strict-Transport-Security", value);
         let bytes = resp.to_http_bytes();
         let head = String::from_utf8_lossy(&bytes);
-        assert!(
-            head.contains("\r\nStrict-Transport-Security: max-age=31536000\r\n"),
-            "expected guard-validated header in wire output, got: {head}"
-        );
+        assert!(head.contains("\r\nStrict-Transport-Security: max-age=31536000\r\n"));
         assert!(head.starts_with("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"));
         assert_eq!(head.matches("\r\n\r\n").count(), 1);
     }
@@ -469,10 +458,7 @@ mod transport_tests {
     #[test]
     fn to_http_bytes_always_emits_permissive_cors() {
         let head = String::from_utf8_lossy(&json_ok("hi").to_http_bytes()).into_owned();
-        assert!(
-            head.contains("\r\nAccess-Control-Allow-Origin: *\r\n"),
-            "got: {head}"
-        );
+        assert!(head.contains("\r\nAccess-Control-Allow-Origin: *\r\n"));
         assert!(head.contains(
             "\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n"
         ));

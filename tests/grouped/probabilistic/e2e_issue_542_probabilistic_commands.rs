@@ -9,7 +9,7 @@ use reddb_types::Value;
 fn bool_value(row: &UnifiedRecord, column: &str) -> bool {
     match row.get(column) {
         Some(Value::Boolean(value)) => *value,
-        other => panic!("expected bool column {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -56,15 +56,11 @@ fn select_star_from_hll_sketch_or_filter_returns_guided_error() {
             .execute_query(sql)
             .expect_err(&format!("SELECT * from {collection} should be rejected"));
         let message = format!("{err:?}");
-        assert!(
-            message.contains(collection),
-            "error for {sql:?} should name the collection, got: {message}"
-        );
+        assert!(message.contains(collection));
         assert!(
             message.contains("SELECT CARDINALITY")
                 && message.contains("FREQ(")
-                && message.contains("CONTAINS("),
-            "error for {sql:?} should point at SELECT CARDINALITY / FREQ(...) / CONTAINS(...), got: {message}"
+                && message.contains("CONTAINS(")
         );
     }
 }
@@ -76,10 +72,5 @@ fn runtime_error_message_for_star_select_names_correct_command_forms() {
 
     let err = rt.exec_err("SELECT * FROM visitors");
     let message = format!("{err:?}");
-    assert!(
-        message.contains(
-            "supports SELECT CARDINALITY, FREQ(...), or CONTAINS(...) read forms"
-        ),
-        "error message must spell out the read forms verbatim so callers can copy-paste; got: {message}"
-    );
+    assert!(message.contains("supports SELECT CARDINALITY, FREQ(...), or CONTAINS(...) read forms"));
 }

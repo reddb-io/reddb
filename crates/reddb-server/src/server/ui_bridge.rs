@@ -581,10 +581,7 @@ mod tests {
     fn unsupported_scheme_error_names_supported_set() {
         let err = classify_ui_target("mongodb://host").unwrap_err();
         for scheme in ["file://", "red://", "reds://", "red+ws://", "red+wss://"] {
-            assert!(
-                err.contains(scheme),
-                "error must mention {scheme}: got: {err}"
-            );
+            assert!(err.contains(scheme));
         }
     }
 
@@ -594,8 +591,7 @@ mod tests {
         let out = inject_ws_url_config(html, "wss://host:443/redwire");
         let s = String::from_utf8(out).unwrap();
         assert!(
-            s.contains("<script>window.REDDB_WS_URL=\"wss://host:443/redwire\";</script></head>"),
-            "snippet must appear before </head>: {s}"
+            s.contains("<script>window.REDDB_WS_URL=\"wss://host:443/redwire\";</script></head>")
         );
     }
 
@@ -604,7 +600,7 @@ mod tests {
         let html = b"<html><body>no head close</body></html>".to_vec();
         let orig = html.clone();
         let out = inject_ws_url_config(html, "wss://host/redwire");
-        assert_eq!(out, orig, "html without </head> must be returned unchanged");
+        assert_eq!(out, orig);
     }
 
     #[test]

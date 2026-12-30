@@ -1400,7 +1400,7 @@ mod tests {
             &cols,
             CopyOptions::defaults_for(CopyFormat::Csv),
         )
-        .expect("valid CSV");
+        .expect("");
         assert_eq!(rows[0], [Value::text("1"), Value::Null, Value::text("")]);
         assert_eq!(
             rows[1],
@@ -1416,7 +1416,7 @@ mod tests {
                 &[("a", None)],
                 CopyOptions::defaults_for(CopyFormat::Csv)
             )
-            .expect("quoted data and legacy end marker"),
+            .expect(""),
             vec![vec![Value::text("\\.")]],
         );
         assert!(decode_with(
@@ -1445,8 +1445,8 @@ mod tests {
             b"42\thello\\tworld\\n",
             b"line2\tt\t\\N\n99\tback\\\\slash\tf\t\\x41\\102\n\\.\n",
         ];
-        let rows = decode_with(chunks, &cols, CopyOptions::defaults_for(CopyFormat::Text))
-            .expect("valid text COPY");
+        let rows =
+            decode_with(chunks, &cols, CopyOptions::defaults_for(CopyFormat::Text)).expect("");
         assert_eq!(rows.len(), 2);
         assert_eq!(
             rows[0],
@@ -1476,7 +1476,7 @@ mod tests {
             options,
         })) = parse("COPY public.ledger (id, amount) FROM STDIN;")
         else {
-            panic!("expected default text COPY");
+            panic!();
         };
         assert_eq!(table, "ledger");
         assert_eq!(columns, vec!["id", "amount"]);
@@ -1487,7 +1487,7 @@ mod tests {
         let Some(Ok(CopyCommand::Import { options, .. })) =
             parse("COPY ledger FROM STDIN (FORMAT csv, HEADER true, DELIMITER ';', NULL 'NULL')")
         else {
-            panic!("expected CSV COPY with parenthesized options");
+            panic!();
         };
         assert_eq!(options.format, CopyFormat::Csv);
         assert!(options.header);
@@ -1497,7 +1497,7 @@ mod tests {
         let Some(Ok(CopyCommand::Import { options, .. })) =
             parse("COPY ledger FROM STDIN WITH CSV HEADER DELIMITER '|' NULL 'NA'")
         else {
-            panic!("expected legacy CSV COPY");
+            panic!();
         };
         assert_eq!(options.format, CopyFormat::Csv);
         assert!(options.header);
@@ -1519,7 +1519,7 @@ mod tests {
         let mut opts = CopyOptions::defaults_for(CopyFormat::Csv);
         opts.header = true;
         let chunks: &[&[u8]] = &[b"id,body\r\n1,\"hel", b"lo\"\"w", b"orld\"\r\n2,plain\n"];
-        let rows = decode_with(chunks, &cols, opts).expect("valid split CSV");
+        let rows = decode_with(chunks, &cols, opts).expect("");
         assert_eq!(rows.len(), 2);
         assert_eq!(
             rows[0],
@@ -1548,7 +1548,7 @@ mod tests {
 
     #[tokio::test]
     async fn pgwire_copy_from_stdin_text_csv_copyfail_and_error_drain() {
-        let rt = std::sync::Arc::new(RedDBRuntime::in_memory().expect("in_memory"));
+        let rt = std::sync::Arc::new(RedDBRuntime::in_memory().expect(""));
         rt.exec("CREATE TABLE ledger (id BIGINT PRIMARY KEY, label TEXT NOT NULL, active BOOLEAN)");
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let rt_clone = std::sync::Arc::clone(&rt);
@@ -1562,7 +1562,7 @@ mod tests {
             .await
         });
         let (tag, _) = read_backend_tag_and_body(&mut client).await;
-        assert_eq!(tag, b'G', "server must send CopyInResponse");
+        assert_eq!(tag, b'G');
         write_client_frame(&mut client, b'd', b"1\talpha\\t1\tt\n2\tbe").await;
         write_client_frame(&mut client, b'd', b"ta\t\\N\n").await;
         write_client_frame(&mut client, b'c', b"").await;
@@ -1597,7 +1597,7 @@ mod tests {
         write_client_frame(&mut client, b'd', b"99\tshould_abort\tt\n").await;
         write_client_frame(&mut client, b'f', b"client aborted\0").await;
         let (tag, body) = read_backend_tag_and_body(&mut client).await;
-        assert_eq!(tag, b'E', "CopyFail must yield ErrorResponse");
+        assert_eq!(tag, b'E');
         assert!(String::from_utf8_lossy(&body).contains("57014"));
         assert!(handle_task.await.unwrap().unwrap());
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
@@ -1610,10 +1610,7 @@ mod tests {
         write_client_frame(&mut client, b'd', b"102\ttrailing_after_err\tf\n").await;
         write_client_frame(&mut client, b'c', b"").await;
         let (tag, body) = read_backend_tag_and_body(&mut client).await;
-        assert_eq!(
-            tag, b'E',
-            "malformed row must yield ErrorResponse after drain"
-        );
+        assert_eq!(tag, b'E');
         assert!(String::from_utf8_lossy(&body).contains("22P04"));
         assert!(handle_task.await.unwrap().unwrap());
         let res = rt.exec("SELECT id, label, active FROM ledger ORDER BY id ASC");
@@ -1643,7 +1640,7 @@ mod tests {
             &cols,
             opts,
         )
-        .expect("PG 18 CSV ESCAPE semantics");
+        .expect("");
         assert_eq!(rows[0], vec![Value::Integer(1), Value::text("literal!x")]);
         assert_eq!(rows[1], vec![Value::Integer(2), Value::text("a\"b")]);
         assert_eq!(rows[2], vec![Value::Integer(3), Value::text("a!b")]);
@@ -1670,7 +1667,7 @@ mod tests {
             &cols,
             opts,
         )
-        .expect("PG 18 text custom DELIMITER semantics");
+        .expect("");
         assert_eq!(
             rows[0],
             vec![
@@ -1695,7 +1692,7 @@ mod tests {
 
     #[tokio::test]
     async fn pgwire_copy_round_trip_custom_text_delimiter_and_csv_escape() {
-        let rt = std::sync::Arc::new(RedDBRuntime::in_memory().expect("in_memory"));
+        let rt = std::sync::Arc::new(RedDBRuntime::in_memory().expect(""));
         rt.exec("CREATE TABLE items (id BIGINT PRIMARY KEY, status TEXT, note TEXT)");
         rt.exec(
             "INSERT INTO items (id, status, note) VALUES \
@@ -1722,18 +1719,14 @@ mod tests {
             match tag {
                 b'd' => wire_payload.extend_from_slice(&body),
                 b'c' => break,
-                other => panic!("unexpected tag {other}"),
+                other => panic!("{other}"),
             }
         }
         let (tag, body) = read_backend_tag_and_body(&mut client).await;
         assert_eq!(tag, b'C');
         assert_eq!(&body, b"COPY 3\0");
         assert!(export_task.await.unwrap().unwrap());
-        assert!(
-            String::from_utf8_lossy(&wire_payload).contains("azul\\|verde"),
-            "TEXT export with DELIMITER '|' must escape '|' as '\\|': {:?}",
-            String::from_utf8_lossy(&wire_payload)
-        );
+        assert!(String::from_utf8_lossy(&wire_payload).contains("azul\\|verde"));
 
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let rt_clone = std::sync::Arc::clone(&rt);

@@ -665,7 +665,7 @@ mod tests {
         let result = transport
             .query_with_options("SELECT 1", QueryOptions::local())
             .await
-            .expect("local consistency is supported");
+            .expect("");
         assert_eq!(result.statement, "SELECT 1");
         assert!(transport.queried.load(Ordering::Acquire));
     }

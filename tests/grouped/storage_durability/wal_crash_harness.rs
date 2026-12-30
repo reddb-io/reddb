@@ -63,14 +63,9 @@ fn wal_crash_strict_commits_survive_drop() {
     }
 
     let reopened = UnifiedStore::open_with_config(&path, grouped_config()).unwrap();
-    let mgr = reopened
-        .get_collection("t")
-        .expect("t must be recovered from WAL");
+    let mgr = reopened.get_collection("t").expect("");
     let recovered = mgr.query_all(|_| true).len();
-    assert_eq!(
-        recovered, 50,
-        "Strict mode: every committed insert must survive a drop (got {recovered})"
-    );
+    assert_eq!(recovered, 50);
 }
 
 #[test]
@@ -86,12 +81,9 @@ fn wal_crash_grouped_commits_survive_after_force_sync() {
         }
     }
     let reopened = UnifiedStore::open_with_config(&path, grouped_config()).unwrap();
-    let mgr = reopened.get_collection("t").expect("collection recovered");
+    let mgr = reopened.get_collection("t").expect("");
     let recovered = mgr.query_all(|_| true).len();
-    assert_eq!(
-        recovered, 40,
-        "Grouped reopen must see all strict-durable prefix writes (got {recovered})"
-    );
+    assert_eq!(recovered, 40);
 }
 
 #[test]
@@ -106,14 +98,10 @@ fn wal_crash_fdatasync_eligible_commit_survives_drop() {
     }
 
     let reopened = UnifiedStore::open_with_config(&path, grouped_config()).unwrap();
-    let mgr = reopened.get_collection("t").expect("collection recovered");
+    let mgr = reopened.get_collection("t").expect("");
     let recovered = mgr.query_all(|_| true);
-    assert_eq!(recovered.len(), 1, "fdatasync-path commit must recover");
-    assert_eq!(
-        recovered[0].id.raw(),
-        1,
-        "recovered row must be the committed fdatasync-path row"
-    );
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].id.raw(), 1);
 }
 
 #[test]
@@ -140,13 +128,9 @@ fn wal_crash_concurrent_writers_consistent_recovery() {
     }
 
     let reopened = UnifiedStore::open_with_config(&path, grouped_config()).unwrap();
-    let mgr = reopened.get_collection("t").expect("collection recovered");
+    let mgr = reopened.get_collection("t").expect("");
     let recovered = mgr.query_all(|_| true).len();
-    assert_eq!(
-        recovered,
-        4 * 25,
-        "All 4 workers × 25 inserts must recover (got {recovered})"
-    );
+    assert_eq!(recovered, 4 * 25);
     let mut seen_ids = std::collections::HashSet::new();
     mgr.for_each_entity(|entity| {
         seen_ids.insert(entity.id.raw());
@@ -155,10 +139,7 @@ fn wal_crash_concurrent_writers_consistent_recovery() {
     for worker in 0..4u64 {
         for i in 0..25u64 {
             let expected = worker * 1000 + i + 1;
-            assert!(
-                seen_ids.contains(&expected),
-                "id {expected} missing after concurrent recovery"
-            );
+            assert!(seen_ids.contains(&expected));
         }
     }
 }
@@ -187,21 +168,13 @@ fn wal_crash_append_is_monotonic_under_contention() {
     }
 
     let reopened = UnifiedStore::open_with_config(&path, grouped_config()).unwrap();
-    let mgr = reopened.get_collection("t").expect("collection recovered");
+    let mgr = reopened.get_collection("t").expect("");
     let recovered = mgr.query_all(|_| true).len();
-    assert_eq!(
-        recovered,
-        16 * 100,
-        "All 16 × 100 inserts must recover under contention (got {recovered})"
-    );
+    assert_eq!(recovered, 16 * 100);
 
     let mut seen = std::collections::HashSet::new();
     mgr.for_each_entity(|e| {
-        assert!(
-            seen.insert(e.id.raw()),
-            "duplicate id {} — LSN ordering violated",
-            e.id.raw()
-        );
+        assert!(seen.insert(e.id.raw()));
         true
     });
 }
@@ -231,8 +204,5 @@ fn wal_crash_reopen_is_idempotent() {
             .unwrap_or(0)
     };
     assert_eq!(count_after_first, 20);
-    assert_eq!(
-        count_after_first, count_after_second,
-        "reopening twice must not duplicate or drop rows"
-    );
+    assert_eq!(count_after_first, count_after_second);
 }

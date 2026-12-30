@@ -6543,7 +6543,7 @@ mod tests {
 
     impl Read for OneReadThenPanic {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            assert!(!self.emitted, "restore input was read eagerly");
+            assert!(!self.emitted);
             let line = b"{\"collection\":\"items\",\"fields\":{\"id\":\"1\"}}\n";
             assert!(buf.len() >= line.len());
             buf[..line.len()].copy_from_slice(line);
@@ -6558,7 +6558,7 @@ mod tests {
         let mut lines = restore_input_lines(reader);
 
         assert_eq!(
-            lines.next().expect("first line").expect("read line"),
+            lines.next().expect("").expect(""),
             r#"{"collection":"items","fields":{"id":"1"}}"#,
         );
     }
@@ -6732,7 +6732,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         let parser =
             cli::schema::SchemaParser::new(cli::commands::flags_for_command(Some("query")));
         let result = parser.parse(&tokens);
-        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(result.errors.is_empty());
         assert_eq!(
             result.flags.get("path").unwrap().as_str_value(),
             "/tmp/data.rdb"
@@ -6851,8 +6851,8 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
 
         let err = resolve_mcp_client_options(&flags).unwrap_err();
 
-        assert!(err.contains("bearer token requires TLS"), "{err}");
-        assert!(!err.contains("secret-token-1"), "{err}");
+        assert!(err.contains("bearer token requires TLS"));
+        assert!(!err.contains("secret-token-1"));
     }
 
     #[test]
@@ -6864,8 +6864,8 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
 
         let err = resolve_mcp_client_options(&flags).unwrap_err();
 
-        assert!(err.contains("API key requires TLS"), "{err}");
-        assert!(!err.contains("secret-api-key"), "{err}");
+        assert!(err.contains("API key requires TLS"));
+        assert!(!err.contains("secret-api-key"));
     }
 
     #[test]
@@ -6884,12 +6884,9 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
 
         let err = validate_mcp_remote_connect(&mut options).unwrap_err();
 
-        assert!(
-            err.contains("HTTP Basic authentication is not supported"),
-            "{err}"
-        );
-        assert!(!err.contains("alice"), "{err}");
-        assert!(!err.contains("secret"), "{err}");
+        assert!(err.contains("HTTP Basic authentication is not supported"));
+        assert!(!err.contains("alice"));
+        assert!(!err.contains("secret"));
     }
 
     #[test]
@@ -6900,7 +6897,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
             true,
             reddb_client::redwire::Auth::Anonymous,
         );
-        assert!(secure.tls.is_some(), "reds:// must install a TLS config");
+        assert!(secure.tls.is_some());
 
         let cleartext = mcp_redwire_connect_options(
             "localhost".to_string(),
@@ -6908,10 +6905,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
             false,
             reddb_client::redwire::Auth::Anonymous,
         );
-        assert!(
-            cleartext.tls.is_none(),
-            "red:// must remain explicit plaintext"
-        );
+        assert!(cleartext.tls.is_none());
     }
 
     #[test]
@@ -6920,7 +6914,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
 
         let error = resolve_mcp_client_options(&flags).unwrap_err();
 
-        assert!(error.contains("remote MCP requires credentials"), "{error}");
+        assert!(error.contains("remote MCP requires credentials"));
     }
 
     fn assert_anonymous_remote_mcp_tools_are_denied(tool_names: &[&str]) {
@@ -6948,11 +6942,10 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
             let response =
                 server.handle_tools_call(Some(&reddb::json::Value::Number(1.0)), Some(&params));
             let parsed: reddb::json::Value = reddb::json::from_str(&response).unwrap();
-            let result = parsed.get("result").expect("MCP result");
+            let result = parsed.get("result").expect("");
             assert_eq!(
                 result.get("isError").and_then(reddb::json::Value::as_bool),
-                Some(true),
-                "anonymous remote call unexpectedly reached {tool_name}: {response}"
+                Some(true)
             );
             let text = result
                 .get("content")
@@ -6960,26 +6953,23 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
                 .and_then(|content| content.first())
                 .and_then(|item| item.get("text"))
                 .and_then(reddb::json::Value::as_str)
-                .expect("MCP error text");
-            assert!(
-                text.contains("remote MCP requires credentials"),
-                "unexpected denial for {tool_name}: {text}"
-            );
+                .expect("");
+            assert!(text.contains("remote MCP requires credentials"));
         }
     }
 
     fn remote_mcp_http_server(
         response_body: &'static str,
     ) -> (String, mpsc::Receiver<String>, thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind remote MCP fixture");
-        let address = listener.local_addr().expect("remote MCP fixture address");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("");
+        let address = listener.local_addr().expect("");
         let (request_tx, request_rx) = mpsc::channel();
         let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept remote MCP request");
+            let (mut stream, _) = listener.accept().expect("");
             let mut request = Vec::new();
             let mut buffer = [0_u8; 4096];
             loop {
-                let read = stream.read(&mut buffer).expect("read remote MCP request");
+                let read = stream.read(&mut buffer).expect("");
                 if read == 0 {
                     break;
                 }
@@ -6994,7 +6984,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
                     .find_map(|line| {
                         let (name, value) = line.split_once(':')?;
                         name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse::<usize>().expect("content length"))
+                            .then(|| value.trim().parse::<usize>().expect(""))
                     })
                     .unwrap_or(0);
                 if request.len() >= header_end + 4 + content_length {
@@ -7002,16 +6992,14 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
                 }
             }
             request_tx
-                .send(String::from_utf8(request).expect("UTF-8 remote MCP request"))
-                .expect("capture remote MCP request");
+                .send(String::from_utf8(request).expect(""))
+                .expect("");
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 response_body.len(),
                 response_body
             );
-            stream
-                .write_all(response.as_bytes())
-                .expect("write remote MCP response");
+            stream.write_all(response.as_bytes()).expect("");
         });
         (format!("http://{address}"), request_rx, handle)
     }
@@ -7039,7 +7027,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         ]);
         let response =
             server.handle_tools_call(Some(&reddb::json::Value::Number(1.0)), Some(&params));
-        reddb::json::from_str(&response).expect("valid MCP tool response")
+        reddb::json::from_str(&response).expect("")
     }
 
     fn json_object<const N: usize>(entries: [(&str, reddb::json::Value); N]) -> reddb::json::Value {
@@ -7059,7 +7047,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
             .and_then(|content| content.first())
             .and_then(|item| item.get("text"))
             .and_then(reddb::json::Value::as_str)
-            .expect("MCP result text")
+            .expect("")
     }
 
     #[test]
@@ -7083,46 +7071,36 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
                 .get("result")
                 .and_then(|result| result.get("isError"))
                 .and_then(reddb::json::Value::as_bool),
-            None,
-            "{response:?}"
+            None
         );
         let answer: reddb::json::Value =
-            reddb::json::from_str(remote_mcp_result_text(&response)).expect("canonical ASK JSON");
+            reddb::json::from_str(remote_mcp_result_text(&response)).expect("");
         assert_eq!(
             answer.get("answer").and_then(reddb::json::Value::as_str),
             Some("Only the permitted rows")
         );
-        assert!(
-            answer
-                .get("sources_flat")
-                .and_then(reddb::json::Value::as_array)
-                .is_some(),
-            "{answer:?}"
-        );
-        assert!(
-            answer
-                .get("validation")
-                .and_then(|validation| validation.get("warnings"))
-                .and_then(reddb::json::Value::as_array)
-                .is_some(),
-            "{answer:?}"
-        );
+        assert!(answer
+            .get("sources_flat")
+            .and_then(reddb::json::Value::as_array)
+            .is_some());
+        assert!(answer
+            .get("validation")
+            .and_then(|validation| validation.get("warnings"))
+            .and_then(reddb::json::Value::as_array)
+            .is_some());
 
-        let request = request_rx.recv().expect("captured ASK request");
-        let (headers, body) = request.split_once("\r\n\r\n").expect("HTTP request");
-        assert!(
-            headers
-                .lines()
-                .any(|line| line.eq_ignore_ascii_case("authorization: Bearer session-token")),
-            "{headers}"
-        );
-        let body: serde_json::Value = serde_json::from_str(body).expect("ASK request JSON");
+        let request = request_rx.recv().expect("");
+        let (headers, body) = request.split_once("\r\n\r\n").expect("");
+        assert!(headers
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("authorization: Bearer session-token")));
+        let body: serde_json::Value = serde_json::from_str(body).expect("");
         assert_eq!(
             body.get("query").and_then(serde_json::Value::as_str),
             Some("ASK 'who owns passport O''Reilly?'")
         );
         assert!(!body.to_string().contains("session-token"));
-        handle.join().expect("remote MCP fixture");
+        handle.join().expect("");
     }
 
     #[test]
@@ -7143,18 +7121,17 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
                 .get("result")
                 .and_then(|result| result.get("isError"))
                 .and_then(reddb::json::Value::as_bool),
-            None,
-            "{response:?}"
+            None
         );
-        let request = request_rx.recv().expect("captured metadata request");
-        let (_, body) = request.split_once("\r\n\r\n").expect("HTTP request");
-        let body: serde_json::Value = serde_json::from_str(body).expect("metadata request JSON");
+        let request = request_rx.recv().expect("");
+        let (_, body) = request.split_once("\r\n\r\n").expect("");
+        let body: serde_json::Value = serde_json::from_str(body).expect("");
         let query = body
             .get("query")
             .and_then(serde_json::Value::as_str)
-            .expect("metadata query");
-        assert!(query.contains("collection = $1"), "{query}");
-        assert!(!query.contains(crafted_name), "{query}");
+            .expect("");
+        assert!(query.contains("collection = $1"));
+        assert!(!query.contains(crafted_name));
         assert_eq!(
             body.get("params")
                 .and_then(serde_json::Value::as_array)
@@ -7162,7 +7139,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
                 .and_then(serde_json::Value::as_str),
             Some(crafted_name)
         );
-        handle.join().expect("remote MCP fixture");
+        handle.join().expect("");
     }
 
     #[test]
@@ -7171,15 +7148,10 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
             r#"{"ok":true,"result":{"records":[{"name":"people"},{"name":"visits"}]}}"#,
             r#"{"records":[{"values":{"name":"people"}},{"values":{"name":"visits"}}]}"#,
         ] {
-            let names: reddb::json::Value = reddb::json::from_str(
-                &normalize_remote_collection_names(response).expect("collection names"),
-            )
-            .expect("names JSON");
-            assert_eq!(
-                names.as_array().map(|values| values.len()),
-                Some(2),
-                "response: {response}"
-            );
+            let names: reddb::json::Value =
+                reddb::json::from_str(&normalize_remote_collection_names(response).expect(""))
+                    .expect("");
+            assert_eq!(names.as_array().map(|values| values.len()), Some(2));
             assert_eq!(
                 names
                     .as_array()
@@ -7205,37 +7177,32 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
                 .get("result")
                 .and_then(|result| result.get("isError"))
                 .and_then(reddb::json::Value::as_bool),
-            Some(true),
-            "{response:?}"
+            Some(true)
         );
-        assert!(
-            remote_mcp_result_text(&response).contains("read-only"),
-            "{response:?}"
-        );
+        assert!(remote_mcp_result_text(&response).contains("read-only"));
     }
 
     #[test]
     fn remote_mcp_only_advertises_implemented_tools() {
         let server = authenticated_remote_mcp("http://127.0.0.1:1".to_string());
         let response = server.handle_tools_list(Some(&reddb::json::Value::Number(1.0)));
-        let response: reddb::json::Value =
-            reddb::json::from_str(&response).expect("valid MCP tools/list response");
+        let response: reddb::json::Value = reddb::json::from_str(&response).expect("");
         let names: Vec<&str> = response
             .get("result")
             .and_then(|result| result.get("tools"))
             .and_then(reddb::json::Value::as_array)
-            .expect("MCP tools")
+            .expect("")
             .iter()
             .filter_map(|tool| tool.get("name").and_then(reddb::json::Value::as_str))
             .collect();
 
-        assert!(names.contains(&"reddb_query"), "{names:?}");
-        assert!(names.contains(&"reddb_collections"), "{names:?}");
-        assert!(names.contains(&"reddb_catalog"), "{names:?}");
-        assert!(names.contains(&"reddb_describe_collection"), "{names:?}");
-        assert!(names.contains(&"reddb_find_field"), "{names:?}");
+        assert!(names.contains(&"reddb_query"));
+        assert!(names.contains(&"reddb_collections"));
+        assert!(names.contains(&"reddb_catalog"));
+        assert!(names.contains(&"reddb_describe_collection"));
+        assert!(names.contains(&"reddb_find_field"));
         assert!(names.contains(&reddb::runtime::ai::mcp_ask_tool::TOOL_NAME));
-        assert!(!names.contains(&"reddb_vault_unseal"), "{names:?}");
+        assert!(!names.contains(&"reddb_vault_unseal"));
     }
 
     #[test]
@@ -7445,10 +7412,10 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         ]);
         for command in ["server", "replica"] {
             let limits = build_http_limits_cli_input(&parsed_flags(command, &[])).unwrap();
-            assert_eq!(limits.handler_timeout_ms_flag, None, "{command}");
-            assert_eq!(limits.handler_timeout_ms_env, Some(7_000), "{command}");
-            assert_eq!(limits.retry_after_secs_flag, None, "{command}");
-            assert_eq!(limits.retry_after_secs_env, Some(9), "{command}");
+            assert_eq!(limits.handler_timeout_ms_flag, None);
+            assert_eq!(limits.handler_timeout_ms_env, Some(7_000));
+            assert_eq!(limits.retry_after_secs_flag, None);
+            assert_eq!(limits.retry_after_secs_env, Some(9));
         }
     }
 
@@ -7490,7 +7457,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         let parser =
             cli::schema::SchemaParser::new(cli::commands::flags_for_command(Some(command)));
         let result = parser.parse(&tokens);
-        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(result.errors.is_empty());
         result.flags
     }
 
@@ -7500,8 +7467,8 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         let _guard = EnvGuard::clear(&["REDDB_HTTP_MAX_HANDLERS"]);
         let flags = HashMap::from([("http-max-handlers".to_string(), str_flag("0"))]);
         let err = build_http_limits_cli_input(&flags).unwrap_err();
-        assert!(err.contains("--http-max-handlers"), "got: {err}");
-        assert!(err.contains(">= 1"), "got: {err}");
+        assert!(err.contains("--http-max-handlers"));
+        assert!(err.contains(">= 1"));
     }
 
     #[test]
@@ -7510,8 +7477,8 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         let _guard = EnvGuard::clear(&["REDDB_HTTP_EXECUTION_WORKERS"]);
         let flags = HashMap::from([("http-execution-workers".to_string(), str_flag("0"))]);
         let err = build_http_limits_cli_input(&flags).unwrap_err();
-        assert!(err.contains("--http-execution-workers"), "got: {err}");
-        assert!(err.contains(">= 1"), "got: {err}");
+        assert!(err.contains("--http-execution-workers"));
+        assert!(err.contains(">= 1"));
     }
 
     #[test]
@@ -7520,7 +7487,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         let _guard = EnvGuard::clear(&["REDDB_HTTP_HANDLER_TIMEOUT_MS"]);
         let flags = HashMap::from([("http-handler-timeout-ms".to_string(), str_flag("10"))]);
         let err = build_http_limits_cli_input(&flags).unwrap_err();
-        assert!(err.contains("handler_timeout_ms"), "got: {err}");
+        assert!(err.contains("handler_timeout_ms"));
     }
 
     #[test]
@@ -7529,8 +7496,8 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         let _guard = EnvGuard::clear(&["REDDB_HTTP_RETRY_AFTER_SECS"]);
         let flags = HashMap::from([("http-retry-after-secs".to_string(), str_flag("99"))]);
         let err = build_http_limits_cli_input(&flags).unwrap_err();
-        assert!(err.contains("retry_after_secs"), "got: {err}");
-        assert!(err.contains("[1, 30]"), "got: {err}");
+        assert!(err.contains("retry_after_secs"));
+        assert!(err.contains("[1, 30]"));
     }
 
     #[test]
@@ -7539,7 +7506,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         let _guard = EnvGuard::set(&[("REDDB_HTTP_MAX_HANDLERS", "not-a-number")]);
         let flags: HashMap<String, FlagValue> = HashMap::new();
         let err = build_http_limits_cli_input(&flags).unwrap_err();
-        assert!(err.contains("REDDB_HTTP_MAX_HANDLERS"), "got: {err}");
+        assert!(err.contains("REDDB_HTTP_MAX_HANDLERS"));
     }
 
     #[test]
@@ -7573,7 +7540,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
             "REDDB_WIRE_BIND_ADDR",
         ]);
         let config = build_server_config(&HashMap::new(), None).unwrap();
-        assert!(!config.ui, "--ui is off by default");
+        assert!(!config.ui);
         assert_eq!(config.ui_dir, None);
     }
 
@@ -7715,10 +7682,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
             ("wire-tls-bind".to_string(), str_flag("[::]:5050")),
         ]);
         let err = build_server_config(&flags, None).unwrap_err();
-        assert!(
-            err.contains("same port"),
-            "expected a same-port error, got: {err}"
-        );
+        assert!(err.contains("same port"));
     }
 
     #[test]
@@ -7926,7 +7890,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         let role = |args: &[&str]| {
             let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
             let result = parse_args(identify_command(&args).as_deref(), &args);
-            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert!(result.errors.is_empty());
             build_server_config(&result.flags, None).unwrap().role
         };
 
@@ -8023,9 +7987,9 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
 
         let err = build_server_config(&HashMap::new(), None).unwrap_err();
 
-        assert!(err.contains("REDDB_PRESET"), "got: {err}");
-        assert!(err.contains("cluster-shaped boots"), "got: {err}");
-        assert!(err.contains("writer/volume owner"), "got: {err}");
+        assert!(err.contains("REDDB_PRESET"));
+        assert!(err.contains("cluster-shaped boots"));
+        assert!(err.contains("writer/volume owner"));
     }
 
     #[test]
@@ -8053,8 +8017,8 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
 
         let err = build_server_config(&HashMap::new(), None).unwrap_err();
 
-        assert!(err.contains("REDDB_BOOTSTRAP_MANIFEST"), "got: {err}");
-        assert!(err.contains("cluster-shaped boots"), "got: {err}");
+        assert!(err.contains("REDDB_BOOTSTRAP_MANIFEST"));
+        assert!(err.contains("cluster-shaped boots"));
     }
 
     #[test]
@@ -8139,8 +8103,8 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
             ("managed-backup".to_string(), bool_flag(true)),
         ]);
         let err = build_server_config(&flags, None).unwrap_err();
-        assert!(err.contains("production primary-replica"), "got: {err}");
-        assert!(err.contains("operational-directory"), "got: {err}");
+        assert!(err.contains("production primary-replica"));
+        assert!(err.contains("operational-directory"));
     }
 
     #[test]
@@ -8162,8 +8126,8 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
             ("storage-packaging".to_string(), str_flag("single-file")),
         ]);
         let err = build_server_config(&flags, None).unwrap_err();
-        assert!(err.contains("cluster"), "got: {err}");
-        assert!(err.contains("embedded single-file"), "got: {err}");
+        assert!(err.contains("cluster"));
+        assert!(err.contains("embedded single-file"));
     }
 
     #[test]
@@ -8213,20 +8177,14 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         let parser =
             cli::schema::SchemaParser::new(cli::commands::flags_for_command(Some("server")));
         let result = parser.parse(&tokens);
-        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(result.errors.is_empty());
 
         let config = build_server_config(&result.flags, None).unwrap();
         assert_eq!(config.pg_bind_addr.as_deref(), Some("127.0.0.1:55432"));
         assert_eq!(config.router_bind_addr, None);
         assert_eq!(config.grpc_bind_addr, None);
         assert_eq!(config.http_bind_addr, None);
-        assert!(
-            config
-                .telemetry
-                .as_ref()
-                .expect("telemetry config")
-                .log_file_disabled
-        );
+        assert!(config.telemetry.as_ref().expect("").log_file_disabled);
     }
 
     #[test]
@@ -8241,7 +8199,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
             let parser =
                 cli::schema::SchemaParser::new(cli::commands::flags_for_command(Some("server")));
             let result = parser.parse(&tokens);
-            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert!(result.errors.is_empty());
             assert_eq!(
                 build_server_config(&result.flags, None)
                     .unwrap()
@@ -8282,7 +8240,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         let parser =
             cli::schema::SchemaParser::new(cli::commands::flags_for_command(Some("server")));
         let result = parser.parse(&tokens);
-        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(result.errors.is_empty());
 
         let config = build_server_config(&result.flags, None).unwrap();
         assert!(config.auth);
@@ -8375,34 +8333,28 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
             ),
         ] {
             let error = build(vault, login, file).expect_err(says);
-            assert!(error.contains(says), "{error}");
+            assert!(error.contains(says));
         }
     }
 
     #[test]
     fn file_uri_relative_is_resolved_to_absolute() {
-        let out = canonicalize_file_uri("file://./relative.rdb").expect("canonicalizes");
-        assert!(
-            out.starts_with("file:///"),
-            "relative target must become an absolute file:/// URI, got {out}"
-        );
-        assert!(
-            out.ends_with("/relative.rdb"),
-            "the file name must be preserved, got {out}"
-        );
+        let out = canonicalize_file_uri("file://./relative.rdb").expect("");
+        assert!(out.starts_with("file:///"));
+        assert!(out.ends_with("/relative.rdb"));
         let cwd = std::env::current_dir().unwrap();
         let reddb_wire::ConnectionTarget::File { path } = reddb_wire::parse(&out).unwrap() else {
-            panic!("local file expected");
+            panic!();
         };
         assert_eq!(path, cwd.join("relative.rdb"));
     }
 
     #[test]
     fn file_uri_bare_relative_path_is_resolved() {
-        let out = canonicalize_file_uri("./data/x.rdb").expect("canonicalizes");
+        let out = canonicalize_file_uri("./data/x.rdb").expect("");
         let cwd = std::env::current_dir().unwrap();
         let reddb_wire::ConnectionTarget::File { path } = reddb_wire::parse(&out).unwrap() else {
-            panic!("local file expected");
+            panic!();
         };
         assert_eq!(path, cwd.join("data/x.rdb"));
     }
@@ -8428,15 +8380,15 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
     fn format_cache_stats_pretty_renders_header_and_known_fields() {
         let body = r#"{"ok":true,"hits":10,"misses":2,"entries":5,"bytes_in_use":1024}"#;
         let out = format_cache_stats_pretty(body);
-        assert!(out.contains("Metric"), "missing header row");
-        assert!(out.contains("Value"), "missing header row");
-        assert!(out.contains("Hits"), "missing Hits row");
-        assert!(out.contains("10"), "missing hits value");
-        assert!(out.contains("Misses"), "missing Misses row");
-        assert!(out.contains("2"), "missing misses value");
-        assert!(out.contains("Entries"), "missing Entries row");
-        assert!(out.contains("L1 bytes in use"), "missing bytes_in_use row");
-        assert!(!out.contains("Evictions"), "unexpected Evictions row");
+        assert!(out.contains("Metric"));
+        assert!(out.contains("Value"));
+        assert!(out.contains("Hits"));
+        assert!(out.contains("10"));
+        assert!(out.contains("Misses"));
+        assert!(out.contains("2"));
+        assert!(out.contains("Entries"));
+        assert!(out.contains("L1 bytes in use"));
+        assert!(!out.contains("Evictions"));
     }
 
     #[test]
@@ -8506,7 +8458,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
     }
 
     fn rendered(result: &QueryResult, format: RowFormat) -> String {
-        String::from_utf8(format_query_result(result, format)).expect("utf-8 output")
+        String::from_utf8(format_query_result(result, format)).expect("")
     }
 
     #[test]
@@ -8521,7 +8473,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
                 "red.collections  table  true\n",
             )
         );
-        assert!(!out.contains('\u{1b}'), "admin table must not emit ANSI");
+        assert!(!out.contains('\u{1b}'));
     }
 
     #[test]

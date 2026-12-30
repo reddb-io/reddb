@@ -28,7 +28,7 @@ impl BrowserDb {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        let output = BufReader::new(child.stdout.take().expect("piped browser output"));
+        let output = BufReader::new(child.stdout.take().expect(""));
         Ok(Self {
             child,
             output,
@@ -66,7 +66,7 @@ impl DB for BrowserDb {
     type ColumnType = DefaultColumnType;
 
     fn run(&mut self, sql: &str) -> io::Result<DBOutput<Self::ColumnType>> {
-        let input = self.child.stdin.as_mut().expect("piped browser input");
+        let input = self.child.stdin.as_mut().expect("");
         serde_json::to_writer(&mut *input, sql)?;
         input.write_all(b"\n")?;
         input.flush()?;
@@ -86,7 +86,7 @@ impl DB for BrowserDb {
             json::from_value(reply["columns"].clone()).map_err(io::Error::other)?;
         let rows: Vec<Vec<Json>> =
             json::from_value(reply["rows"].clone()).map_err(io::Error::other)?;
-        let types = self.columns.lock().expect("column types").clone();
+        let types = self.columns.lock().expect("").clone();
         let indices: Vec<_> = if self.semantic {
             super::rql_reddb_conformance::KEEP
                 .iter()
@@ -131,18 +131,18 @@ fn public_browser_sdk_matches_embedded_corpora() {
     let mut failures = Vec::new();
     for directory in ["corpus", "reddb_corpus"] {
         let files = super::rql_conformance::slt_files(&root.join(directory));
-        assert!(!files.is_empty(), "empty fixture directory {directory}");
+        assert!(!files.is_empty());
         for file in files {
             let types = Columns::default();
             let mut runner = Runner::new(|| async {
                 BrowserDb::open(types.clone(), directory == "reddb_corpus")
             });
             runner.add_label("reddb-server");
-            for record in parse_file::<DefaultColumnType>(&file).expect("parse fixture") {
+            for record in parse_file::<DefaultColumnType>(&file).expect("") {
                 if matches!(record, Record::Halt { .. }) {
                     break;
                 }
-                *types.lock().expect("column types") = match &record {
+                *types.lock().expect("") = match &record {
                     Record::Query {
                         expected: QueryExpect::Results { types, .. },
                         ..
@@ -155,10 +155,5 @@ fn public_browser_sdk_matches_embedded_corpora() {
             }
         }
     }
-    assert!(
-        failures.is_empty(),
-        "{} browser conformance failures\n{}",
-        failures.len(),
-        failures.join("\n")
-    );
+    assert!(failures.is_empty());
 }

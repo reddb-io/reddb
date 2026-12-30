@@ -33,7 +33,7 @@ pub fn contract() -> CollectionContract {
     let mut persisted = super::catalog::persisted();
     persisted.timestamps_enabled = false;
     persisted.append_only = false;
-    collection_contract_from_persisted(persisted).expect("expression-bearing contract")
+    collection_contract_from_persisted(persisted).expect("")
 }
 
 fn fields(values: &[(&str, Value)]) -> Vec<(String, Value)> {
@@ -65,7 +65,7 @@ fn defaults_and_schema_modes() {
     let mut contract = contract();
     let normalized = CollectionContractEnforcer::new(&contract)
         .normalize_insert_at(vec![], 100)
-        .expect("defaults then generated fields");
+        .expect("");
     assert_eq!(
         normalized,
         fields(&[
@@ -87,7 +87,7 @@ fn defaults_and_schema_modes() {
                 "query error: collection 'orders' is strict and does not allow undeclared fields: extra");
         } else {
             assert!(result
-                .expect("dynamic field")
+                .expect("")
                 .contains(&("extra".into(), Value::Boolean(true))));
         }
     }
@@ -141,23 +141,17 @@ fn coercion_and_nulls() {
         let result = CollectionContractEnforcer::new(&contract)
             .normalize_insert_at(fields(&[("value", input)]), 100);
         if let Some(expected) = expected {
-            assert_eq!(
-                result.expect("canonical coercion"),
-                fields(&[("value", expected)])
-            );
+            assert_eq!(result.expect(""), fields(&[("value", expected)]));
         } else {
-            assert!(
-                matches!(result, Err(ContractError::Query(_))),
-                "{data_type:?}"
-            );
+            assert!(matches!(result, Err(ContractError::Query(_))));
         }
     }
     let mut contract = typed_contract(DataType::Integer);
-    contract.table_def.as_mut().expect("typed table").columns[0].nullable = true;
+    contract.table_def.as_mut().expect("").columns[0].nullable = true;
     assert_eq!(
         CollectionContractEnforcer::new(&contract)
             .normalize_insert_at(fields(&[("value", Value::Null)]), 1)
-            .expect("nullable"),
+            .expect(""),
         fields(&[("value", Value::Null)])
     );
 }
@@ -170,9 +164,7 @@ fn generated_and_checks() {
         ("total", Value::Integer(999)),
         ("final_total", Value::Integer(999)),
     ]);
-    let normalized = enforcer
-        .normalize_insert_at(supplied, 1)
-        .expect("derived values replace input");
+    let normalized = enforcer.normalize_insert_at(supplied, 1).expect("");
     assert_eq!(
         normalized,
         fields(&[
@@ -184,7 +176,7 @@ fn generated_and_checks() {
     let mut updated = normalized;
     updated[0].1 = Value::Integer(4);
     assert_eq!(
-        enforcer.normalize_update_at(updated, 2).expect("recompute"),
+        enforcer.normalize_update_at(updated, 2).expect(""),
         fields(&[
             ("quantity", Value::Integer(4)),
             ("total", Value::Integer(20)),
@@ -200,38 +192,29 @@ fn generated_and_checks() {
     let mut nullable = contract.clone();
     nullable.declared_columns[0].not_null = false;
     nullable.declared_columns[0].default = None;
-    assert!(
-        CollectionContractEnforcer::new(&nullable)
-            .normalize_insert_at(vec![], 1)
-            .is_ok(),
-        "NULL CHECK accepts missing nullable columns"
-    );
+    assert!(CollectionContractEnforcer::new(&nullable)
+        .normalize_insert_at(vec![], 1)
+        .is_ok());
     let mut failing = contract;
     failing.declared_columns[2].generated = Some(
-        reddb_rql::schema_expression::SchemaExpression::parse("quantity / 0".into())
-            .expect("scalar AST"),
+        reddb_rql::schema_expression::SchemaExpression::parse("quantity / 0".into()).expect(""),
     );
-    assert!(
-        CollectionContractEnforcer::new(&failing)
-            .normalize_insert_at(vec![], 1)
-            .is_err(),
-        "evaluation errors cannot admit a row"
-    );
+    assert!(CollectionContractEnforcer::new(&failing)
+        .normalize_insert_at(vec![], 1)
+        .is_err());
 }
 
 fn update_plan_and_timestamps() {
     let mut contract = typed_contract(DataType::Integer);
     contract.timestamps_enabled = true;
-    let table = contract.table_def.as_mut().expect("typed table");
+    let table = contract.table_def.as_mut().expect("");
     table.columns[0].default = Some(b"5".to_vec());
     table.columns.extend([
         ColumnDef::new("created_at", DataType::UnsignedInteger).not_null(),
         ColumnDef::new("updated_at", DataType::UnsignedInteger).not_null(),
     ]);
     let enforcer = CollectionContractEnforcer::new(&contract);
-    let inserted = enforcer
-        .normalize_insert_at(vec![], 100)
-        .expect("managed insert");
+    let inserted = enforcer.normalize_insert_at(vec![], 100).expect("");
     assert_eq!(
         inserted,
         fields(&[
@@ -240,12 +223,10 @@ fn update_plan_and_timestamps() {
             ("updated_at", Value::UnsignedInteger(100))
         ])
     );
-    let updated = enforcer
-        .normalize_update_at(inserted, 200)
-        .expect("managed update");
+    let updated = enforcer.normalize_update_at(inserted, 200).expect("");
     assert!(updated.contains(&("created_at".into(), Value::UnsignedInteger(100))));
     assert!(updated.contains(&("updated_at".into(), Value::UnsignedInteger(200))));
-    let plan = enforcer.row_update_plan().expect("update plan");
+    let plan = enforcer.row_update_plan().expect("");
     for name in ["created_at", "updated_at", "undeclared"] {
         assert!(normalize_row_update_assignment_with_plan(
             "orders",
@@ -257,7 +238,7 @@ fn update_plan_and_timestamps() {
     }
     assert_eq!(
         normalize_row_update_assignment_with_plan("orders", "value", Value::text("7"), Some(&plan))
-            .expect("typed assignment"),
+            .expect(""),
         Value::Integer(7)
     );
     assert!(enforcer
@@ -279,7 +260,7 @@ fn unique_keys_and_targets() {
                 ..Default::default()
             },
         )
-        .expect("primary key"),
+        .expect(""),
     ];
     let email = PhysicalDeclaredColumnContract {
         name: "email".into(),
@@ -290,8 +271,7 @@ fn unique_keys_and_targets() {
         ..Default::default()
     };
     contract.declared_columns.push(
-        reddb_engine::catalog::codec::declared_column_contract_from_persisted(email)
-            .expect("unique email"),
+        reddb_engine::catalog::codec::declared_column_contract_from_persisted(email).expect(""),
     );
     let enforcer = CollectionContractEnforcer::new(&contract);
     let candidate = fields(&[
@@ -317,8 +297,8 @@ fn unique_keys_and_targets() {
             Some(&["EMAIL".into()]),
             None
         )
-        .expect("case-insensitive target")
-        .expect("email conflict")
+        .expect("")
+        .expect("")
         .entity_id,
         EntityId::new(9)
     );
@@ -334,15 +314,12 @@ fn unique_keys_and_targets() {
     assert!(enforcer
         .enforce_batch_uniqueness(&[candidate.clone(), candidate])
         .is_err());
-    assert!(
-        enforcer
-            .enforce_batch_uniqueness(&[
-                fields(&[("id", Value::Integer(1)), ("email", Value::Null)]),
-                fields(&[("id", Value::Integer(2)), ("email", Value::Null)]),
-            ])
-            .is_ok(),
-        "nullable UNIQUE permits multiple NULLs"
-    );
+    assert!(enforcer
+        .enforce_batch_uniqueness(&[
+            fields(&[("id", Value::Integer(1)), ("email", Value::Null)]),
+            fields(&[("id", Value::Integer(2)), ("email", Value::Null)]),
+        ])
+        .is_ok());
     assert!(enforcer
         .enforce_batch_uniqueness(&[fields(&[("id", Value::Null)])])
         .is_err());
@@ -383,7 +360,7 @@ fn vector_column_length() {
         column("e", "VECTOR(2)"),
         column("open", "VECTOR"),
     ];
-    let mut contract = collection_contract_from_persisted(persisted).expect("contract");
+    let mut contract = collection_contract_from_persisted(persisted).expect("");
     let table = TableDef {
         name: contract.name.clone(),
         columns: vec![
@@ -402,13 +379,13 @@ fn vector_column_length() {
         contract.table_def = table_def;
         let enforcer = CollectionContractEnforcer::new(&contract);
         let row = |e: Value| fields(&[("id", Value::Integer(1)), ("e", e), ("open", vector(5))]);
-        let plan = enforcer.row_update_plan().expect("update plan");
+        let plan = enforcer.row_update_plan().expect("");
         let assign = |column: &str, value: Value| {
             normalize_row_update_assignment_with_plan("orders", column, value, Some(&plan))
         };
         let normalizer = InsertNormalizer::new(&contract, "orders", 100, 100)
-            .expect("normalizer")
-            .expect("declared columns");
+            .expect("")
+            .expect("");
         for good in [vector(2), Value::Null] {
             assert!(enforcer.normalize_insert_at(row(good.clone()), 100).is_ok());
             assert!(normalizer.normalize(row(good.clone())).is_ok());
@@ -418,12 +395,10 @@ fn vector_column_length() {
         let list = |length: i64| Value::Array((0..length).map(Value::Integer).collect());
         assert!(enforcer.ensure_assigned_vector("e", &list(2)).is_ok());
         assert_eq!(
-            assign("e", list(2)).expect("list"),
+            assign("e", list(2)).expect(""),
             Value::Vector(vec![0.0, 1.0])
         );
-        let inserted = enforcer
-            .normalize_insert_at(row(list(2)), 100)
-            .expect("list");
+        let inserted = enforcer.normalize_insert_at(row(list(2)), 100).expect("");
         assert!(inserted.contains(&("e".to_string(), Value::Vector(vec![0.0, 1.0]))));
         for wrong in [
             list(3),
@@ -455,17 +430,14 @@ fn vector_column_length() {
             }
             assert!(assign("open", vector(length)).is_ok());
             let restore = InsertNormalizer::new(&contract, "orders", 100, 100)
-                .expect("normalizer")
-                .expect("declared columns")
+                .expect("")
+                .expect("")
                 .keep_vector_lengths();
-            let restored = restore.normalize(row(vector(length))).expect("restore");
+            let restored = restore.normalize(row(vector(length))).expect("");
             assert!(restored.contains(&("e".to_string(), vector(length))));
-            assert!(
-                enforcer
-                    .normalize_update_at(row(vector(length)), 200)
-                    .is_ok(),
-                "an old row can still be updated"
-            );
+            assert!(enforcer
+                .normalize_update_at(row(vector(length)), 200)
+                .is_ok());
         }
     }
 }

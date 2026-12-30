@@ -73,7 +73,7 @@ mod tests {
 
             match &records[0] {
                 WalRecord::Begin { tx_id } => assert_eq!(*tx_id, 100),
-                _ => panic!("Wrong type"),
+                _ => panic!(),
             }
 
             match &records[1] {
@@ -86,12 +86,12 @@ mod tests {
                     assert_eq!(*page_id, 5);
                     assert_eq!(*data, vec![1, 2, 3, 4]);
                 }
-                _ => panic!("Wrong type"),
+                _ => panic!(),
             }
 
             match &records[2] {
                 WalRecord::Commit { tx_id } => assert_eq!(*tx_id, 100),
-                _ => panic!("Wrong type"),
+                _ => panic!(),
             }
         }
         if path.exists() {

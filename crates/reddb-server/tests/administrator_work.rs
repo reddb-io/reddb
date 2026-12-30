@@ -42,7 +42,7 @@ fn server(login_on: bool) -> Server {
 }
 
 fn server_with(options: RedDBOptions, login_on: bool) -> Server {
-    let runtime = RedDBRuntime::with_options(options).expect("runtime");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     for sql in SETUP {
         runtime.execute_query(sql).expect(sql);
     }
@@ -60,8 +60,8 @@ fn serve(runtime: RedDBRuntime, login_on: bool) -> Server {
         runtime.set_auth_store(Arc::clone(&users));
         server = server.with_auth(Arc::clone(&users));
     }
-    let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
-    let address = listener.local_addr().expect("address");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let address = listener.local_addr().expect("");
     server.serve_in_background_on(listener);
     Server {
         runtime,
@@ -82,23 +82,23 @@ impl Server {
         let session = self
             .users
             .authenticate_in_tenant(tenant, &name, "password")
-            .expect("login");
+            .expect("");
         format!("Authorization: Bearer {}\r\n", session.token)
     }
 
     fn send(&self, login: &str, method: &str, path: &str, body: &str) -> (u16, String) {
-        let mut stream = TcpStream::connect(self.address).expect("connect");
+        let mut stream = TcpStream::connect(self.address).expect("");
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
-            .expect("timeout");
+            .expect("");
         write!(
             stream,
             "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{login}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
-        .expect("send");
+        .expect("");
         let mut answer = String::new();
-        stream.read_to_string(&mut answer).expect("answer");
+        stream.read_to_string(&mut answer).expect("");
         let status = answer
             .split(' ')
             .nth(1)
@@ -114,15 +114,12 @@ impl Server {
 
     fn accepts(&self, login: &str, sql: &str) {
         let (status, answer) = self.query(login, sql);
-        assert_eq!(status, 200, "{sql}: {answer}");
+        assert_eq!(status, 200);
     }
 
     fn refuses(&self, login: &str, sql: &str, reason: &str) {
         let (status, answer) = self.query(login, sql);
-        assert!(
-            status != 200 && answer.contains(reason),
-            "{sql}: expected `{reason}`: {answer}"
-        );
+        assert!(status != 200 && answer.contains(reason));
     }
 
     fn stored(&self, collection: &str) -> Option<usize> {
@@ -135,7 +132,7 @@ impl Server {
 
 fn host_file(directory: &tempfile::TempDir) -> String {
     let file = directory.path().join("rows.csv");
-    std::fs::write(&file, "id,v\n7,from-the-host\n").expect("file");
+    std::fs::write(&file, "id,v\n7,from-the-host\n").expect("");
     file.display().to_string().replace('\\', "/")
 }
 
@@ -164,7 +161,7 @@ fn server_work(file: &str) -> Vec<String> {
 
 #[test]
 fn nobody_does_administrator_work_without_a_login() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let server = server(true);
     let work = server_work(&host_file(&directory));
     for sql in work.iter().map(String::as_str).chain([
@@ -181,11 +178,9 @@ fn nobody_does_administrator_work_without_a_login() {
             status != 200
                 && ["login", "log in first", "authenticate first"]
                     .iter()
-                    .any(|reason| answer.contains(reason)),
-            "{sql}: {answer}"
-        );
+                    .any(|reason| answer.contains(reason)));
     }
-    assert_eq!(server.stored("plain"), Some(1), "no file was loaded");
+    assert_eq!(server.stored("plain"), Some(1));
     assert!(!server.users.iam_authorization_enabled());
     server.accepts("", "CREATE TABLE made (id INT)");
     server.accepts("", "DROP TABLE made");
@@ -193,7 +188,7 @@ fn nobody_does_administrator_work_without_a_login() {
 
 #[test]
 fn a_tenant_administrator_stays_within_the_tenant() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let server = server(true);
     server
         .runtime
@@ -204,21 +199,18 @@ fn a_tenant_administrator_stays_within_the_tenant() {
             let login = server.login(user);
             for sql in &work {
                 let (status, answer) = server.query(&login, sql);
-                assert!(
-                    status != 200 && answer.contains("without a tenant"),
-                    "{user:?}, access policies: {policies}: {sql}: {answer}"
-                );
+                assert!(status != 200 && answer.contains("without a tenant"));
             }
         }
     };
     check(false);
-    assert_eq!(server.stored("plain"), Some(1), "no file was loaded");
+    assert_eq!(server.stored("plain"), Some(1));
     let administrator = server.login(ADMINISTRATOR);
     for sql in &work {
         let (_, answer) = server.query(&administrator, sql);
-        assert!(!answer.contains("permission denied"), "{sql}: {answer}");
+        assert!(!answer.contains("permission denied"));
     }
-    assert_eq!(server.stored("plain"), Some(2), "the file was loaded");
+    assert_eq!(server.stored("plain"), Some(2));
     allow(&server, TENANT_ADMINISTRATOR, "all", "*", "*");
     allow(&server, TENANT_WRITER, "all", "*", "*");
     check(true);
@@ -244,19 +236,15 @@ fn only_an_administrator_without_a_tenant_sees_a_migration() {
                     status != 200
                         && (user == READER
                             || answer.contains("platform administrator")
-                            || answer.contains("needs a login")),
-                    "{user:?}, access policies: {policies}: {sql}: {answer}"
+                            || answer.contains("needs a login"))
                 );
-                assert!(!answer.contains("marked"), "{user:?}: {sql}: {answer}");
+                assert!(!answer.contains("marked"));
             }
         }
         let administrator = server.login(ADMINISTRATOR);
         for sql in &statements[..2] {
             let (status, answer) = server.query(&administrator, sql);
-            assert!(
-                status == 200 && answer.contains("'marked'"),
-                "{sql}: {answer}"
-            );
+            assert!(status == 200 && answer.contains("'marked'"));
         }
     };
     check(false);
@@ -274,16 +262,13 @@ fn a_migration_runs_with_the_rights_of_the_user_who_stored_it() {
     let administrator = server.login(ADMINISTRATOR);
     let applied = |sql: &str, expected: &str| {
         let (status, answer) = server.query(&administrator, sql);
-        assert!(
-            status == 200 && answer.contains(expected),
-            "{sql}: expected `{expected}`: {answer}"
-        );
+        assert!(status == 200 && answer.contains(expected));
     };
     let values = |table: &str| {
         let sql = format!("SELECT id FROM {table} ORDER BY id");
         let result = server.runtime.execute_query(&sql).expect(&sql).result;
         let ids = result.records.iter().map(|row| row.get("id").cloned());
-        ids.collect::<Option<Vec<_>>>().expect("id")
+        ids.collect::<Option<Vec<_>>>().expect("")
     };
     let is_user = |name: &str| server.users.get_user(None, name).is_some();
     server.accepts(
@@ -312,8 +297,8 @@ fn a_migration_runs_with_the_rights_of_the_user_who_stored_it() {
         server.accepts(&writer, &format!("CREATE MIGRATION {name} AS {body}"));
         applied(&format!("APPLY MIGRATION {name}"), "applied");
     }
-    assert_eq!(server.stored("staff"), Some(1), "through a function");
-    assert_eq!(server.stored("copied"), Some(0), "through a view");
+    assert_eq!(server.stored("staff"), Some(1));
+    assert_eq!(server.stored("copied"), Some(0));
     for (name, body) in [("m_chief_copy", copy), ("m_chief_wipe", "CALL wipe()")] {
         server.accepts(
             &administrator,
@@ -340,11 +325,11 @@ fn a_migration_runs_with_the_rights_of_the_user_who_stored_it() {
         applied("APPLY MIGRATION *", &format!("failed: {name}"));
         let by_name = format!("APPLY MIGRATION {name}");
         server.refuses(&administrator, &by_name, "permission denied");
-        assert!(!is_user("mallory"), "{name}");
+        assert!(!is_user("mallory"));
         server.accepts(&administrator, "EXPLAIN MIGRATION m_good");
     }
     let (_, answer) = server.query(&writer, "SELECT v FROM guarded");
-    assert!(!answer.contains("hidden"), "{answer}");
+    assert!(!answer.contains("hidden"));
     server.accepts(
         &administrator,
         "CREATE MIGRATION m_staff AS CREATE USER carol WITH PASSWORD 'long-password' ROLE read",
@@ -357,15 +342,15 @@ fn a_migration_runs_with_the_rights_of_the_user_who_stored_it() {
             "APPLY MIGRATION m_staff FOR TENANT 'globex'",
         ] {
             let (status, answer) = server.query(&login, sql);
-            assert!(status != 200, "{user:?}: {sql}: {answer}");
+            assert!(status != 200);
         }
     }
     assert!(!is_user("carol"));
     let users = &server.users;
     users
         .create_user("second", "password", Role::Admin)
-        .expect("second");
-    let session = users.authenticate("second", "password").expect("login");
+        .expect("");
+    let session = users.authenticate("second", "password").expect("");
     let second = format!("Authorization: Bearer {}\r\n", session.token);
     server.accepts(&second, "APPLY MIGRATION m_staff");
     assert!(is_user("carol"));
@@ -373,7 +358,7 @@ fn a_migration_runs_with_the_rights_of_the_user_who_stored_it() {
         &administrator,
         "SELECT name, author FROM red.migration.definitions WHERE name = 'm_good'",
     );
-    assert!(answer.contains("write"), "{answer}");
+    assert!(answer.contains("write"));
 }
 
 #[test]
@@ -408,7 +393,7 @@ fn a_migration_keeps_to_the_tenant_and_the_present_rights_of_its_creator() {
         &writer,
         "CREATE MIGRATION m_other AS CREATE TABLE t_other (id INT)",
     );
-    server.users.set_user_enabled(&id, false).expect("disable");
+    server.users.set_user_enabled(&id, false).expect("");
     server.refuses(
         &administrator,
         "APPLY MIGRATION m_orphan",
@@ -418,8 +403,7 @@ fn a_migration_keeps_to_the_tenant_and_the_present_rights_of_its_creator() {
     assert!(
         status == 200
             && answer.contains("not run: m_orphan")
-            && answer.contains("applied: m_other"),
-        "{answer}"
+            && answer.contains("applied: m_other")
     );
     assert_eq!(server.stored("t_orphan"), None);
     assert_eq!(server.stored("t_other"), Some(0));
@@ -427,10 +411,7 @@ fn a_migration_keeps_to_the_tenant_and_the_present_rights_of_its_creator() {
         &writer,
         "CREATE MIGRATION m_late AS INSERT INTO plain (id) VALUES (3)",
     );
-    server
-        .users
-        .change_role("write", Role::Read)
-        .expect("change role");
+    server.users.change_role("write", Role::Read).expect("");
     server.refuses(
         &administrator,
         "APPLY MIGRATION m_late",
@@ -447,30 +428,27 @@ fn a_migration_without_a_creator_runs_only_by_its_name() {
         .exec("CREATE MIGRATION m_old AS CREATE TABLE made (id INT)");
     let administrator = server.login(ADMINISTRATOR);
     let (status, answer) = server.query(&administrator, "APPLY MIGRATION *");
-    assert!(
-        status == 200 && answer.contains("not run: m_old") && answer.contains("applied 0"),
-        "{answer}"
-    );
+    assert!(status == 200 && answer.contains("not run: m_old") && answer.contains("applied 0"));
     assert_eq!(server.stored("made"), None);
     server.accepts(&administrator, "APPLY MIGRATION m_old");
     assert_eq!(server.stored("made"), Some(0));
 }
 
 fn allow(server: &Server, user: User, id: &str, action: &str, resource: &str) {
-    let (tenant, role) = user.expect("a user");
+    let (tenant, role) = user.expect("");
     server.login(user);
     let text = format!(
         r#"{{"id":"{id}","version":1,"statements":[{{"effect":"allow","actions":["{action}"],"resources":["{resource}"]}}]}}"#
     );
     server
         .users
-        .put_policy(Policy::from_json_str(&text).expect("policy"))
-        .expect("put");
+        .put_policy(Policy::from_json_str(&text).expect(""))
+        .expect("");
     let name = format!("{role:?}").to_lowercase();
     server
         .users
         .attach_policy(PrincipalRef::User(UserId::from_parts(tenant, &name)), id)
-        .expect("attach");
+        .expect("");
 }
 
 const RULE: &str = "has row policies or tenancy";
@@ -498,11 +476,11 @@ fn row_policies_and_tenancy_need_an_administrator_to_change() {
             server.refuses(&login, sql, RULE);
         }
         let (status, answer) = server.send(&login, "DELETE", "/collections/guarded", "");
-        assert!(status != 200 && answer.contains(RULE), "{user:?}: {answer}");
+        assert!(status != 200 && answer.contains(RULE));
         for collection in ["guarded", "bills"] {
-            assert_eq!(server.stored(collection), Some(1), "{user:?}: {collection}");
+            assert_eq!(server.stored(collection), Some(1));
             let (_, rows) = server.query(&login, &format!("SELECT * FROM {collection}"));
-            assert!(!rows.contains("hidden"), "{user:?}: {rows}");
+            assert!(!rows.contains("hidden"));
         }
         for sql in [
             "ALTER TABLE guarded ADD COLUMN extra TEXT",
@@ -522,7 +500,7 @@ fn row_policies_and_tenancy_need_an_administrator_to_change() {
         ] {
             if matches!(user, Some((Some(_), _))) {
                 server.refuses(&login, sql, NO_RECORD);
-                assert_eq!(server.stored("plain"), Some(1), "{user:?}: {sql}");
+                assert_eq!(server.stored("plain"), Some(1));
             } else {
                 server.accepts(&login, sql);
             }
@@ -585,13 +563,13 @@ fn a_policy_within_a_tenant_opens_no_change_of_a_shared_table() {
         let text = format!(
             r#"{{"id":"{id}",{owner}"version":1,"statements":[{{"effect":"allow","actions":["*"],"resources":["*"],{scope}}}]}}"#
         );
-        let policy = Policy::from_json_str(&text).expect("policy");
-        server.users.put_policy(policy).expect("put");
-        server.users.attach_policy(user(), id).expect("attach");
+        let policy = Policy::from_json_str(&text).expect("");
+        server.users.put_policy(policy).expect("");
+        server.users.attach_policy(user(), id).expect("");
         for sql in changes {
             server.refuses(&login, sql, "for every tenant");
         }
-        assert_eq!(server.stored("bills"), Some(1), "{id}");
+        assert_eq!(server.stored("bills"), Some(1));
         server.accepts(
             &login,
             "CREATE TABLE own (id INT, org TEXT) TENANT BY (org)",
@@ -606,17 +584,17 @@ fn a_policy_within_a_tenant_opens_no_change_of_a_shared_table() {
         ] {
             server.accepts(&login, sql);
         }
-        server.users.detach_policy(user(), id).expect("detach");
+        server.users.detach_policy(user(), id).expect("");
     }
     allow(&server, TENANT_ADMINISTRATOR, "all", "*", "*");
     let ban = r#"{"id":"ban","version":1,"statements":[{"effect":"deny","actions":["drop"],"resources":["*"],"condition":{"tenant_match":true}}]}"#;
-    let ban = Policy::from_json_str(ban).expect("policy");
-    server.users.put_policy(ban).expect("put");
-    server.users.attach_policy(user(), "ban").expect("attach");
+    let ban = Policy::from_json_str(ban).expect("");
+    server.users.put_policy(ban).expect("");
+    server.users.attach_policy(user(), "ban").expect("");
     server.accepts(&login, "TRUNCATE TABLE bills");
     let (status, answer) = server.query(&login, "DROP TABLE bills");
-    assert_ne!(status, 200, "{answer}");
-    server.users.detach_policy(user(), "ban").expect("detach");
+    assert_ne!(status, 200);
+    server.users.detach_policy(user(), "ban").expect("");
     server.accepts(&login, "DROP TABLE bills");
 }
 
@@ -645,10 +623,10 @@ fn a_collection_belongs_to_the_tenant_that_created_it_last() {
                 let text = format!(
                     r#"{{"id":"{id}","version":1,"statements":[{{"effect":"allow","actions":["*"],"resources":["*"],"condition":{{"tenant_match":true}}}}]}}"#
                 );
-                let policy = Policy::from_json_str(&text).expect("policy");
-                server.users.put_policy(policy).expect("put");
+                let policy = Policy::from_json_str(&text).expect("");
+                server.users.put_policy(policy).expect("");
                 let user = PrincipalRef::User(UserId::from_parts(Some(tenant), "admin"));
-                server.users.attach_policy(user, id).expect("attach");
+                server.users.attach_policy(user, id).expect("");
             }
         }
         server.accepts(&chief, "CREATE TABLE reused (id INT, v TEXT)");
@@ -671,7 +649,7 @@ fn a_collection_belongs_to_the_tenant_that_created_it_last() {
         let store = server.runtime.db().store();
         let key = "collection_tenants.red.created.reused";
         let Some(Value::Text(record)) = store.get_config(key) else {
-            panic!("no record of the owner");
+            panic!();
         };
         for wrong in ["1 globex", "globex", ""] {
             store.set_config_tree(key, &reddb_server::json!(wrong));
@@ -746,26 +724,26 @@ fn a_collection_belongs_to_the_tenant_that_made_it_in_any_way() {
             let administrator = server.login(ADMINISTRATOR);
             if policies {
                 let text = r#"{"id":"within","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"],"condition":{"tenant_match":true}}]}"#;
-                let policy = Policy::from_json_str(text).expect("policy");
-                server.users.put_policy(policy).expect("put");
+                let policy = Policy::from_json_str(text).expect("");
+                server.users.put_policy(policy).expect("");
                 for tenant in ["globex", "acme"] {
                     let user = PrincipalRef::User(UserId::from_parts(Some(tenant), "admin"));
-                    server.users.attach_policy(user, "within").expect("attach");
+                    server.users.attach_policy(user, "within").expect("");
                 }
                 allow(&server, ADMINISTRATOR, "all", "*", "*");
             }
             server.accepts(&chief, create);
             let made = server.stored("made");
-            assert!(made.is_some(), "{create}");
+            assert!(made.is_some());
             for sql in [change, drop] {
                 server.refuses(&other, sql, NO_RECORD);
             }
-            assert_eq!(server.stored("made"), made, "{create}");
+            assert_eq!(server.stored("made"), made);
             server.accepts(&chief, change);
             server.accepts(&chief, drop);
-            assert_eq!(server.stored("made"), None, "{create}");
+            assert_eq!(server.stored("made"), None);
             if create.contains("source") {
-                let kind = create.split(' ').nth(1).expect("kind");
+                let kind = create.split(' ').nth(1).expect("");
                 server.accepts(&chief, &format!("DROP {kind} source"));
             }
             server.accepts(&administrator, create);
@@ -826,17 +804,14 @@ fn a_collection_without_a_record_needs_a_policy_that_names_it() {
         };
         let [mine, theirs] = [&chief, &other].map(|login| {
             let (status, answer) = server.query(login, sql);
-            assert_ne!(status, 200, "{sql}: {answer}");
-            let body = answer.split("\r\n\r\n").nth(1).expect("body");
+            assert_ne!(status, 200);
+            let body = answer.split("\r\n\r\n").nth(1).expect("");
             body.to_string()
         });
-        assert!(mine.contains(NO_RECORD), "{sql}: {mine}");
-        assert!(
-            mine.contains(&format!("policy for `{action}` on `collection:{name}`")),
-            "{sql}: {mine}"
-        );
-        assert_eq!(mine, theirs, "{sql}");
-        assert!(!mine.contains("globex") && !mine.contains("acme"), "{mine}");
+        assert!(mine.contains(NO_RECORD));
+        assert!(mine.contains(&format!("policy for `{action}` on `collection:{name}`")));
+        assert_eq!(mine, theirs);
+        assert!(!mine.contains("globex") && !mine.contains("acme"));
     }
     for sql in [
         "QUEUE PUSH jobs 'second'",
@@ -883,10 +858,10 @@ fn a_tenant_keeps_its_materialized_views_after_an_upgrade() {
 fn a_collection_keeps_its_tenant_after_a_restart() {
     use reddb_server::runtime::mvcc::{clear_current_tenant, set_current_tenant};
     for &(create, change, drop) in WAYS {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let open = || {
             let file = directory.path().join("owners.rdb");
-            RedDBRuntime::with_options(RedDBOptions::persistent(file)).expect("open")
+            RedDBRuntime::with_options(RedDBOptions::persistent(file)).expect("")
         };
         {
             let runtime = open();
@@ -894,7 +869,7 @@ fn a_collection_keeps_its_tenant_after_a_restart() {
             let created = runtime.execute_query(create);
             clear_current_tenant();
             created.expect(create);
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
         }
         let server = serve(open(), true);
         let [chief, other] = [TENANT_ADMINISTRATOR, OTHER_TENANT].map(|user| server.login(user));
@@ -908,7 +883,7 @@ fn a_collection_keeps_its_tenant_after_a_restart() {
 
 #[test]
 fn no_route_changes_a_shared_collection_for_a_tenant() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("trees.rdb"));
     let server = server_with(options, true);
     for sql in [
@@ -951,20 +926,17 @@ fn no_route_changes_a_shared_collection_for_a_tenant() {
             let login = server.login(user);
             if policies {
                 let text = r#"{"id":"within","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"],"condition":{"tenant_match":true}}]}"#;
-                let policy = Policy::from_json_str(text).expect("policy");
-                server.users.put_policy(policy).expect("put");
+                let policy = Policy::from_json_str(text).expect("");
+                server.users.put_policy(policy).expect("");
                 let user = PrincipalRef::User(UserId::from_parts(Some(tenant), name));
-                server.users.attach_policy(user, "within").expect("attach");
+                server.users.attach_policy(user, "within").expect("");
             }
             for (method, path, body) in routes {
                 for start in ["", "/v1"] {
                     let path = format!("{start}{path}");
                     let (status, answer) = server.send(&login, method, &path, body);
-                    assert!(
-                        (400..500).contains(&status),
-                        "{user:?}, access policies: {policies}: {method} {path}: {answer}"
-                    );
-                    assert_eq!(server.stored("forest"), nodes, "{method} {path}: {answer}");
+                    assert!((400..500).contains(&status));
+                    assert_eq!(server.stored("forest"), nodes);
                 }
             }
         }
@@ -973,7 +945,7 @@ fn no_route_changes_a_shared_collection_for_a_tenant() {
     allow(&server, ADMINISTRATOR, "all", "*", "*");
     for (method, path, body) in &routes[..3] {
         let (status, answer) = server.send(&administrator, method, path, body);
-        assert_eq!(status, 200, "{method} {path}: {answer}");
+        assert_eq!(status, 200);
     }
 }
 
@@ -994,14 +966,14 @@ fn a_ledger_is_checked_with_the_right_to_read_and_cleared_by_the_administrator()
         );
         server
             .users
-            .put_policy(Policy::from_json_str(&text).expect("policy"))
-            .expect("put");
+            .put_policy(Policy::from_json_str(&text).expect(""))
+            .expect("");
     };
     policy("reads-ledger", "ledger");
     policy("reads-plain", "plain");
     let attach = |tenant: Option<&str>, name: &str, id: &str| {
         let user = PrincipalRef::User(UserId::from_parts(tenant, name));
-        server.users.attach_policy(user, id).expect("attach");
+        server.users.attach_policy(user, id).expect("");
     };
     let reader = server.login(READER);
     attach(None, "read", "reads-ledger");
@@ -1018,24 +990,20 @@ fn a_ledger_is_checked_with_the_right_to_read_and_cleared_by_the_administrator()
         let check = format!("{start}/collections/ledger/verify-chain");
         for (login, expected) in [(&reader, 401), (&tenant_writer, 403), (&writer, 200)] {
             let (status, answer) = server.send(login, "POST", &check, "");
-            assert_eq!(status, expected, "{check}: {answer}");
+            assert_eq!(status, expected);
         }
         let clear = format!("{start}/collections/ledger/clear-integrity-flag");
         for login in ["", &reader, &writer, &tenant_writer, &tenant_administrator] {
             let (status, answer) = server.send(login, "POST", &clear, "");
-            assert!(matches!(status, 401 | 403), "{clear}: {answer}");
-            assert_eq!(
-                is_integrity_broken_persisted(&store, "ledger"),
-                Some(true),
-                "{clear}: {answer}"
-            );
+            assert!(matches!(status, 401 | 403));
+            assert_eq!(is_integrity_broken_persisted(&store, "ledger"), Some(true));
         }
     }
     let administrator = server.login(ADMINISTRATOR);
     allow(&server, ADMINISTRATOR, "all", "*", "*");
     let clear = "/collections/ledger/clear-integrity-flag";
     let (status, answer) = server.send(&administrator, "POST", clear, "");
-    assert_eq!(status, 200, "{answer}");
+    assert_eq!(status, 200);
     assert_eq!(is_integrity_broken_persisted(&store, "ledger"), Some(false));
 }
 
@@ -1061,7 +1029,7 @@ fn the_name_of_a_dropped_collection_has_no_owner() {
     let single = RedDBOptions::in_memory();
     let primary = RedDBOptions::in_memory().with_replication(ReplicationConfig::primary());
     for options in [single, primary] {
-        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         let run = |sql: &str| {
             runtime.execute_query(sql).expect(sql);
         };
@@ -1078,13 +1046,13 @@ fn the_name_of_a_dropped_collection_has_no_owner() {
                     None => clear_current_tenant(),
                 }
                 run(create);
-                assert_eq!(owner(), tenant.map(Value::text), "{create}");
+                assert_eq!(owner(), tenant.map(Value::text));
                 let contract = runtime.db().collection_contract("reused");
-                let time = contract.expect("contract").created_at_unix_ms;
+                let time = contract.expect("").created_at_unix_ms;
                 let record = tenant.map(|tenant| Value::text(format!("{time} {tenant}")));
-                assert_eq!(record_of_owner(), record, "{create}");
+                assert_eq!(record_of_owner(), record);
                 run(drop);
-                assert_eq!((owner(), record_of_owner()), (None, None), "{drop}");
+                assert_eq!((owner(), record_of_owner()), (None, None));
             }
         }
         clear_current_tenant();
@@ -1136,20 +1104,17 @@ fn routes_that_change_the_stored_files_need_a_user_without_a_tenant() {
         "/tick",
     ] {
         let (status, answer) = server.send("", "POST", path, "{}");
-        assert_eq!(status, 401, "{path}: {answer}");
+        assert_eq!(status, 401);
         for user in [TENANT_WRITER, TENANT_ADMINISTRATOR] {
             let login = server.login(user);
             let (status, answer) = server.send(&login, "POST", path, "{}");
-            assert!(
-                status == 403 && answer.contains("beyond one tenant"),
-                "{user:?}: {path}: {status}: {answer}"
-            );
+            assert!(status == 403 && answer.contains("beyond one tenant"));
         }
         let (status, answer) = server.send(&writer, "POST", path, "{}");
-        assert!(![401, 403].contains(&status), "{path}: {status}: {answer}");
+        assert!(![401, 403].contains(&status));
     }
     let (status, answer) = server.send("", "GET", "/stats", "");
-    assert_ne!(status, 401, "reading them does not: {answer}");
+    assert_ne!(status, 401);
 }
 
 #[test]
@@ -1175,10 +1140,7 @@ fn work_on_the_stored_files_needs_a_policy_where_only_policies_count() {
     for (path, body) in work {
         for user in [WRITER, ADMINISTRATOR] {
             let (status, answer) = send(user, path, body);
-            assert!(
-                status == 403 && answer.contains("denied by policy"),
-                "{user:?}: {path}: {status}: {answer}"
-            );
+            assert!(status == 403 && answer.contains("denied by policy"));
         }
     }
     allow(
@@ -1190,10 +1152,10 @@ fn work_on_the_stored_files_needs_a_policy_where_only_policies_count() {
     );
     for (path, body) in work {
         let (status, answer) = send(ADMINISTRATOR, path, body);
-        assert!(![401, 403].contains(&status), "{path}: {status}: {answer}");
+        assert!(![401, 403].contains(&status));
     }
     let (status, answer) = send(WRITER, "/checkpoint", "{}");
-    assert!(![401, 403].contains(&status), "{status}: {answer}");
+    assert!(![401, 403].contains(&status));
 
     allow(
         &server,
@@ -1203,9 +1165,9 @@ fn work_on_the_stored_files_needs_a_policy_where_only_policies_count() {
         "command:operator:physical.export.create",
     );
     let (status, answer) = send(WRITER, "/export", r#"{"name":"three"}"#);
-    assert!(![401, 403].contains(&status), "{status}: {answer}");
+    assert!(![401, 403].contains(&status));
     let (status, answer) = send(WRITER, "/v1/ops/physical/snapshots", "{}");
-    assert_eq!(status, 403, "another command: {answer}");
+    assert_eq!(status, 403);
 }
 
 #[test]
@@ -1230,13 +1192,10 @@ fn projections_jobs_and_cleanup_of_the_server_need_a_user_without_a_tenant() {
     for (path, body) in work {
         for user in [TENANT_WRITER, TENANT_ADMINISTRATOR] {
             let (status, answer) = server.send(&server.login(user), "POST", path, body);
-            assert!(
-                status == 403 && answer.contains("beyond one tenant"),
-                "{user:?}: {path}: {status}: {answer}"
-            );
+            assert!(status == 403 && answer.contains("beyond one tenant"));
         }
         let (status, answer) = server.send(&server.login(WRITER), "POST", path, body);
-        assert!(![401, 403].contains(&status), "{path}: {status}: {answer}");
+        assert!(![401, 403].contains(&status));
     }
 }
 
@@ -1255,16 +1214,13 @@ fn only_an_administrator_changes_the_models_on_the_server() {
         let login = server.login(user);
         for (method, path, body) in routes {
             let (status, answer) = server.send(&login, method, path, body);
-            assert!(
-                status == 403 && answer.contains("without a tenant"),
-                "{user:?}: {path}: {status}: {answer}"
-            );
+            assert!(status == 403 && answer.contains("without a tenant"));
         }
     }
     let administrator = server.login(ADMINISTRATOR);
     for (method, path, body) in routes {
         let (status, answer) = server.send(&administrator, method, path, body);
-        assert!(![401, 403].contains(&status), "{path}: {status}: {answer}");
+        assert!(![401, 403].contains(&status));
     }
 }
 
@@ -1303,20 +1259,14 @@ fn users_of_a_tenant_cannot_change_branches() {
             "reddb_vcs_merge",
         ] {
             let (_, answer) = server.send(&login, "POST", "/mcp", &tool(name));
-            assert!(
-                answer.contains("without a tenant"),
-                "{user:?}: {name}: {answer}"
-            );
+            assert!(answer.contains("without a tenant"));
         }
     }
     for user in [WRITER, ADMINISTRATOR] {
         let login = server.login(user);
         let (status, answer) =
             server.send(&login, "POST", "/mcp", &tool("reddb_vcs_branch_create"));
-        assert!(
-            status == 200 && !answer.contains("permission denied"),
-            "{user:?}: {answer}"
-        );
+        assert!(status == 200 && !answer.contains("permission denied"));
     }
 }
 
@@ -1377,7 +1327,7 @@ fn a_row_policy_needs_an_administrator_before_row_security_is_on() {
     );
     let writer = server.login(WRITER);
     let (_, rows) = server.query(&writer, "SELECT * FROM plain");
-    assert!(!rows.contains("shown"), "{rows}");
+    assert!(!rows.contains("shown"));
 
     allow(&server, WRITER, "creates", "create", "collection:guarded");
     server.accepts(&writer, "CREATE POLICY everyone ON guarded USING (true)");
@@ -1447,8 +1397,8 @@ fn a_tenant_sweeps_its_own_hypertables() {
     let sweep = |login: &str| {
         let sql = "SELECT HYPERTABLE_SWEEP_ALL_EXPIRED(9000000000000000000) AS swept";
         let (status, answer) = server.query(login, sql);
-        assert_eq!(status, 200, "{answer}");
-        assert!(!TABLES.iter().any(|name| answer.contains(name)), "{answer}");
+        assert_eq!(status, 200);
+        assert!(!TABLES.iter().any(|name| answer.contains(name)));
         let compact: String = answer.split_whitespace().collect();
         (0..4).find(|count| compact.contains(&format!("\"swept\":{count}")))
     };
@@ -1466,7 +1416,7 @@ fn a_tenant_sweeps_its_own_hypertables() {
 
 #[test]
 fn a_server_without_login_has_no_administrator() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let server = server(false);
     let file = host_file(&directory);
     server.accepts(
@@ -1486,6 +1436,6 @@ fn a_server_without_login_has_no_administrator() {
     }
     for path in ["/v1/ops/physical/maintenance", "/serverless/warmup"] {
         let (status, answer) = server.send("", "POST", path, "{}");
-        assert_ne!(status, 401, "{path}: {answer}");
+        assert_ne!(status, 401);
     }
 }

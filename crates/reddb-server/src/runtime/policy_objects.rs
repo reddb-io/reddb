@@ -156,6 +156,6 @@ fn the_object_of_a_name() {
         ("[b.n]", None),
         ("[b.n].x", Some("[b.n]")),
     ] {
-        assert_eq!(object_of(name), object, "{name}");
+        assert_eq!(object_of(name), object);
     }
 }

@@ -35,15 +35,13 @@ fn verify<F: VfsFile>(store: &EmbeddedResidentStore<F>, dropped: usize) -> Resul
         assert!(store.get(&collection(entity), entity.id)?.is_none());
     }
     for entity in &expected[dropped..] {
-        let (found, found_metadata) = store
-            .get(&collection(entity), entity.id)?
-            .expect("fixture model");
+        let (found, found_metadata) = store.get(&collection(entity), entity.id)?.expect("");
         assert_eq!(
             serialize_entity_record(&found, found_metadata.as_ref(), 12),
             serialize_entity_record(entity, Some(&metadata()), 12),
         );
     }
-    Ok(u32::try_from(expected.len() - dropped).expect("fixture count fits u32"))
+    Ok(u32::try_from(expected.len() - dropped).expect(""))
 }
 
 pub fn run<F: VfsFile>(file: F, phase: u32) -> Result<u32, StoreError> {
@@ -86,11 +84,8 @@ pub fn run<F: VfsFile>(file: F, phase: u32) -> Result<u32, StoreError> {
                 })
                 .collect();
             let result = store.publish_actions(&actions);
-            assert!(result.is_err(), "host interrupts the first WAL flush");
-            assert!(
-                store.collection_names().is_err(),
-                "uncertain publication fences reads"
-            );
+            assert!(result.is_err());
+            assert!(store.collection_names().is_err());
             result?;
         }
         2 => {
@@ -108,7 +103,7 @@ pub fn run<F: VfsFile>(file: F, phase: u32) -> Result<u32, StoreError> {
                 })
                 .collect();
             store.publish_actions(&restore)?;
-            let entity = entities().into_iter().next().expect("fixture entity");
+            let entity = entities().into_iter().next().expect("");
             store.publish_actions(&[
                 StoreWalAction::DeleteEntityRecord {
                     collection: collection(&entity),

@@ -107,7 +107,7 @@ fn count_rows(runtime: &RedDBRuntime) -> String {
 
 #[test]
 fn disk_resident_startup_io_is_independent_of_sparse_logical_size() {
-    let directory = tempfile::tempdir().expect("startup I/O fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("startup.rdb");
     compare_sparse_startup(&path, options(&path), "disk-resident");
 }
@@ -258,12 +258,12 @@ fn paged_startup_child() {
                 crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
             .unwrap(),
-        _ => panic!("unknown startup profile"),
+        _ => panic!(),
     };
     let before = process_read_bytes();
     let ((runtime, ready, first_result), pager_bytes) = measure_pager_read_bytes(|| {
         let start = Instant::now();
-        let runtime = RedDBRuntime::with_options(options).expect("open paged fixture");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         let ready = start.elapsed();
         assert_eq!(count_rows(&runtime), "64");
         (runtime, ready, start.elapsed())
@@ -296,13 +296,11 @@ fn embedded_startup_bounds_snapshot_reads() {
         let start = Instant::now();
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::persistent(&path).with_read_only(read_only))
-                .expect("embedded reopen");
+                .expect("");
         let ready = start.elapsed();
         let count = count_rows(&runtime);
         let first_result = start.elapsed();
-        let row = runtime
-            .execute_query("SELECT payload FROM startup_rows WHERE id = 0")
-            .unwrap();
+        let row = runtime.exec("SELECT payload FROM startup_rows WHERE id = 0");
         let expected = embedded_fixture_payload(0);
         assert!(
             matches!(row.result.records[0].get("payload"), Some(Value::Text(text)) if text.as_ref() == expected.as_str())
@@ -315,10 +313,7 @@ fn embedded_startup_bounds_snapshot_reads() {
         eprintln!("embedded: read_only={read_only}, snapshot_bytes={snapshot_len}, read_bytes={bytes}, ready={ready:?}, first_result={first_result:?}");
         assert_eq!(count, "32");
         let snapshot_passes = if read_only { 1 } else { 2 };
-        assert!(
-            bytes <= snapshot_len * snapshot_passes + 2 * 1024 * 1024,
-            "startup read {bytes} bytes for a {snapshot_len}-byte snapshot"
-        );
+        assert!(bytes <= snapshot_len * snapshot_passes + 2 * 1024 * 1024);
         return;
     }
     let directory = tempfile::tempdir().unwrap();
@@ -327,28 +322,21 @@ fn embedded_startup_bounds_snapshot_reads() {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
         )
-        .expect("snapshot fixture");
-        runtime
-            .execute_query("CREATE TABLE startup_rows (id INTEGER PRIMARY KEY, payload TEXT)")
-            .unwrap();
+        .expect("");
+        runtime.exec("CREATE TABLE startup_rows (id INTEGER PRIMARY KEY, payload TEXT)");
         for id in 0..32 {
             let payload = Value::text(embedded_fixture_payload(id));
-            runtime
-                .execute_query_with_params(
-                    "INSERT INTO startup_rows (id, payload) VALUES ($1, $2)",
-                    &[Value::Integer(id), payload],
-                )
-                .unwrap();
+            runtime.exec_params(
+                "INSERT INTO startup_rows (id, payload) VALUES ($1, $2)",
+                &[Value::Integer(id), payload],
+            );
         }
         assert!(runtime.result_cache_snapshot().0.is_some());
         runtime.flush().unwrap();
     }
     let artifact = crate::storage::EmbeddedRdbArtifact::open(&path).unwrap();
     let snapshot_len = artifact.manifest.snapshot_bytes;
-    assert!(
-        snapshot_len >= 3 * 1024 * 1024,
-        "fixture snapshot too small: {snapshot_len}"
-    );
+    assert!(snapshot_len >= 3 * 1024 * 1024);
     for read_only in ["1", "0"] {
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -369,10 +357,6 @@ fn embedded_startup_bounds_snapshot_reads() {
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
         );
-        assert!(
-            result.status.success(),
-            "embedded startup child failed: {}",
-            result.status
-        );
+        assert!(result.status.success());
     }
 }

@@ -843,7 +843,7 @@ mod tests {
             FrontendMessage::Startup(params) => {
                 assert_eq!(params.get("user"), Some("alice"));
             }
-            other => panic!("expected Startup, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
 
@@ -870,7 +870,7 @@ mod tests {
         let mut cursor = std::io::Cursor::new(frame);
         match read_frame(&mut cursor).await.unwrap() {
             FrontendMessage::Query(s) => assert_eq!(s, "SELECT 1"),
-            other => panic!("expected Query, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
 
@@ -889,7 +889,7 @@ mod tests {
                 assert_eq!(msg.query, "SELECT $1");
                 assert_eq!(msg.param_type_oids, vec![23]);
             }
-            other => panic!("expected Parse, got {other:?}"),
+            other => panic!("{other:?}"),
         }
 
         let mut bind_payload = Vec::new();
@@ -911,7 +911,7 @@ mod tests {
                 assert_eq!(msg.params, vec![Some(b"42".to_vec())]);
                 assert!(msg.result_format_codes.is_empty());
             }
-            other => panic!("expected Bind, got {other:?}"),
+            other => panic!("{other:?}"),
         }
 
         let mut describe_payload = vec![b'P'];
@@ -1008,17 +1008,8 @@ mod tests {
         .unwrap();
         assert_eq!(out[0], b'E');
         let body = &out[5..];
-        assert_eq!(
-            count_nul(body),
-            5,
-            "expected 5 NULs (4 field + 1 list-end), got {} :: body={:?}",
-            count_nul(body),
-            body
-        );
-        assert!(
-            body.windows(3).any(|w| w == [0xEF, 0xBF, 0xBD]),
-            "expected U+FFFD substitution in body"
-        );
+        assert_eq!(count_nul(body), 5, "{} {:?}", count_nul(body), body);
+        assert!(body.windows(3).any(|w| w == [0xEF, 0xBF, 0xBD]));
     }
 
     #[tokio::test]
@@ -1071,12 +1062,9 @@ mod tests {
         let body = &out[5..];
         let name_region = &body[2..];
         let first_nul = name_region.iter().position(|&b| b == 0).unwrap();
-        assert!(
-            name_region[..first_nul]
-                .windows(3)
-                .any(|w| w == [0xEF, 0xBF, 0xBD]),
-            "U+FFFD missing from sanitized column name"
-        );
+        assert!(name_region[..first_nul]
+            .windows(3)
+            .any(|w| w == [0xEF, 0xBF, 0xBD]));
     }
 
     #[test]

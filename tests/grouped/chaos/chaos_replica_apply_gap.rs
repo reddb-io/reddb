@@ -36,11 +36,7 @@ fn replica_applier_returns_gap_when_record_skips_lsn() {
             assert_eq!(last, 1);
             assert_eq!(next, 5);
         }
-        other => panic!("expected Gap, got {other:?}"),
+        other => panic!("{other:?}"),
     }
-    assert_eq!(
-        applier.last_applied_lsn(),
-        1,
-        "applier must stay at 1 after Gap; advancing would silently swallow corruption"
-    );
+    assert_eq!(applier.last_applied_lsn(), 1);
 }

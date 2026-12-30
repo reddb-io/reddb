@@ -359,12 +359,12 @@ mod tests {
 
     #[test]
     fn catalog_pins_key_function_kinds_and_variadic_flags() {
-        let now = lookup("NOW").into_iter().next().expect("NOW");
+        let now = lookup("NOW").into_iter().next().expect("");
         assert_eq!(now.kind, FunctionKind::Volatile);
         assert!(now.arg_types.is_empty());
         assert_eq!(now.return_type, DataType::TimestampMs);
 
-        let coalesce = lookup("COALESCE").into_iter().next().expect("COALESCE");
+        let coalesce = lookup("COALESCE").into_iter().next().expect("");
         assert_eq!(coalesce.kind, FunctionKind::Scalar);
         assert!(coalesce.variadic);
         assert_eq!(coalesce.return_type, DataType::Text);
@@ -372,17 +372,17 @@ mod tests {
         let sum = lookup("SUM")
             .into_iter()
             .find(|entry| entry.arg_types == [DataType::BigInt])
-            .expect("SUM(bigint)");
+            .expect("");
         assert_eq!(sum.kind, FunctionKind::Aggregate);
         assert_eq!(sum.return_type, DataType::BigInt);
     }
 
     #[test]
     fn resolve_delegates_to_coercion_spine() {
-        let abs_int = resolve("ABS", &[DataType::Integer]).expect("ABS(int)");
+        let abs_int = resolve("ABS", &[DataType::Integer]).expect("");
         assert_eq!(abs_int.return_type, DataType::Integer);
 
-        let abs_float = resolve("ABS", &[DataType::Float]).expect("ABS(float)");
+        let abs_float = resolve("ABS", &[DataType::Float]).expect("");
         assert_eq!(abs_float.return_type, DataType::Float);
 
         assert!(resolve("ABS", &[DataType::Text]).is_none());

@@ -2881,10 +2881,10 @@ mod integrity_guidance_tests {
             PagerError::DwbZoneCorrupt(PathBuf::from("data.rdb")),
         ] {
             let message = error.to_string();
-            assert!(message.contains("Preserve the database"), "{message}");
-            assert!(message.contains("verified backup"), "{message}");
-            assert!(!message.contains("salvage"), "{message}");
-            assert!(!message.contains("SCRUB"), "{message}");
+            assert!(message.contains("Preserve the database"));
+            assert!(message.contains("verified backup"));
+            assert!(!message.contains("salvage"));
+            assert!(!message.contains("SCRUB"));
         }
     }
 }
@@ -2961,9 +2961,7 @@ mod positional_io_tests {
         let vfs = StdVfs;
 
         let page_ids: Vec<u32> = {
-            let file = vfs
-                .open(&guard.0, OpenMode::create_keep())
-                .expect("create db file");
+            let file = vfs.open(&guard.0, OpenMode::create_keep()).expect("");
             let pager = Pager::open_owned(
                 file,
                 guard.0.clone(),
@@ -2974,32 +2972,23 @@ mod positional_io_tests {
                 NoWal,
                 true,
             )
-            .expect("init pager");
+            .expect("");
 
             let mut ids = Vec::with_capacity(NUM_PAGES);
             for _ in 0..NUM_PAGES {
-                let allocated = pager
-                    .allocate_page(PageType::BTreeLeaf)
-                    .expect("allocate page");
+                let allocated = pager.allocate_page(PageType::BTreeLeaf).expect("");
                 let id = allocated.page_id();
-                pager
-                    .write_page(id, pattern_page(id, 1))
-                    .expect("write page");
+                pager.write_page(id, pattern_page(id, 1)).expect("");
                 ids.push(id);
             }
-            pager.sync().expect("sync writer");
+            pager.sync().expect("");
             ids
         };
-        let file = vfs
-            .open(&guard.0, OpenMode::read_only())
-            .expect("reopen read-only");
+        let file = vfs.open(&guard.0, OpenMode::read_only()).expect("");
         #[cfg(any(unix, windows))]
         {
             let mut probe = [0u8; PAGE_SIZE];
-            assert!(
-                matches!(file.read_exact_at(0, &mut probe), Some(Ok(()))),
-                "StdFile must support positional read_exact_at on Unix/Windows"
-            );
+            assert!(matches!(file.read_exact_at(0, &mut probe), Some(Ok(()))));
         }
 
         let pager = Arc::new(
@@ -3016,7 +3005,7 @@ mod positional_io_tests {
                 NoWal,
                 false,
             )
-            .expect("open reader pager"),
+            .expect(""),
         );
 
         let page_ids = Arc::new(page_ids);
@@ -3036,12 +3025,10 @@ mod positional_io_tests {
                     rng ^= rng << 17;
                     let page_id = page_ids[(rng as usize) % page_ids.len()];
                     if step % 5 == 0 {
-                        let page = pager
-                            .read_page_no_checksum(page_id)
-                            .expect("concurrent no-checksum read");
+                        let page = pager.read_page_no_checksum(page_id).expect("");
                         verify_pattern_page(&page, page_id, 1);
                     } else {
-                        let page = pager.read_page(page_id).expect("concurrent checksum read");
+                        let page = pager.read_page(page_id).expect("");
                         verify_pattern_page(&page, page_id, 1);
                     }
                 }
@@ -3049,7 +3036,7 @@ mod positional_io_tests {
         }
 
         for handle in handles {
-            handle.join().expect("reader thread should not panic");
+            handle.join().expect("");
         }
     }
 
@@ -3070,9 +3057,7 @@ mod positional_io_tests {
         let guard = TempFileGuard::new("concurrent-reads-and-writes");
         let vfs = StdVfs;
 
-        let file = vfs
-            .open(&guard.0, OpenMode::create_keep())
-            .expect("create db file");
+        let file = vfs.open(&guard.0, OpenMode::create_keep()).expect("");
         let pager = Arc::new(
             Pager::open_owned(
                 file,
@@ -3086,21 +3071,19 @@ mod positional_io_tests {
                 NoWal,
                 true,
             )
-            .expect("init pager"),
+            .expect(""),
         );
 
         let mut committed_ids = Vec::with_capacity(INITIAL_PAGES);
         for _ in 0..INITIAL_PAGES {
             let id = pager
                 .allocate_page(PageType::BTreeLeaf)
-                .expect("allocate initial page")
+                .expect("")
                 .page_id();
-            pager
-                .write_page(id, pattern_page(id, 42))
-                .expect("write initial page");
+            pager.write_page(id, pattern_page(id, 42)).expect("");
             committed_ids.push(id);
         }
-        pager.sync().expect("sync initial pages");
+        pager.sync().expect("");
 
         let committed_ids = Arc::new(committed_ids);
         let done = Arc::new(AtomicBool::new(false));
@@ -3121,9 +3104,7 @@ mod positional_io_tests {
                     rng ^= rng >> 7;
                     rng ^= rng << 17;
                     let page_id = committed_ids[(rng as usize) % committed_ids.len()];
-                    let page = pager
-                        .read_page(page_id)
-                        .expect("cold read concurrent with writes");
+                    let page = pager.read_page(page_id).expect("");
                     verify_pattern_page(&page, page_id, 42);
                     reads += 1;
                 }
@@ -3136,26 +3117,26 @@ mod positional_io_tests {
             for _ in 0..NEW_PAGES_PER_ROUND {
                 let id = pager
                     .allocate_page(PageType::BTreeLeaf)
-                    .expect("allocate concurrent page")
+                    .expect("")
                     .page_id();
                 pager
                     .write_page(id, pattern_page(id, 100 + round))
-                    .expect("write concurrent page");
+                    .expect("");
                 written_new.push((id, 100 + round));
             }
             if round % 4 == 0 {
-                pager.sync().expect("concurrent sync");
+                pager.sync().expect("");
             }
         }
-        pager.sync().expect("final sync");
+        pager.sync().expect("");
         done.store(true, Ordering::Release);
 
         for handle in readers {
-            handle.join().expect("reader thread panicked");
+            handle.join().expect("");
         }
 
         for (id, generation) in written_new {
-            let page = pager.read_page(id).expect("read newly written page");
+            let page = pager.read_page(id).expect("");
             verify_pattern_page(&page, id, generation);
         }
     }
@@ -3228,20 +3209,18 @@ mod positional_io_tests {
             NoWal,
             true,
         )
-        .expect("open fallback pager");
+        .expect("");
 
         let mut ids = Vec::new();
         for _ in 0..16 {
             let id = pager
                 .allocate_page(PageType::BTreeLeaf)
-                .expect("allocate")
+                .expect("")
                 .page_id();
-            pager
-                .write_page(id, pattern_page(id, 7))
-                .expect("write page");
+            pager.write_page(id, pattern_page(id, 7)).expect("");
             ids.push(id);
         }
-        pager.sync().expect("sync");
+        pager.sync().expect("");
 
         let raw = pager.into_inner();
         let reopened = Pager::open_owned(
@@ -3256,14 +3235,12 @@ mod positional_io_tests {
             NoWal,
             false,
         )
-        .expect("reopen fallback pager");
+        .expect("");
 
         for &id in &ids {
-            let verified = reopened.read_page(id).expect("fallback verified read");
+            let verified = reopened.read_page(id).expect("");
             verify_pattern_page(&verified, id, 7);
-            let raw_page = reopened
-                .read_page_no_checksum(id)
-                .expect("fallback unverified read");
+            let raw_page = reopened.read_page_no_checksum(id).expect("");
             verify_pattern_page(&raw_page, id, 7);
         }
     }

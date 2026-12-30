@@ -265,11 +265,7 @@ mod tests {
         arena.reset();
         assert_eq!(arena.allocated_bytes(), 0);
         assert_eq!(arena.overflow_slab_count(), 0);
-        assert_eq!(
-            arena.keeper_base_addr(),
-            initial_addr,
-            "reset() must reuse keeper_base in O(1) without reallocating"
-        );
+        assert_eq!(arena.keeper_base_addr(), initial_addr);
     }
 
     #[test]
@@ -297,11 +293,7 @@ mod tests {
         assert_eq!(arena.keeper_capacity(), 256 * 1024);
         let _ = arena.alloc_slice_copy(&[7_u8; 1024]);
         arena.reset();
-        assert_eq!(
-            arena.keeper_capacity(),
-            MAX_RETAINED_BYTES,
-            "oversized keeper_base must trim back to MAX_RETAINED_BYTES on reset"
-        );
+        assert_eq!(arena.keeper_capacity(), MAX_RETAINED_BYTES);
     }
 
     #[test]

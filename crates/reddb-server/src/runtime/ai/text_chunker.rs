@@ -167,7 +167,7 @@ mod tests {
     fn long_text_chunked_single_mode() {
         let long_text = "word ".repeat(10_000);
         let chunks = chunk(&long_text, 8192);
-        assert!(chunks.len() > 1, "long text should produce multiple chunks");
+        assert!(chunks.len() > 1);
         let first = apply_mode(chunks, ChunkMode::Single);
         assert_eq!(first.len(), 1);
         assert!(first[0].len() <= 8192 * 4 + 1);
@@ -188,7 +188,7 @@ mod tests {
         let chunks = chunk(text, 8);
         assert!(chunks.len() >= 1);
         for c in &chunks {
-            assert!(c.len() <= 8 * 4 + 10, "chunk too large: {}", c.len());
+            assert!(c.len() <= 8 * 4 + 10);
         }
     }
 

@@ -15,16 +15,16 @@ fn runtime(path: &Path) -> (RedDBRuntime, Arc<AuthStore>) {
     clear_current_tenant();
     let options = RedDBOptions::persistent(path)
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
-        .expect("storage profile");
-    let runtime = RedDBRuntime::with_options(options).expect("runtime");
-    let pager = runtime.db().store().pager().cloned().expect("pager");
+        .expect("");
+    let runtime = RedDBRuntime::with_options(options).expect("");
+    let pager = runtime.db().store().pager().cloned().expect("");
     let auth = Arc::new(
         AuthStore::with_vault_certificate(
             AuthConfig::default(),
             pager,
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
         )
-        .expect("vault"),
+        .expect(""),
     );
     auth.ensure_vault_secret_key();
     runtime.set_auth_store(Arc::clone(&auth));
@@ -40,7 +40,7 @@ fn runtime(path: &Path) -> (RedDBRuntime, Arc<AuthStore>) {
 
 #[test]
 fn scalar_subquery_secret_computations_stay_typed_and_masked() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let (runtime, auth) = runtime(&directory.path().join("scalar.rdb"));
     for (expression, expected) in [
         ("(SELECT $secrets.default.token)", "'eight123'"),
@@ -62,30 +62,30 @@ fn scalar_subquery_secret_computations_stay_typed_and_masked() {
         for source in ["", " FROM probes"] {
             let sql = format!("SELECT {expression} AS value{source}");
             let result = runtime.execute_query(&sql).expect(&sql);
-            assert_eq!(result.result.records.len(), 1, "{sql}");
-            let value = result.result.records[0].get("value").expect("value");
-            assert!(matches!(value, Value::Secret(_)), "{sql}: {value:?}");
-            assert_eq!(value.display_string(), "***", "{sql}");
+            assert_eq!(result.result.records.len(), 1);
+            let value = result.result.records[0].get("value").expect("");
+            assert!(matches!(value, Value::Secret(_)));
+            assert_eq!(value.display_string(), "***");
 
             let Value::Secret(payload) = value else {
-                panic!("sensitive result must remain encrypted: {sql}");
+                panic!("{sql}");
             };
-            let nonce: &[u8; 12] = payload[..12].try_into().expect("nonce");
+            let nonce: &[u8; 12] = payload[..12].try_into().expect("");
             let plaintext = reddb_server::crypto::aes256_gcm_decrypt(
-                &auth.vault_secret_key().expect("fixture key"),
+                &auth.vault_secret_key().expect(""),
                 nonce,
                 b"reddb.secret.value",
                 &payload[12..],
             )
-            .expect("encrypted typed result");
-            let (actual, consumed) = Value::from_bytes(&plaintext).expect("typed result");
+            .expect("");
+            let (actual, consumed) = Value::from_bytes(&plaintext).expect("");
             assert_eq!(consumed, plaintext.len());
             let expected_value = match expected {
                 "true" => Value::Boolean(true),
                 value if value.starts_with('\'') => Value::text(value.trim_matches('\'')),
-                value => Value::Integer(value.parse().expect("expected integer")),
+                value => Value::Integer(value.parse().expect("")),
             };
-            assert_eq!(actual, expected_value, "actual computation: {sql}");
+            assert_eq!(actual, expected_value);
             if source.is_empty() {
                 continue;
             }
@@ -94,14 +94,13 @@ fn scalar_subquery_secret_computations_stay_typed_and_masked() {
                  SELECT value FROM sensitive WHERE value = {expected}"
             );
             let result = runtime.execute_query(&sql).expect(&sql);
-            assert_eq!(result.result.records.len(), 1, "actual computation: {sql}");
+            assert_eq!(result.result.records.len(), 1);
             assert_eq!(
                 result.result.records[0]
                     .get("value")
-                    .expect("value")
+                    .expect("")
                     .display_string(),
-                "***",
-                "{sql}"
+                "***"
             );
         }
     }
@@ -112,7 +111,7 @@ fn scalar_subquery_secret_computations_stay_typed_and_masked() {
     ] {
         let sql = format!("SELECT id FROM probes WHERE {predicate}");
         let result = runtime.execute_query(&sql).expect(&sql);
-        assert_eq!(result.result.records.len(), 1, "{sql}");
+        assert_eq!(result.result.records.len(), 1);
         assert_eq!(result.result.records[0].get("id"), Some(&Value::Integer(1)));
     }
     let result = runtime.exec("VAULT REVEAL red.vault.token");
@@ -124,7 +123,7 @@ fn scalar_subquery_secret_computations_stay_typed_and_masked() {
 
 #[test]
 fn ordinary_scalar_subquery_literals_keep_public_values_and_errors_do_not_reveal_secrets() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let (runtime, _) = runtime(&directory.path().join("ordinary.rdb"));
     let result = runtime.exec("SELECT LENGTH((SELECT 'eight123')) AS value");
     assert_eq!(
@@ -134,17 +133,14 @@ fn ordinary_scalar_subquery_literals_keep_public_values_and_errors_do_not_reveal
     for source in ["", " FROM probes"] {
         let sql = format!("SELECT CAST((SELECT token FROM probes) AS INTEGER) AS value{source}");
         match runtime.execute_query(&sql) {
-            Err(error) => assert!(!error.to_string().contains("eight123"), "{error}"),
+            Err(error) => assert!(!error.to_string().contains("eight123")),
             Ok(result) => {
-                assert!(!source.is_empty(), "source-free invalid casts still fail");
-                assert!(
-                    result
-                        .result
-                        .records
-                        .iter()
-                        .all(|record| { matches!(record.get("value"), Some(Value::Null)) }),
-                    "invalid cast must never return a decrypted value"
-                );
+                assert!(!source.is_empty());
+                assert!(result
+                    .result
+                    .records
+                    .iter()
+                    .all(|record| { matches!(record.get("value"), Some(Value::Null)) }));
             }
         }
     }

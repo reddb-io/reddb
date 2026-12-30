@@ -11,12 +11,12 @@ fn temp_dir(label: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix(&format!("reddb-test-ephemeral-{label}-"))
         .tempdir()
-        .expect("temp dir")
+        .expect("")
 }
 
 fn write_fixture(dir: &Path, name: &str, contents: &str) -> std::path::PathBuf {
     let path = dir.join(name);
-    fs::write(&path, contents).expect("write fixture");
+    fs::write(&path, contents).expect("");
     path
 }
 
@@ -29,8 +29,8 @@ fn csv_materializes_as_row_table_addressable_by_stem_and_alias() {
         "id,name,age\n1,Alice,30\n2,Bob,9\n",
     );
 
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
-    let table = rt.materialize_data_file(&path).expect("materialize csv");
+    let rt = RedDBRuntime::in_memory().expect("");
+    let table = rt.materialize_data_file(&path).expect("");
 
     assert_eq!(table.collection, "people");
     assert_eq!(table.alias, POSITIONAL_ALIAS);
@@ -53,8 +53,8 @@ fn tsv_materializes_with_tab_delimiter() {
     let dir = temp_dir("tsv-basic");
     let path = write_fixture(dir.path(), "places.tsv", "id\tcity\n1\tLisbon\n2\tPorto\n");
 
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
-    let table = rt.materialize_data_file(&path).expect("materialize tsv");
+    let rt = RedDBRuntime::in_memory().expect("");
+    let table = rt.materialize_data_file(&path).expect("");
     assert_eq!(table.collection, "places");
     assert_eq!(table.rows_imported, 2);
 
@@ -72,8 +72,8 @@ fn ndjson_materializes_as_document_collection() {
          {\"UserId\":8,\"name\":\"Linus\",\"event_type\":\"logout\"}\n",
     );
 
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
-    let table = rt.materialize_data_file(&path).expect("materialize ndjson");
+    let rt = RedDBRuntime::in_memory().expect("");
+    let table = rt.materialize_data_file(&path).expect("");
 
     assert_eq!(table.collection, "events");
     assert_eq!(table.alias, POSITIONAL_ALIAS);
@@ -85,11 +85,7 @@ fn ndjson_materializes_as_document_collection() {
     assert_eq!(by_alias.result.records.len(), 1);
 
     let wrong_case = rt.exec("SELECT name FROM events WHERE userid = 8");
-    assert_eq!(
-        wrong_case.result.records.len(),
-        0,
-        "document body keys must keep exact casing"
-    );
+    assert_eq!(wrong_case.result.records.len(), 0);
 }
 
 #[test]
@@ -101,10 +97,8 @@ fn json_array_materializes_as_document_collection() {
         r#"[{"sku":"A","qty":3},{"sku":"B","qty":10}]"#,
     );
 
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
-    let table = rt
-        .materialize_data_file(&path)
-        .expect("materialize json array");
+    let rt = RedDBRuntime::in_memory().expect("");
+    let table = rt.materialize_data_file(&path).expect("");
 
     assert_eq!(table.collection, "products");
     assert_eq!(table.rows_imported, 2);
@@ -121,8 +115,8 @@ fn file_stem_is_sanitized_into_a_collection_name() {
     let dir = temp_dir("sanitize");
     let path = write_fixture(dir.path(), "vendas-2026 (v2).csv", "a,b\n1,2\n");
 
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
-    let table = rt.materialize_data_file(&path).expect("materialize");
+    let rt = RedDBRuntime::in_memory().expect("");
+    let table = rt.materialize_data_file(&path).expect("");
     assert_eq!(table.collection, "vendas_2026_v2");
     let rows = rt.exec("SELECT * FROM vendas_2026_v2");
     assert_eq!(rows.result.records.len(), 1);
@@ -133,12 +127,12 @@ fn missing_file_is_a_didactic_error_not_a_panic() {
     let dir = temp_dir("missing");
     let path = dir.path().join("nope.csv");
 
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     let err = rt
         .materialize_data_file(&path)
         .expect_err("missing file must error");
     let msg = err.to_string();
-    assert!(msg.contains("no such file"), "unexpected message: {msg}");
+    assert!(msg.contains("no such file"));
 }
 
 #[test]
@@ -146,15 +140,12 @@ fn unsupported_extension_is_a_didactic_error() {
     let dir = temp_dir("unsupported");
     let path = write_fixture(dir.path(), "data.txt", "{}\n");
 
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     let err = rt
         .materialize_data_file(&path)
         .expect_err("txt is out of scope for this slice");
     let msg = err.to_string();
-    assert!(
-        msg.contains("not a supported ephemeral data file"),
-        "unexpected message: {msg}"
-    );
+    assert!(msg.contains("not a supported ephemeral data file"));
 }
 
 #[test]
@@ -166,12 +157,12 @@ fn malformed_ndjson_names_the_offending_line() {
         "{\"name\":\"ok\"}\n{\"name\":\"broken\"\n",
     );
 
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     let err = rt
         .materialize_data_file(&path)
         .expect_err("malformed ndjson must error");
     let msg = err.to_string();
-    assert!(msg.contains("line 2"), "unexpected message: {msg}");
+    assert!(msg.contains("line 2"));
 }
 
 #[test]
@@ -179,12 +170,12 @@ fn json_array_non_object_element_names_the_element() {
     let dir = temp_dir("bad-json-element");
     let path = write_fixture(dir.path(), "broken.json", r#"[{"name":"ok"}, 42]"#);
 
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     let err = rt
         .materialize_data_file(&path)
         .expect_err("non-object json array element must error");
     let msg = err.to_string();
-    assert!(msg.contains("element 2"), "unexpected message: {msg}");
+    assert!(msg.contains("element 2"));
 }
 
 #[test]
@@ -192,15 +183,12 @@ fn non_array_json_top_level_is_rejected() {
     let dir = temp_dir("bad-json-top");
     let path = write_fixture(dir.path(), "object.json", r#"{"name":"not an array"}"#);
 
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     let err = rt
         .materialize_data_file(&path)
         .expect_err("non-array json must error");
     let msg = err.to_string();
-    assert!(
-        msg.contains("top-level JSON value must be an array"),
-        "unexpected message: {msg}"
-    );
+    assert!(msg.contains("top-level JSON value must be an array"));
 }
 
 #[test]
@@ -208,12 +196,12 @@ fn malformed_csv_is_a_didactic_error_not_a_panic() {
     let dir = temp_dir("malformed");
     let path = write_fixture(dir.path(), "broken.csv", "a,b\n1,\"unterminated\n");
 
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     let err = rt
         .materialize_data_file(&path)
         .expect_err("malformed csv must error");
     let msg = err.to_string();
-    assert!(msg.contains("failed to load"), "unexpected message: {msg}");
+    assert!(msg.contains("failed to load"));
 }
 
 #[test]

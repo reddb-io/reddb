@@ -442,17 +442,17 @@ mod tests {
 
     #[test]
     fn a_request_with_a_limit_does_not_wait_for_a_silent_store() {
-        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
-        let address = silent.local_addr().expect("address");
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let address = silent.local_addr().expect("");
         let config =
             HttpBackendConfig::new(format!("http://{address}")).with_conditional_writes(true);
         let backend = AtomicHttpBackend::try_new(config)
-            .expect("conditional writes")
+            .expect("")
             .with_request_limit(Duration::from_millis(300))
-            .expect("HTTP can limit a request");
+            .expect("");
         let started = std::time::Instant::now();
         let error = backend.object_version("leases/db").expect_err("no answer");
-        assert!(matches!(error, BackendError::Transport(_)), "{error}");
+        assert!(matches!(error, BackendError::Transport(_)));
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
@@ -491,15 +491,15 @@ mod tests {
         let mut config = HttpBackendConfig::new("https://user:made-up@store.example")
             .with_auth_header("Bearer made-up")
             .with_conditional_writes(true);
-        let atomic = AtomicHttpBackend::try_new(config.clone()).expect("backend");
+        let atomic = AtomicHttpBackend::try_new(config.clone()).expect("");
         let delete = || {
             let version = BackendObjectVersion::new("\"v1\"");
             atomic.delete_conditional("a/b", ConditionalDelete::IfVersion(version))
         };
         let (result, seen) = curl::tests::with_stand_in("HTTPSTATUS:204", delete);
-        result.expect("deleted");
-        assert!(!seen.args.contains("made-up"), "{}", seen.args);
-        assert!(seen.args.contains("-X\nDELETE\n"), "{}", seen.args);
+        result.expect("");
+        assert!(!seen.args.contains("made-up"));
+        assert!(seen.args.contains("-X\nDELETE\n"));
         assert_eq!(
             seen.input,
             r#"url = "https://user:made-up@store.example/a/b"
@@ -511,7 +511,7 @@ header = "If-Match: \"v1\""
         config.auth_header = Some("made-up\n".to_string());
         let backend = HttpBackend::new(config);
         let refused = backend.exists("a/b").expect_err("line break").to_string();
-        assert!(!refused.contains("made-up"), "{refused}");
+        assert!(!refused.contains("made-up"));
     }
 
     #[test]

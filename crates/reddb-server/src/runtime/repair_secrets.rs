@@ -530,19 +530,19 @@ mod tests {
     fn marked_values_are_found_in_every_form() {
         let row = b"{\"id\":1,\"pw\":\"@@plain@@old\"}".repeat(20);
         let hex = reddb_types::encoding::hex::encode(&row);
-        let pack = |bytes: &[u8]| zstd::bulk::compress(bytes, 3).expect("compress");
+        let pack = |bytes: &[u8]| zstd::bulk::compress(bytes, 3).expect("");
         let harmless = pack(&b"nothing to see here".repeat(20));
         let block = 1024 * 1024;
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().expect("");
         let marked = |name: &str, before: usize, bytes: &[u8]| {
             let folder = dir.path().join(name);
-            std::fs::create_dir_all(folder.join("inner")).expect("folder");
+            std::fs::create_dir_all(folder.join("inner")).expect("");
             let mut file = vec![b'.'; before];
             file.extend_from_slice(bytes);
             file.extend_from_slice(b"the end");
-            std::fs::write(folder.join("inner").join("file"), file).expect("file");
+            std::fs::write(folder.join("inner").join("file"), file).expect("");
             let mut found = Vec::new();
-            files_with_marker(&folder, &mut found).expect("search");
+            files_with_marker(&folder, &mut found).expect("");
             found.len()
         };
         for (name, bytes) in [
@@ -553,11 +553,11 @@ mod tests {
             ("after-false-start", [&ZSTD_MAGIC[..], &pack(&row)].concat()),
         ] {
             for before in [0, 5, block - 2, block + 7, 2 * block - 9] {
-                assert_eq!(marked(name, before, &bytes), 1, "{name} at {before}");
+                assert_eq!(marked(name, before, &bytes), 1);
             }
         }
         for (name, bytes) in [("clean", harmless), ("false-start", ZSTD_MAGIC.to_vec())] {
-            assert_eq!(marked(name, block - 2, &bytes), 0, "{name}");
+            assert_eq!(marked(name, block - 2, &bytes), 0);
         }
     }
 }

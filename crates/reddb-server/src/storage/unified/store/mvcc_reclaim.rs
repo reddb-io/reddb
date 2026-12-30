@@ -721,13 +721,10 @@ mod tests {
                 .try_get(EntityId::new(4), usize::MAX)
                 .unwrap()
                 .is_none());
-            assert!(
-                manager
-                    .try_get(EntityId::new(5), usize::MAX)
-                    .unwrap()
-                    .is_none(),
-                "resume must preserve IDs sharing the same projected XIDs"
-            );
+            assert!(manager
+                .try_get(EntityId::new(5), usize::MAX)
+                .unwrap()
+                .is_none());
             for id in [2, 3] {
                 assert!(manager
                     .try_get(EntityId::new(id), usize::MAX)
@@ -744,7 +741,7 @@ mod tests {
     }
 
     fn fixture() -> RedDBRuntime {
-        let runtime = RedDBRuntime::in_memory().expect("runtime opens");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.exec("SET CONFIG runtime.mvcc.autovacuum.enabled = false");
         runtime.exec("CREATE TABLE reclaim_rows (id INTEGER, n INTEGER)");
         runtime
@@ -758,7 +755,7 @@ mod tests {
         let cursor = || {
             store
                 .mvcc_reclaim_cursor("reclaim_rows".to_string())
-                .expect("open cursor")
+                .expect("")
         };
         if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_none() {
             let first = store.retention_scan_tick(&mut cursor(), 8).unwrap();
@@ -797,13 +794,11 @@ mod tests {
             started.wait();
             let mut worked = 0;
             for _ in 0..20 {
-                let (_, scanned) = store
-                    .retention_scan_tick(&mut cursor(), 8)
-                    .expect("retention tick");
+                let (_, scanned) = store.retention_scan_tick(&mut cursor(), 8).expect("");
                 worked += usize::from(scanned > 0);
             }
             stop.store(true, Ordering::Release);
-            assert_eq!(worked, 20, "a tick must take its turn instead of skipping");
+            assert_eq!(worked, 20);
         });
     }
 
@@ -814,7 +809,7 @@ mod tests {
         let store = runtime.db().store();
         let mut cursor = store
             .mvcc_reclaim_cursor("reclaim_rows".to_string())
-            .expect("open cursor");
+            .expect("");
         runtime.exec("DROP TABLE reclaim_rows");
         runtime.exec("CREATE TABLE reclaim_rows (id INTEGER, n INTEGER)");
         runtime.exec("INSERT INTO reclaim_rows (id, n) VALUES (2, 1)");
@@ -826,12 +821,9 @@ mod tests {
                 4096,
                 256,
             )
-            .expect("invalidate stale cursor");
+            .expect("");
         assert_eq!(reclaimed, 0);
-        assert!(
-            cursor.finished(),
-            "collector would remain stuck on the replaced collection"
-        );
+        assert!(cursor.finished());
         assert_eq!(
             runtime
                 .exec("SELECT n FROM reclaim_rows WHERE id = 2")
@@ -854,7 +846,7 @@ mod tests {
         let store = runtime.db().store();
         let mut cursor = store
             .mvcc_reclaim_cursor("reclaim_rows".to_string())
-            .expect("open cursor");
+            .expect("");
         let mut total = 0;
         for _ in 0..64 {
             let reclaimed = store
@@ -865,7 +857,7 @@ mod tests {
                     32,
                     8,
                 )
-                .expect("bounded tick succeeds");
+                .expect("");
             assert!(reclaimed <= 8);
             total += reclaimed;
             if cursor.finished() {
@@ -880,7 +872,7 @@ mod tests {
                 .result
                 .records[0]
                 .get("n")
-                .expect("count exists")
+                .expect("")
                 .to_string(),
             "128"
         );
@@ -895,19 +887,19 @@ mod tests {
         runtime.exec(&format!("INSERT INTO reclaim_event_source (id, payload) VALUES (1, '{payload}'), (2, '{payload}'), (3, '{payload}')"));
         runtime
             .enqueue_event_payload("reclaim_events", Value::text("committed"))
-            .expect("committed message");
+            .expect("");
         set_current_connection_id(873);
         runtime.exec("BEGIN");
         runtime
             .enqueue_event_payload("reclaim_events", Value::text("pending"))
-            .expect("pending message");
+            .expect("");
         clear_current_connection_id();
         let store = runtime.db().store();
-        let queue = store.get_collection("reclaim_events").expect("outbox");
+        let queue = store.get_collection("reclaim_events").expect("");
         let drain = || {
             let mut cursor = store
                 .mvcc_reclaim_cursor("reclaim_events".into())
-                .expect("queue cursor");
+                .expect("");
             let mut total = 0;
             for _ in 0..128 {
                 let reclaimed = store
@@ -918,14 +910,14 @@ mod tests {
                         2,
                         1,
                     )
-                    .expect("paced reclaim");
-                assert!(reclaimed <= 1, "one tick exceeded its reclaim allowance");
+                    .expect("");
+                assert!(reclaimed <= 1);
                 total += reclaimed;
                 if cursor.finished() {
                     break;
                 }
             }
-            assert!(cursor.finished(), "bounded scan failed to finish");
+            assert!(cursor.finished());
             total
         };
         for cycle in 0..100 {
@@ -936,23 +928,19 @@ mod tests {
             assert!(error
                 .to_string()
                 .contains("injected deferred WAL append failure"));
-            assert_eq!(queue.count(), 2, "a failed DELETE leaves no message");
+            assert_eq!(queue.count(), 2);
             set_current_connection_id(874);
             runtime.exec("BEGIN");
             for _ in 0..3 {
                 runtime
                     .enqueue_event_payload("reclaim_events", Value::text(payload.as_str()))
-                    .expect("aborted message");
+                    .expect("");
             }
             runtime.exec("ROLLBACK");
             clear_current_connection_id();
-            assert_eq!(drain(), 3, "aborted messages retained at cycle {cycle}");
-            assert_eq!(
-                queue.count(),
-                2,
-                "GC must keep committed and active creators"
-            );
-            queue.force_seal().expect("seal maintenance fixture");
+            assert_eq!(drain(), 3);
+            assert_eq!(queue.count(), 2);
+            queue.force_seal().expect("");
             for _ in 0..16 {
                 if !queue.pressure_consolidation_tick() {
                     break;
@@ -960,7 +948,7 @@ mod tests {
             }
             assert!(
                 queue.resident_bytes() < 64 * 1024,
-                "failed outbox payloads accumulated at cycle {cycle}: {} bytes",
+                "{cycle} {}",
                 queue.resident_bytes()
             );
             assert_eq!(
@@ -971,11 +959,7 @@ mod tests {
         set_current_connection_id(873);
         runtime.exec("ROLLBACK");
         clear_current_connection_id();
-        assert_eq!(
-            drain(),
-            1,
-            "only the newly aborted producer becomes reclaimable"
-        );
+        assert_eq!(drain(), 1);
         assert_eq!(queue.count(), 1);
         assert_eq!(
             runtime
@@ -983,7 +967,7 @@ mod tests {
                 .affected_rows,
             3
         );
-        assert_eq!(drain(), 0, "committed event messages are not garbage");
+        assert_eq!(drain(), 0);
         assert_eq!(
             runtime.exec("QUEUE LEN reclaim_events").result.records[0].get("len"),
             Some(&Value::UnsignedInteger(4))
@@ -995,9 +979,7 @@ mod tests {
         let runtime = fixture();
         runtime.exec("CREATE QUEUE retained_queue");
         let store = runtime.db().store();
-        let queue = store
-            .get_collection("retained_queue")
-            .expect("message store");
+        let queue = store.get_collection("retained_queue").expect("");
         let snapshots = runtime.snapshot_manager();
         let old_reader = snapshots.begin();
         let committed_delete = snapshots.begin();
@@ -1008,15 +990,15 @@ mod tests {
         for stamp in [0, committed_delete, pending_delete, aborted_delete] {
             let id = runtime
                 .enqueue_event_payload("retained_queue", Value::text("retained"))
-                .expect("message");
-            let mut entity = queue.get(id).expect("message preimage");
+                .expect("");
+            let mut entity = queue.get(id).expect("");
             entity.set_xmax(stamp);
-            queue.update(entity).expect("retirement stamp");
+            queue.update(entity).expect("");
         }
         let reclaim = || {
             let mut cursor = store
                 .mvcc_reclaim_cursor("retained_queue".into())
-                .expect("cursor");
+                .expect("");
             let mut total = 0;
             for _ in 0..32 {
                 let count = store
@@ -1027,7 +1009,7 @@ mod tests {
                         2,
                         1,
                     )
-                    .expect("reclaim");
+                    .expect("");
                 assert!(count <= 1);
                 total += count;
                 if cursor.finished() {
@@ -1037,25 +1019,13 @@ mod tests {
             assert!(cursor.finished());
             total
         };
-        assert_eq!(
-            reclaim(),
-            0,
-            "the old reader still needs the committed preimage"
-        );
+        assert_eq!(reclaim(), 0);
         assert_eq!(queue.count(), 4);
         snapshots.rollback(old_reader);
-        assert_eq!(
-            reclaim(),
-            1,
-            "only the committed, obsolete deletion is reclaimable"
-        );
+        assert_eq!(reclaim(), 1);
         assert_eq!(queue.count(), 3);
         snapshots.rollback(pending_delete);
-        assert_eq!(
-            reclaim(),
-            0,
-            "rolled-back deletions must preserve their messages"
-        );
+        assert_eq!(reclaim(), 0);
         assert_eq!(
             runtime.exec("QUEUE LEN retained_queue").result.records[0].get("len"),
             Some(&Value::UnsignedInteger(3))
@@ -1064,12 +1034,12 @@ mod tests {
 
     #[test]
     fn b102_fence_hold_is_sliced_under_concurrent_writers_and_unblocks_inserts() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b102_concurrent.rdb");
         let options = RedDBOptions::persistent(&path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
-        let runtime = Arc::new(RedDBRuntime::with_options(options).expect("open paged runtime"));
+        let runtime = Arc::new(RedDBRuntime::with_options(options).expect(""));
         runtime.exec("SET CONFIG runtime.mvcc.autovacuum.enabled = false");
         runtime.exec("CREATE TABLE b102_churn (id INT PRIMARY KEY, payload TEXT)");
         let payload = "p".repeat(256);
@@ -1088,13 +1058,10 @@ mod tests {
             ));
         }
         runtime.exec("UPDATE b102_churn SET payload = 'updated' WHERE id <= 300");
-        runtime.checkpoint().expect("publish paged backing");
+        runtime.checkpoint().expect("");
 
         let store = runtime.db().store();
-        assert!(store
-            .get_collection("b102_churn")
-            .expect("collection")
-            .has_backing());
+        assert!(store.get_collection("b102_churn").expect("").has_backing());
 
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let writer_started = Arc::new(std::sync::Barrier::new(2));
@@ -1120,7 +1087,7 @@ mod tests {
         slice_test_hooks::reset();
         let mut cursor = store
             .mvcc_reclaim_cursor("b102_churn".to_string())
-            .expect("cursor");
+            .expect("");
         writer_started.wait();
 
         let mut reclaimed_total = 0usize;
@@ -1136,34 +1103,22 @@ mod tests {
                     1_024,
                     usize::MAX,
                 )
-                .expect("sliced reclaim tick");
+                .expect("");
             reclaimed_total += reclaimed;
             if cursor.finished() {
                 break;
             }
         }
         stop.store(true, Ordering::Release);
-        writer.join().expect("join writer");
+        writer.join().expect("");
 
         let slices = slice_test_hooks::SLICE_COUNT.with(|c| c.get());
         slice_test_hooks::reset();
-        assert!(
-            cursor.finished(),
-            "cursor must complete cleanly under concurrent writers"
-        );
-        assert_eq!(
-            reclaimed_total, 300,
-            "all 300 dead versions must be reclaimed under concurrent inserts"
-        );
-        assert!(
-            slices >= 2,
-            "reclaim must split across multiple fence slices, got {slices}"
-        );
+        assert!(cursor.finished());
+        assert_eq!(reclaimed_total, 300);
+        assert!(slices >= 2);
         let inserted = inserts_done.load(Ordering::Acquire);
-        assert!(
-            inserted > 0,
-            "concurrent writer must make forward progress between slices"
-        );
+        assert!(inserted > 0);
 
         let expected_rows = 1_000 + inserted as i64;
         let count = runtime.exec("SELECT COUNT(*) AS c FROM b102_churn");
@@ -1171,7 +1126,7 @@ mod tests {
             count.result.records[0].get("c"),
             Some(&Value::Integer(expected_rows))
         );
-        runtime.graceful_shutdown(true).expect("shutdown");
+        runtime.graceful_shutdown(true).expect("");
     }
 
     #[test]
@@ -1196,7 +1151,7 @@ mod tests {
             slice_test_hooks::SLICE_MAX_ROWS_OVERRIDE.with(|c| c.set(8));
             let mut cursor = mem_store
                 .mvcc_reclaim_cursor("reclaim_rows".to_string())
-                .expect("open mem cursor");
+                .expect("");
             let snapshots = mem_rt.snapshot_manager();
             let mut max_tick_reclaimed = 0usize;
             let mut max_tick_slices = 0u64;
@@ -1214,31 +1169,25 @@ mod tests {
                         8_192,
                         1_024,
                     )
-                    .expect("idle mem tick");
+                    .expect("");
                 let tick_slices = slice_test_hooks::SLICE_COUNT.with(|c| c.get()) - slices_before;
                 max_tick_reclaimed = max_tick_reclaimed.max(tick_reclaimed);
                 max_tick_slices = max_tick_slices.max(tick_slices);
                 mem_total += tick_reclaimed;
             }
             slice_test_hooks::reset();
-            assert!(cursor.finished(), "idle mem cursor must complete");
-            assert_eq!(mem_total, 250, "all 250 idle dead versions must drain");
-            assert!(
-                max_tick_reclaimed > 8,
-                "idle tick must resume across multiple slices in one tick (> 8), got max={max_tick_reclaimed}"
-            );
-            assert!(
-                max_tick_slices >= 2,
-                "expected multi-slice execution inside an idle tick, got max={max_tick_slices}"
-            );
+            assert!(cursor.finished());
+            assert_eq!(mem_total, 250);
+            assert!(max_tick_reclaimed > 8);
+            assert!(max_tick_slices >= 2);
         }
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b102_idle.rdb");
         let options = RedDBOptions::persistent(&path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
         {
-            let runtime = RedDBRuntime::with_options(options.clone()).expect("open idle runtime");
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("");
             runtime.exec("SET CONFIG runtime.mvcc.autovacuum.enabled = false");
             runtime.exec("CREATE TABLE b102_idle (id INT PRIMARY KEY, n INT)");
 
@@ -1255,13 +1204,13 @@ mod tests {
                 runtime.exec(&format!("INSERT INTO b102_idle (id, n) VALUES {vals}"));
             }
             runtime.exec("UPDATE b102_idle SET n = 1 WHERE id <= 300");
-            runtime.checkpoint().expect("publish idle base");
+            runtime.checkpoint().expect("");
 
             let store = runtime.db().store();
             slice_test_hooks::reset();
             let mut cursor = store
                 .mvcc_reclaim_cursor("b102_idle".to_string())
-                .expect("open cursor");
+                .expect("");
             let snapshots = runtime.snapshot_manager();
 
             let mut total = 0usize;
@@ -1277,29 +1226,19 @@ mod tests {
                         8_192,
                         1_024,
                     )
-                    .expect("idle paged tick");
+                    .expect("");
             }
             let total_slices = slice_test_hooks::SLICE_COUNT.with(|c| c.get());
             slice_test_hooks::reset();
-            assert!(cursor.finished(), "idle cursor must finish completely");
-            assert!(
-                total_slices >= 5,
-                "300 dead versions must span >= 5 64-row slices, got {total_slices}"
-            );
-            assert_eq!(total, 300, "zero leaked dead versions expected");
-            assert_eq!(
-                store
-                    .get_collection("b102_idle")
-                    .expect("collection")
-                    .count(),
-                800,
-                "only 800 live rows must remain physically"
-            );
+            assert!(cursor.finished());
+            assert!(total_slices >= 5);
+            assert_eq!(total, 300);
+            assert_eq!(store.get_collection("b102_idle").expect("").count(), 800);
 
-            runtime.checkpoint().expect("checkpoint after idle drain");
-            runtime.graceful_shutdown(true).expect("shutdown idle");
+            runtime.checkpoint().expect("");
+            runtime.graceful_shutdown(true).expect("");
         }
-        let reopened = RedDBRuntime::with_options(options).expect("reopen idle");
+        let reopened = RedDBRuntime::with_options(options).expect("");
         let check = reopened.exec("SELECT COUNT(*) AS c FROM b102_idle WHERE n = 1");
         assert_eq!(check.result.records[0].get("c"), Some(&Value::Integer(300)));
         let check_all = reopened.exec("SELECT COUNT(*) AS c FROM b102_idle");
@@ -1307,12 +1246,12 @@ mod tests {
             check_all.result.records[0].get("c"),
             Some(&Value::Integer(800))
         );
-        reopened.graceful_shutdown(true).expect("shutdown reopened");
+        reopened.graceful_shutdown(true).expect("");
     }
 
     #[test]
     fn b102_snapshot_horizon_and_collection_drop_revalidated_across_yield_boundaries() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b102_horizon.rdb");
         let mut config = UnifiedStoreConfig::default().with_page_cache_slots(16);
         config.resident_memory_bytes_max = Some(8 * 1024 * 1024);
@@ -1363,14 +1302,10 @@ mod tests {
                 )
                 .unwrap();
             slice_test_hooks::reset();
-            assert!(
-                (1..=32).contains(&reclaimed_first),
-                "slice 0 must reclaim between 1 and 32 rows and slice 1+ must revalidate narrowed cutoff, got {reclaimed_first}"
-            );
+            assert!((1..=32).contains(&reclaimed_first));
             assert_eq!(
                 store.get_collection("rows").unwrap().count(),
-                180 - reclaimed_first,
-                "remaining protected dead rows + 20 live rows must remain intact"
+                180 - reclaimed_first
             );
             let mut cursor2 = store.mvcc_reclaim_cursor("rows".into()).unwrap();
             let mut reclaimed_rest = 0usize;
@@ -1399,7 +1334,7 @@ mod tests {
         let store = runtime.db().store();
         let mut cursor = store
             .mvcc_reclaim_cursor("reclaim_rows".to_string())
-            .expect("cursor");
+            .expect("");
 
         slice_test_hooks::reset();
         slice_test_hooks::SLICE_MAX_ROWS_OVERRIDE.with(|c| c.set(16));
@@ -1430,7 +1365,7 @@ mod tests {
                     512,
                     512,
                 )
-                .expect("reclaim handles mid-tick collection replacement");
+                .expect("");
             if cursor.finished() {
                 break;
             }
@@ -1438,17 +1373,7 @@ mod tests {
         slice_test_hooks::reset();
 
         assert!(reclaimed <= 16);
-        assert!(
-            cursor.finished(),
-            "replaced collection between slices must invalidate cursor"
-        );
-        assert_eq!(
-            store
-                .get_collection("reclaim_rows")
-                .expect("new collection")
-                .count(),
-            1,
-            "replacement collection row must remain untouched"
-        );
+        assert!(cursor.finished());
+        assert_eq!(store.get_collection("reclaim_rows").expect("").count(), 1);
     }
 }

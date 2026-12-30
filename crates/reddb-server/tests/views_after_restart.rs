@@ -2,8 +2,7 @@ use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn open(folder: &tempfile::TempDir) -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::persistent(folder.path().join("data.rdb")))
-        .expect("open the database")
+    RedDBRuntime::with_options(RedDBOptions::persistent(folder.path().join("data.rdb"))).expect("")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -80,7 +79,7 @@ const VIEWS: [(&str, &str); 9] = [
 
 #[test]
 fn views_show_the_same_after_a_restart() {
-    let folder = tempfile::tempdir().expect("folder");
+    let folder = tempfile::tempdir().expect("");
     let rt = open(&folder);
     exec(&rt, "CREATE TABLE people (id INTEGER, name TEXT)");
     exec(
@@ -127,20 +126,16 @@ fn views_show_the_same_after_a_restart() {
     exec(&rt, "QUEUE READ jobs GROUP workers CONSUMER one COUNT 1");
 
     let before = VIEWS.map(|(columns, from)| rows(&rt, columns, from));
-    assert_eq!(before[0].len(), 5, "{:?}", before[0]);
-    assert!(
-        before[1][0].starts_with("links | 2 | 1 | "),
-        "{:?}",
-        before[1]
-    );
+    assert_eq!(before[0].len(), 5);
+    assert!(before[1][0].starts_with("links | 2 | 1 | "));
     assert_eq!(before[2], ["notes | 2 | 4"]);
-    assert_eq!(before[5].len(), 1, "{:?}", before[5]);
+    assert_eq!(before[5].len(), 1);
     for (answer, (_, from)) in before.iter().zip(VIEWS) {
-        assert!(!answer.is_empty(), "{from}");
+        assert!(!answer.is_empty());
     }
     let attempts = max_attempts(&rt);
     assert_eq!(attempts, 7);
-    rt.checkpoint().expect("checkpoint");
+    rt.checkpoint().expect("");
     drop(rt);
 
     let rt = open(&folder);
@@ -148,22 +143,22 @@ fn views_show_the_same_after_a_restart() {
         let store = rt.db().store();
         store
             .get_collection(name)
-            .expect("collection")
+            .expect("")
             .query_all(|_| true)
             .len()
     };
     for name in ["people", "notes", "links", "jobs", "red.queue.meta"] {
-        assert_eq!(resident(name), 0, "{name} is in memory");
+        assert_eq!(resident(name), 0);
     }
     for (before, (columns, from)) in before.iter().zip(VIEWS) {
-        assert_eq!(&rows(&rt, columns, from), before, "{from}");
+        assert_eq!(&rows(&rt, columns, from), before);
     }
-    assert_eq!(max_attempts(&rt), attempts, "queue settings in the catalog");
+    assert_eq!(max_attempts(&rt), attempts);
 }
 
 #[test]
 fn columns_have_the_fields_of_the_newest_documents() {
-    let folder = tempfile::tempdir().expect("folder");
+    let folder = tempfile::tempdir().expect("");
     let rt = open(&folder);
     exec(&rt, "CREATE DOCUMENT notes");
     for _ in 0..11 {
@@ -177,7 +172,7 @@ fn columns_have_the_fields_of_the_newest_documents() {
         &rt,
         r#"INSERT INTO notes DOCUMENT VALUES ({"title": "new", "on_disk": 1})"#,
     );
-    rt.checkpoint().expect("checkpoint");
+    rt.checkpoint().expect("");
     drop(rt);
 
     let rt = open(&folder);
@@ -190,28 +185,26 @@ fn columns_have_the_fields_of_the_newest_documents() {
     };
     let has = |fields: &[String], name: &str| fields.contains(&format!("{name} | true"));
     let found = fields(&rt);
-    assert!(has(&found, "on_disk"), "{found:?}");
-    assert!(found.contains(&"title | false".to_string()), "{found:?}");
+    assert!(has(&found, "on_disk"));
+    assert!(found.contains(&"title | false".to_string()));
     exec(
         &rt,
         r#"INSERT INTO notes DOCUMENT VALUES ({"title": "new", "in_memory": 1})"#,
     );
     let found = fields(&rt);
-    assert!(has(&found, "on_disk"), "{found:?}");
-    assert!(has(&found, "in_memory"), "{found:?}");
+    assert!(has(&found, "on_disk"));
+    assert!(has(&found, "in_memory"));
 }
 
 fn max_attempts(rt: &RedDBRuntime) -> u32 {
     let catalog = rt.catalog();
     let jobs = catalog.collections.iter().find(|item| item.name == "jobs");
-    jobs.expect("jobs")
-        .queue_max_attempts
-        .expect("a queue has this setting")
+    jobs.expect("").queue_max_attempts.expect("")
 }
 
 #[test]
 fn analyze_counts_the_rows_on_disk_and_keeps_one_entry() {
-    let folder = tempfile::tempdir().expect("folder");
+    let folder = tempfile::tempdir().expect("");
     let rt = open(&folder);
     exec(&rt, "CREATE TABLE people (id INTEGER, name TEXT)");
     exec(
@@ -219,7 +212,7 @@ fn analyze_counts_the_rows_on_disk_and_keeps_one_entry() {
         "INSERT INTO people (id, name) VALUES (1, 'Ann'), (2, 'Bob'), (3, 'Cid')",
     );
     exec(&rt, "ANALYZE people");
-    rt.checkpoint().expect("checkpoint");
+    rt.checkpoint().expect("");
     drop(rt);
 
     let rt = open(&folder);
@@ -228,24 +221,24 @@ fn analyze_counts_the_rows_on_disk_and_keeps_one_entry() {
     rt.db()
         .store()
         .get_collection("red.query.stats_catalog")
-        .expect("statistics")
+        .expect("")
         .try_for_each_entity(usize::MAX, |entity| {
-            let row = entity.data.as_row().expect("row");
+            let row = entity.data.as_row().expect("");
             let field = |name: &str| row.get_field(name).map(text);
             if field("table").as_deref() == Some("people") {
                 entries.push((field("kind"), field("column"), field("row_count")));
             }
             true
         })
-        .expect("read the statistics");
+        .expect("");
     let tables: Vec<_> = entries
         .iter()
         .filter(|(kind, ..)| kind.as_deref() == Some("table"))
         .collect();
-    assert_eq!(tables.len(), 1, "{entries:?}");
-    assert_eq!(tables[0].2.as_deref(), Some("3"), "{entries:?}");
+    assert_eq!(tables.len(), 1);
+    assert_eq!(tables[0].2.as_deref(), Some("3"));
     let columns = entries
         .iter()
         .filter(|(kind, ..)| kind.as_deref() == Some("column"));
-    assert_eq!(columns.count(), 2, "{entries:?}");
+    assert_eq!(columns.count(), 2);
 }

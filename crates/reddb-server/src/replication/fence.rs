@@ -379,7 +379,7 @@ mod tests {
             f.classify(FenceBoundary::Apply, 9).unwrap(),
             FenceVerdict::Adopt { new_term: 9 }
         );
-        assert_eq!(f.current_term().unwrap(), 3, "classify must not mutate");
+        assert_eq!(f.current_term().unwrap(), 3);
     }
 
     #[test]

@@ -105,11 +105,11 @@ mod tests {
             semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
             transport: "test",
         };
-        let first = admission.try_admit().expect("first connection admitted");
-        let second = admission.try_admit().expect("second connection admitted");
-        assert!(admission.try_admit().is_none(), "listener is at capacity");
+        let first = admission.try_admit().expect("");
+        let second = admission.try_admit().expect("");
+        assert!(admission.try_admit().is_none());
         drop(first);
-        assert!(admission.try_admit().is_some(), "slot reused after close");
+        assert!(admission.try_admit().is_some());
         drop(second);
     }
 
@@ -117,14 +117,13 @@ mod tests {
     fn handshake_deadline_is_overridable_and_disablable() {
         let previous = std::env::var(HANDSHAKE_TIMEOUT_ENV).ok();
         std::env::set_var(HANDSHAKE_TIMEOUT_ENV, "0");
-        assert_eq!(handshake_deadline(), None, "0 disables the deadline");
+        assert_eq!(handshake_deadline(), None);
         std::env::set_var(HANDSHAKE_TIMEOUT_ENV, "42");
         assert_eq!(handshake_deadline(), Some(Duration::from_secs(42)));
         std::env::set_var(HANDSHAKE_TIMEOUT_ENV, "not-a-number");
         assert_eq!(
             handshake_deadline(),
-            Some(Duration::from_secs(DEFAULT_HANDSHAKE_TIMEOUT_SECS)),
-            "a malformed value falls back to the default rather than failing to boot"
+            Some(Duration::from_secs(DEFAULT_HANDSHAKE_TIMEOUT_SECS))
         );
         match previous {
             Some(value) => std::env::set_var(HANDSHAKE_TIMEOUT_ENV, value),

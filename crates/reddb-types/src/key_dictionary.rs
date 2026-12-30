@@ -176,7 +176,7 @@ mod tests {
         }
         let mut buf = Vec::new();
         dict.encode(&mut buf);
-        let restored = KeyDictionary::decode(&buf).expect("decode");
+        let restored = KeyDictionary::decode(&buf).expect("");
         assert_eq!(restored, dict);
         assert_eq!(restored.id_of("país"), Some(3));
         assert_eq!(restored.name_of(4), Some("🔑"));
@@ -187,7 +187,7 @@ mod tests {
         let dict = KeyDictionary::new();
         let mut buf = Vec::new();
         dict.encode(&mut buf);
-        let restored = KeyDictionary::decode(&buf).expect("decode");
+        let restored = KeyDictionary::decode(&buf).expect("");
         assert!(restored.is_empty());
     }
 

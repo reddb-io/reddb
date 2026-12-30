@@ -567,7 +567,7 @@ mod tests {
                 |_| None,
             );
             let Some(QueryExpr::Insert(original)) = parsed else {
-                panic!("expected an insert for {sql}");
+                panic!("{sql}");
             };
             let ClusterStatement::MultiRowInsert {
                 collection,
@@ -577,11 +577,11 @@ mod tests {
                 ..
             } = statement
             else {
-                panic!("expected a batch for {sql}");
+                panic!("{sql}");
             };
             let part = build_sub_insert_sql(&collection, entity_type, &columns, &rows, &[1]);
             let QueryExpr::Insert(insert) = parse_multi(&part).unwrap() else {
-                panic!("expected an insert for {part}");
+                panic!("{part}");
             };
             assert_eq!(insert.table, original.table);
             assert_eq!(insert.entity_type, original.entity_type);
@@ -705,7 +705,7 @@ mod tests {
         });
         assert!(!tokio::time::timeout(Duration::from_secs(1), probe)
             .await
-            .expect("stop probing the old mirror when repair restores a quorum alternative"));
+            .expect(""));
 
         apply(&restored.update_replicas([]));
         assert_eq!(plan(CommitPolicy::Quorum), None);
@@ -733,14 +733,14 @@ mod tests {
             tokio::select! {
                 biased;
                 _ = waiter => {}
-                _ = std::future::ready(()) => panic!("missed catalog publication"),
+                _ = std::future::ready(()) => panic!(),
             }
         }
         let replay = peer.catalog_applied.notified();
         peer.apply_committed_entries(1, &[entry]);
         tokio::select! {
             biased;
-            _ = replay => panic!("unchanged heartbeat woke the batch"),
+            _ = replay => panic!(),
             _ = std::future::ready(()) => {}
         }
     }
@@ -767,6 +767,6 @@ mod tests {
         let probe = await_inventory(std::future::pending(), stale);
         assert!(!tokio::time::timeout(Duration::from_secs(1), probe)
             .await
-            .expect("regroup before a dead owner's inventory RPC completes"));
+            .expect(""));
     }
 }

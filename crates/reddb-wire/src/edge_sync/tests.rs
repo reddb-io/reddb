@@ -1,16 +1,15 @@
 use super::*;
 
 fn sample_stream() -> StreamIdentity {
-    StreamIdentity::new("plant-east", "sensor-042", "vibration-hz", 3)
-        .expect("invariant: valid fixture stream identity")
+    StreamIdentity::new("plant-east", "sensor-042", "vibration-hz", 3).expect("")
 }
 
 fn sample_batch() -> SyncBatch {
-    let r1 = SampleRecord::new(101, 1_735_000_000_000_000_000, b"temp=21.4;hum=44".to_vec())
-        .expect("invariant: valid record 1");
-    let r2 = SampleRecord::new(102, 1_735_000_000_001_000_000, vec![0x00, 0x01, 0xff, 0x42])
-        .expect("invariant: valid record 2");
-    SyncBatch::new(sample_stream(), vec![r1, r2]).expect("invariant: valid fixture batch")
+    let r1 =
+        SampleRecord::new(101, 1_735_000_000_000_000_000, b"temp=21.4;hum=44".to_vec()).expect("");
+    let r2 =
+        SampleRecord::new(102, 1_735_000_000_001_000_000, vec![0x00, 0x01, 0xff, 0x42]).expect("");
+    SyncBatch::new(sample_stream(), vec![r1, r2]).expect("")
 }
 
 fn sample_receipt_payload(
@@ -34,39 +33,37 @@ fn sample_receipt() -> CustodyReceipt {
         sample_receipt_payload(CustodyTier::Cloud, 3),
         vec![0xab; 64],
     )
-    .expect("invariant: valid fixture receipt")
+    .expect("")
 }
 
 #[test]
 fn sync_batch_binary_and_json_round_trip() {
     let batch = sample_batch();
-    let encoded_bin = encode_sync_batch(&batch).expect("binary encode succeeds");
-    let decoded_bin = decode_sync_batch(&encoded_bin).expect("binary decode succeeds");
+    let encoded_bin = encode_sync_batch(&batch).expect("");
+    let decoded_bin = decode_sync_batch(&encoded_bin).expect("");
     assert_eq!(decoded_bin, batch);
 
-    let encoded_json = encode_sync_batch_json(&batch).expect("json encode succeeds");
-    let decoded_json = decode_sync_batch_json(&encoded_json).expect("json decode succeeds");
+    let encoded_json = encode_sync_batch_json(&batch).expect("");
+    let decoded_json = decode_sync_batch_json(&encoded_json).expect("");
     assert_eq!(decoded_json, batch);
 }
 
 #[test]
 fn custody_receipt_binary_and_json_round_trip() {
     let receipt = sample_receipt();
-    let encoded_bin = encode_custody_receipt(&receipt).expect("binary encode succeeds");
-    let decoded_bin = decode_custody_receipt(&encoded_bin).expect("binary decode succeeds");
+    let encoded_bin = encode_custody_receipt(&receipt).expect("");
+    let decoded_bin = decode_custody_receipt(&encoded_bin).expect("");
     assert_eq!(decoded_bin, receipt);
 
-    let encoded_json = encode_custody_receipt_json(&receipt).expect("json encode succeeds");
-    let decoded_json = decode_custody_receipt_json(&encoded_json).expect("json decode succeeds");
+    let encoded_json = encode_custody_receipt_json(&receipt).expect("");
+    let decoded_json = decode_custody_receipt_json(&encoded_json).expect("");
     assert_eq!(decoded_json, receipt);
 }
 
 #[test]
 fn canonical_signing_bytes_matches_golden_layout_and_domain() {
     let payload = sample_receipt_payload(CustodyTier::RedundantGateway, 2);
-    let signing_bytes = payload
-        .canonical_signing_bytes()
-        .expect("valid gateway receipt payload");
+    let signing_bytes = payload.canonical_signing_bytes().expect("");
 
     let mut expected = Vec::new();
     expected.extend_from_slice(b"REDDB-EDGE-CUSTODY-RECEIPT-V1\0");
@@ -79,7 +76,7 @@ fn canonical_signing_bytes_matches_golden_layout_and_domain() {
         "sensor-042",
         "vibration-hz",
     ] {
-        let len = u32::try_from(text.len()).expect("fixture length fits in u32");
+        let len = u32::try_from(text.len()).expect("");
         expected.extend_from_slice(&len.to_le_bytes());
         expected.extend_from_slice(text.as_bytes());
     }
@@ -91,23 +88,16 @@ fn canonical_signing_bytes_matches_golden_layout_and_domain() {
     assert_eq!(signing_bytes, expected);
     let mut altered = payload.clone();
     altered.contiguous_seq = 103;
-    assert_ne!(
-        altered
-            .canonical_signing_bytes()
-            .expect("altered payload valid"),
-        signing_bytes
-    );
+    assert_ne!(altered.canonical_signing_bytes().expect(""), signing_bytes);
 }
 
 #[test]
 fn relay_envelope_and_stream_status_round_trip() {
-    let envelope =
-        RelayEnvelope::new("mesh-peer-7", 2, sample_batch()).expect("valid relay envelope");
+    let envelope = RelayEnvelope::new("mesh-peer-7", 2, sample_batch()).expect("");
     assert!(!envelope.authorizes_eviction());
     assert!(!envelope.status.authorizes_eviction());
-    let encoded_relay = encode_relay_envelope_json(&envelope).expect("relay json encode succeeds");
-    let decoded_relay =
-        decode_relay_envelope_json(&encoded_relay).expect("relay json decode succeeds");
+    let encoded_relay = encode_relay_envelope_json(&envelope).expect("");
+    let decoded_relay = decode_relay_envelope_json(&encoded_relay).expect("");
     assert_eq!(decoded_relay, envelope);
 
     let status = StreamStatus {
@@ -115,14 +105,13 @@ fn relay_envelope_and_stream_status_round_trip() {
         last_contiguous_seq: 101,
         last_contact_ms: 1_735_000_010_000,
         known_gaps: vec![
-            GapRange::new(102, 102).expect("valid single gap"),
-            GapRange::new(105, 110).expect("valid multi gap"),
+            GapRange::new(102, 102).expect(""),
+            GapRange::new(105, 110).expect(""),
         ],
         read_only: true,
     };
-    let encoded_status = encode_stream_status_json(&status).expect("status json encode succeeds");
-    let decoded_status =
-        decode_stream_status_json(&encoded_status).expect("status json decode succeeds");
+    let encoded_status = encode_stream_status_json(&status).expect("");
+    let decoded_status = decode_stream_status_json(&encoded_status).expect("");
     assert_eq!(decoded_status, status);
 }
 
@@ -138,7 +127,7 @@ fn rejects_mismatched_payload_hash_and_conflicting_payload() {
         encode_sync_batch(&batch),
         Err(EdgeSyncError::PayloadHashMismatch { sequence: 101 })
     );
-    let mut wire = encode_sync_batch(&sample_batch()).expect("valid encode");
+    let mut wire = encode_sync_batch(&sample_batch()).expect("");
     let last_idx = wire.len() - 1;
     wire[last_idx] ^= 0x01;
     assert_eq!(
@@ -176,8 +165,8 @@ fn rejects_non_monotonic_sequences_and_zero_identities() {
         })
     );
 
-    let r1 = SampleRecord::new(5, 10, b"a".to_vec()).expect("valid r1");
-    let r2 = SampleRecord::new(5, 20, b"b".to_vec()).expect("valid r2");
+    let r1 = SampleRecord::new(5, 10, b"a".to_vec()).expect("");
+    let r2 = SampleRecord::new(5, 20, b"b".to_vec()).expect("");
     assert_eq!(
         SyncBatch::new(sample_stream(), vec![r1, r2]),
         Err(EdgeSyncError::NonMonotonicSequence {
@@ -186,8 +175,8 @@ fn rejects_non_monotonic_sequences_and_zero_identities() {
         })
     );
 
-    let r_high = SampleRecord::new(10, 10, b"a".to_vec()).expect("valid r_high");
-    let r_low = SampleRecord::new(9, 20, b"b".to_vec()).expect("valid r_low");
+    let r_high = SampleRecord::new(10, 10, b"a".to_vec()).expect("");
+    let r_low = SampleRecord::new(9, 20, b"b".to_vec()).expect("");
     assert_eq!(
         SyncBatch::new(sample_stream(), vec![r_high, r_low]),
         Err(EdgeSyncError::NonMonotonicSequence {
@@ -207,9 +196,8 @@ fn rejects_oversized_payload_and_batch_and_invalid_gaps() {
         })
     );
 
-    let records: Vec<SampleRecord> = (1..=u64::try_from(EDGE_BATCH_RECORDS_MAX + 1)
-        .expect("invariant: max batch size fits in u64"))
-        .map(|seq| SampleRecord::new(seq, 0, vec![1]).expect("valid small record"))
+    let records: Vec<SampleRecord> = (1..=u64::try_from(EDGE_BATCH_RECORDS_MAX + 1).expect(""))
+        .map(|seq| SampleRecord::new(seq, 0, vec![1]).expect(""))
         .collect();
     assert_eq!(
         SyncBatch::new(sample_stream(), records),
@@ -274,14 +262,14 @@ fn enforces_custody_tier_policy_and_gateway_replica_minimum() {
         sample_receipt_payload(CustodyTier::RedundantGateway, 2),
         vec![0x55; 64],
     )
-    .expect("gateway receipt with 2 replicas is valid");
+    .expect("");
     assert!(!valid_gateway.authorizes_eviction(false));
     assert!(valid_gateway.authorizes_eviction(true));
 }
 
 #[test]
 fn rejects_truncated_trailing_bad_magic_and_bad_version_wire_inputs() {
-    let mut batch_wire = encode_sync_batch(&sample_batch()).expect("valid batch encode");
+    let mut batch_wire = encode_sync_batch(&sample_batch()).expect("");
     assert_eq!(
         decode_sync_batch(&batch_wire[..batch_wire.len() - 1]),
         Err(EdgeSyncError::TruncatedWireInput)
@@ -293,7 +281,7 @@ fn rejects_truncated_trailing_bad_magic_and_bad_version_wire_inputs() {
         Err(EdgeSyncError::TrailingWireBytes { remaining_bytes: 1 })
     );
 
-    let mut bad_magic = encode_sync_batch(&sample_batch()).expect("valid batch encode");
+    let mut bad_magic = encode_sync_batch(&sample_batch()).expect("");
     bad_magic[0] = b'X';
     assert_eq!(
         decode_sync_batch(&bad_magic),
@@ -303,7 +291,7 @@ fn rejects_truncated_trailing_bad_magic_and_bad_version_wire_inputs() {
         })
     );
 
-    let mut bad_version = encode_sync_batch(&sample_batch()).expect("valid batch encode");
+    let mut bad_version = encode_sync_batch(&sample_batch()).expect("");
     bad_version[4..6].copy_from_slice(&99u16.to_le_bytes());
     assert_eq!(
         decode_sync_batch(&bad_version),
@@ -312,7 +300,7 @@ fn rejects_truncated_trailing_bad_magic_and_bad_version_wire_inputs() {
             actual: 99,
         })
     );
-    let mut receipt_wire = encode_custody_receipt(&sample_receipt()).expect("valid receipt encode");
+    let mut receipt_wire = encode_custody_receipt(&sample_receipt()).expect("");
     assert_eq!(
         decode_custody_receipt(&receipt_wire[..10]),
         Err(EdgeSyncError::TruncatedWireInput)
@@ -328,9 +316,9 @@ fn rejects_truncated_trailing_bad_magic_and_bad_version_wire_inputs() {
             sample_receipt_payload(CustodyTier::RedundantGateway, 2),
             vec![0x11; 64],
         )
-        .expect("valid gateway receipt"),
+        .expect(""),
     )
-    .expect("valid encode");
+    .expect("");
     let replica_offset = gw_wire.len() - 64 - 4 - 8 - 2;
     gw_wire[replica_offset..replica_offset + 2].copy_from_slice(&1u16.to_le_bytes());
     assert_eq!(

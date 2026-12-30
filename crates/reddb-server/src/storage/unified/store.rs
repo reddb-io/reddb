@@ -494,39 +494,32 @@ mod shared_state_tests {
     fn native_mutations_and_shared_reads_use_one_resident_state() {
         let store = UnifiedStore::new();
         let resident: &reddb_engine::storage::resident_store::ResidentStore = &store.resident;
-        store.create_collection("nodes").expect("collection");
-        let native = store.get_collection("nodes").expect("native manager");
-        let shared = resident.get_collection("nodes").expect("shared manager");
-        assert!(
-            Arc::ptr_eq(&native, &shared),
-            "one canonical collection owner"
-        );
+        store.create_collection("nodes").expect("");
+        let native = store.get_collection("nodes").expect("");
+        let shared = resident.get_collection("nodes").expect("");
+        assert!(Arc::ptr_eq(&native, &shared));
         let id = store
             .insert_auto(
                 "nodes",
                 UnifiedEntity::graph_node(EntityId::new(0), "Person", "person", HashMap::new()),
             )
-            .expect("native mutation");
+            .expect("");
         assert_eq!(id.raw(), 1);
         assert_eq!(
-            resident.get_any(id).expect("shared read").1.kind,
-            store.get("nodes", id).expect("native read").kind
+            resident.get_any(id).expect("").1.kind,
+            store.get("nodes", id).expect("").kind
         );
         assert_eq!(
             resident.lookup_graph_nodes_by_label_in("nodes", "Person"),
             [id]
         );
         assert_eq!(resident.entity_cache_stats().entries, 1);
-        assert!(store.delete("nodes", id).expect("native delete"));
+        assert!(store.delete("nodes", id).expect(""));
         assert!(resident.get_any(id).is_none());
         assert!(resident.lookup_graph_nodes_by_label("Person").is_empty());
         assert_eq!(resident.entity_cache_stats().entries, 0);
         store.set_aux_metadata(b"catalog".to_vec());
         assert_eq!(resident.aux_metadata(), b"catalog");
-        assert_eq!(
-            store.next_entity_id().raw(),
-            2,
-            "native allocator is the shared allocator"
-        );
+        assert_eq!(store.next_entity_id().raw(), 2);
     }
 }

@@ -1238,16 +1238,14 @@ mod tests {
         lsn: u64,
     ) -> RangeCausalBookmark {
         let entry = RangeBookmarkEntry::for_collection(collection, range_id, epoch, lsn);
-        RangeCausalBookmark::single(catalog_version, entry)
-            .expect("invariant: test bookmark entry is valid")
+        RangeCausalBookmark::single(catalog_version, entry).expect("")
     }
 
     #[test]
     fn agent_memory_cross_region_write_waits_for_lagging_vector_index() {
         let region_a_bookmark = make_bookmark(12, "agent_memories", 7, 3, 150);
         let wire_token = region_a_bookmark.encode_token();
-        let decoded = RangeCausalBookmark::decode_token(&wire_token)
-            .expect("invariant: region B decodes rbm2 bookmark");
+        let decoded = RangeCausalBookmark::decode_token(&wire_token).expect("");
         let coordinator = Arc::new(RangeCausalWaitCoordinator::new());
         let vector_key = RangeIndexWatermarkKey::new(
             "agent_memories",
@@ -1277,7 +1275,7 @@ mod tests {
             &policy,
             Some("http://region-a-owner:55055"),
         );
-        indexer.join().expect("invariant: indexer thread completed");
+        indexer.join().expect("");
 
         assert_eq!(
             decision,
@@ -1558,7 +1556,7 @@ mod tests {
             bg.advance_range_applied("events", 2, 2, 95);
         });
         let outcome = coordinator.wait_range_applied("events", 2, 2, 95, Duration::from_secs(2));
-        applier.join().expect("invariant: applier thread completed");
+        applier.join().expect("");
         assert_eq!(
             outcome,
             RangeAppliedWaitOutcome::Covered {
@@ -1630,7 +1628,7 @@ mod tests {
         let direct_outcome = tracker
             .wait_for_causal_read(&direct_request)
             .await
-            .expect("direct lookup must proceed once applied_lsn covers bookmark");
+            .expect("");
         assert_eq!(
             direct_outcome,
             CausalReadWaitOutcome::Ready {
@@ -1654,20 +1652,11 @@ mod tests {
         let wait_task =
             tokio::spawn(async move { waiter.wait_for_bookmark(&indexed_request).await });
         tokio::time::sleep(Duration::from_millis(25)).await;
-        assert!(
-            !wait_task.is_finished(),
-            "causal read with requires_index=true must wait while indexed_lsn=7 < 10"
-        );
+        assert!(!wait_task.is_finished());
         let wake_start = Instant::now();
         tracker.record_indexed_lsn("orders", 7, 10);
-        let indexed_outcome = wait_task
-            .await
-            .expect("invariant: waiter task joined")
-            .expect("waiter must return Ready once indexed_lsn catches up");
-        assert!(
-            wake_start.elapsed() < Duration::from_millis(500),
-            "event-driven wakeup should complete promptly"
-        );
+        let indexed_outcome = wait_task.await.expect("").expect("");
+        assert!(wake_start.elapsed() < Duration::from_millis(500));
         assert_eq!(
             indexed_outcome,
             CausalReadWaitOutcome::Ready {
@@ -1697,10 +1686,7 @@ mod tests {
             timeout_policy: CausalReadTimeoutPolicy::WaitThenForward,
             owner_addr: Some("http://owner-region-a:55055".to_owned()),
         };
-        let forward_outcome = waiter
-            .wait_for_bookmark(&forward_request)
-            .await
-            .expect("WaitThenForward returns Ok(ForwardToOwner)");
+        let forward_outcome = waiter.wait_for_bookmark(&forward_request).await.expect("");
         assert_eq!(
             forward_outcome,
             CausalReadWaitOutcome::ForwardToOwner {
@@ -1784,16 +1770,10 @@ mod tests {
         };
 
         tokio::time::sleep(Duration::from_millis(25)).await;
-        assert!(
-            !waiter_task.is_finished(),
-            "hybrid causal read must wait while turbo vector index lags at 7"
-        );
+        assert!(!waiter_task.is_finished());
 
         assert_eq!(turbo.advance_indexed_lsn(10), 10);
-        let outcome = waiter_task
-            .await
-            .expect("invariant: waiter task joined")
-            .expect("waiter must return Ready once turbo catches up");
+        let outcome = waiter_task.await.expect("").expect("");
         assert_eq!(
             outcome,
             CausalReadWaitOutcome::Ready {
@@ -1815,7 +1795,7 @@ mod tests {
                 None,
             )
             .await
-            .expect("legacy numeric bookmark covered at lsn 10");
+            .expect("");
         assert_eq!(
             legacy_ready,
             CausalReadWaitOutcome::Ready {

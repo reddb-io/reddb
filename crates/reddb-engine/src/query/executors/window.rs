@@ -931,13 +931,7 @@ mod tests {
         for (i, binding) in result.iter().enumerate() {
             if let Some(Value::Float(pr)) = binding.get(&Var::new("prank")) {
                 let expected = i as f64 / 3.0;
-                assert!(
-                    (pr - expected).abs() < 0.001,
-                    "Row {}: expected {}, got {}",
-                    i,
-                    expected,
-                    pr
-                );
+                assert!((pr - expected).abs() < 0.001);
             }
         }
     }

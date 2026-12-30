@@ -31,11 +31,11 @@ fn now_unix_secs() -> i64 {
 fn build_authority(access_ttl_secs: i64) -> Arc<BrowserTokenAuthority> {
     let mut cfg = BrowserTokenConfig::new(SECRET.to_vec());
     cfg.access_ttl_secs = access_ttl_secs;
-    Arc::new(BrowserTokenAuthority::new(cfg).expect("authority builds"))
+    Arc::new(BrowserTokenAuthority::new(cfg).expect(""))
 }
 
 fn build_runtime(authority: Arc<BrowserTokenAuthority>) -> Arc<RedDBRuntime> {
-    let runtime = RedDBRuntime::in_memory().expect("runtime boots");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         ..Default::default()
@@ -47,7 +47,7 @@ fn build_runtime(authority: Arc<BrowserTokenAuthority>) -> Arc<RedDBRuntime> {
 }
 
 fn build_runtime_open(authority: Arc<BrowserTokenAuthority>) -> Arc<RedDBRuntime> {
-    let runtime = RedDBRuntime::in_memory().expect("runtime boots");
+    let runtime = RedDBRuntime::in_memory().expect("");
     runtime.set_browser_token_authority(Some(authority));
     Arc::new(runtime)
 }
@@ -79,7 +79,7 @@ fn http_request(
     cookie: Option<&str>,
     bearer: Option<&str>,
 ) -> HttpReply {
-    let mut stream = StdTcpStream::connect(addr).expect("connect http");
+    let mut stream = StdTcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
@@ -93,9 +93,9 @@ fn http_request(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{cookie_line}{auth}Connection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(request.as_bytes()).expect("write request");
+    stream.write_all(request.as_bytes()).expect("");
     let mut raw = String::new();
-    stream.read_to_string(&mut raw).expect("read response");
+    stream.read_to_string(&mut raw).expect("");
 
     let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
     let mut lines = head.lines();
@@ -129,31 +129,29 @@ fn json_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
 async fn read_frame(stream: &mut TcpStream) -> Frame {
     timeout(EXCHANGE_TIMEOUT, read_frame_async(stream))
         .await
-        .expect("frame within budget")
-        .expect("read frame")
+        .expect("")
+        .expect("")
 }
 
 async fn write_frame(stream: &mut TcpStream, frame: &Frame) {
-    write_frame_async(stream, frame).await.expect("write frame");
+    write_frame_async(stream, frame).await.expect("");
 }
 
 async fn oauth_jwt_handshake(addr: SocketAddr, jwt: &str) -> (TcpStream, Frame) {
-    let mut stream = TcpStream::connect(addr).await.expect("connect redwire");
+    let mut stream = TcpStream::connect(addr).await.expect("");
     stream.write_all(&[REDWIRE_MAGIC]).await.unwrap();
     stream.write_all(&[MAX_KNOWN_MINOR_VERSION]).await.unwrap();
     write_frame(
         &mut stream,
-        &build_client_hello_frame(1, ["oauth-jwt"], 0, Some("browser-cred-e2e"))
-            .expect("hello frame"),
+        &build_client_hello_frame(1, ["oauth-jwt"], 0, Some("browser-cred-e2e")).expect(""),
     )
     .await;
     let ack = read_frame(&mut stream).await;
-    assert_eq!(ack.kind, MessageKind::HelloAck, "expected HelloAck");
+    assert_eq!(ack.kind, MessageKind::HelloAck);
 
     write_frame(
         &mut stream,
-        &build_auth_response_frame(2, build_auth_response_oauth_jwt_payload(jwt))
-            .expect("auth response frame"),
+        &build_auth_response_frame(2, build_auth_response_oauth_jwt_payload(jwt)).expect(""),
     )
     .await;
     let terminal = read_frame(&mut stream).await;
@@ -171,7 +169,7 @@ async fn start_redwire(runtime: Arc<RedDBRuntime>) -> SocketAddr {
 
 fn start_http(runtime: &RedDBRuntime) -> SocketAddr {
     let server = RedDBServer::new(runtime.clone());
-    let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind http");
+    let listener = StdTcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().unwrap();
     let _ = server.serve_in_background_on(listener);
     addr
@@ -189,26 +187,17 @@ fn browser_login_issues_access_jwt_and_secure_refresh_cookie() {
         r#"{"username":"alice","password":"secret"}"#,
         None,
     );
-    assert_eq!(reply.status, 200, "login body: {}", reply.body);
-    let access = json_field(&reply.body, "access_token").expect("access_token present");
-    assert!(access.split('.').count() == 3, "access_token is a JWT");
+    assert_eq!(reply.status, 200);
+    let access = json_field(&reply.body, "access_token").expect("");
+    assert!(access.split('.').count() == 3);
     assert!(reply.body.contains("\"token_type\":\"Bearer\""));
     assert!(reply.body.contains("\"role\":\"admin\""));
-    let cookie = reply.header("set-cookie").expect("Set-Cookie present");
-    assert!(cookie.contains("reddb_refresh="), "cookie: {cookie}");
-    assert!(
-        cookie.contains("HttpOnly"),
-        "cookie must be HttpOnly: {cookie}"
-    );
-    assert!(cookie.contains("Secure"), "cookie must be Secure: {cookie}");
-    assert!(
-        cookie.contains("SameSite="),
-        "cookie must set SameSite: {cookie}"
-    );
-    assert!(
-        !cookie.contains(access),
-        "access token must not be in a cookie"
-    );
+    let cookie = reply.header("set-cookie").expect("");
+    assert!(cookie.contains("reddb_refresh="));
+    assert!(cookie.contains("HttpOnly"));
+    assert!(cookie.contains("Secure"));
+    assert!(cookie.contains("SameSite="));
+    assert!(!cookie.contains(access));
 }
 
 #[test]
@@ -223,15 +212,8 @@ fn browser_login_rejects_bad_password() {
         r#"{"username":"alice","password":"wrong"}"#,
         None,
     );
-    assert_eq!(
-        reply.status, 401,
-        "bad password must be 401: {}",
-        reply.body
-    );
-    assert!(
-        reply.header("set-cookie").is_none(),
-        "no cookie on failed login"
-    );
+    assert_eq!(reply.status, 401);
+    assert!(reply.header("set-cookie").is_none());
 }
 
 #[test]
@@ -247,31 +229,23 @@ fn browser_refresh_rotates_access_and_cookie_then_logout_clears() {
         None,
     );
     assert_eq!(login.status, 200);
-    let set_cookie = login.header("set-cookie").expect("cookie").to_string();
+    let set_cookie = login.header("set-cookie").expect("").to_string();
     let cookie_pair = set_cookie.split(';').next().unwrap().trim().to_string();
     let first_access = json_field(&login.body, "access_token").unwrap().to_string();
     std::thread::sleep(Duration::from_millis(1100));
     let refresh = http_post(addr, "/auth/browser/refresh", "", Some(&cookie_pair));
-    assert_eq!(refresh.status, 200, "refresh body: {}", refresh.body);
-    let second_access = json_field(&refresh.body, "access_token").expect("refreshed access");
-    assert_ne!(
-        first_access, second_access,
-        "refresh must mint a new access token"
-    );
-    assert!(
-        refresh
-            .header("set-cookie")
-            .is_some_and(|c| c.contains("reddb_refresh=")),
-        "refresh must rotate the cookie"
-    );
+    assert_eq!(refresh.status, 200);
+    let second_access = json_field(&refresh.body, "access_token").expect("");
+    assert_ne!(first_access, second_access);
+    assert!(refresh
+        .header("set-cookie")
+        .is_some_and(|c| c.contains("reddb_refresh=")));
     let no_cookie = http_post(addr, "/auth/browser/refresh", "", None);
     assert_eq!(no_cookie.status, 401);
     let logout = http_post(addr, "/auth/browser/logout", "", Some(&cookie_pair));
     assert_eq!(logout.status, 200);
-    let cleared = logout
-        .header("set-cookie")
-        .expect("logout sets a clearing cookie");
-    assert!(cleared.contains("Max-Age=0"), "logout cookie: {cleared}");
+    let cleared = logout.header("set-cookie").expect("");
+    assert!(cleared.contains("Max-Age=0"));
 }
 
 #[tokio::test]
@@ -291,12 +265,7 @@ async fn ws_handshake_accepts_valid_access_token() {
         .access_token;
 
     let (_stream, frame) = oauth_jwt_handshake(addr, &access).await;
-    assert_eq!(
-        frame.kind,
-        MessageKind::AuthOk,
-        "valid access token should AuthOk: {}",
-        String::from_utf8_lossy(&frame.payload)
-    );
+    assert_eq!(frame.kind, MessageKind::AuthOk);
     assert!(String::from_utf8_lossy(&frame.payload).contains("alice"));
 }
 
@@ -317,11 +286,7 @@ async fn ws_handshake_rejects_expired_access_token() {
         .access_token;
 
     let (_stream, frame) = oauth_jwt_handshake(addr, &expired).await;
-    assert_eq!(
-        frame.kind,
-        MessageKind::AuthFail,
-        "expired token must AuthFail"
-    );
+    assert_eq!(frame.kind, MessageKind::AuthFail);
 }
 
 #[tokio::test]
@@ -341,11 +306,7 @@ async fn ws_handshake_rejects_garbage_and_refresh_tokens() {
         .unwrap()
         .refresh_token;
     let (_s2, frame) = oauth_jwt_handshake(addr, &refresh).await;
-    assert_eq!(
-        frame.kind,
-        MessageKind::AuthFail,
-        "a refresh token must never authenticate a WS session"
-    );
+    assert_eq!(frame.kind, MessageKind::AuthFail);
 }
 
 #[tokio::test]
@@ -370,35 +331,19 @@ async fn established_session_survives_access_token_expiry() {
         "INSERT INTO widgets (id, name) VALUES (1, 'a')",
         "INSERT INTO widgets (id, name) VALUES (2, 'b')",
     ] {
-        write_frame(
-            &mut stream,
-            &build_query_frame(10, sql).expect("query frame"),
-        )
-        .await;
+        write_frame(&mut stream, &build_query_frame(10, sql).expect("")).await;
         let reply = read_frame(&mut stream).await;
-        assert_eq!(
-            reply.kind,
-            MessageKind::Result,
-            "setup query failed: {}",
-            String::from_utf8_lossy(&reply.payload)
-        );
+        assert_eq!(reply.kind, MessageKind::Result);
     }
     tokio::time::sleep(Duration::from_millis(2500)).await;
-    assert!(
-        authority.validate_access(&access, now_unix_secs()).is_err(),
-        "precondition: the access token is now expired"
-    );
+    assert!(authority.validate_access(&access, now_unix_secs()).is_err());
     write_frame(
         &mut stream,
-        &build_query_frame(11, "SELECT id, name FROM widgets").expect("query frame"),
+        &build_query_frame(11, "SELECT id, name FROM widgets").expect(""),
     )
     .await;
     let q = read_frame(&mut stream).await;
-    assert_eq!(
-        q.kind,
-        MessageKind::Result,
-        "query after token expiry must still succeed"
-    );
+    assert_eq!(q.kind, MessageKind::Result);
     write_frame(
         &mut stream,
         &build_open_stream_frame(
@@ -409,17 +354,12 @@ async fn established_session_survives_access_token_expiry() {
                 opts_raw: Vec::new(),
             },
         )
-        .expect("open stream frame"),
+        .expect(""),
     )
     .await;
 
     let ack = read_frame(&mut stream).await;
-    assert_eq!(
-        ack.kind,
-        MessageKind::OpenAck,
-        "stream must open post-expiry: {}",
-        String::from_utf8_lossy(&ack.payload)
-    );
+    assert_eq!(ack.kind, MessageKind::OpenAck);
     let mut saw_chunk = false;
     loop {
         let frame = read_frame(&mut stream).await;
@@ -427,18 +367,12 @@ async fn established_session_survives_access_token_expiry() {
             MessageKind::StreamChunk => saw_chunk = true,
             MessageKind::StreamEnd => break,
             MessageKind::StreamError => {
-                panic!(
-                    "stream errored post-expiry: {}",
-                    String::from_utf8_lossy(&frame.payload)
-                )
+                panic!("{}", String::from_utf8_lossy(&frame.payload))
             }
-            other => panic!("unexpected stream frame {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-    assert!(
-        saw_chunk,
-        "stream delivered at least one chunk after token expiry"
-    );
+    assert!(saw_chunk);
 }
 
 #[test]
@@ -451,10 +385,7 @@ fn browser_ws_edge_has_no_mtls_path() {
         "ClientCert",
         "mTLS client",
     ] {
-        assert!(
-            !ws_edge.contains(forbidden),
-            "ws_edge must not reference a browser client-certificate / mTLS path ({forbidden})"
-        );
+        assert!(!ws_edge.contains(forbidden));
     }
 }
 
@@ -562,14 +493,8 @@ fn worker(root: &std::path::Path, name: &str, local: bool) -> Worker {
             worker.1 = addr;
             return worker;
         }
-        assert!(
-            worker.0.try_wait().unwrap().is_none(),
-            "worker exited before serving"
-        );
-        assert!(
-            std::time::Instant::now() < deadline,
-            "worker startup timed out"
-        );
+        assert!(worker.0.try_wait().unwrap().is_none());
+        assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(30));
     }
 }
@@ -619,7 +544,7 @@ async fn cold_workers_share_sessions_rotation_and_acknowledged_logout() {
         .map(|e| e.unwrap().path())
         .filter(|p| p.file_name().unwrap().len() == 64)
         .collect();
-    assert_eq!(records.len(), 2, "one grant record per tenant principal");
+    assert_eq!(records.len(), 2);
     let refresh_secret = cookie.split_once('=').unwrap().1;
     for record in &records {
         let bytes = std::fs::read_to_string(record).unwrap();

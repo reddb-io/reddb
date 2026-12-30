@@ -290,7 +290,7 @@ mod tests {
     fn scan_stream_batch_rows_zero_is_clamped_to_one() {
         let input: Vec<u64> = (0..5).collect();
         let batches: Vec<Vec<u64>> = parallel_scan_stream(&input, 0, copy_worker).collect();
-        assert_eq!(batches.len(), 5, "batch_rows 0 must clamp to 1 row/batch");
+        assert_eq!(batches.len(), 5);
         assert_eq!(batches.concat(), input);
     }
 
@@ -299,11 +299,7 @@ mod tests {
         let input: Vec<u64> = (0..10_000).collect();
         const BATCH: usize = 128;
         let bounded = |chunk: &[u64]| -> Vec<u64> {
-            assert!(
-                chunk.len() <= BATCH,
-                "worker saw {} rows, exceeding batch cap {BATCH}",
-                chunk.len()
-            );
+            assert!(chunk.len() <= BATCH);
             chunk.to_vec()
         };
         let total: usize = parallel_scan_rows(&input, BATCH, bounded).count();

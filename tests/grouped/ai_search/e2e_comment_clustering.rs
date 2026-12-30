@@ -77,21 +77,17 @@ fn rt() -> PersistentRuntime {
 }
 
 fn http_post_json(agent: &ureq::Agent, url: &str, payload: &JsonValue) -> JsonValue {
-    let body = to_string(payload).expect("payload should serialize");
+    let body = to_string(payload).expect("");
     let response = agent
         .post(url)
         .header("content-type", "application/json")
         .send(body);
 
-    let mut response =
-        response.unwrap_or_else(|err| panic!("http request failed: {url}\nerror: {err}"));
+    let mut response = response.unwrap_or_else(|err| panic!("{url} {err}"));
     let status = response.status().as_u16();
-    let body = response
-        .body_mut()
-        .read_to_string()
-        .expect("response body should read");
-    assert_eq!(status, 200, "{url}: {body}");
-    from_str(&body).expect("response should be valid json")
+    let body = response.body_mut().read_to_string().expect("");
+    assert_eq!(status, 200);
+    from_str(&body).expect("")
 }
 
 fn json_object(entries: Vec<(&str, JsonValue)>) -> JsonValue {
@@ -119,7 +115,7 @@ fn seed_comments(rt: &RedDBRuntime) {
                     ],
                     ..Default::default()
                 })
-                .expect("comment insert should succeed");
+                .expect("");
             inserted += 1;
         }
     }
@@ -131,11 +127,9 @@ fn read_http_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
-        let read = stream
-            .read(&mut chunk)
-            .expect("request read should succeed");
+        let read = stream.read(&mut chunk).expect("");
         if read == 0 {
-            panic!("unexpected EOF while reading request headers");
+            panic!();
         }
         buffer.extend_from_slice(&chunk[..read]);
         if let Some(pos) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
@@ -143,7 +137,7 @@ fn read_http_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
         }
     };
 
-    let header = String::from_utf8(buffer[..header_end].to_vec()).expect("header utf8");
+    let header = String::from_utf8(buffer[..header_end].to_vec()).expect("");
     let request_line = header.lines().next().unwrap_or_default();
     let path = request_line
         .split_whitespace()
@@ -163,9 +157,7 @@ fn read_http_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
         .unwrap_or(0);
 
     while buffer.len() < header_end + content_length {
-        let read = stream
-            .read(&mut chunk)
-            .expect("request body read should succeed");
+        let read = stream.read(&mut chunk).expect("");
         if read == 0 {
             break;
         }
@@ -179,16 +171,14 @@ fn read_http_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
 }
 
 fn write_http_json(stream: &mut TcpStream, body: &JsonValue) {
-    let body = to_string(body).expect("json body should serialize");
+    let body = to_string(body).expect("");
     let response = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
         body.len(),
         body
     );
-    stream
-        .write_all(response.as_bytes())
-        .expect("response write should succeed");
-    stream.flush().expect("response flush should succeed");
+    stream.write_all(response.as_bytes()).expect("");
+    stream.flush().expect("");
 }
 
 fn topic_for_text(text: &str) -> TopicSpec {
@@ -197,24 +187,18 @@ fn topic_for_text(text: &str) -> TopicSpec {
         .iter()
         .copied()
         .find(|topic| lower.contains(topic.keyword))
-        .unwrap_or_else(|| panic!("unknown topic in text: {text}"))
+        .unwrap_or_else(|| panic!("{text}"))
 }
 
 fn embedding_response(body: &[u8]) -> JsonValue {
-    let payload: JsonValue =
-        from_str(&String::from_utf8_lossy(body)).expect("embedding payload json");
+    let payload: JsonValue = from_str(&String::from_utf8_lossy(body)).expect("");
     let inputs: Vec<String> = match payload.get("input") {
         Some(JsonValue::String(value)) => vec![value.clone()],
         Some(JsonValue::Array(values)) => values
             .iter()
-            .map(|value| {
-                value
-                    .as_str()
-                    .map(str::to_string)
-                    .expect("embedding input should be text")
-            })
+            .map(|value| value.as_str().map(str::to_string).expect(""))
             .collect(),
-        other => panic!("unexpected embedding input payload: {other:?}"),
+        other => panic!("{other:?}"),
     };
 
     let data = inputs
@@ -226,7 +210,7 @@ fn embedding_response(body: &[u8]) -> JsonValue {
             let topic_index = TOPICS
                 .iter()
                 .position(|candidate| candidate.slug == topic.slug)
-                .expect("topic index");
+                .expect("");
             embedding[topic_index] = 1.0;
 
             let mut item = Map::new();
@@ -261,7 +245,7 @@ fn embedding_response(body: &[u8]) -> JsonValue {
 }
 
 fn prompt_response(body: &[u8]) -> JsonValue {
-    let payload: JsonValue = from_str(&String::from_utf8_lossy(body)).expect("prompt payload json");
+    let payload: JsonValue = from_str(&String::from_utf8_lossy(body)).expect("");
     let prompt = payload
         .get("messages")
         .and_then(JsonValue::as_array)
@@ -301,19 +285,17 @@ fn prompt_response(body: &[u8]) -> JsonValue {
 }
 
 fn spawn_mock_openai_server() -> (String, thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("mock ai listener should bind");
-    let addr = listener
-        .local_addr()
-        .expect("mock ai listener should expose a local addr");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("");
 
     let handle = thread::spawn(move || {
         for _ in 0..EXPECTED_AI_REQUESTS {
-            let (mut stream, _) = listener.accept().expect("mock ai should accept");
+            let (mut stream, _) = listener.accept().expect("");
             let (path, body) = read_http_request(&mut stream);
             let response = match path.as_str() {
                 "/v1/embeddings" => embedding_response(&body),
                 "/v1/chat/completions" => prompt_response(&body),
-                other => panic!("unexpected mock ai path: {other}"),
+                other => panic!("{other}"),
             };
             write_http_json(&mut stream, &response);
         }
@@ -326,24 +308,24 @@ fn cluster_assignments(cluster_json: &JsonValue) -> Vec<ClusterAssignment> {
     cluster_json
         .get("assignments")
         .and_then(JsonValue::as_array)
-        .expect("cluster response should include assignments")
+        .expect("")
         .iter()
         .map(|assignment| ClusterAssignment {
             cluster_id: assignment
                 .get("cluster_id")
                 .and_then(JsonValue::as_i64)
                 .map(|value| value as i32)
-                .expect("assignment cluster_id"),
+                .expect(""),
             linked_row_id: assignment
                 .get("linked_row_id")
                 .and_then(JsonValue::as_i64)
                 .map(|value| value as u64)
-                .expect("assignment linked_row_id"),
+                .expect(""),
             content: assignment
                 .get("content")
                 .and_then(JsonValue::as_str)
                 .map(str::to_string)
-                .expect("assignment content"),
+                .expect(""),
         })
         .collect()
 }
@@ -384,7 +366,7 @@ fn e2e_comments_embedding_cluster_label_and_writeback() {
 fn check_comment_pipeline() {
     let rt = rt();
     seed_comments(rt.runtime());
-    let listener = TcpListener::bind("127.0.0.1:0").expect("local HTTP listener");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let http_base = format!("http://{}", listener.local_addr().unwrap());
     let server = RedDBServer::new(rt.clone_runtime());
     let (server, request_limit) = if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
@@ -402,9 +384,9 @@ fn check_comment_pipeline() {
     let mut ready = agent
         .get(format!("{http_base}/health/ready"))
         .call()
-        .expect("HTTP ready");
+        .expect("");
     assert_eq!(ready.status().as_u16(), 200);
-    ready.body_mut().read_to_vec().expect("readiness body");
+    ready.body_mut().read_to_vec().expect("");
     drop(ready);
     let query = rt.runtime();
 
@@ -425,7 +407,7 @@ fn check_comment_pipeline() {
             }
         }"#,
     )
-    .expect("embedding payload json");
+    .expect("");
     let embeddings = http_post_json(
         &agent,
         &format!("{http_base}/ai/embeddings"),
@@ -433,15 +415,13 @@ fn check_comment_pipeline() {
     );
     assert_eq!(
         embeddings.get("ok").and_then(JsonValue::as_bool),
-        Some(true),
-        "unexpected embeddings response: {}",
-        embeddings
+        Some(true)
     );
     assert_eq!(
         embeddings
             .get("count")
             .and_then(JsonValue::as_i64)
-            .unwrap_or_else(|| panic!("embedding count missing in response: {embeddings}")),
+            .unwrap_or_else(|| panic!("{embeddings}")),
         200
     );
 
@@ -453,23 +433,18 @@ fn check_comment_pipeline() {
             "max_iterations": 50
         }"#,
     )
-    .expect("cluster payload json");
+    .expect("");
     let clusters = http_post_json(
         &agent,
         &format!("{http_base}/vectors/cluster"),
         &cluster_payload,
     );
-    assert_eq!(
-        clusters.get("ok").and_then(JsonValue::as_bool),
-        Some(true),
-        "unexpected cluster response: {}",
-        clusters
-    );
+    assert_eq!(clusters.get("ok").and_then(JsonValue::as_bool), Some(true));
     assert_eq!(
         clusters
             .get("total_vectors")
             .and_then(JsonValue::as_i64)
-            .expect("total vectors"),
+            .expect(""),
         200
     );
 
@@ -489,11 +464,11 @@ fn check_comment_pipeline() {
     ]);
     let labels = http_post_json(&agent, &format!("{http_base}/ai/prompt"), &prompt_payload);
     drop(agent);
-    edge.join().expect("HTTP thread").expect("serve pipeline");
+    edge.join().expect("").expect("");
     let outputs = labels
         .get("outputs")
         .and_then(JsonValue::as_array)
-        .expect("prompt outputs");
+        .expect("");
     assert_eq!(outputs.len(), TOPIC_COUNT);
 
     let mut category_by_cluster = BTreeMap::new();
@@ -502,14 +477,12 @@ fn check_comment_pipeline() {
             .get("text")
             .and_then(JsonValue::as_str)
             .map(str::to_string)
-            .expect("prompt output text");
+            .expect("");
         category_by_cluster.insert(*cluster_id, category_id);
     }
 
     for assignment in &assignments {
-        let category_id = category_by_cluster
-            .get(&assignment.cluster_id)
-            .expect("category for cluster");
+        let category_id = category_by_cluster.get(&assignment.cluster_id).expect("");
         query
             .execute(ExecuteQueryInput {
                 query: format!(
@@ -517,7 +490,7 @@ fn check_comment_pipeline() {
                     category_id, assignment.linked_row_id
                 ),
             })
-            .unwrap_or_else(|err| panic!("category writeback should succeed: {err:?}"));
+            .expect("");
     }
 
     let grouped = query
@@ -532,7 +505,7 @@ fn check_comment_pipeline() {
                 Value::UnsignedInteger(value) => Some(*value as i64),
                 _ => None,
             })
-            .expect("group total");
+            .expect("");
         assert_eq!(total, COMMENTS_PER_TOPIC as i64);
     }
 
@@ -542,7 +515,7 @@ fn check_comment_pipeline() {
         .iter()
         .map(|record| match record.get("category_id") {
             Some(Value::Text(value)) => value.to_string(),
-            other => panic!("expected category_id text, got {other:?}"),
+            other => panic!("{other:?}"),
         })
         .collect::<Vec<_>>();
     seen_categories.sort();

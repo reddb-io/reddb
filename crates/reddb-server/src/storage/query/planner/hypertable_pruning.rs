@@ -501,8 +501,7 @@ mod tests {
             Box::new(device_eq("d1")),
             Box::new(ts_compare(CompareOp::Ge, 100)),
         );
-        let bounds_rhs =
-            necessary_time_bounds(&filter_rhs, "ts", "metrics").expect("pruning bounds");
+        let bounds_rhs = necessary_time_bounds(&filter_rhs, "ts", "metrics").expect("");
         assert_eq!(
             bounds_rhs,
             NecessaryTimeBounds {
@@ -511,14 +510,11 @@ mod tests {
                 residual_required: true,
             }
         );
-        let pf = pruning_time_filter(&s, "metrics", &filter_rhs).expect("pruning filter");
+        let pf = pruning_time_filter(&s, "metrics", &filter_rhs).expect("");
         assert_eq!(pf.filter.start_ns, 100);
         assert_eq!(pf.filter.end_ns, u64::MAX);
         assert!(pf.residual_required);
-        assert!(
-            sealed_time_filter(&s, "metrics", &filter_rhs).is_none(),
-            "strict sealed_time_filter must reject compound non-time predicate"
-        );
+        assert!(sealed_time_filter(&s, "metrics", &filter_rhs).is_none());
         let filter_lhs = Filter::And(
             Box::new(Filter::Between {
                 field: FieldRef::column("metrics", "ts"),
@@ -527,8 +523,7 @@ mod tests {
             }),
             Box::new(device_eq("d1")),
         );
-        let bounds_lhs =
-            necessary_time_bounds(&filter_lhs, "ts", "metrics").expect("lhs pruning bounds");
+        let bounds_lhs = necessary_time_bounds(&filter_lhs, "ts", "metrics").expect("");
         assert_eq!(
             bounds_lhs,
             NecessaryTimeBounds {
@@ -542,7 +537,7 @@ mod tests {
             Box::new(ts_compare(CompareOp::Ge, 100)),
             Box::new(ts_compare(CompareOp::Le, 250)),
         );
-        let pure_bounds = necessary_time_bounds(&pure_time, "ts", "metrics").expect("pure bounds");
+        let pure_bounds = necessary_time_bounds(&pure_time, "ts", "metrics").expect("");
         assert_eq!(
             pure_bounds,
             NecessaryTimeBounds {
@@ -582,7 +577,7 @@ mod tests {
                 }),
             )),
         );
-        let bounds = necessary_time_bounds(&safe_or, "ts", "metrics").expect("union hull");
+        let bounds = necessary_time_bounds(&safe_or, "ts", "metrics").expect("");
         assert_eq!(
             bounds,
             NecessaryTimeBounds {
@@ -615,7 +610,7 @@ mod tests {
             )),
         );
         assert!(sealed_time_filter(&s, "metrics", &filter).is_none());
-        let pf = pruning_time_filter(&s, "metrics", &filter).expect("pruning window");
+        let pf = pruning_time_filter(&s, "metrics", &filter).expect("");
         assert_eq!((pf.filter.start_ns, pf.filter.end_ns), (100, 199));
         assert!(pf.residual_required);
         let pruned_with_residual = rows

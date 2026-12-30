@@ -1,6 +1,5 @@
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use serde_json::Value as JsonValue;
 
@@ -159,8 +158,8 @@ mod tests {
             tgz_size_bytes: 42_000,
             cached_at_unix_ms: 1_000_000,
         };
-        let bytes = encode_ui_bundle_manifest_json(&m).expect("encode");
-        let decoded = decode_ui_bundle_manifest_json(&bytes).expect("decode");
+        let bytes = encode_ui_bundle_manifest_json(&m).expect("");
+        let decoded = decode_ui_bundle_manifest_json(&bytes).expect("");
         assert_eq!(decoded, m);
         assert!(String::from_utf8(bytes)
             .unwrap()

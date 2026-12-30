@@ -54,10 +54,7 @@ impl Drop for LegacyRuntimeSecondaryIndexIdentityGuard {
 #[cfg(test)]
 pub(crate) fn use_legacy_runtime_secondary_index_identity(
 ) -> LegacyRuntimeSecondaryIndexIdentityGuard {
-    assert!(
-        !LEGACY_RUNTIME_SECONDARY_INDEX_IDENTITY.with(|legacy| legacy.replace(true)),
-        "legacy runtime secondary-index identity is already active"
-    );
+    assert!(!LEGACY_RUNTIME_SECONDARY_INDEX_IDENTITY.with(|legacy| legacy.replace(true)));
     LegacyRuntimeSecondaryIndexIdentityGuard
 }
 
@@ -83,10 +80,7 @@ pub(crate) fn checkpoint_secondary_indices_without_entity(
             UnifiedStore::canonical_collection(collection).to_string(),
             entity_id,
         ));
-        assert!(
-            previous.is_none(),
-            "secondary-index checkpoint skip is already active"
-        );
+        assert!(previous.is_none());
     });
     CheckpointSecondaryIndexSkipEntityGuard
 }
@@ -163,19 +157,13 @@ impl UnifiedStore {
         let _publication = self.vault_publication_lock.lock();
         let removed = {
             let mut generations = self.key_indices.write();
-            let generation = generations
-                .get_mut(collection)
-                .expect("secondary-index checkpoint fixture generation");
+            let generation = generations.get_mut(collection).expect("");
             names
                 .iter()
                 .filter_map(|name| generation.secondary.remove(*name))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(
-            removed.len(),
-            names.len(),
-            "secondary-index checkpoint fixture must remove every requested artifact"
-        );
+        assert_eq!(removed.len(), names.len());
         for index in removed {
             self.retire_btree(index.tree);
         }

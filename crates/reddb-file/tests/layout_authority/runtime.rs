@@ -9,19 +9,10 @@ fn server_uses_reddb_file_for_logical_wal_spool_paths() {
         "format!(\"{file_name}.logical.wal\")",
         "with_extension(\"logical.wal.tmp\")",
     ] {
-        assert!(
-            !text.contains(forbidden),
-            "logical WAL spool paths are a reddb_file::layout contract"
-        );
+        assert!(!text.contains(forbidden));
     }
-    assert!(
-        text.contains("reddb_file::layout::logical_wal_path"),
-        "logical WAL spool path should route through reddb-file"
-    );
-    assert!(
-        text.contains("reddb_file::layout::logical_wal_temp_path"),
-        "logical WAL prune temp path should route through reddb-file"
-    );
+    assert!(text.contains("reddb_file::layout::logical_wal_path"));
+    assert!(text.contains("reddb_file::layout::logical_wal_temp_path"));
 }
 
 #[test]
@@ -46,10 +37,7 @@ fn server_does_not_redeclare_logical_wal_spool_format() {
         "[crc32",
         "b\"RDLW\"",
     ] {
-        assert!(
-            !text.contains(forbidden),
-            "logical WAL spool binary format belongs in reddb-file, found {forbidden:?}"
-        );
+        assert!(!text.contains(forbidden));
     }
 
     for required in [
@@ -58,10 +46,7 @@ fn server_does_not_redeclare_logical_wal_spool_format() {
         "reddb_file::read_logical_wal_entries_from",
         "reddb_file::LogicalWalCopy::begin",
     ] {
-        assert!(
-            text.contains(required),
-            "logical WAL spool should route through {required}"
-        );
+        assert!(text.contains(required));
     }
 }
 
@@ -71,18 +56,11 @@ fn server_uses_reddb_file_for_relay_segment_names() {
     let runtime = read(root.join("crates/reddb-server/src/runtime/impl_primary_replica_file.rs"));
     let relay_test = read(root.join("crates/reddb-server/tests/primary_replica_relay_runtime.rs"));
 
-    assert!(
-        !runtime.contains("relay-{start_lsn:020}-{end_lsn:020}.redwal"),
-        "relay segment names are a reddb_file::layout contract"
-    );
-    assert!(
-        !relay_test.contains("relay-00000000000000000002-00000000000000000002.redwal"),
-        "server relay tests should not rebuild relay segment names"
-    );
+    assert!(!runtime.contains("relay-{start_lsn:020}-{end_lsn:020}.redwal"));
+    assert!(!relay_test.contains("relay-00000000000000000002-00000000000000000002.redwal"));
     assert!(
         runtime.contains("reddb_file::layout::relay_segment_relative_path")
-            && relay_test.contains("reddb_file::layout::relay_segment_relative_path"),
-        "runtime should route relay segment names through reddb-file"
+            && relay_test.contains("reddb_file::layout::relay_segment_relative_path")
     );
 }
 
@@ -96,10 +74,7 @@ fn primary_replica_crash_contract_tests_live_in_reddb_file() {
         "replication_slot_catalog_ignores_leftover_tmp_file_after_crash",
         "relay_and_timeline_manifests_ignore_leftover_tmp_files_after_crash",
     ] {
-        assert!(
-            primary_replica.contains(required),
-            "primary-replica file crash contract test should live in reddb-file: {required}"
-        );
+        assert!(primary_replica.contains(required));
     }
 }
 
@@ -107,10 +82,7 @@ fn primary_replica_crash_contract_tests_live_in_reddb_file() {
 fn server_uses_reddb_file_for_backup_temp_json_names() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-server/src/storage/wal/archiver.rs"));
-    let non_test = text
-        .split("#[cfg(test)]")
-        .next()
-        .expect("archiver has non-test source");
+    let non_test = text.split("#[cfg(test)]").next().expect("");
 
     for forbidden in [
         "format!(\"-{start}-{end}\")",
@@ -125,26 +97,17 @@ fn server_uses_reddb_file_for_backup_temp_json_names() {
         "reddb-archived-change-records",
         "reddb-archived-change-records-read",
     ] {
-        assert!(
-            !non_test.contains(forbidden),
-            "backup temp JSON lifecycle is a reddb-file contract, found {forbidden:?}"
-        );
+        assert!(!non_test.contains(forbidden));
     }
 
-    assert!(
-        text.contains("reddb_file::BackupTempJsonFile"),
-        "backup temp JSON lifecycle should route through reddb-file"
-    );
+    assert!(text.contains("reddb_file::BackupTempJsonFile"));
     for required in [
         "BackupTempJsonFile::json_object",
         "BackupTempJsonFile::json_object_read",
         "BackupTempJsonFile::archived_change_records",
         "BackupTempJsonFile::archived_change_records_read",
     ] {
-        assert!(
-            non_test.contains(required),
-            "backup temp JSON lifecycle should route through reddb-file constructor {required}"
-        );
+        assert!(non_test.contains(required));
     }
 }
 
@@ -161,16 +124,10 @@ fn server_uses_reddb_file_for_serverless_roots_and_cache() {
         ".join(\"cache\")",
         "collection-data.redpack",
     ] {
-        assert!(
-            !text.contains(forbidden),
-            "serverless root/cache filename contracts belong in reddb-file, found {forbidden:?}"
-        );
+        assert!(!text.contains(forbidden));
     }
     for forbidden in ["with_extension(\"serverless\")", ".join(\"cache\")"] {
-        assert!(
-            !runtime_test.contains(forbidden),
-            "serverless runtime tests should route layout through reddb-file, found {forbidden:?}"
-        );
+        assert!(!runtime_test.contains(forbidden));
     }
 
     for required in [
@@ -179,15 +136,9 @@ fn server_uses_reddb_file_for_serverless_roots_and_cache() {
         ".local_cache()",
         ".collection_data_extent_ref(",
     ] {
-        assert!(
-            text.contains(required),
-            "serverless runtime should route through {required}"
-        );
+        assert!(text.contains(required));
     }
-    assert!(
-        test_support.contains("reddb_file::layout::serverless_root"),
-        "test cleanup should route serverless root cleanup through reddb-file layout"
-    );
+    assert!(test_support.contains("reddb_file::layout::serverless_root"));
 }
 
 #[test]
@@ -203,10 +154,7 @@ fn server_uses_reddb_file_for_local_backend_temp_names() {
         "fs::rename(",
         "sync_all()",
     ] {
-        assert!(
-            !text.contains(forbidden),
-            "local backend temporary filename contracts belong in reddb-file, found {forbidden:?}"
-        );
+        assert!(!text.contains(forbidden));
     }
 
     for required in [
@@ -214,10 +162,7 @@ fn server_uses_reddb_file_for_local_backend_temp_names() {
         "reddb_file::local_backend_download",
         "reddb_file::local_backend_atomic_upload",
     ] {
-        assert!(
-            text.contains(required),
-            "local backend should route temporary filenames through {required}"
-        );
+        assert!(text.contains(required));
     }
 }
 
@@ -244,20 +189,14 @@ fn server_does_not_own_serverless_writer_lease_artifact() {
         "std::fs::write(&temp",
         "std::fs::remove_file(&temp",
     ] {
-        assert!(
-            !text.contains(forbidden),
-            "serverless writer lease artifact contracts belong in reddb-file, found {forbidden:?}"
-        );
+        assert!(!text.contains(forbidden));
     }
 
     for forbidden in [
         "leases/{database_key}.lease.json",
         "leases/.{database_key}.lease.json.cas.lock",
     ] {
-        assert!(
-            !failover.contains(forbidden),
-            "failover tests should route serverless writer lease artifact names through reddb-file, found {forbidden:?}"
-        );
+        assert!(!failover.contains(forbidden));
     }
 
     for required in [
@@ -267,16 +206,10 @@ fn server_does_not_own_serverless_writer_lease_artifact() {
         "reddb_file::encode_serverless_writer_lease_json",
         "reddb_file::decode_serverless_writer_lease_json",
     ] {
-        assert!(
-            text.contains(required),
-            "serverless writer lease runtime should route through {required}"
-        );
+        assert!(text.contains(required));
     }
 
-    assert!(
-        failover.contains("reddb_file::serverless_writer_lease_key"),
-        "failover cleanup should route serverless writer lease object key through reddb-file"
-    );
+    assert!(failover.contains("reddb_file::serverless_writer_lease_key"));
 }
 
 #[test]
@@ -297,10 +230,7 @@ fn server_does_not_redeclare_election_or_fence_file_stores() {
             "serde_json::from_slice",
             "serde_json::to_vec",
         ] {
-            assert!(
-                !text.contains(forbidden),
-                "election/fence file-store contracts belong in reddb-file, found {forbidden:?}"
-            );
+            assert!(!text.contains(forbidden));
         }
     }
 
@@ -328,16 +258,10 @@ fn server_does_not_redeclare_zone_map_file_format() {
         "fn read_str",
         "fn write_str",
     ] {
-        assert!(
-            !text.contains(forbidden),
-            "zone-map sidecar format belongs in reddb-file, found {forbidden:?}"
-        );
+        assert!(!text.contains(forbidden));
     }
 
-    assert!(
-        text.contains("reddb_file::{"),
-        "server zone_map_persist module should only reexport reddb-file contracts"
-    );
+    assert!(text.contains("reddb_file::{"));
 }
 
 #[test]
@@ -355,17 +279,13 @@ fn server_does_not_redeclare_turboquant_snapshot_format() {
         "with_extension(\"tv.tmp\")",
         "fn crc32",
     ] {
-        assert!(
-            !text.contains(forbidden),
-            "turboquant snapshot format belongs in reddb-file, found {forbidden:?}"
-        );
+        assert!(!text.contains(forbidden));
     }
 
     assert!(
         text.contains("reddb_file::{")
             && text.contains("read_turboquant_snapshot")
-            && text.contains("write_turboquant_snapshot"),
-        "server turboquant consumer should import the snapshot codec from reddb-file"
+            && text.contains("write_turboquant_snapshot")
     );
 }
 
@@ -402,17 +322,14 @@ fn server_does_not_redeclare_blob_cache_l2_file_format() {
             "l2.pager",
             "l2.ctl",
         ] {
-            assert!(
-                !text.contains(forbidden),
-                "blob-cache L2 file format belongs in reddb-file, found {forbidden:?} in {file}"
-            );
+            assert!(!text.contains(forbidden));
         }
     }
     let runtime = {
         let dir = root.join("crates/reddb-server/src/runtime");
         let mut acc = String::new();
         let mut entries: Vec<_> = std::fs::read_dir(&dir)
-            .expect("runtime dir readable")
+            .expect("")
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("rs"))
             .collect();
@@ -425,13 +342,9 @@ fn server_does_not_redeclare_blob_cache_l2_file_format() {
     };
     assert!(
         !runtime.contains("with_extension(\"result-cache.l2\")")
-            && !runtime.contains("\"result-cache.l2\""),
-        "result cache L2 path belongs in reddb-file layout"
+            && !runtime.contains("\"result-cache.l2\"")
     );
-    assert!(
-        !runtime.contains("reddb_file::layout::result_cache_l2_path"),
-        "runtime must not automatically create a persistent result-cache sidecar"
-    );
+    assert!(!runtime.contains("reddb_file::layout::result_cache_l2_path"));
 
     let l2 = read(root.join("crates/reddb-server/src/storage/cache/blob/l2.rs"));
     for required in [
@@ -448,10 +361,7 @@ fn server_does_not_redeclare_blob_cache_l2_file_format() {
         "L2_FORMAT_V1_RAW",
         "L2_FORMAT_V2_FRAMED",
     ] {
-        assert!(
-            l2.contains(required),
-            "blob-cache L2 runtime should route persisted file contracts through {required}"
-        );
+        assert!(l2.contains(required));
     }
 }
 
@@ -483,10 +393,7 @@ fn server_uses_reddb_file_for_replica_rebootstrap_paths() {
         "pub fn write_rebootstrap_ready_marker",
         "pub fn read_rebootstrap_ready_marker",
     ] {
-        assert!(
-            !combined.contains(forbidden),
-            "replica rebootstrap artifact contracts belong in reddb-file, found {forbidden:?}"
-        );
+        assert!(!combined.contains(forbidden));
     }
 
     for required in [
@@ -497,10 +404,7 @@ fn server_uses_reddb_file_for_replica_rebootstrap_paths() {
         "reddb_file::write_rebootstrap_ready_marker",
         "reddb_file::read_rebootstrap_ready_marker",
     ] {
-        assert!(
-            combined.contains(required),
-            "replica rebootstrap pathing should route through {required}"
-        );
+        assert!(combined.contains(required));
     }
 }
 
@@ -518,32 +422,22 @@ fn server_uses_reddb_file_for_replica_rebootstrap_lifecycle() {
         "std::fs::remove_file(&marker)",
         "std::fs::remove_dir_all(crate::replication::replica::rebootstrap_staging_root_for",
     ] {
-        assert!(
-            !lifecycle.contains(forbidden),
-            "replica rebootstrap promotion belongs in reddb-file, found {forbidden:?}"
-        );
+        assert!(!lifecycle.contains(forbidden));
     }
     for required in [
         "reddb_file::discard_ready_rebootstrap_marker",
         "reddb_file::promote_rebootstrap_pending_database",
     ] {
-        assert!(
-            lifecycle.contains(required),
-            "replica rebootstrap lifecycle should route through {required}"
-        );
+        assert!(lifecycle.contains(required));
     }
 
     for text in [listener, grpc] {
-        assert!(
-            text.contains("reddb_file::cleanup_rebootstrap_artifacts(data_path)"),
-            "test cleanup should route replica rebootstrap artifact cleanup through reddb-file"
-        );
+        assert!(text.contains("reddb_file::cleanup_rebootstrap_artifacts(data_path)"));
         assert!(
             !text.contains("rebootstrap_pending_path_for(data_path)")
                 && !text.contains("rebootstrap_ready_marker_path_for(data_path)")
                 && !text.contains("rebootstrap_intent_log_path_for(data_path)")
-                && !text.contains("rebootstrap_previous_path_for(data_path)"),
-            "test cleanup should not enumerate replica rebootstrap sidecars in server"
+                && !text.contains("rebootstrap_previous_path_for(data_path)")
         );
     }
 }
@@ -552,10 +446,7 @@ fn server_uses_reddb_file_for_replica_rebootstrap_lifecycle() {
 fn server_uses_reddb_file_for_replica_basebackup_chunk_files() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-server/src/replication/replica.rs"));
-    let non_test = text
-        .split("#[cfg(test)]")
-        .next()
-        .expect("replica.rs has non-test source");
+    let non_test = text.split("#[cfg(test)]").next().expect("");
 
     for forbidden in [
         "fn write_chunk_atomically",
@@ -566,17 +457,11 @@ fn server_uses_reddb_file_for_replica_basebackup_chunk_files() {
         "std::fs::remove_file(path)",
         "reddb_file::layout::atomic_temp_path",
     ] {
-        assert!(
-            !non_test.contains(forbidden),
-            "replica basebackup chunk files belong in reddb-file, found {forbidden:?}"
-        );
+        assert!(!non_test.contains(forbidden));
     }
 
     for required in ["stage_chunk_part", "recover_staged_chunk_parts"] {
-        assert!(
-            non_test.contains(required),
-            "replica basebackup chunk handling should route through reddb-file {required}"
-        );
+        assert!(non_test.contains(required));
     }
 }
 
@@ -595,10 +480,7 @@ fn server_uses_reddb_file_for_primary_replica_slot_paths() {
             "logical.slots.json",
             "with_extension(\"logical.slots.tmp\")",
         ] {
-            assert!(
-                !text.contains(forbidden),
-                "primary-replica slot artifact names belong in reddb-file, found {forbidden:?}"
-            );
+            assert!(!text.contains(forbidden));
         }
     }
 
@@ -637,10 +519,7 @@ fn server_does_not_redeclare_replication_slot_file_contracts() {
             "\"invalidation_reason\"",
             "\"invalidated_at_unix_ms\"",
         ] {
-            assert!(
-                !text.contains(forbidden),
-                "{file} must use reddb_file for replication slot file contracts"
-            );
+            assert!(!text.contains(forbidden));
         }
     }
 }
@@ -674,18 +553,14 @@ fn server_primary_replica_wal_segments_are_file_owned() {
             "std::fs::read_dir",
             "extension()",
         ] {
-            assert!(
-                !non_test.contains(forbidden),
-                "{file} must let reddb-file own primary-replica WAL segment contracts, found {forbidden:?}"
-            );
+            assert!(!non_test.contains(forbidden));
         }
     }
 
     let primary = read(root.join("crates/reddb-server/src/replication/primary.rs"));
     assert!(
         primary.contains("plan.append_wal_records(")
-            || primary.contains("plan.append_wal_records_buffered("),
-        "primary runtime should append primary-replica WAL through reddb-file"
+            || primary.contains("plan.append_wal_records_buffered(")
     );
 
     let runtime = read(root.join("crates/reddb-server/src/runtime/impl_primary_replica_file.rs"));
@@ -694,10 +569,7 @@ fn server_primary_replica_wal_segments_are_file_owned() {
         "plan.plan_wal_retention_with_fork_lsns(&catalog, &fork_lsns, current_lsn)",
         "plan.prune_wal_segments_with_fork_lsns(&catalog, &fork_lsns, current_lsn)",
     ] {
-        assert!(
-            runtime_non_test.contains(required),
-            "runtime should delegate primary-replica WAL retention/pruning through {required}"
-        );
+        assert!(runtime_non_test.contains(required));
     }
 
     let file_wal = read(root.join("crates/reddb-file/src/primary_replica/wal.rs"));
@@ -711,10 +583,7 @@ fn server_primary_replica_wal_segments_are_file_owned() {
         "ext.to_str()) != Some(\"redwal\")",
         "fs::remove_file(path)",
     ] {
-        assert!(
-            file_wal.contains(required),
-            "reddb-file should own primary-replica WAL segment behavior {required}"
-        );
+        assert!(file_wal.contains(required));
     }
 }
 
@@ -731,15 +600,9 @@ fn server_operational_manifest_is_runtime_alias_only() {
         "checksum_manifest",
         "const MANIFEST_FILE",
     ] {
-        assert!(
-            !text.contains(forbidden),
-            "operational manifest persistence belongs in reddb-file, found {forbidden:?}"
-        );
+        assert!(!text.contains(forbidden));
     }
-    assert!(
-        text.contains("reddb_file::OperationalManifest"),
-        "server should route operational manifest calls through reddb-file"
-    );
+    assert!(text.contains("reddb_file::OperationalManifest"));
 }
 
 #[test]
@@ -767,10 +630,7 @@ fn server_ai_model_cache_uses_file_owned_manifest_contract() {
         "ai_model_cache_purge_root",
         "ai_model_cache_purge_dir",
     ] {
-        assert!(
-            !server.contains(forbidden),
-            "AI model cache file contract belongs in reddb-file, found {forbidden:?}"
-        );
+        assert!(!server.contains(forbidden));
     }
 
     for required in [
@@ -786,10 +646,7 @@ fn server_ai_model_cache_uses_file_owned_manifest_contract() {
         "promote_ai_model_cache_staging",
         "drop_ai_model_cache_dir",
     ] {
-        assert!(
-            server.contains(required),
-            "server AI model cache runtime should route through reddb-file {required}"
-        );
+        assert!(server.contains(required));
     }
 
     for required in [
@@ -804,9 +661,6 @@ fn server_ai_model_cache_uses_file_owned_manifest_contract() {
         "pub fn drop_ai_model_cache_dir",
         "pub const AI_MODEL_CACHE_MANIFEST_FILE",
     ] {
-        assert!(
-            file.contains(required),
-            "reddb-file should own AI model cache file contract {required}"
-        );
+        assert!(file.contains(required));
     }
 }

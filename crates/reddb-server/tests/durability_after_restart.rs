@@ -12,13 +12,13 @@ use reddb_types::Value;
 const CHILD: &str = "REDDB_DURABILITY_RESTART_CHILD";
 
 fn open(options: RedDBOptions, start: &str) -> RedDBRuntime {
-    let (mode, window_ms) = DurabilityMode::parse_spec(start).expect("mode");
+    let (mode, window_ms) = DurabilityMode::parse_spec(start).expect("");
     let options = options.with_durability_mode(mode);
     let options = match window_ms {
         Some(window_ms) => options.with_group_commit_window_ms(window_ms),
         None => options,
     };
-    RedDBRuntime::with_options(options).expect("runtime")
+    RedDBRuntime::with_options(options).expect("")
 }
 
 fn exec(runtime: &RedDBRuntime, sql: &str) {
@@ -32,21 +32,21 @@ fn set(runtime: &RedDBRuntime, mode: &str) {
 fn mode(runtime: &RedDBRuntime) -> DurabilityMode {
     let shown = runtime.exec("SHOW CONFIG durability.mode");
     let rows = &shown.result.records;
-    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows.len(), 1);
     let Some(Value::Text(shown)) = rows[0].get("value") else {
         panic!("{rows:?}");
     };
     let in_use = runtime.db().store().effective_durability_mode();
-    assert_eq!(DurabilityMode::from_str(shown), Some(in_use), "{shown}");
+    assert_eq!(DurabilityMode::from_str(shown), Some(in_use));
     in_use
 }
 
 fn every_kind_of_file(test: impl Fn(&dyn Fn() -> RedDBOptions)) {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let folder = directory.path().join("folder.rdb");
     test(&|| RedDBOptions::persistent(&folder));
     let file = directory.path().join("file.rdb");
-    test(&|| RedDBOptions::embedded_single_file(&file).expect("options"));
+    test(&|| RedDBOptions::embedded_single_file(&file).expect(""));
 }
 
 #[test]
@@ -62,7 +62,7 @@ fn the_setting_counts_at_every_later_start() {
             assert_eq!(mode(&runtime), expected);
             drop(runtime);
             for _ in 0..2 {
-                assert_eq!(mode(&open(options(), start)), expected, "{start}");
+                assert_eq!(mode(&open(options(), start)), expected);
             }
         }
     });
@@ -89,7 +89,7 @@ fn without_a_setting_the_start_decides() {
             ("strict", Strict),
             ("sync", WalDurableGrouped),
         ] {
-            assert_eq!(mode(&open(options(), start)), expected, "{start}");
+            assert_eq!(mode(&open(options(), start)), expected);
         }
     });
 }
@@ -118,7 +118,7 @@ fn writer(path: &Path) -> ! {
     for id in 0..40 {
         exec(&runtime, &format!("INSERT INTO kept (id) VALUES ({id})"));
     }
-    std::fs::write(path.with_extension("ready"), b"written").expect("publish readiness");
+    std::fs::write(path.with_extension("ready"), b"written").expect("");
     loop {
         std::thread::park();
     }
@@ -129,30 +129,27 @@ fn a_kill_after_the_restart_loses_no_confirmed_row() {
     if let Some(path) = std::env::var_os(CHILD) {
         writer(Path::new(&path));
     }
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("kept.rdb");
     let test = "a_kill_after_the_restart_loses_no_confirmed_row";
-    let mut process = Command::new(std::env::current_exe().expect("test executable"))
+    let mut process = Command::new(std::env::current_exe().expect(""))
         .args(["--exact", test, "--nocapture"])
         .env(CHILD, &path)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
-        .expect("writer");
+        .expect("");
     let deadline = Instant::now() + Duration::from_secs(60);
     while !path.with_extension("ready").exists() {
-        assert!(
-            process.try_wait().expect("writer status").is_none(),
-            "the writer stopped too early"
-        );
+        assert!(process.try_wait().expect("").is_none());
         if Instant::now() >= deadline {
-            process.kill().expect("stop stuck writer");
-            panic!("the writer did not finish within 60 seconds");
+            process.kill().expect("");
+            panic!();
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    process.kill().expect("kill writer");
-    assert!(!process.wait().expect("reap writer").success());
+    process.kill().expect("");
+    assert!(!process.wait().expect("").success());
 
     let runtime = open(RedDBOptions::persistent(&path), START);
     let rows = runtime.exec("SELECT id FROM kept");

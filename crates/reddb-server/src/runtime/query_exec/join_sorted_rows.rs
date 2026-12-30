@@ -193,7 +193,7 @@ mod tests {
     use super::*;
 
     fn runtime() -> RedDBRuntime {
-        RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime")
+        RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("")
     }
 
     fn join_query(sql: &str) -> JoinQuery {
@@ -208,7 +208,7 @@ mod tests {
         rows.sort_by(|left, right| {
             for clause in &query.order_by {
                 let FieldRef::TableColumn { column, .. } = &clause.field else {
-                    panic!("a column is expected");
+                    panic!();
                 };
                 let ordering =
                     reddb_engine::query::runtime::ordering::compare_runtime_optional_values_directed(
@@ -269,7 +269,7 @@ mod tests {
                 let query = join_query(&sql);
                 let mut sorted = SortedRows::new(db.as_ref(), &query);
                 for row in &rows {
-                    sorted.push(row.clone()).expect("push");
+                    sorted.push(row.clone()).expect("");
                     assert!(sorted.rows.len() <= sorted.keep.max(MIN_SPARE_ROWS).saturating_mul(2));
                 }
                 let places: Vec<_> = sorted
@@ -281,7 +281,7 @@ mod tests {
                 if let Some(limit) = query.limit {
                     expected.truncate((limit + query.offset.unwrap_or(0)) as usize);
                 }
-                assert!(places == expected, "{sql}");
+                assert!(places == expected);
             }
         }
     }
@@ -368,11 +368,11 @@ mod tests {
                 let mut rows = all.clone();
                 plain.sort();
                 rows.sort();
-                assert!(rows == plain, "{sql} ORDER BY {order}");
+                assert!(rows == plain);
                 for (limit, offset) in [(0, 0), (1, 0), (10, 0), (10, 7), (1_200, 30)] {
                     let part = format!("{sql} ORDER BY {order} LIMIT {limit} OFFSET {offset}");
                     let expected: Vec<_> = all.iter().skip(offset).take(limit).cloned().collect();
-                    assert!(answer(&part) == expected, "{part}");
+                    assert!(answer(&part) == expected);
                 }
             }
         }

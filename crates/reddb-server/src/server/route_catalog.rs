@@ -1137,7 +1137,7 @@ mod tests {
             "/cache/ns/a/b/",
             "/cache/ns/a/b/c",
         ] {
-            assert!(pattern.matches(path).is_none(), "{path}");
+            assert!(pattern.matches(path).is_none());
         }
         let params = pattern.matches("/cache/ns/café/a%2Fb").unwrap();
         assert_eq!(params["namespace"], "café");
@@ -1162,7 +1162,7 @@ mod tests {
             ("/files/x/ç/%2F", Some("ç/%2F")),
         ] {
             let params = route.matches(path).unwrap();
-            assert_eq!(params.get("*").map(String::as_str), expected, "{path}");
+            assert_eq!(params.get("*").map(String::as_str), expected);
         }
         assert!(route.matches("/files//y").is_none());
         let wildcard = RoutePattern::parse("*").unwrap();
@@ -1378,7 +1378,7 @@ mod tests {
                 auth,
                 ..spec("test.command", RouteMethod::Post, "/test")
             }])
-            .expect("command catalog");
+            .expect("");
             let ctx = OperationContext::read_only("request-1");
 
             let allow = MatrixPolicyEngine {
@@ -1417,7 +1417,7 @@ mod tests {
                 audience,
                 ..spec("test.command", RouteMethod::Post, "/test")
             }])
-            .expect("command catalog");
+            .expect("");
             let ctx = OperationContext::read_only("request-1");
 
             let allow = MatrixPolicyEngine {
@@ -1450,7 +1450,7 @@ mod tests {
                      "resources":["command:operator:test.command"]}
                 ]}"#,
             )
-            .expect("allow policy"),
+            .expect(""),
         );
         let deny = Arc::new(
             Policy::from_json_str(
@@ -1459,13 +1459,13 @@ mod tests {
                      "resources":["command:operator:test.command"]}
                 ]}"#,
             )
-            .expect("deny policy"),
+            .expect(""),
         );
         let catalog = CommandCatalog::build(vec![RouteSpec {
             audience: RouteAudience::Operator,
             ..spec("test.command", RouteMethod::Post, "/test")
         }])
-        .expect("command catalog");
+        .expect("");
         let ctx = OperationContext::read_only("request-1").with_principal("operator");
 
         let allow_policies = vec![allow.clone()];
@@ -1491,14 +1491,14 @@ mod tests {
                      "resources":["command:client:health.get"]}
                 ]}"#,
             )
-            .expect("deny policy"),
+            .expect(""),
         );
         let catalog = CommandCatalog::build(vec![RouteSpec {
             auth: RouteAuth::Public,
             audience: RouteAudience::Client,
             ..spec("health.get", RouteMethod::Get, "/health")
         }])
-        .expect("command catalog");
+        .expect("");
         let no_policies: Vec<Arc<Policy>> = vec![];
         let open_engine = IamCommandPolicyEngine::new(&no_policies);
         let anon = OperationContext::read_only("request-1");
@@ -1528,13 +1528,13 @@ mod tests {
                      "condition":{"platform_scoped":true}}
                 ]}"#,
             )
-            .expect("allow policy"),
+            .expect(""),
         );
         let catalog = CommandCatalog::build(vec![RouteSpec {
             audience: RouteAudience::Operator,
             ..spec("test.command", RouteMethod::Post, "/test")
         }])
-        .expect("command catalog");
+        .expect("");
         let ctx = OperationContext::read_only("request-1").with_principal("tenant-user");
         assert_eq!(ctx.tenant, None);
 

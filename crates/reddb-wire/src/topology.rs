@@ -270,7 +270,7 @@ mod tests {
     fn round_trip_v1() {
         let t = fixture();
         let bytes = encode_topology(&t);
-        let decoded = decode_topology(&bytes).expect("decode").expect("v1 known");
+        let decoded = decode_topology(&bytes).expect("").expect("");
         assert_eq!(decoded, t);
     }
 
@@ -293,11 +293,8 @@ mod tests {
     fn unknown_version_tag_returns_none() {
         let mut bytes = encode_topology(&fixture());
         bytes[0] = 0xFE;
-        let decoded = decode_topology(&bytes).expect("decode");
-        assert!(
-            decoded.is_none(),
-            "unknown version tag must drop cleanly, got {decoded:?}"
-        );
+        let decoded = decode_topology(&bytes).expect("");
+        assert!(decoded.is_none());
     }
 
     #[test]
@@ -325,9 +322,7 @@ mod tests {
     #[test]
     fn rebootstrapping_flag_round_trips_per_replica() {
         let t = fixture();
-        let decoded = decode_topology(&encode_topology(&t))
-            .expect("decode")
-            .expect("v1 known");
+        let decoded = decode_topology(&encode_topology(&t)).expect("").expect("");
         assert!(!decoded.replicas[0].rebootstrapping);
         assert!(decoded.replicas[1].rebootstrapping);
     }
@@ -353,9 +348,7 @@ mod tests {
     fn hello_ack_round_trip_via_base64() {
         let t = fixture();
         let field = encode_topology_for_hello_ack(&t);
-        let decoded = decode_topology_from_hello_ack(&field)
-            .expect("decode")
-            .expect("v1 known");
+        let decoded = decode_topology_from_hello_ack(&field).expect("").expect("");
         assert_eq!(decoded, t);
     }
 
@@ -373,7 +366,7 @@ mod tests {
         let mut bytes = encode_topology(&fixture());
         bytes[0] = 0x99;
         let field = base64_encode(&bytes);
-        let decoded = decode_topology_from_hello_ack(&field).expect("decode");
+        let decoded = decode_topology_from_hello_ack(&field).expect("");
         assert!(decoded.is_none());
     }
 
@@ -386,16 +379,13 @@ mod tests {
     #[test]
     fn old_hello_ack_without_topology_field_is_backwards_compat() {
         let json = br#"{"version":1,"auth":"bearer","features":3,"server":"reddb/0.2.9"}"#;
-        let v: serde_json_check::Value = serde_json_check::from_slice(json).expect("valid JSON");
+        let v: serde_json_check::Value = serde_json_check::from_slice(json).expect("");
         let topo_field = v.find_string("topology");
         let topology = match topo_field {
             None => None,
-            Some(s) => decode_topology_from_hello_ack(&s).expect("decode"),
+            Some(s) => decode_topology_from_hello_ack(&s).expect(""),
         };
-        assert!(
-            topology.is_none(),
-            "an old HelloAck without `topology` must produce None"
-        );
+        assert!(topology.is_none());
     }
 
     mod serde_json_check {

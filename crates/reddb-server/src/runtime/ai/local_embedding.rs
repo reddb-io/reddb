@@ -395,15 +395,12 @@ mod tests {
             dimensions: 16,
             inputs: vec!["hello".to_string(), "world".to_string()],
         };
-        let a = backend.embed(&req).expect("embed");
-        let b = backend.embed(&req).expect("embed twice");
-        assert_eq!(a, b, "deterministic backend must be pure");
+        let a = backend.embed(&req).expect("");
+        let b = backend.embed(&req).expect("");
+        assert_eq!(a, b);
         assert_eq!(a.len(), 2);
         assert!(a.iter().all(|v| v.len() == 16));
-        assert_ne!(
-            a[0], a[1],
-            "different inputs must produce different vectors"
-        );
+        assert_ne!(a[0], a[1]);
     }
 
     #[test]

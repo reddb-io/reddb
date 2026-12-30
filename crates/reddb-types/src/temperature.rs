@@ -182,21 +182,20 @@ mod tests {
 
     #[test]
     fn exact_units_absolute_zero_and_extreme_scale() {
-        let c = Temperature::new(20, 0, TemperatureUnit::Celsius).expect("valid temperature");
-        let f = Temperature::new(68, 0, TemperatureUnit::Fahrenheit).expect("valid temperature");
-        let k = Temperature::new(29315, 2, TemperatureUnit::Kelvin).expect("valid temperature");
+        let c = Temperature::new(20, 0, TemperatureUnit::Celsius).expect("");
+        let f = Temperature::new(68, 0, TemperatureUnit::Fahrenheit).expect("");
+        let k = Temperature::new(29315, 2, TemperatureUnit::Kelvin).expect("");
         assert_eq!(c, f);
         assert_eq!(c, k);
         assert_eq!(c.cmp(&f), Ordering::Equal);
         assert!(Temperature::new(-27316, 2, TemperatureUnit::Celsius).is_err());
         assert_eq!(
-            Temperature::new(-45967, 2, TemperatureUnit::Fahrenheit).expect("valid temperature"),
-            Temperature::new(0, 0, TemperatureUnit::Kelvin).expect("valid temperature")
+            Temperature::new(-45967, 2, TemperatureUnit::Fahrenheit).expect(""),
+            Temperature::new(0, 0, TemperatureUnit::Kelvin).expect("")
         );
         assert!(
-            Temperature::new(i64::MAX, 18, TemperatureUnit::Celsius).expect("valid temperature")
-                > Temperature::new(i64::MIN, 18, TemperatureUnit::Celsius)
-                    .expect("valid temperature")
+            Temperature::new(i64::MAX, 18, TemperatureUnit::Celsius).expect("")
+                > Temperature::new(i64::MIN, 18, TemperatureUnit::Celsius).expect("")
         );
         assert_eq!(c.to_string(), "20 C");
     }
@@ -209,12 +208,11 @@ mod tests {
             TemperatureUnit::Fahrenheit,
             TemperatureUnit::Kelvin,
         ] {
-            let value = Temperature::new(123456, 3, unit).expect("valid temperature");
+            let value = Temperature::new(123456, 3, unit).expect("");
             let bytes = Value::Temperature(value).to_bytes();
             assert_eq!(bytes.len(), 11);
-            let (Value::Temperature(decoded), used) = Value::from_bytes(&bytes).expect("decode")
-            else {
-                panic!("type lost")
+            let (Value::Temperature(decoded), used) = Value::from_bytes(&bytes).expect("") else {
+                panic!()
             };
             assert_eq!(used, 11);
             assert_eq!(
@@ -238,10 +236,10 @@ mod tests {
     proptest::proptest! {
         #[test]
         fn equivalent_units_have_the_same_order_and_hash(centi in -27315i64..=1_000_000_000) {
-            let c = Temperature::new(centi, 2, TemperatureUnit::Celsius).expect("valid");
+            let c = Temperature::new(centi, 2, TemperatureUnit::Celsius).expect("");
             let f = Temperature::new(centi * 18 + 32000, 3, TemperatureUnit::Fahrenheit)
-                .expect("valid");
-            let k = Temperature::new(centi + 27315, 2, TemperatureUnit::Kelvin).expect("valid");
+                .expect("");
+            let k = Temperature::new(centi + 27315, 2, TemperatureUnit::Kelvin).expect("");
             proptest::prop_assert_eq!(c, f);
             proptest::prop_assert_eq!(c, k);
             proptest::prop_assert_eq!(c.cmp(&f), core::cmp::Ordering::Equal);

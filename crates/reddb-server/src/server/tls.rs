@@ -234,17 +234,16 @@ mod tests {
     }
 
     fn tls_fixture() -> (tempfile::TempDir, HttpTlsConfig, CertificateDer<'static>) {
-        let directory = tempfile::tempdir().expect("temporary TLS fixture");
+        let directory = tempfile::tempdir().expect("");
         let rcgen::CertifiedKey { cert, signing_key } =
-            rcgen::generate_simple_self_signed(vec!["localhost".into()])
-                .expect("generate server identity");
+            rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("");
         let config = HttpTlsConfig {
             cert_path: directory.path().join("server.crt"),
             key_path: directory.path().join("server.key"),
             client_ca_path: None,
         };
-        std::fs::write(&config.cert_path, cert.pem()).expect("write server certificate");
-        std::fs::write(&config.key_path, signing_key.serialize_pem()).expect("write server key");
+        std::fs::write(&config.cert_path, cert.pem()).expect("");
+        std::fs::write(&config.key_path, signing_key.serialize_pem()).expect("");
         (directory, config, cert.der().clone())
     }
 
@@ -262,59 +261,52 @@ mod tests {
 
         const ORIGIN: &str = "https://app.example.com";
         let (_directory, config, certificate) = tls_fixture();
-        let acceptor = tokio_rustls::TlsAcceptor::from(build_server_config(&config).expect("TLS"));
+        let acceptor = tokio_rustls::TlsAcceptor::from(build_server_config(&config).expect(""));
         let mut roots = RootCertStore::empty();
-        roots.add(certificate).expect("trust the fixture server");
+        roots.add(certificate).expect("");
         let client = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let telemetry = Arc::clone(runtime.node_load_telemetry());
         let server = RedDBServer::new(runtime).with_websocket_allowed_origins(vec![ORIGIN.into()]);
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("address");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+        let addr = listener.local_addr().expect("");
         let edge = tokio::spawn(server.serve_edge_tls(listener, acceptor, HttpTransport::Https));
 
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            let tcp = TcpStream::connect(addr).await.expect("TCP");
-            let name = "localhost".try_into().expect("server name");
-            let tls = connector.connect(name, tcp).await.expect("TLS handshake");
+            let tcp = TcpStream::connect(addr).await.expect("");
+            let name = "localhost".try_into().expect("");
+            let tls = connector.connect(name, tcp).await.expect("");
             let mut request = format!("wss://localhost:{}{REDWIRE_WS_PATH}", addr.port())
                 .into_client_request()
-                .expect("WS request");
+                .expect("");
             let headers = request.headers_mut();
-            headers.insert("Origin", ORIGIN.parse().expect("origin"));
+            headers.insert("Origin", ORIGIN.parse().expect(""));
             headers.insert(
                 "Sec-WebSocket-Protocol",
-                REDWIRE_WS_SUBPROTOCOL.parse().expect("subprotocol"),
+                REDWIRE_WS_SUBPROTOCOL.parse().expect(""),
             );
             let (mut ws, response) = tokio_tungstenite::client_async(request, tls)
                 .await
-                .expect("upgrade");
+                .expect("");
             assert_eq!(
                 response.headers()["Sec-WebSocket-Protocol"],
                 REDWIRE_WS_SUBPROTOCOL
             );
-            let hello =
-                build_client_hello_frame(1, ["anonymous"], 0, Some("wss-test")).expect("Hello");
+            let hello = build_client_hello_frame(1, ["anonymous"], 0, Some("wss-test")).expect("");
             let mut bytes = vec![REDWIRE_MAGIC, MAX_KNOWN_MINOR_VERSION];
             bytes.extend(frame_to_bytes(&hello));
-            ws.send(Message::Binary(bytes.into()))
-                .await
-                .expect("send Hello");
+            ws.send(Message::Binary(bytes.into())).await.expect("");
             let mut received = Vec::new();
             let ack = loop {
-                let message = ws
-                    .next()
-                    .await
-                    .expect("open socket")
-                    .expect("read HelloAck");
+                let message = ws.next().await.expect("").expect("");
                 let Message::Binary(bytes) = message else {
-                    panic!("expected binary HelloAck")
+                    panic!()
                 };
                 received.extend_from_slice(&bytes);
-                if let Some(frame) = drain_next_frame(&mut received).expect("decode HelloAck") {
+                if let Some(frame) = drain_next_frame(&mut received).expect("") {
                     break frame;
                 }
             };
@@ -326,14 +318,14 @@ mod tests {
                 text
             };
             assert!(metrics().contains(r#"reddb_connections_active{transport="https"} 1"#));
-            ws.close(None).await.expect("close");
+            ws.close(None).await.expect("");
             while !metrics().contains(r#"reddb_connections_active{transport="https"} 0"#) {
                 tokio::task::yield_now().await;
             }
             assert!(metrics().contains(r#"reddb_connections_accepted_total{transport="https"} 1"#));
         })
         .await
-        .expect("WSS exchange and close within budget");
+        .expect("");
         edge.abort();
     }
 
@@ -344,26 +336,26 @@ mod tests {
         identity: Option<(&rcgen::Certificate, &rcgen::KeyPair)>,
     ) -> rustls::ClientConnection {
         let mut roots = RootCertStore::empty();
-        roots.add(server_cert).expect("trust the fixture server");
+        roots.add(server_cert).expect("");
         let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[version])
-            .expect("enable client protocol")
+            .expect("")
             .with_root_certificates(roots);
         let mut client = match identity {
             Some((cert, key)) => builder
                 .with_client_auth_cert(
                     vec![cert.der().clone()],
-                    key.serialize_der().try_into().expect("client key DER"),
+                    key.serialize_der().try_into().expect(""),
                 )
-                .expect("load the client identity"),
+                .expect(""),
             None => builder.with_no_client_auth(),
         };
         client.alpn_protocols = vec![b"h2".to_vec()];
         rustls::ClientConnection::new(
             Arc::new(client),
-            rustls::pki_types::ServerName::try_from("localhost").expect("fixture DNS name"),
+            rustls::pki_types::ServerName::try_from("localhost").expect(""),
         )
-        .expect("create the fixture client")
+        .expect("")
     }
 
     fn transfer_tls(
@@ -371,10 +363,10 @@ mod tests {
         to: &mut rustls::Connection,
     ) -> Result<(), rustls::Error> {
         let mut wire = Vec::new();
-        from.write_tls(&mut wire).expect("write TLS records");
+        from.write_tls(&mut wire).expect("");
         let mut records = wire.as_slice();
         while !records.is_empty() {
-            assert!(to.read_tls(&mut records).expect("read TLS records") > 0);
+            assert!(to.read_tls(&mut records).expect("") > 0);
             to.process_new_packets()?;
         }
         Ok(())
@@ -390,11 +382,8 @@ mod tests {
             transfer_tls(&mut client, &mut server)?;
             transfer_tls(&mut server, &mut client)?;
             if !client.is_handshaking() && !server.is_handshaking() {
-                let version = server.protocol_version().expect("negotiated TLS protocol");
-                let group = server
-                    .negotiated_key_exchange_group()
-                    .expect("negotiated exchange group")
-                    .name();
+                let version = server.protocol_version().expect("");
+                let group = server.negotiated_key_exchange_group().expect("").name();
                 assert_eq!(client.protocol_version(), Some(version));
                 assert_eq!(
                     client
@@ -406,13 +395,13 @@ mod tests {
                 return Ok((version, group));
             }
         }
-        panic!("TLS handshake did not complete");
+        panic!();
     }
 
     #[test]
     fn http_tls_default_keeps_tls12_and_classical_tls13() {
         let (_directory, config, certificate) = tls_fixture();
-        let server = build_server_config(&config).expect("ordinary HTTPS configuration");
+        let server = build_server_config(&config).expect("");
 
         for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
             let client = fixture_client(
@@ -421,8 +410,7 @@ mod tests {
                 certificate.clone(),
                 None,
             );
-            let (negotiated, group) =
-                handshake(server.clone(), client).expect("classical handshake");
+            let (negotiated, group) = handshake(server.clone(), client).expect("");
             assert_eq!(negotiated, version.version);
             assert_eq!(group, rustls::NamedGroup::X25519);
         }
@@ -435,16 +423,13 @@ mod tests {
 
         let (_directory, config, certificate) = tls_fixture();
         for profile in [HttpTlsProfile::Hybrid, HttpTlsProfile::HybridRequired] {
-            let server = build_server_config_with_profile(&config, profile).expect("hybrid HTTPS");
-            assert_eq!(
-                server.max_early_data_size, 0,
-                "TLS early data stays disabled"
-            );
+            let server = build_server_config_with_profile(&config, profile).expect("");
+            assert_eq!(server.max_early_data_size, 0);
             let mut hybrid = rustls::crypto::ring::default_provider();
             hybrid.kx_groups.insert(0, X25519MLKEM768);
             let client = fixture_client(hybrid, &rustls::version::TLS13, certificate.clone(), None);
             assert_eq!(
-                handshake(server.clone(), client).expect("hybrid handshake"),
+                handshake(server.clone(), client).expect(""),
                 (ProtocolVersion::TLSv1_3, NamedGroup::X25519MLKEM768)
             );
 
@@ -464,7 +449,7 @@ mod tests {
                 );
             } else {
                 assert_eq!(
-                    result.expect("classical TLS 1.3 fallback"),
+                    result.expect(""),
                     (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
                 );
             }
@@ -475,10 +460,7 @@ mod tests {
                 certificate.clone(),
                 None,
             );
-            assert!(
-                handshake(server, client).is_err(),
-                "{profile:?} is TLS 1.3 only"
-            );
+            assert!(handshake(server, client).is_err());
         }
     }
 
@@ -486,28 +468,23 @@ mod tests {
     #[test]
     fn http_tls_hybrid_required_preserves_mtls() {
         let (directory, mut config, certificate) = tls_fixture();
-        let mut ca_params = rcgen::CertificateParams::new(Vec::new()).expect("CA parameters");
+        let mut ca_params = rcgen::CertificateParams::new(Vec::new()).expect("");
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca_key = rcgen::KeyPair::generate().expect("CA key");
-        let ca = ca_params
-            .self_signed(&ca_key)
-            .expect("issue CA certificate");
+        let ca_key = rcgen::KeyPair::generate().expect("");
+        let ca = ca_params.self_signed(&ca_key).expect("");
         let issuer = rcgen::Issuer::new(ca_params, ca_key);
-        let mut client_params =
-            rcgen::CertificateParams::new(Vec::new()).expect("client parameters");
+        let mut client_params = rcgen::CertificateParams::new(Vec::new()).expect("");
         client_params
             .extended_key_usages
             .push(rcgen::ExtendedKeyUsagePurpose::ClientAuth);
-        let client_key = rcgen::KeyPair::generate().expect("client key");
-        let client_cert = client_params
-            .signed_by(&client_key, &issuer)
-            .expect("issue client certificate");
+        let client_key = rcgen::KeyPair::generate().expect("");
+        let client_cert = client_params.signed_by(&client_key, &issuer).expect("");
 
         let ca_path = directory.path().join("clients-ca.crt");
-        std::fs::write(&ca_path, ca.pem()).expect("write client CA");
+        std::fs::write(&ca_path, ca.pem()).expect("");
         config.client_ca_path = Some(ca_path);
-        let server = build_server_config_with_profile(&config, HttpTlsProfile::HybridRequired)
-            .expect("hybrid mTLS config");
+        let server =
+            build_server_config_with_profile(&config, HttpTlsProfile::HybridRequired).expect("");
         let mut provider = rustls::crypto::ring::default_provider();
         provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
 
@@ -518,7 +495,7 @@ mod tests {
             Some((&client_cert, &client_key)),
         );
         assert_eq!(
-            handshake(server.clone(), client).expect("authorized client completes hybrid mTLS"),
+            handshake(server.clone(), client).expect(""),
             (
                 rustls::ProtocolVersion::TLSv1_3,
                 rustls::NamedGroup::X25519MLKEM768
@@ -572,10 +549,10 @@ mod tests {
         unsafe {
             std::env::set_var("RED_HTTP_TLS_DEV", "1");
         }
-        let cfg = auto_generate_dev_cert(&dir).expect("should generate");
+        let cfg = auto_generate_dev_cert(&dir).expect("");
         assert!(cfg.cert_path.exists());
         assert!(cfg.key_path.exists());
-        let server_config = build_server_config(&cfg).expect("TLS config");
+        let server_config = build_server_config(&cfg).expect("");
         assert_eq!(
             server_config.alpn_protocols,
             vec![b"h2".to_vec(), b"http/1.1".to_vec()]

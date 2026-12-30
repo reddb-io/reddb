@@ -622,7 +622,7 @@ mod tests {
         let (decoded, _) = BinaryDeserializer::deserialize(&bytes).unwrap();
         match decoded {
             BinaryValue::Int32(i) => assert_eq!(i, 42),
-            _ => panic!("Expected Int32"),
+            _ => panic!(),
         }
     }
 
@@ -634,7 +634,7 @@ mod tests {
         let (decoded, _) = BinaryDeserializer::deserialize(&bytes).unwrap();
         match decoded {
             BinaryValue::String(s) => assert_eq!(s, "hello"),
-            _ => panic!("Expected String"),
+            _ => panic!(),
         }
     }
 
@@ -652,7 +652,7 @@ mod tests {
             BinaryValue::List(items) => {
                 assert_eq!(items.len(), 3);
             }
-            _ => panic!("Expected List"),
+            _ => panic!(),
         }
     }
 
@@ -676,7 +676,7 @@ mod tests {
         let (decoded, _) = BinaryDeserializer::deserialize(&bytes).unwrap();
         match decoded {
             BinaryValue::Traverser { bulk, .. } => assert_eq!(bulk, 5),
-            _ => panic!("Expected Traverser"),
+            _ => panic!(),
         }
     }
 
@@ -705,7 +705,7 @@ mod tests {
                 assert_eq!(bc.steps[0].name, "out");
                 assert_eq!(bc.steps[1].name, "has");
             }
-            _ => panic!("Expected Bytecode"),
+            _ => panic!(),
         }
     }
 

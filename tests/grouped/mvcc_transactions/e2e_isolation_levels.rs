@@ -1,5 +1,4 @@
-use crate::runtime_ext::rt;
-use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{rt, RuntimeTestExt};
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::RedDBRuntime;
 use reddb_types::Value;
@@ -12,9 +11,8 @@ fn try_exec(rt: &RedDBRuntime, sql: &str) -> Result<(), String> {
 fn begin_accepts_read_committed() {
     let rt = rt();
     set_current_connection_id(9901);
-    try_exec(&rt, "BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        .expect("READ COMMITTED should be accepted");
-    try_exec(&rt, "COMMIT").expect("COMMIT should close the tx");
+    try_exec(&rt, "BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED").expect("");
+    try_exec(&rt, "COMMIT").expect("");
     clear_current_connection_id();
 }
 
@@ -22,8 +20,7 @@ fn begin_accepts_read_committed() {
 fn begin_accepts_repeatable_read() {
     let rt = rt();
     set_current_connection_id(9902);
-    try_exec(&rt, "BEGIN ISOLATION LEVEL REPEATABLE READ")
-        .expect("REPEATABLE READ should be accepted");
+    try_exec(&rt, "BEGIN ISOLATION LEVEL REPEATABLE READ").expect("");
     try_exec(&rt, "COMMIT").unwrap();
     clear_current_connection_id();
 }
@@ -32,8 +29,7 @@ fn begin_accepts_repeatable_read() {
 fn begin_accepts_snapshot() {
     let rt = rt();
     set_current_connection_id(9903);
-    try_exec(&rt, "BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT")
-        .expect("SNAPSHOT should be accepted");
+    try_exec(&rt, "BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT").expect("");
     try_exec(&rt, "COMMIT").unwrap();
     clear_current_connection_id();
 }
@@ -42,9 +38,8 @@ fn begin_accepts_snapshot() {
 fn begin_accepts_serializable() {
     let rt = rt();
     set_current_connection_id(9904);
-    try_exec(&rt, "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE")
-        .expect("SERIALIZABLE should be accepted");
-    try_exec(&rt, "COMMIT").expect("COMMIT should close the tx");
+    try_exec(&rt, "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE").expect("");
+    try_exec(&rt, "COMMIT").expect("");
     clear_current_connection_id();
 }
 
@@ -52,8 +47,7 @@ fn begin_accepts_serializable() {
 fn start_transaction_isolation_level_is_accepted() {
     let rt = rt();
     set_current_connection_id(9905);
-    try_exec(&rt, "START TRANSACTION ISOLATION LEVEL READ UNCOMMITTED")
-        .expect("READ UNCOMMITTED should be accepted (upgraded to snapshot)");
+    try_exec(&rt, "START TRANSACTION ISOLATION LEVEL READ UNCOMMITTED").expect("");
     try_exec(&rt, "COMMIT").unwrap();
     clear_current_connection_id();
 }
@@ -65,7 +59,7 @@ fn select_count(rt: &RedDBRuntime, sql: &str) -> usize {
 fn text_cell(row: &reddb::storage::query::unified::UnifiedRecord, column: &str) -> String {
     match row.get(column) {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text in {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -73,7 +67,7 @@ fn int_cell(row: &reddb::storage::query::unified::UnifiedRecord, column: &str) -
     match row.get(column) {
         Some(Value::Integer(value)) => *value,
         Some(Value::UnsignedInteger(value)) => *value as i64,
-        other => panic!("expected integer in {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -112,19 +106,15 @@ fn begin_isolation_level_round_trips_to_transaction_status() {
     .enumerate()
     {
         set_current_connection_id(9960 + offset as u64);
-        try_exec(&rt, sql).expect("BEGIN with isolation level should be accepted");
+        try_exec(&rt, sql).expect("");
 
         let status = rt.exec("SELECT isolation_level, effective_isolation_level FROM red.status");
-        assert_eq!(status.result.records.len(), 1, "one red.status row");
+        assert_eq!(status.result.records.len(), 1);
         let row = &status.result.records[0];
-        assert_eq!(text_cell(row, "isolation_level"), requested, "{sql}");
-        assert_eq!(
-            text_cell(row, "effective_isolation_level"),
-            effective,
-            "{sql}"
-        );
+        assert_eq!(text_cell(row, "isolation_level"), requested);
+        assert_eq!(text_cell(row, "effective_isolation_level"), effective);
 
-        try_exec(&rt, "COMMIT").expect("COMMIT should close the tx");
+        try_exec(&rt, "COMMIT").expect("");
     }
 
     clear_current_connection_id();
@@ -143,7 +133,7 @@ fn read_committed_refreshes_snapshot_per_statement_but_snapshot_does_not() {
 
     try_exec(&rt, "BEGIN ISOLATION LEVEL READ COMMITTED").unwrap();
     let rc_first = select_count(&rt, "SELECT * FROM rc_statement_snap");
-    assert_eq!(rc_first, 1, "RC first statement sees initial row");
+    assert_eq!(rc_first, 1);
 
     set_current_connection_id(9971);
     try_exec(&rt, "BEGIN").unwrap();
@@ -156,7 +146,7 @@ fn read_committed_refreshes_snapshot_per_statement_but_snapshot_does_not() {
 
     set_current_connection_id(9970);
     let rc_second = select_count(&rt, "SELECT * FROM rc_statement_snap");
-    assert_eq!(rc_second, 2, "RC next statement sees concurrent commit");
+    assert_eq!(rc_second, 2);
     try_exec(&rt, "COMMIT").unwrap();
 
     set_current_connection_id(9972);
@@ -172,10 +162,7 @@ fn read_committed_refreshes_snapshot_per_statement_but_snapshot_does_not() {
     .unwrap();
     try_exec(&rt, "BEGIN ISOLATION LEVEL SNAPSHOT").unwrap();
     let snapshot_first = select_count(&rt, "SELECT * FROM snapshot_statement_snap");
-    assert_eq!(
-        snapshot_first, 1,
-        "SNAPSHOT first statement sees initial row"
-    );
+    assert_eq!(snapshot_first, 1);
 
     set_current_connection_id(9973);
     try_exec(&rt, "BEGIN").unwrap();
@@ -188,10 +175,7 @@ fn read_committed_refreshes_snapshot_per_statement_but_snapshot_does_not() {
 
     set_current_connection_id(9972);
     let snapshot_second = select_count(&rt, "SELECT * FROM snapshot_statement_snap");
-    assert_eq!(
-        snapshot_second, 1,
-        "SNAPSHOT keeps the transaction-begin snapshot"
-    );
+    assert_eq!(snapshot_second, 1);
     try_exec(&rt, "COMMIT").unwrap();
     clear_current_connection_id();
 }
@@ -204,11 +188,11 @@ fn writer_sees_own_uncommitted_row() {
     try_exec(&rt, "BEGIN").unwrap();
     try_exec(&rt, "INSERT INTO ryo (id, val) VALUES (1, 'self')").unwrap();
     let own = select_count(&rt, "SELECT * FROM ryo WHERE id = 1");
-    assert_eq!(own, 1, "writer must see its own uncommitted row");
+    assert_eq!(own, 1);
     try_exec(&rt, "ROLLBACK").unwrap();
 
     let after = select_count(&rt, "SELECT * FROM ryo WHERE id = 1");
-    assert_eq!(after, 0, "rollback must hide the writer's own row");
+    assert_eq!(after, 0);
     clear_current_connection_id();
 }
 
@@ -263,19 +247,16 @@ fn other_connection_does_not_see_uncommitted_row() {
     )
     .unwrap();
     let writer_view = select_count(&rt, "SELECT * FROM iso_check WHERE id = 42");
-    assert_eq!(writer_view, 1, "writer sees own uncommitted row");
+    assert_eq!(writer_view, 1);
     set_current_connection_id(9921);
     let outsider_view = select_count(&rt, "SELECT * FROM iso_check WHERE id = 42");
-    assert_eq!(
-        outsider_view, 0,
-        "other connection must not see pre-commit row"
-    );
+    assert_eq!(outsider_view, 0);
     set_current_connection_id(9920);
     try_exec(&rt, "COMMIT").unwrap();
 
     set_current_connection_id(9921);
     let after_commit = select_count(&rt, "SELECT * FROM iso_check WHERE id = 42");
-    assert_eq!(after_commit, 1, "post-commit row must be visible");
+    assert_eq!(after_commit, 1);
 
     clear_current_connection_id();
 }
@@ -287,14 +268,10 @@ fn autocommit_insert_stamps_xmin_greater_than_zero() {
     rt.exec("INSERT INTO xmin_check (id, name) VALUES (1, 'fresh')");
 
     let store = rt.db().store();
-    let mgr = store.get_collection("xmin_check").expect("collection");
+    let mgr = store.get_collection("xmin_check").expect("");
     let entities = mgr.query_all(|_| true);
-    assert_eq!(entities.len(), 1, "one row expected");
-    assert!(
-        entities[0].xmin > 0,
-        "autocommit INSERT must stamp xmin > 0, got {}",
-        entities[0].xmin
-    );
+    assert_eq!(entities.len(), 1);
+    assert!(entities[0].xmin > 0);
 }
 
 #[test]
@@ -307,35 +284,23 @@ fn snapshot_isolation_blocks_read_skew() {
     let rid = match inserted.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(id)) => *id,
         Some(Value::Integer(id)) => *id as u64,
-        other => panic!("expected rid, got {other:?}"),
+        other => panic!("{other:?}"),
     };
     try_exec(&rt, "BEGIN").unwrap();
     let res1 = rt.exec("SELECT v FROM skew_check WHERE id = 1");
-    assert_eq!(res1.result.records.len(), 1, "first read sees row");
+    assert_eq!(res1.result.records.len(), 1);
     assert_eq!(res1.result.records[0].get("v"), Some(&Value::Integer(10)));
     set_current_connection_id(9941);
     try_exec(&rt, "UPDATE skew_check SET v = 99 WHERE id = 1").unwrap();
     set_current_connection_id(9940);
     let res2 = rt.exec("SELECT v FROM skew_check WHERE id = 1");
-    assert_eq!(
-        res2.result.records.len(),
-        res1.result.records.len(),
-        "snapshot tx must see same row count both reads"
-    );
-    assert_eq!(
-        res2.result.records[0].get("v"),
-        Some(&Value::Integer(10)),
-        "snapshot tx must keep reading the pre-update value"
-    );
+    assert_eq!(res2.result.records.len(), res1.result.records.len());
+    assert_eq!(res2.result.records[0].get("v"), Some(&Value::Integer(10)));
     try_exec(&rt, "COMMIT").unwrap();
 
     let res3 = rt.exec(&format!("SELECT v FROM skew_check WHERE rid = {rid}"));
-    assert_eq!(res3.result.records.len(), 1, "new snapshot sees row");
-    assert_eq!(
-        res3.result.records[0].get("v"),
-        Some(&Value::Integer(99)),
-        "new snapshot must see the updated value"
-    );
+    assert_eq!(res3.result.records.len(), 1);
+    assert_eq!(res3.result.records[0].get("v"), Some(&Value::Integer(99)));
     clear_current_connection_id();
 }
 
@@ -350,7 +315,7 @@ fn transaction_update_write_set_rolls_back_cleanly() {
     let rid = match inserted.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(id)) => *id,
         Some(Value::Integer(id)) => *id as u64,
-        other => panic!("expected rid, got {other:?}"),
+        other => panic!("{other:?}"),
     };
     try_exec(&rt, "BEGIN").unwrap();
     try_exec(
@@ -365,8 +330,7 @@ fn transaction_update_write_set_rolls_back_cleanly() {
     let outsider = rt.exec(&format!("SELECT v FROM tx_update_ws WHERE rid = {rid}"));
     assert_eq!(
         outsider.result.records[0].get("v"),
-        Some(&Value::Integer(10)),
-        "other connection must not see uncommitted UPDATE"
+        Some(&Value::Integer(10))
     );
 
     set_current_connection_id(9950);
@@ -374,8 +338,7 @@ fn transaction_update_write_set_rolls_back_cleanly() {
     let after_rollback = rt.exec(&format!("SELECT v FROM tx_update_ws WHERE rid = {rid}"));
     assert_eq!(
         after_rollback.result.records[0].get("v"),
-        Some(&Value::Integer(10)),
-        "ROLLBACK must restore the committed pre-update value"
+        Some(&Value::Integer(10))
     );
 
     try_exec(&rt, "BEGIN").unwrap();
@@ -388,8 +351,7 @@ fn transaction_update_write_set_rolls_back_cleanly() {
     let after_commit = rt.exec(&format!("SELECT v FROM tx_update_ws WHERE rid = {rid}"));
     assert_eq!(
         after_commit.result.records[0].get("v"),
-        Some(&Value::Integer(30)),
-        "COMMIT must publish the transaction-local UPDATE"
+        Some(&Value::Integer(30))
     );
 
     clear_current_connection_id();
@@ -406,6 +368,6 @@ fn rolled_back_writer_row_stays_invisible_to_other_connection() {
 
     set_current_connection_id(9931);
     let view = select_count(&rt, "SELECT * FROM rollback_check WHERE id = 7");
-    assert_eq!(view, 0, "rolled-back row stays invisible cross-connection");
+    assert_eq!(view, 0);
     clear_current_connection_id();
 }

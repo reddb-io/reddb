@@ -12,13 +12,12 @@ fn execute(runtime: &RedDBRuntime, sql: &str) -> reddb_server::runtime::RuntimeQ
 }
 
 fn timestamp(iso: &str) -> Value {
-    reddb_types::coerce::coerce(iso, reddb_types::DataType::TimestampMs, None)
-        .expect("test timestamp")
+    reddb_types::coerce::coerce(iso, reddb_types::DataType::TimestampMs, None).expect("")
 }
 
 #[test]
 fn occurrences_expand_filtered_rules_before_order_offset_and_limit() {
-    let runtime = RedDBRuntime::in_memory().expect("memory database");
+    let runtime = RedDBRuntime::in_memory().expect("");
     execute(&runtime, "CREATE TABLE bookings (id INTEGER PRIMARY KEY, room INTEGER, schedule CRON('America/New_York'))");
     execute(&runtime, "INSERT INTO bookings (id, room, schedule) VALUES (1, 7, '30 1 * * *'), (2, 7, '45 1 * * *'), (3, 8, '* * * * *'), (4, 7, NULL)");
     execute(&runtime, "CREATE INDEX by_room ON bookings (room)");
@@ -30,7 +29,7 @@ fn occurrences_expand_filtered_rules_before_order_offset_and_limit() {
     let result = runtime.exec_params(sql, &window).result;
     assert_eq!(result.columns, ["id", "at_time"]);
     let rows = result.records;
-    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].get("id"), Some(&Value::Integer(2)));
     assert_eq!(
         rows[0].get("at_time"),
@@ -80,7 +79,7 @@ fn occurrences_expand_filtered_rules_before_order_offset_and_limit() {
 
 #[test]
 fn first_conflict_includes_carry_in_and_respects_visibility_and_updates() {
-    let rt = RedDBRuntime::in_memory().expect("memory database");
+    let rt = RedDBRuntime::in_memory().expect("");
     execute(&rt, "CREATE TABLE bookings (id INTEGER PRIMARY KEY, room INTEGER, schedule CRON, duration_ms INTEGER)");
     execute(&rt, "INSERT INTO bookings (id, room, schedule, duration_ms) VALUES (1,7,'30 23 * * *',1800000),(2,7,'45 23 * * *',3600000),(3,8,'0 23 * * *',7200000),(4,7,'30 0 * * *',900000)");
     execute(
@@ -107,7 +106,7 @@ fn first_conflict_includes_carry_in_and_respects_visibility_and_updates() {
     assert_eq!(indexed.len(), 1);
     assert_eq!(indexed[0].get("id"), Some(&Value::Integer(2)));
     let rows = rt.exec_params(sql, &window).result.records;
-    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get("id"), Some(&Value::Integer(2)));
     assert_eq!(
         rows[0].get("begins_at"),
@@ -126,13 +125,13 @@ fn first_conflict_includes_carry_in_and_respects_visibility_and_updates() {
 
 #[test]
 fn cron_type_uses_column_default_and_filters_prepared_windows_after_reopen() {
-    let directory = tempfile::tempdir().expect("temporary database directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("cron.rdb");
     let open = || {
         let options = RedDBOptions::persistent(&path)
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-            .expect("native paged profile");
-        RedDBRuntime::with_options(options).expect("open database")
+            .expect("");
+        RedDBRuntime::with_options(options).expect("")
     };
 
     {
@@ -141,11 +140,11 @@ fn cron_type_uses_column_default_and_filters_prepared_windows_after_reopen() {
             &runtime,
             "CREATE TABLE jobs (id INTEGER PRIMARY KEY, schedule CRON('America/Sao_Paulo'))",
         );
-        runtime.checkpoint().expect("publish the schema");
+        runtime.checkpoint().expect("");
     }
-    let data = std::fs::read(&path).expect("read database header");
+    let data = std::fs::read(&path).expect("");
     for slot in data.chunks_exact(PAGED_SUPERBLOCK_SLOT_SIZE).take(2) {
-        let header = decode_published_database_header(slot).expect("decode superblock");
+        let header = decode_published_database_header(slot).expect("");
         assert_ne!(header.required_capabilities & FILE_CAPABILITY_CRON, 0);
     }
 
@@ -171,8 +170,7 @@ fn cron_type_uses_column_default_and_filters_prepared_windows_after_reopen() {
             .records;
         assert_eq!(
             rows[0].get("schedule").unwrap().display_string(),
-            "15 9 * * 1-5 [America/Sao_Paulo]",
-            "{rows:?}"
+            "15 9 * * 1-5 [America/Sao_Paulo]"
         );
     }
 
@@ -180,11 +178,10 @@ fn cron_type_uses_column_default_and_filters_prepared_windows_after_reopen() {
     let persisted_rows = execute(&runtime, "SELECT id, schedule FROM jobs ORDER BY id")
         .result
         .records;
-    assert_eq!(persisted_rows.len(), 3, "{persisted_rows:?}");
+    assert_eq!(persisted_rows.len(), 3);
     assert_eq!(
         persisted_rows[0].get("schedule").unwrap().display_string(),
-        "15 9 * * 1-5 [America/Sao_Paulo]",
-        "{persisted_rows:?}"
+        "15 9 * * 1-5 [America/Sao_Paulo]"
     );
     let start = timestamp("2026-11-27T12:14:59.999Z");
     let end = timestamp("2026-11-27T12:15:00.001Z");
@@ -195,11 +192,7 @@ fn cron_type_uses_column_default_and_filters_prepared_windows_after_reopen() {
         )
         .result
         .records;
-    assert_eq!(
-        projected[0].get("in_window"),
-        Some(&Value::Boolean(true)),
-        "{projected:?}"
-    );
+    assert_eq!(projected[0].get("in_window"), Some(&Value::Boolean(true)));
     assert_eq!(projected[1].get("in_window"), Some(&Value::Boolean(false)));
     assert_eq!(projected[2].get("in_window"), Some(&Value::Null));
     let rows = runtime
@@ -241,13 +234,13 @@ fn cron_type_uses_column_default_and_filters_prepared_windows_after_reopen() {
 
 #[test]
 fn cron_uses_utc_without_a_column_modifier_and_rejects_invalid_zones_and_windows() {
-    let runtime = RedDBRuntime::in_memory().expect("memory database");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE bad (schedule CRON('America/Missing'))",
         "CREATE TABLE bad (schedule CRON(3))",
         "CREATE TABLE bad (schedule CRON('UTC', 'UTC'))",
     ] {
-        assert!(runtime.execute_query(sql).is_err(), "{sql}");
+        assert!(runtime.execute_query(sql).is_err());
     }
     execute(
         &runtime,
@@ -288,15 +281,15 @@ fn cron_uses_utc_without_a_column_modifier_and_rejects_invalid_zones_and_windows
 
 #[test]
 fn cron_index_matches_the_scan_after_reopen_and_mutations() {
-    let directory = tempfile::tempdir().expect("temporary database directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("indexed-cron.rdb");
     let open = || {
         RedDBRuntime::with_options(
             RedDBOptions::persistent(&path)
                 .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-                .expect("paged profile"),
+                .expect(""),
         )
-        .expect("open database")
+        .expect("")
     };
     let runtime = open();
     execute(
@@ -312,7 +305,7 @@ fn cron_index_matches_the_scan_after_reopen_and_mutations() {
         .result
         .records
         .into_iter()
-        .map(|r| r.get("id").cloned().expect("id"))
+        .map(|r| r.get("id").cloned().expect(""))
         .collect::<Vec<_>>()
     };
     let windows = [
@@ -329,13 +322,13 @@ fn cron_index_matches_the_scan_after_reopen_and_mutations() {
     );
     assert_eq!(expected[1], [Value::Integer(1), Value::Integer(5)]);
     assert!(expected[2].is_empty());
-    runtime.checkpoint().expect("publish rows before backfill");
+    runtime.checkpoint().expect("");
     for ddl in [
         "CREATE UNIQUE INDEX bad ON jobs (schedule) USING CRON",
         "CREATE INDEX bad ON jobs (id) USING CRON",
         "CREATE INDEX bad ON jobs (schedule, id) USING CRON",
     ] {
-        assert!(runtime.execute_query(ddl).is_err(), "{ddl}");
+        assert!(runtime.execute_query(ddl).is_err());
     }
     execute(
         &runtime,
@@ -344,13 +337,13 @@ fn cron_index_matches_the_scan_after_reopen_and_mutations() {
     for ((a, b), want) in windows.iter().zip(&expected) {
         assert_eq!(&select(&runtime, a, b), want);
     }
-    runtime.checkpoint().expect("publish index descriptor");
+    runtime.checkpoint().expect("");
     drop(runtime);
     let runtime = open();
     let index = runtime
         .index_store_ref()
         .find_index_for_column("jobs", "schedule")
-        .expect("restored index");
+        .expect("");
     assert_eq!(index.name, "schedule_calendar");
     assert_eq!(runtime.index_store_ref().entries_indexed(&index), Some(4));
     for ((a, b), want) in windows.iter().zip(&expected) {
@@ -382,7 +375,7 @@ fn cron_index_matches_the_scan_after_reopen_and_mutations() {
 
 #[test]
 fn cron_index_prunes_selective_minutes_and_rechecks_cross_hour_windows() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     execute(
         &runtime,
         "CREATE TABLE clock_slots (id INTEGER, schedule CRON)",
@@ -404,7 +397,7 @@ fn cron_index_prunes_selective_minutes_and_rechecks_cross_hour_windows() {
         .records[0]
         .get("rid")
         .cloned()
-        .expect("physical row");
+        .expect("");
     let bounded = runtime.exec_params(
         "SELECT id FROM clock_slots WHERE rid = $3 AND cron_overlaps(schedule, $1, $2)",
         &[

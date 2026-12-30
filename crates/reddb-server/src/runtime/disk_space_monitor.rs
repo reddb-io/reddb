@@ -221,7 +221,7 @@ mod tests {
 
     #[test]
     fn a_changed_threshold_applies_to_the_next_check() {
-        let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+        let runtime = crate::RedDBRuntime::in_memory().expect("");
         let store = runtime.db().store();
         let monitor = DiskSpaceMonitor::new("/tmp", move || {
             runtime.config_u64(CRITICAL_PCT_KEY, DEFAULT_CRITICAL_PCT)
@@ -238,15 +238,15 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut last = None;
         assert!(check(temp.path(), 0, &mut last));
-        let first = last.expect("first emission");
+        let first = last.expect("");
         assert!(check(temp.path(), 0, &mut last));
-        assert_eq!(last, Some(first), "debounce must suppress the second event");
+        assert_eq!(last, Some(first));
     }
 
     #[test]
     fn disk_free_total_returns_values_for_tmp() {
         let result = disk_free_total(&std::env::temp_dir());
-        assert!(result.is_some(), "statvfs /tmp should succeed");
+        assert!(result.is_some());
         let (free, total) = result.unwrap();
         assert!(total > 0);
         assert!(free <= total);

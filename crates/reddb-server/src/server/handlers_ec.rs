@@ -171,13 +171,13 @@ mod tests {
 
     fn wallet(runtime: &RedDBRuntime, balance: Value) -> u64 {
         let fields = vec![("name", Value::text("Alice")), ("balance", balance)];
-        let id = runtime.db().row("wallets", fields).save().expect("wallet");
+        let id = runtime.db().row("wallets", fields).save().expect("");
         id.raw()
     }
 
     #[test]
     fn b359_counters_refuse_rows_they_cannot_change() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         for sql in [
             "CREATE TABLE urls (slug TEXT, clicks INTEGER)",
             "INSERT INTO urls (slug, clicks) VALUES ('home', 5)",
@@ -199,7 +199,7 @@ mod tests {
             ("links", "clicks"),
         ] {
             let found = ids(&runtime, collection);
-            assert_eq!(found.len(), 1, "{collection}");
+            assert_eq!(found.len(), 1);
             targets.push((collection, field, found[0]));
         }
         targets.push(("wallets", "name", wallet(&runtime, Value::Float(1.0))));
@@ -208,17 +208,17 @@ mod tests {
                 let body = format!("{{\"id\": {id}, \"value\": 3}}").into_bytes();
                 let answer = handle_ec_mutate(&runtime, collection, field, operation, body);
                 let text = String::from_utf8_lossy(&answer.body).to_string();
-                assert_eq!(answer.status, 400, "{collection} {operation}: {text}");
-                assert!(text.contains("UPDATE"), "{text}");
+                assert_eq!(answer.status, 400);
+                assert!(text.contains("UPDATE"));
             }
             let log = EcFieldConfig::new(collection, field).tx_collection_name();
-            assert!(ids(&runtime, &log).is_empty(), "{collection}");
+            assert!(ids(&runtime, &log).is_empty());
         }
     }
 
     #[test]
     fn b359_counters_need_a_row_and_an_amount() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let id = wallet(&runtime, Value::Float(0.0));
         let add = |body: String| {
             handle_ec_mutate(&runtime, "wallets", "balance", "add", body.into_bytes()).status
@@ -231,7 +231,7 @@ mod tests {
             format!("{{\"id\": {id}}}"),
             format!("{{\"id\": {id}, \"value\": \"3\"}}"),
         ] {
-            assert_eq!(add(body.clone()), 400, "{body}");
+            assert_eq!(add(body.clone()), 400);
         }
         assert_eq!(add(format!("{{\"id\": {id}, \"value\": 3}}")), 200);
         assert_eq!(add(format!("{{\"id\": \"{id}\", \"value\": 4}}")), 200);
@@ -246,18 +246,18 @@ mod tests {
 
     #[test]
     fn b359_counters_still_change_rows_of_the_embedded_api() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         for start in [Value::Float(10.0), Value::Integer(10), Value::Null] {
             let base = if start == Value::Null { 0.0 } else { 10.0 };
             let id = wallet(&runtime, start);
             for value in [100.0, 50.0] {
                 runtime
                     .ec_add("wallets", "balance", id, value, None)
-                    .expect("add");
+                    .expect("");
             }
             runtime
                 .ec_sub("wallets", "balance", id, 20.0, None)
-                .expect("sub");
+                .expect("");
             let status = runtime.ec_status("wallets", "balance", id);
             assert_eq!(
                 (status.pending_transactions, status.pending_value),
@@ -265,7 +265,7 @@ mod tests {
             );
             let result = runtime
                 .ec_consolidate("wallets", "balance", Some(id))
-                .expect("consolidate");
+                .expect("");
             assert_eq!((result.transactions_applied, result.errors), (3, 0));
             assert_eq!(balance(&runtime, id), base + 130.0);
         }
@@ -279,7 +279,7 @@ mod tests {
                     for _ in 0..25 {
                         runtime
                             .ec_add("wallets", "balance", id, 1.0, None)
-                            .expect("add");
+                            .expect("");
                     }
                 });
             }
@@ -289,32 +289,29 @@ mod tests {
 
     #[test]
     fn b359_cold_amounts_survive_a_failed_publication_and_apply_once() {
-        let directory = tempfile::tempdir().expect("fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("counters.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_background_work(false)
             .with_bounded_disk_residency(true);
-        let open = || RedDBRuntime::with_options(options.clone()).expect("runtime");
+        let open = || RedDBRuntime::with_options(options.clone()).expect("");
         let runtime = open();
         let id = wallet(&runtime, Value::Float(10.0));
         runtime
             .ec_add("wallets", "balance", id, 7.0, None)
-            .expect("add");
-        runtime.checkpoint().expect("checkpoint");
+            .expect("");
+        runtime.checkpoint().expect("");
         drop(runtime);
 
         let runtime = open();
-        assert!(
-            ids(&runtime, "wallets").is_empty(),
-            "the row must be on disk"
-        );
+        assert!(ids(&runtime, "wallets").is_empty());
         let store = runtime.db().store();
         store
             .test_fail_deferred_wal_append
             .store(true, std::sync::atomic::Ordering::Release);
         let failed = runtime
             .ec_consolidate("wallets", "balance", None)
-            .expect("consolidate");
+            .expect("");
         assert_eq!((failed.transactions_applied, failed.errors), (0, 1));
         assert!(failed
             .error
@@ -330,7 +327,7 @@ mod tests {
             (10.0, 7.0, 1)
         );
         drop(store);
-        runtime.checkpoint().expect("checkpoint after rollback");
+        runtime.checkpoint().expect("");
         drop(runtime);
 
         let runtime = open();
@@ -345,7 +342,7 @@ mod tests {
             let runtime = open();
             let result = runtime
                 .ec_consolidate("wallets", "balance", Some(id))
-                .expect("retry");
+                .expect("");
             assert_eq!((result.transactions_applied, result.errors), (0, 0));
             let status = runtime.ec_status("wallets", "balance", id);
             assert_eq!(
@@ -356,13 +353,13 @@ mod tests {
                 .db()
                 .store()
                 .try_get("wallets", crate::storage::EntityId::new(id), usize::MAX)
-                .expect("read wallet")
-                .expect("wallet");
+                .expect("")
+                .expect("");
             assert_eq!(
-                row.data.as_row().expect("row").get_field("name"),
+                row.data.as_row().expect("").get_field("name"),
                 Some(&Value::text("Alice"))
             );
-            runtime.checkpoint().expect("checkpoint applied amount");
+            runtime.checkpoint().expect("");
         }
     }
 }

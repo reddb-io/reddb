@@ -301,18 +301,15 @@ mod tests {
 
     #[test]
     fn plan_recovers_to_common_point_and_sizes_the_tail() {
-        let plan = RollbackPlan::compute(&request(230, 200, 200)).expect("valid plan");
-        assert_eq!(
-            plan.recover_to_lsn, 200,
-            "recover target is the common point"
-        );
-        assert_eq!(plan.tail_lsns, 30, "tail spans common_point..frontier");
+        let plan = RollbackPlan::compute(&request(230, 200, 200)).expect("");
+        assert_eq!(plan.recover_to_lsn, 200);
+        assert_eq!(plan.tail_lsns, 30);
         assert!(plan.has_divergent_tail());
     }
 
     #[test]
     fn plan_with_common_point_above_watermark_is_allowed() {
-        let plan = RollbackPlan::compute(&request(300, 250, 200)).expect("valid plan");
+        let plan = RollbackPlan::compute(&request(300, 250, 200)).expect("");
         assert_eq!(plan.recover_to_lsn, 250);
         assert_eq!(plan.tail_lsns, 50);
     }
@@ -331,7 +328,7 @@ mod tests {
 
     #[test]
     fn plan_at_watermark_is_the_inclusive_floor() {
-        let plan = RollbackPlan::compute(&request(220, 200, 200)).expect("valid at floor");
+        let plan = RollbackPlan::compute(&request(220, 200, 200)).expect("");
         assert_eq!(plan.recover_to_lsn, 200);
         assert_eq!(plan.tail_lsns, 20);
     }
@@ -339,12 +336,11 @@ mod tests {
     #[test]
     fn run_preserves_tail_then_recovers_then_emits_then_rejoins() {
         let mut tx = FakeTransport::new(tail(&[201, 210, 230], 7));
-        let outcome =
-            RollbackCoordinator::run(&request(230, 200, 200), &mut tx).expect("rollback succeeds");
+        let outcome = RollbackCoordinator::run(&request(230, 200, 200), &mut tx).expect("");
         assert_eq!(outcome.recovered_to_lsn, 200);
         assert_eq!(outcome.tail_lsns, 30);
         assert!(outcome.rolled_back_tail());
-        let persisted = tx.persisted.as_ref().expect("tail persisted");
+        let persisted = tx.persisted.as_ref().expect("");
         assert_eq!(persisted.common_point_lsn, 200);
         assert_eq!(persisted.to_lsn, 230);
         assert_eq!(persisted.records, tail(&[201, 210, 230], 7));
@@ -354,7 +350,7 @@ mod tests {
         );
         assert_eq!(tx.recovered_to, Some(200));
         assert!(outcome.event_fired);
-        let ev = tx.emitted.as_ref().expect("event emitted");
+        let ev = tx.emitted.as_ref().expect("");
         assert_eq!(ev.common_point_lsn, 200);
         assert_eq!(ev.tail_to_lsn, 230);
         assert_eq!(ev.tail_lsns, 30);
@@ -378,16 +374,15 @@ mod tests {
     #[test]
     fn run_with_no_tail_just_rejoins() {
         let mut tx = FakeTransport::new(vec![]);
-        let outcome =
-            RollbackCoordinator::run(&request(200, 200, 200), &mut tx).expect("clean rejoin");
+        let outcome = RollbackCoordinator::run(&request(200, 200, 200), &mut tx).expect("");
 
         assert_eq!(outcome.tail_lsns, 0);
         assert!(!outcome.rolled_back_tail());
-        assert!(!outcome.event_fired, "no event when nothing is discarded");
+        assert!(!outcome.event_fired);
         assert_eq!(outcome.rollback_file, None);
-        assert!(tx.persisted.is_none(), "nothing persisted");
-        assert!(tx.recovered_to.is_none(), "nothing recovered");
-        assert!(tx.emitted.is_none(), "no operator event");
+        assert!(tx.persisted.is_none());
+        assert!(tx.recovered_to.is_none());
+        assert!(tx.emitted.is_none());
         assert_eq!(tx.rejoined, Some(("http://node-b:55055".to_string(), 8)));
         assert_eq!(tx.order, vec!["rejoin"]);
     }
@@ -395,8 +390,7 @@ mod tests {
     #[test]
     fn run_with_frontier_below_common_point_is_a_clean_rejoin() {
         let mut tx = FakeTransport::new(vec![]);
-        let outcome =
-            RollbackCoordinator::run(&request(180, 200, 150), &mut tx).expect("clean rejoin");
+        let outcome = RollbackCoordinator::run(&request(180, 200, 150), &mut tx).expect("");
         assert_eq!(outcome.recovered_to_lsn, 200);
         assert_eq!(outcome.tail_lsns, 0);
         assert!(!outcome.event_fired);
@@ -423,7 +417,7 @@ mod tests {
         let err = RollbackCoordinator::run(&request(230, 200, 200), &mut tx)
             .expect_err("must abort when persist fails");
         assert!(matches!(err, RollbackError::TailPersistFailed { .. }));
-        assert!(tx.recovered_to.is_none(), "must not roll back the timeline");
+        assert!(tx.recovered_to.is_none());
         assert!(tx.emitted.is_none());
         assert!(tx.rejoined.is_none());
         assert_eq!(tx.order, vec!["read", "persist"]);
@@ -437,17 +431,11 @@ mod tests {
             .expect_err("recover failure surfaces");
         match err {
             RollbackError::RecoverFailed { target_lsn, .. } => assert_eq!(target_lsn, 200),
-            other => panic!("expected RecoverFailed, got {other:?}"),
+            other => panic!("{other:?}"),
         }
-        assert!(tx.persisted.is_some(), "tail preserved before recover");
-        assert!(
-            tx.emitted.is_none(),
-            "no completion event on failed recover"
-        );
-        assert!(
-            tx.rejoined.is_none(),
-            "must not rejoin after a failed recover"
-        );
+        assert!(tx.persisted.is_some());
+        assert!(tx.emitted.is_none());
+        assert!(tx.rejoined.is_none());
         assert_eq!(tx.order, vec!["read", "persist", "recover"]);
     }
 

@@ -22,7 +22,7 @@ fn open<F: VfsFile>(file: F, create: bool) -> Result<Pager<F, NoWal>, PagerError
 
 fn page(value: &[u8]) -> Page {
     let mut page = Page::new(PageType::BTreeLeaf, PAGE_ID);
-    page.insert_cell(b"key", value).expect("fixture cell fits");
+    page.insert_cell(b"key", value).expect("");
     page
 }
 

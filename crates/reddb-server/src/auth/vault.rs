@@ -1133,18 +1133,16 @@ mod tests {
 
         let (pager, directory) = temp_pager();
         let password = "native portable interop password";
-        let native = Vault::with_passphrase(&pager, password).expect("native key");
+        let native = Vault::with_passphrase(&pager, password).expect("");
         let mut state = sample_state();
         state.master_secret = Some(vec![42; 32]);
-        let native_envelope = native.seal_logical_export(&state).expect("native envelope");
+        let native_envelope = native.seal_logical_export(&state).expect("");
         let path = directory.join("portable.rdb");
         let mut mode = OpenMode::create_new();
         mode.read = true;
-        let file = StdVfs.open(&path, mode).expect("private file");
-        let mut database = LocalDatabase::create(file, &path, 0).expect("portable database");
-        database
-            .vault_unlock(password, true)
-            .expect("initialize portable collection");
+        let file = StdVfs.open(&path, mode).expect("");
+        let mut database = LocalDatabase::create(file, &path, 0).expect("");
+        database.vault_unlock(password, true).expect("");
         let mut store = EmbeddedResidentStore::open(
             database.into_inner(),
             &path,
@@ -1152,12 +1150,12 @@ mod tests {
             false,
             0,
         )
-        .expect("physical store");
+        .expect("");
         let mut entity =
             UnifiedEntity::table_row(EntityId::new(1), "red.local.vault", 1, Vec::new());
         entity.data = reddb_engine::storage::entity::EntityData::Row(RowData::with_names(
             vec![reddb_types::Value::Secret(
-                hex::decode(native_envelope).expect("hex"),
+                hex::decode(native_envelope).expect(""),
             )],
             vec!["value".into()],
         ));
@@ -1168,15 +1166,12 @@ mod tests {
                 None,
                 reddb_file::STORE_VERSION_CURRENT,
             )])
-            .expect("import native envelope");
-        let mut database =
-            LocalDatabase::open(store.into_inner(), &path).expect("open imported file");
-        let key = database
-            .vault_unlock(password, false)
-            .expect("native passphrase in portable runtime");
+            .expect("");
+        let mut database = LocalDatabase::open(store.into_inner(), &path).expect("");
+        let key = database.vault_unlock(password, false).expect("");
         database
             .vault_put(&key, "connection:admin", Some("new credential"))
-            .expect("portable mutation");
+            .expect("");
         let store = EmbeddedResidentStore::open(
             database.into_inner(),
             &path,
@@ -1184,20 +1179,20 @@ mod tests {
             false,
             0,
         )
-        .expect("read back");
+        .expect("");
         let (entity, _) = store
             .get("red.local.vault", EntityId::new(1))
-            .expect("record")
-            .expect("Vault exists");
+            .expect("")
+            .expect("");
         let Some(reddb_types::Value::Secret(blob)) = entity
             .data
             .as_row()
             .and_then(|row| row.get_by_name("value"))
         else {
-            panic!("sealed Vault")
+            panic!()
         };
-        let restored = Vault::unseal_logical_export_with_passphrase(&hex::encode(blob), password)
-            .expect("portable envelope in native runtime");
+        let restored =
+            Vault::unseal_logical_export_with_passphrase(&hex::encode(blob), password).expect("");
         assert_eq!(restored.master_secret, state.master_secret);
         assert_eq!(restored.bootstrapped, state.bootstrapped);
         assert_eq!(restored.users.len(), state.users.len());
@@ -1214,7 +1209,7 @@ mod tests {
         drop(store);
         drop(native);
         drop(pager);
-        std::fs::remove_dir_all(directory).expect("remove test files");
+        std::fs::remove_dir_all(directory).expect("");
     }
 
     #[test]
@@ -1604,7 +1599,7 @@ mod tests {
             .iter()
             .find(|u| u.username == "carol")
             .unwrap();
-        let v = carol.scram_verifier.as_ref().expect("verifier round-trips");
+        let v = carol.scram_verifier.as_ref().expect("");
         assert_eq!(v.salt, verifier.salt);
         assert_eq!(v.iter, verifier.iter);
         assert_eq!(v.stored_key, verifier.stored_key);
@@ -1772,8 +1767,8 @@ mod tests {
         );
         match VaultState::deserialize(line.as_bytes()) {
             Err(VaultError::Corrupt(msg)) => assert!(msg.contains("below minimum")),
-            Err(other) => panic!("expected Corrupt iter-floor error, got {other:?}"),
-            Ok(_) => panic!("expected Corrupt iter-floor error, got Ok"),
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!(),
         }
     }
 

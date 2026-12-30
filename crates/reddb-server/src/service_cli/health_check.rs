@@ -198,8 +198,8 @@ mod tests {
     ];
 
     fn port_that_says(reply: &'static [u8]) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("address").to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("");
+        let address = listener.local_addr().expect("").to_string();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
@@ -213,17 +213,17 @@ mod tests {
 
     #[test]
     fn a_port_that_accepts_but_never_answers_is_not_healthy() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("address").to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("");
+        let address = listener.local_addr().expect("").to_string();
         for check in ALL {
             let begun = Instant::now();
             let reason = check_health(&address, check).expect_err("it hangs");
-            assert!(reason.contains("no answer"), "{check:?}: {reason}");
-            assert!(begun.elapsed() < LIMIT * 2, "{check:?}");
+            assert!(reason.contains("no answer"));
+            assert!(begun.elapsed() < LIMIT * 2);
         }
         drop(listener);
         for check in ALL {
-            assert!(check_health(&address, check).is_err(), "{check:?}: closed");
+            assert!(check_health(&address, check).is_err());
         }
     }
 
@@ -241,7 +241,7 @@ mod tests {
             assert_eq!(check_health(&ok, check), Ok(()));
             assert!(check_health(&unknown, check).unwrap_err().contains("404"));
             let reason = check_health(&stopped, check).expect_err("stopped");
-            assert!(reason.contains("503"), "{reason}");
+            assert!(reason.contains("503"));
         }
     }
 
@@ -250,8 +250,8 @@ mod tests {
         let tls = port_that_says(&[0x15, 0x03, 0x01, 0x00, 0x02, 0x02, 0x46]);
         let other = port_that_says(b"OTHER PROTOCOL\n");
         for check in [HealthCheck::Http, HealthCheck::HttpReady, HealthCheck::Grpc] {
-            assert!(check_health(&tls, check).is_err(), "{check:?}");
-            assert!(check_health(&other, check).is_err(), "{check:?}");
+            assert!(check_health(&tls, check).is_err());
+            assert!(check_health(&other, check).is_err());
         }
         let http = port_that_says(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
         assert!(check_health(&http, HealthCheck::Grpc).is_err());
@@ -265,7 +265,7 @@ mod tests {
     fn grpc_can_take_over_while_the_liveness_check_is_in_flight() {
         use crate::{GrpcServerOptions, RedDBGrpcServer, RedDBRuntime};
 
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("");
         let address = listener.local_addr().unwrap().to_string();
         listener.set_nonblocking(true).unwrap();
         let runtime = RedDBRuntime::in_memory().unwrap();
@@ -289,11 +289,11 @@ mod tests {
         use crate::{GrpcServerOptions, RedDBGrpcServer, RedDBRuntime};
 
         let listeners: Vec<TcpListener> = (0..2)
-            .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind"))
+            .map(|_| TcpListener::bind("127.0.0.1:0").expect(""))
             .collect();
         let addresses: Vec<String> = listeners
             .iter()
-            .map(|listener| listener.local_addr().expect("address").to_string())
+            .map(|listener| listener.local_addr().expect("").to_string())
             .collect();
         let starting: Vec<_> = listeners
             .iter()
@@ -305,28 +305,28 @@ mod tests {
                 [HealthCheck::Grpc, HealthCheck::AnyPort],
             ]) {
                 for check in checks {
-                    assert_eq!(check_health(address, check), Ok(()), "{when}, {check:?}");
+                    assert_eq!(check_health(address, check), Ok(()));
                 }
             }
         };
         healthy("starting");
         assert!(check_health(&addresses[0], HealthCheck::HttpReady).is_err());
-        let mut early = TcpStream::connect(&addresses[0]).expect("connect");
+        let mut early = TcpStream::connect(&addresses[0]).expect("");
         early
             .write_all(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-            .expect("write");
+            .expect("");
         assert_eq!(check_health(&addresses[0], HealthCheck::Http), Ok(()));
 
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let http = crate::server::RedDBServer::new(runtime.clone());
         let auth = std::sync::Arc::new(crate::auth::store::AuthStore::new(Default::default()));
         let grpc = RedDBGrpcServer::with_options(runtime, GrpcServerOptions::default(), auth);
-        let tasks = tokio::runtime::Runtime::new().expect("tokio");
+        let tasks = tokio::runtime::Runtime::new().expect("");
         let mut kept = starting.into_iter().map(|port| port.finish());
         let mut listeners = listeners.into_iter();
         let (http_listener, grpc_listener) = (listeners.next().unwrap(), listeners.next().unwrap());
         let (http_kept, grpc_kept) = (kept.next().unwrap(), kept.next().unwrap());
-        let early_address = early.local_addr().expect("early client address");
+        let early_address = early.local_addr().expect("");
         assert!(http_kept
             .iter()
             .any(|stream| stream.peer_addr().ok() == Some(early_address)));
@@ -343,9 +343,9 @@ mod tests {
         let mut answer = String::new();
         early
             .set_read_timeout(Some(Duration::from_secs(20)))
-            .expect("timeout");
-        early.read_to_string(&mut answer).expect("answer");
-        assert!(answer.starts_with("HTTP/1.1 "), "{answer}");
+            .expect("");
+        early.read_to_string(&mut answer).expect("");
+        assert!(answer.starts_with("HTTP/1.1 "));
         healthy("running");
         tasks.block_on(async {
             use crate::grpc::proto::{red_db_client::RedDbClient, Empty};

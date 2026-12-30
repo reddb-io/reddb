@@ -61,15 +61,11 @@ fn select_without_from_searches_matching_attributes_across_models() {
     names.sort();
 
     assert_eq!(names, vec!["Ada".to_string(), "Grace".to_string()]);
-    assert!(
-        result
-            .result
-            .records
-            .iter()
-            .all(|record| record.get("passport") == Some(&Value::text("ABC123123"))),
-        "every row should satisfy the global passport predicate: {:?}",
-        result.result.records
-    );
+    assert!(result
+        .result
+        .records
+        .iter()
+        .all(|record| record.get("passport") == Some(&Value::text("ABC123123"))));
 
     let vector = rt.exec("SELECT content WHERE content = 'passport note'");
     assert_eq!(vector.result.records.len(), 1);

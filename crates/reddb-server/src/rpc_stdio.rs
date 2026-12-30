@@ -1509,7 +1509,7 @@ mod tests {
     use proptest::prelude::*;
 
     fn make_runtime() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("in-memory runtime")
+        RedDBRuntime::in_memory().expect("")
     }
 
     #[test]
@@ -1542,9 +1542,7 @@ mod tests {
 
     fn create_graph_collection(rt: &RedDBRuntime, name: &str) {
         let db = rt.db();
-        db.store()
-            .create_collection(name)
-            .expect("create collection");
+        db.store().create_collection(name).expect("");
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1561,7 +1559,7 @@ mod tests {
 
             ..Default::default()
         })
-        .expect("save graph contract");
+        .expect("");
     }
 
     fn handle(rt: &RedDBRuntime, line: &str) -> String {
@@ -1587,9 +1585,9 @@ mod tests {
                 ),
             );
             let answer: serde_json::Value = serde_json::from_str(&answer).expect(&answer);
-            let columns = answer["result"]["columns"].as_array().expect("columns");
+            let columns = answer["result"]["columns"].as_array().expect("");
             let times = columns.iter().filter(|name| *name == "rare").count();
-            assert_eq!(times, 1, "{method}: {answer}");
+            assert_eq!(times, 1);
         }
     }
 
@@ -1633,7 +1631,7 @@ mod tests {
 
     fn result_rows(response: &str) -> Vec<Value> {
         json::from_str::<Value>(response)
-            .expect("json response")
+            .expect("")
             .get("result")
             .and_then(|result| result.get("rows"))
             .and_then(Value::as_array)
@@ -1645,16 +1643,16 @@ mod tests {
         result_rows(response)
             .into_iter()
             .map(|row| {
-                let object = row.as_object().expect("row object");
+                let object = row.as_object().expect("");
                 let name = object
                     .get("name")
                     .and_then(Value::as_str)
-                    .expect("row name")
+                    .expect("")
                     .to_string();
                 let kind = object
                     .get("kind")
                     .and_then(Value::as_str)
-                    .expect("row kind")
+                    .expect("")
                     .to_string();
                 (name, kind)
             })
@@ -1677,7 +1675,7 @@ mod tests {
             Value::Bool(false) => "FALSE".to_string(),
             Value::Number(n) => format!("{n:.0}"),
             Value::String(s) => format!("'{}'", s.replace('\'', "''")),
-            _ => panic!("unsupported scalar param: {value:?}"),
+            _ => panic!("{value:?}"),
         }
     }
 
@@ -1687,7 +1685,7 @@ mod tests {
         let call = |method: &str, params: Value| {
             let line =
                 crate::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-            json::from_str::<Value>(&handle(&rt, &line.to_string_compact())).expect("RPC JSON")
+            json::from_str::<Value>(&handle(&rt, &line.to_string_compact())).expect("")
         };
         let key = || crate::json!({ "namespace": "fare", "key": "GIG-LHR" });
         let put = || crate::json!({ "namespace": "fare", "key": "GIG-LHR", "value": "AP8=", "tags": vec!["route"], "policy": crate::json!({"ttl_ms":30000}) });
@@ -1802,11 +1800,8 @@ mod tests {
             &rt,
             r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"sql":"SELECT $1","params":[{"$number":"1"}]}}"#,
         );
-        assert!(resp.contains("\"code\":\"INVALID_PARAMS\""), "got: {resp}");
-        assert!(
-            resp.contains("superseded exact-number envelope"),
-            "got: {resp}"
-        );
+        assert!(resp.contains("\"code\":\"INVALID_PARAMS\""));
+        assert!(resp.contains("superseded exact-number envelope"));
     }
 
     #[test]
@@ -1816,24 +1811,24 @@ mod tests {
         let mut b = EmbeddedRpcSession::new(rt);
 
         let (resp, closed) = a.handle(r#"{"jsonrpc":"2.0","id":1,"method":"version","params":{}}"#);
-        assert!(resp.contains("\"result\""), "got: {resp}");
+        assert!(resp.contains("\"result\""));
         assert!(!closed);
 
         let (resp, _) = a.handle(
             r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"sql":"CREATE TABLE emb (id INTEGER, name TEXT)"}}"#,
         );
-        assert!(resp.contains("\"result\""), "got: {resp}");
+        assert!(resp.contains("\"result\""));
         let (resp, _) = a.handle(
             r#"{"jsonrpc":"2.0","id":3,"method":"query","params":{"sql":"INSERT INTO emb (id, name) VALUES (1, 'x')"}}"#,
         );
-        assert!(resp.contains("\"result\""), "got: {resp}");
+        assert!(resp.contains("\"result\""));
         let (resp, _) = b.handle(
             r#"{"jsonrpc":"2.0","id":4,"method":"query","params":{"sql":"SELECT id, name FROM emb"}}"#,
         );
-        assert!(resp.contains("\"x\""), "got: {resp}");
+        assert!(resp.contains("\"x\""));
 
         let (resp, closed) = a.handle(r#"{"jsonrpc":"2.0","id":5,"method":"close","params":{}}"#);
-        assert!(closed, "got: {resp}");
+        assert!(closed);
     }
 
     #[test]
@@ -1846,11 +1841,11 @@ mod tests {
         );
 
         let (begin, _) = a.handle(r#"{"jsonrpc":"2.0","id":2,"method":"tx.begin","params":{}}"#);
-        assert!(begin.contains("\"result\""), "got: {begin}");
+        assert!(begin.contains("\"result\""));
         let (begin_b, _) = b.handle(r#"{"jsonrpc":"2.0","id":3,"method":"tx.begin","params":{}}"#);
-        assert!(begin_b.contains("\"result\""), "got: {begin_b}");
+        assert!(begin_b.contains("\"result\""));
         let (again, _) = a.handle(r#"{"jsonrpc":"2.0","id":4,"method":"tx.begin","params":{}}"#);
-        assert!(again.contains("TX_ALREADY_OPEN"), "got: {again}");
+        assert!(again.contains("TX_ALREADY_OPEN"));
     }
 
     #[test]
@@ -1882,8 +1877,8 @@ mod tests {
             &rt,
             r#"{"jsonrpc":"2.0","id":4,"method":"query","params":{"sql":"SELECT * FROM p WHERE id = $1 AND name = $2","params":[1,"Alice"]}}"#,
         );
-        assert!(resp.contains("\"Alice\""), "got: {resp}");
-        assert!(!resp.contains("\"Bob\""), "got: {resp}");
+        assert!(resp.contains("\"Alice\""));
+        assert!(!resp.contains("\"Bob\""));
     }
 
     #[test]
@@ -1893,7 +1888,7 @@ mod tests {
             &rt,
             &query_request(1, "CREATE TABLE qp (id INTEGER, name TEXT)"),
         );
-        assert!(!create.contains("\"error\""), "got: {create}");
+        assert!(!create.contains("\"error\""));
 
         let inserted = handle(
             &rt,
@@ -1903,14 +1898,14 @@ mod tests {
                 vec![json!(1), json!("O'Reilly")],
             ),
         );
-        assert!(inserted.contains("\"affected\":1"), "got: {inserted}");
+        assert!(inserted.contains("\"affected\":1"));
 
         let selected = handle(
             &rt,
             &query_request_with_params(3, "SELECT name FROM qp WHERE id = ?", vec![json!(1)]),
         );
         let rows = result_rows(&selected);
-        assert_eq!(rows.len(), 1, "got: {selected}");
+        assert_eq!(rows.len(), 1);
         assert_eq!(
             rows[0].get("name").and_then(Value::as_str),
             Some("O'Reilly")
@@ -1924,11 +1919,7 @@ mod tests {
                 vec![json!("O'Reilly"), json!(1)],
             ),
         );
-        assert_eq!(
-            result_rows(&selected_numbered).len(),
-            1,
-            "got: {selected_numbered}"
-        );
+        assert_eq!(result_rows(&selected_numbered).len(), 1);
 
         let updated = handle(
             &rt,
@@ -1938,16 +1929,16 @@ mod tests {
                 vec![json!("Alice"), json!(1)],
             ),
         );
-        assert!(updated.contains("\"affected\":1"), "got: {updated}");
+        assert!(updated.contains("\"affected\":1"));
 
         let deleted = handle(
             &rt,
             &query_request_with_params(6, "DELETE FROM qp WHERE name = ?", vec![json!("Alice")]),
         );
-        assert!(deleted.contains("\"affected\":1"), "got: {deleted}");
+        assert!(deleted.contains("\"affected\":1"));
 
         let remaining = handle(&rt, &query_request(7, "SELECT * FROM qp"));
-        assert!(result_rows(&remaining).is_empty(), "got: {remaining}");
+        assert!(result_rows(&remaining).is_empty());
     }
 
     #[test]
@@ -1957,15 +1948,15 @@ mod tests {
             &rt,
             r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"sql":"INSERT INTO bun_embeddings VECTOR (dense, content) VALUES ($1, $2)","params":[[1.0,0.0],"bun vector"]}}"#,
         );
-        assert!(insert.contains("\"affected\":1"), "got: {insert}");
+        assert!(insert.contains("\"affected\":1"));
 
         let search = handle(
             &rt,
             r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"sql":"SEARCH SIMILAR $1 COLLECTION bun_embeddings LIMIT 1","params":[[1.0,0.0]]}}"#,
         );
-        assert!(search.contains("\"rows\""), "got: {search}");
-        assert!(search.contains("\"score\":1"), "got: {search}");
-        assert!(!search.contains("\"error\""), "got: {search}");
+        assert!(search.contains("\"rows\""));
+        assert!(search.contains("\"score\":1"));
+        assert!(!search.contains("\"error\""));
     }
 
     #[test]
@@ -1979,7 +1970,7 @@ mod tests {
                 vec![json!([1.0, 0.0]), json!("question vector")],
             ),
         );
-        assert!(insert.contains("\"affected\":1"), "got: {insert}");
+        assert!(insert.contains("\"affected\":1"));
 
         let search = handle(
             &rt,
@@ -1989,9 +1980,9 @@ mod tests {
                 vec![json!([1.0, 0.0])],
             ),
         );
-        assert!(search.contains("\"rows\""), "got: {search}");
-        assert!(search.contains("\"score\":1"), "got: {search}");
-        assert!(!search.contains("\"error\""), "got: {search}");
+        assert!(search.contains("\"rows\""));
+        assert!(search.contains("\"score\":1"));
+        assert!(!search.contains("\"error\""));
     }
 
     #[test]
@@ -2001,43 +1992,31 @@ mod tests {
             &rt,
             r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"sql":"CREATE TABLE value_params (ok BOOLEAN, score FLOAT, payload BLOB, body JSON, seen_at TIMESTAMP, ident UUID)"}}"#,
         );
-        assert!(!create.contains("\"error\""), "got: {create}");
+        assert!(!create.contains("\"error\""));
 
         let insert = handle(
             &rt,
             r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"sql":"INSERT INTO value_params (ok, score, payload, body, seen_at, ident) VALUES ($1, $2, $3, $4, $5, $6)","params":[true,{"$float":"NaN"},{"$bytes":"3q2+7w=="},{"z":[1,{"a":true}],"a":null},{"$ts":"1700000000123456789"},{"$uuid":"00112233-4455-6677-8899-aabbccddeeff"}]}}"#,
         );
-        assert!(insert.contains("\"affected\":1"), "got: {insert}");
+        assert!(insert.contains("\"affected\":1"));
 
         let selected = handle(
             &rt,
             r#"{"jsonrpc":"2.0","id":3,"method":"query","params":{"sql":"SELECT * FROM value_params"}}"#,
         );
-        assert!(selected.contains("\"ok\":true"), "got: {selected}");
-        assert!(selected.contains("\"$float\":\"NaN\""), "got: {selected}");
-        assert!(
-            selected.contains("\"$bytes\":\"3q2+7w==\""),
-            "got: {selected}"
-        );
-        assert!(
-            selected.contains("\"body\":{\"a\":null,\"z\":[1,{\"a\":true}]}"),
-            "got: {selected}"
-        );
-        assert!(
-            selected.contains("\"$ts\":\"1700000000123456789\""),
-            "got: {selected}"
-        );
-        assert!(
-            selected.contains("\"$uuid\":\"00112233-4455-6677-8899-aabbccddeeff\""),
-            "got: {selected}"
-        );
+        assert!(selected.contains("\"ok\":true"));
+        assert!(selected.contains("\"$float\":\"NaN\""));
+        assert!(selected.contains("\"$bytes\":\"3q2+7w==\""));
+        assert!(selected.contains("\"body\":{\"a\":null,\"z\":[1,{\"a\":true}]}"));
+        assert!(selected.contains("\"$ts\":\"1700000000123456789\""));
+        assert!(selected.contains("\"$uuid\":\"00112233-4455-6677-8899-aabbccddeeff\""));
     }
 
     #[test]
     fn select_timeseries_tags_decodes_json_payload() {
         let rt = make_runtime();
         let create = handle(&rt, &query_request(1, "CREATE TIMESERIES ts1"));
-        assert!(!create.contains("\"error\""), "got: {create}");
+        assert!(!create.contains("\"error\""));
 
         let insert = handle(
             &rt,
@@ -2046,18 +2025,18 @@ mod tests {
                 r#"INSERT INTO ts1 (metric, value, tags, timestamp) VALUES ('cpu', 85, '{"host":"a"}', 1000)"#,
             ),
         );
-        assert!(insert.contains("\"affected\":1"), "got: {insert}");
+        assert!(insert.contains("\"affected\":1"));
 
         let selected = handle(&rt, &query_request(3, "SELECT tags FROM ts1"));
-        assert!(!selected.contains("<json"), "got: {selected}");
-        let response = json::from_str::<Value>(&selected).expect("response json");
+        assert!(!selected.contains("<json"));
+        let response = json::from_str::<Value>(&selected).expect("");
         let tags = response
             .get("result")
             .and_then(|result| result.get("rows"))
             .and_then(Value::as_array)
             .and_then(|rows| rows.first())
             .and_then(|row| row.get("tags"))
-            .expect("tags field");
+            .expect("");
         assert_eq!(tags, &json!({"host": "a"}));
     }
 
@@ -2065,31 +2044,28 @@ mod tests {
     fn select_table_json_column_round_trips_after_single_parse() {
         let rt = make_runtime();
         let create = handle(&rt, &query_request(1, "CREATE TABLE docs (payload JSON)"));
-        assert!(!create.contains("\"error\""), "got: {create}");
+        assert!(!create.contains("\"error\""));
 
         let original = r#"{"nested":{"items":[1,true,"x"],"object":{"k":"v"}}}"#;
         let insert_sql = format!("INSERT INTO docs (payload) VALUES ({original})");
         let insert = handle(&rt, &query_request(2, &insert_sql));
-        assert!(insert.contains("\"affected\":1"), "got: {insert}");
+        assert!(insert.contains("\"affected\":1"));
 
         let selected = handle(&rt, &query_request(3, "SELECT payload FROM docs"));
-        assert!(!selected.contains("<json"), "got: {selected}");
-        let response = json::from_str::<Value>(&selected).expect("response json");
+        assert!(!selected.contains("<json"));
+        let response = json::from_str::<Value>(&selected).expect("");
         let payload = response
             .get("result")
             .and_then(|result| result.get("rows"))
             .and_then(Value::as_array)
             .and_then(|rows| rows.first())
             .and_then(|row| row.get("payload"))
-            .expect("payload field");
-        let expected = json::from_str::<Value>(original).expect("expected json");
+            .expect("");
+        let expected = json::from_str::<Value>(original).expect("");
         assert_eq!(payload, &expected);
 
         let payload_text = payload.to_string_compact();
-        assert_eq!(
-            json::from_str::<Value>(&payload_text).expect("single parse"),
-            expected
-        );
+        assert_eq!(json::from_str::<Value>(&payload_text).expect(""), expected);
     }
 
     #[test]
@@ -2118,7 +2094,7 @@ mod tests {
             .and_then(Value::as_array)
             .and_then(|rows| rows.first())
             .and_then(|row| row.get("payload"))
-            .expect("payload field");
+            .expect("");
         assert_eq!(
             payload.get("code").and_then(Value::as_str),
             Some("INVALID_JSON")
@@ -2163,7 +2139,7 @@ mod tests {
             .get("rows")
             .and_then(Value::as_array)
             .and_then(|rows| rows.first())
-            .expect("row");
+            .expect("");
         assert_eq!(
             row.get("big"),
             Some(&single_key_object(
@@ -2198,7 +2174,7 @@ mod tests {
             &rt,
             r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"sql":"SELECT * FROM pa WHERE id = $1","params":[1,2]}}"#,
         );
-        assert!(resp.contains("\"INVALID_PARAMS\""), "got: {resp}");
+        assert!(resp.contains("\"INVALID_PARAMS\""));
     }
 
     #[test]
@@ -2213,8 +2189,8 @@ mod tests {
                 vec![json!(1), json!(2)],
             ),
         );
-        assert!(resp.contains("\"INVALID_PARAMS\""), "got: {resp}");
-        assert!(resp.contains("SQL expects 1, got 2"), "got: {resp}");
+        assert!(resp.contains("\"INVALID_PARAMS\""));
+        assert!(resp.contains("SQL expects 1, got 2"));
     }
 
     #[test]
@@ -2228,7 +2204,7 @@ mod tests {
             &rt,
             r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"sql":"SELECT * FROM pg WHERE a = $1 AND b = $3","params":[1,2,3]}}"#,
         );
-        assert!(resp.contains("\"INVALID_PARAMS\""), "got: {resp}");
+        assert!(resp.contains("\"INVALID_PARAMS\""));
     }
 
     #[test]
@@ -2243,8 +2219,8 @@ mod tests {
                 vec![json!(1), json!(2)],
             ),
         );
-        assert!(resp.contains("\"INVALID_PARAMS\""), "got: {resp}");
-        assert!(resp.contains("parameter $`1` is missing"), "got: {resp}");
+        assert!(resp.contains("\"INVALID_PARAMS\""));
+        assert!(resp.contains("parameter $`1` is missing"));
     }
 
     #[test]
@@ -2259,9 +2235,9 @@ mod tests {
                 vec![json!("not-an-integer")],
             ),
         );
-        assert!(resp.contains("\"QUERY_ERROR\""), "got: {resp}");
-        assert!(resp.contains("id"), "got: {resp}");
-        assert!(resp.contains("integer"), "got: {resp}");
+        assert!(resp.contains("\"QUERY_ERROR\""));
+        assert!(resp.contains("id"));
+        assert!(resp.contains("integer"));
     }
 
     #[test]
@@ -2332,23 +2308,16 @@ mod tests {
         assert_eq!(json.get("cost_usd").and_then(Value::as_f64), Some(0.0));
         assert_eq!(json.get("mode").and_then(Value::as_str), Some("strict"));
         assert_eq!(json.get("retry_count").and_then(Value::as_u64), Some(0));
-        assert!(
-            json.get("rows").is_none(),
-            "ASK envelope must not be row-wrapped: {json}"
-        );
-        assert!(
-            json.get("sources_flat")
-                .and_then(Value::as_array)
-                .is_some_and(|sources| sources.len() == 1
-                    && sources[0].get("payload").and_then(Value::as_str).is_some()),
-            "sources_flat must be a parsed array: {json}"
-        );
-        assert!(
-            json.get("citations")
-                .and_then(Value::as_array)
-                .is_some_and(|citations| citations.len() == 1),
-            "citations must be a parsed array: {json}"
-        );
+        assert!(json.get("rows").is_none());
+        assert!(json
+            .get("sources_flat")
+            .and_then(Value::as_array)
+            .is_some_and(|sources| sources.len() == 1
+                && sources[0].get("payload").and_then(Value::as_str).is_some()));
+        assert!(json
+            .get("citations")
+            .and_then(Value::as_array)
+            .is_some_and(|citations| citations.len() == 1));
         assert_eq!(
             json.get("validation")
                 .and_then(|v| v.get("ok"))
@@ -2509,11 +2478,11 @@ mod tests {
         let mut keys: Vec<usize> = (0..1_200).collect();
         keys.push(0);
         let answer = insert(&keys);
-        assert!(answer.contains("error"), "{answer}");
+        assert!(answer.contains("error"));
         assert_eq!(count(), 0);
         keys.pop();
         let answer = insert(&keys);
-        assert!(answer.contains(r#""affected":1200"#), "{answer}");
+        assert!(answer.contains(r#""affected":1200"#));
         assert_eq!(count(), 1_200);
     }
 
@@ -2540,12 +2509,12 @@ mod tests {
                     r#"{{"jsonrpc":"2.0","id":1,"method":"bulk_insert","params":{{"collection":"bulk_prop","payloads":[{payload_array}]}}}}"#
                 ),
             );
-            let bulk_result = json::from_str::<Value>(&bulk).expect("bulk json");
+            let bulk_result = json::from_str::<Value>(&bulk).expect("");
             let bulk_ids = bulk_result
                 .get("result")
                 .and_then(|result| result.get("ids"))
                 .and_then(Value::as_array)
-                .expect("bulk ids");
+                .expect("");
             prop_assert_eq!(bulk_ids.len(), names.len());
 
             for (index, payload) in payloads.iter().enumerate() {
@@ -2556,7 +2525,7 @@ mod tests {
                         index + 10
                     ),
                 );
-                let insert_result = json::from_str::<Value>(&insert).expect("insert json");
+                let insert_result = json::from_str::<Value>(&insert).expect("");
                 prop_assert!(
                     insert_result
                         .get("result")
@@ -2605,8 +2574,8 @@ mod tests {
             &rt,
             r#"{"jsonrpc":"2.0","id":2,"method":"bulk_insert","params":{"collection":"social","payloads":[{"label":"User","name":"alice"},{"label":"User","name":"bob"}]}}"#,
         );
-        let envelope: Value = json::from_str(&resp).expect("json response");
-        let result = envelope.get("result").expect("result");
+        let envelope: Value = json::from_str(&resp).expect("");
+        let result = envelope.get("result").expect("");
         assert_eq!(result.get("affected").and_then(Value::as_u64), Some(2));
         assert_eq!(
             result
@@ -2620,13 +2589,13 @@ mod tests {
             &rt,
             r#"{"jsonrpc":"2.0","id":3,"method":"query","params":{"sql":"MATCH (n:User) RETURN n.name"}}"#,
         );
-        assert!(query.contains("\"alice\""), "got: {query}");
-        assert!(query.contains("\"bob\""), "got: {query}");
+        assert!(query.contains("\"alice\""));
+        assert!(query.contains("\"bob\""));
         let resp = handle(
             &rt,
             r#"{"jsonrpc":"2.0","id":4,"method":"bulk_insert","params":{"collection":"social","payloads":[{"label":"User","properties":{"name":"eve"},"age":3}]}}"#,
         );
-        assert!(resp.contains("unknown name 'age'"), "got: {resp}");
+        assert!(resp.contains("unknown name 'age'"));
     }
 
     #[test]
@@ -2637,14 +2606,14 @@ mod tests {
             &rt,
             r#"{"jsonrpc":"2.0","id":2,"method":"bulk_insert","params":{"collection":"network","payloads":[{"label":"Host","name":"app"},{"label":"Host","name":"db"}]}}"#,
         );
-        let envelope: Value = json::from_str(&nodes).expect("node response");
+        let envelope: Value = json::from_str(&nodes).expect("");
         let ids = envelope
             .get("result")
             .and_then(|r| r.get("ids"))
             .and_then(Value::as_array)
-            .expect("node ids");
-        let from = ids[0].as_u64().expect("from id");
-        let to = ids[1].as_u64().expect("to id");
+            .expect("");
+        let from = ids[0].as_u64().expect("");
+        let to = ids[1].as_u64().expect("");
 
         let resp = handle(
             &rt,
@@ -2652,8 +2621,8 @@ mod tests {
                 r#"{{"jsonrpc":"2.0","id":3,"method":"bulk_insert","params":{{"collection":"network","payloads":[{{"label":"connects","from":{from},"to":{to},"weight":0.5,"role":"primary"}}]}}}}"#
             ),
         );
-        let envelope: Value = json::from_str(&resp).expect("edge response");
-        let result = envelope.get("result").expect("result");
+        let envelope: Value = json::from_str(&resp).expect("");
+        let result = envelope.get("result").expect("");
         assert_eq!(result.get("affected").and_then(Value::as_u64), Some(1));
         assert_eq!(
             result
@@ -2916,23 +2885,20 @@ mod tests {
             let prep = call(
                 r#"{"jsonrpc":"2.0","id":3,"method":"prepare","params":{"sql":"SELECT n FROM ps_test WHERE n = 42"}}"#,
             );
-            assert!(prep.contains("\"prepared_id\""), "prepare response: {prep}");
+            assert!(prep.contains("\"prepared_id\""));
             let id: u64 = {
-                let v: crate::json::Value = crate::json::from_str(&prep).expect("json");
-                let result = v.get("result").expect("result");
+                let v: crate::json::Value = crate::json::from_str(&prep).expect("");
+                let result = v.get("result").expect("");
                 result
                     .get("prepared_id")
                     .and_then(|n| n.as_f64())
-                    .expect("prepared_id") as u64
+                    .expect("") as u64
             };
             let exec = call(&format!(
                 r#"{{"jsonrpc":"2.0","id":4,"method":"execute_prepared","params":{{"prepared_id":{id},"binds":[42]}}}}"#
             ));
-            assert!(
-                exec.contains("\"rows\""),
-                "execute_prepared response: {exec}"
-            );
-            assert!(exec.contains("42"), "expected row with n=42 in: {exec}");
+            assert!(exec.contains("\"rows\""));
+            assert!(exec.contains("42"));
         });
     }
 
@@ -2953,7 +2919,7 @@ mod tests {
             let row = exec["result"]["rows"]
                 .as_array()
                 .and_then(|rows| rows.first())
-                .expect("prepared SELECT returned a row");
+                .expect("");
             assert_eq!(row["n"].as_f64(), Some(42.0));
         });
     }

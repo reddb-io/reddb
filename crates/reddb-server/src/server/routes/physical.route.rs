@@ -262,7 +262,7 @@ mod checkpoint_route_tests {
                 .with_memory_budget(64 * 1024 * 1024)
                 .with_bounded_disk_residency(true),
         )
-        .expect("runtime");
+        .expect("");
         runtime.exec("CREATE TABLE busy (id INTEGER PRIMARY KEY, score INTEGER)");
         for start in (0..20_000).step_by(500) {
             let values = (start..start + 500)
@@ -271,20 +271,20 @@ mod checkpoint_route_tests {
                 .join(",");
             runtime.exec(&format!("INSERT INTO busy (id, score) VALUES {values}"));
         }
-        runtime.checkpoint().expect("baseline");
+        runtime.checkpoint().expect("");
         runtime.exec("UPDATE busy SET score = score + 1 WHERE id < 100");
         runtime
     }
 
     #[test]
     fn the_checkpoint_route_defers_a_scanned_table_only_when_asked() {
-        let directory = tempfile::tempdir().expect("temporary store");
+        let directory = tempfile::tempdir().expect("");
         let runtime = local_store(directory.path());
-        let manager = runtime.db().store().get_collection("busy").expect("busy");
+        let manager = runtime.db().store().get_collection("busy").expect("");
         let server = RedDBServer::new(runtime);
 
         let (status, body) = post(&server, r#"{"defer_read_collections": "yes"}"#);
-        assert_eq!(status, 400, "{body}");
+        assert_eq!(status, 400);
         let mut resident = std::collections::HashSet::new();
         manager.for_each_entity(|entity| {
             resident.insert(entity.id);
@@ -302,35 +302,32 @@ mod checkpoint_route_tests {
                     let _ = release_rx.recv_timeout(std::time::Duration::from_secs(60));
                     false
                 })
-                .expect("scan");
+                .expect("");
         });
-        entered_rx.recv().expect("the scan began");
+        entered_rx.recv().expect("");
         let (status, body) = post(&server, r#"{"defer_read_collections": true}"#);
         drop(release);
-        scan.join().expect("scan thread");
-        assert_eq!(status, 200, "{body}");
-        assert!(body.contains(r#""deferral_available":true"#), "{body}");
-        assert!(
-            body.contains(r#""deferred_collections":["busy"]"#),
-            "{body}"
-        );
+        scan.join().expect("");
+        assert_eq!(status, 200);
+        assert!(body.contains(r#""deferral_available":true"#));
+        assert!(body.contains(r#""deferred_collections":["busy"]"#));
         let (status, body) = post(&server, "");
-        assert_eq!(status, 200, "{body}");
-        assert!(!body.contains("deferred_collections"), "{body}");
+        assert_eq!(status, 200);
+        assert!(!body.contains("deferred_collections"));
         let (status, body) = post(&server, r#"{"defer_read_collections": true}"#);
-        assert_eq!(status, 200, "{body}");
-        assert!(body.contains(r#""deferred_collections":[]"#), "{body}");
+        assert_eq!(status, 200);
+        assert!(body.contains(r#""deferred_collections":[]"#));
         for unparsable in ["{not json", "checkpoint please"] {
             let (status, body) = post(&server, unparsable);
-            assert_eq!(status, 200, "{unparsable}: {body}");
-            assert!(body.contains("checkpoint completed"), "{body}");
-            assert!(!body.contains("deferred_collections"), "{body}");
+            assert_eq!(status, 200);
+            assert!(body.contains("checkpoint completed"));
+            assert!(!body.contains("deferred_collections"));
         }
     }
 
     #[test]
     fn the_checkpoint_route_says_when_deferral_is_not_available() {
-        let directory = tempfile::tempdir().expect("temporary store");
+        let directory = tempfile::tempdir().expect("");
         let mut options = RedDBOptions::persistent(directory.path().join("remote.rdb"))
             .with_atomic_remote_backend(std::sync::Arc::new(crate::storage::backend::LocalBackend));
         options.remote_key = Some(
@@ -340,11 +337,11 @@ mod checkpoint_route_tests {
                 .to_string_lossy()
                 .into_owned(),
         );
-        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         let server = RedDBServer::new(runtime);
         let (status, body) = post(&server, r#"{"defer_read_collections": true}"#);
-        assert_eq!(status, 200, "{body}");
-        assert!(body.contains(r#""deferral_available":false"#), "{body}");
-        assert!(body.contains(r#""deferred_collections":[]"#), "{body}");
+        assert_eq!(status, 200);
+        assert!(body.contains(r#""deferral_available":false"#));
+        assert!(body.contains(r#""deferred_collections":[]"#));
     }
 }

@@ -387,26 +387,23 @@ mod tests {
 
     #[test]
     fn read_locked_source_excludes_writer_until_drop() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("source.rdb");
         {
-            let pager = Pager::open_default(&path).expect("create source");
-            pager.sync().expect("checkpoint source");
+            let pager = Pager::open_default(&path).expect("");
+            pager.sync().expect("");
         }
 
-        let source = Source::open(&path).expect("read-lock source");
+        let source = Source::open(&path).expect("");
         let writer = OpenOptions::new()
             .read(true)
             .write(true)
             .open(&path)
-            .expect("writer descriptor");
-        assert!(
-            writer.try_lock().is_err(),
-            "shared compaction lock must exclude a writer"
-        );
+            .expect("");
+        assert!(writer.try_lock().is_err());
 
         drop(source);
-        writer.try_lock().expect("writer after compactor drop");
-        writer.unlock().expect("unlock writer");
+        writer.try_lock().expect("");
+        writer.unlock().expect("");
     }
 }

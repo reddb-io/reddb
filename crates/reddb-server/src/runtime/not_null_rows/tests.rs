@@ -4,7 +4,7 @@ use crate::runtime::impl_core::{clear_current_connection_id, set_current_connect
 use crate::RedDBOptions;
 
 fn open(path: &std::path::Path) -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("runtime")
+    RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("")
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
@@ -15,7 +15,7 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
 
 fn refusal(runtime: &RedDBRuntime, sql: &str) -> String {
     match runtime.execute_query(sql) {
-        Ok(_) => panic!("{sql}: accepted"),
+        Ok(_) => panic!("{sql}"),
         Err(error) => error.to_string(),
     }
 }
@@ -31,7 +31,7 @@ const DROP: &str = "ALTER TABLE t ALTER COLUMN n DROP NOT NULL";
 
 #[test]
 fn set_not_null_counts_the_rows_without_a_value() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("rows.rdb");
     let mut runtime = open(&path);
     run(
@@ -45,30 +45,30 @@ fn set_not_null_counts_the_rows_without_a_value() {
     run(&runtime, "INSERT INTO t (id, m) VALUES (3, 1)");
     for when in ["in memory", "saved", "after a restart"] {
         if when == "saved" {
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
         }
         if when == "after a restart" {
             drop(runtime);
             runtime = open(&path);
         }
         let error = refusal(&runtime, SET);
-        assert!(error.contains("2 rows have no value"), "{when}: {error}");
+        assert!(error.contains("2 rows have no value"));
         let both = "ALTER TABLE t ADD COLUMN extra INT, ALTER COLUMN n SET NOT NULL";
-        assert!(refusal(&runtime, both).contains("2 rows"), "{when}");
+        assert!(refusal(&runtime, both).contains("2 rows"));
         run(&runtime, "INSERT INTO t (id, m) VALUES (4, 1)");
-        assert!(refusal(&runtime, SET).contains("3 rows"), "{when}");
+        assert!(refusal(&runtime, SET).contains("3 rows"));
         run(&runtime, "DELETE FROM t WHERE id = 4");
-        assert!(refusal(&runtime, SET).contains("2 rows"), "{when}");
+        assert!(refusal(&runtime, SET).contains("2 rows"));
         run(&runtime, "ALTER TABLE t ALTER COLUMN m SET NOT NULL");
         run(&runtime, "ALTER TABLE t ALTER COLUMN m DROP NOT NULL");
     }
-    let contract = runtime.db().collection_contract("t").expect("contract");
+    let contract = runtime.db().collection_contract("t").expect("");
     let mut columns = contract.declared_columns.iter();
     assert!(!columns.any(|column| column.name == "extra"));
 
     run(&runtime, "UPDATE t SET n = 7 WHERE id = 2");
     let error = refusal(&runtime, SET);
-    assert!(error.contains("1 row has no value"), "{error}");
+    assert!(error.contains("1 row has no value"));
     run(&runtime, "UPDATE t SET n = 7 WHERE n IS NULL");
     run(&runtime, SET);
     refusal(&runtime, "INSERT INTO t (id, m) VALUES (5, 1)");
@@ -79,7 +79,7 @@ fn set_not_null_counts_the_rows_without_a_value() {
 
 #[test]
 fn set_not_null_looks_into_documents() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory.path().join("rows.rdb"));
     run(&runtime, "CREATE DOCUMENT t");
     run(&runtime, "ALTER TABLE t ADD COLUMN n INT");
@@ -88,14 +88,14 @@ fn set_not_null_looks_into_documents() {
         r#"INSERT INTO t DOCUMENT VALUES ({"id": 1, "n": 1}), ({"id": 2, "n": null}), ({"id": 3})"#,
     );
     let error = refusal(&runtime, SET);
-    assert!(error.contains("2 rows"), "{error}");
+    assert!(error.contains("2 rows"));
     run(&runtime, "DELETE FROM t WHERE n IS NULL");
     run(&runtime, SET);
 }
 
 #[test]
 fn rows_of_open_transactions_count_only_when_they_matter() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory.path().join("rows.rdb"));
     run(&runtime, "CREATE TABLE t (id INT PRIMARY KEY, n INT)");
     run(&runtime, "INSERT INTO t (id, n) VALUES (1, 1)");
@@ -109,14 +109,14 @@ fn rows_of_open_transactions_count_only_when_they_matter() {
         on(&runtime, 7, "BEGIN");
         on(&runtime, 7, change);
         let error = refusal(&runtime, SET);
-        assert!(error.contains("uncommitted rows"), "{change}: {error}");
+        assert!(error.contains("uncommitted rows"));
         on(&runtime, 7, end);
         if accepted {
             run(&runtime, SET);
             run(&runtime, DROP);
         } else {
             let error = refusal(&runtime, SET);
-            assert!(error.contains("1 row has"), "{change}, {end}: {error}");
+            assert!(error.contains("1 row has"));
         }
     }
     on(&runtime, 7, "BEGIN");
@@ -127,12 +127,12 @@ fn rows_of_open_transactions_count_only_when_they_matter() {
 
 #[test]
 fn a_new_not_null_column_needs_a_value_for_every_row() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("rows.rdb");
     let mut runtime = open(&path);
     const ADD: &str = "ALTER TABLE t ADD COLUMN n INT NOT NULL";
     let has_column = |runtime: &RedDBRuntime, name: &str| {
-        let contract = runtime.db().collection_contract("t").expect("contract");
+        let contract = runtime.db().collection_contract("t").expect("");
         let mut columns = contract.declared_columns.iter();
         columns.any(|column| column.name == name)
     };
@@ -141,29 +141,29 @@ fn a_new_not_null_column_needs_a_value_for_every_row() {
     run(&runtime, "INSERT INTO t (id, m) VALUES (1, 1), (2, 2)");
     for when in ["in memory", "saved", "after a restart"] {
         if when == "saved" {
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
         }
         if when == "after a restart" {
             drop(runtime);
             runtime = open(&path);
         }
         let error = refusal(&runtime, ADD);
-        assert!(error.contains("2 rows have no value"), "{when}: {error}");
-        assert!(error.contains("with a DEFAULT"), "{when}: {error}");
+        assert!(error.contains("2 rows have no value"));
+        assert!(error.contains("with a DEFAULT"));
         let both = "ALTER TABLE t ADD COLUMN extra INT, ADD COLUMN n INT NOT NULL";
-        assert!(refusal(&runtime, both).contains("2 rows"), "{when}");
+        assert!(refusal(&runtime, both).contains("2 rows"));
         let key = "ALTER TABLE t ADD COLUMN n INT PRIMARY KEY";
-        assert!(refusal(&runtime, key).contains("2 rows"), "{when}");
+        assert!(refusal(&runtime, key).contains("2 rows"));
         for name in ["n", "extra"] {
-            assert!(!has_column(&runtime, name), "{when}: {name}");
+            assert!(!has_column(&runtime, name));
         }
         let name = when.replace(' ', "_");
         run(&runtime, &format!("ALTER TABLE t ADD COLUMN {name} INT"));
         let default = format!("ALTER TABLE t ADD COLUMN {name}_7 INT NOT NULL DEFAULT 7");
         run(&runtime, &default);
         let sql = format!("SELECT id FROM t WHERE {name}_7 = 7");
-        let rows = runtime.execute_query(&sql).expect("read").result.records;
-        assert_eq!(rows.len(), 2, "{when}");
+        let rows = runtime.execute_query(&sql).expect("").result.records;
+        assert_eq!(rows.len(), 2);
     }
     run(&runtime, "DELETE FROM t");
     run(&runtime, ADD);
@@ -176,23 +176,23 @@ fn a_new_not_null_column_needs_a_value_for_every_row() {
     );
     let add = "ALTER TABLE d ADD COLUMN n INT NOT NULL";
     let error = refusal(&runtime, add);
-    assert!(error.contains("1 row has no value"), "{error}");
+    assert!(error.contains("1 row has no value"));
     run(&runtime, "DELETE FROM d WHERE id = 2");
     run(&runtime, add);
 }
 
 #[test]
 fn a_column_that_already_is_not_null_stays() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory.path().join("rows.rdb"));
     run(&runtime, "CREATE TABLE t (id INT PRIMARY KEY, n INT)");
     run(&runtime, "INSERT INTO t (id) VALUES (1)");
     before_the_change(|| run(&runtime, SET));
     run(&runtime, SET);
     run(&runtime, "ALTER TABLE t ADD COLUMN m INT");
-    let rows = runtime.execute_query("SELECT id FROM t").expect("read");
+    let rows = runtime.execute_query("SELECT id FROM t").expect("");
     assert_eq!(rows.result.records.len(), 1);
     run(&runtime, DROP);
     let error = refusal(&runtime, SET);
-    assert!(error.contains("1 row has"), "{error}");
+    assert!(error.contains("1 row has"));
 }

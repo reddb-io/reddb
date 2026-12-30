@@ -116,9 +116,9 @@ mod tests {
     fn a_log_without_room_for_a_record_is_empty() {
         let header = encode_marked_wal_file_header();
         for empty in [&[][..], &header[..5], &[0; WAL_FILE_HEADER_BYTES]] {
-            assert_eq!(read_wal_file_header(&mut &*empty).expect("empty"), None);
+            assert_eq!(read_wal_file_header(&mut &*empty).expect(""), None);
         }
-        let read = read_wal_file_header(&mut &header[..]).expect("header");
+        let read = read_wal_file_header(&mut &header[..]).expect("");
         assert!(read.is_some_and(|header| header.marked));
         for behind in [0, 1] {
             let damaged = [0, 0, 0, 0, 0, 0, 0, 0, behind];

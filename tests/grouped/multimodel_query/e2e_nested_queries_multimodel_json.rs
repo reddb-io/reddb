@@ -5,13 +5,7 @@ use reddb_types::Value;
 fn first_record<'a>(
     result: &'a reddb::runtime::RuntimeQueryResult,
 ) -> &'a reddb::storage::query::UnifiedRecord {
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "expected one row for `{}`; got {:?}",
-        result.query,
-        result.result.records
-    );
+    assert_eq!(result.result.records.len(), 1);
     &result.result.records[0]
 }
 
@@ -23,11 +17,11 @@ fn text_value(record: &reddb::storage::query::UnifiedRecord, names: &[&str]) -> 
                 Value::Integer(value) => value.to_string(),
                 Value::UnsignedInteger(value) => value.to_string(),
                 Value::Float(value) => value.to_string(),
-                other => panic!("expected text-compatible {name}, got {other:?} in {record:?}"),
+                other => panic!("{name} {other:?} {record:?}"),
             };
         }
     }
-    panic!("missing any of {names:?} in {record:?}");
+    panic!("{names:?} {record:?}");
 }
 
 fn int_value(record: &reddb::storage::query::UnifiedRecord, names: &[&str]) -> i64 {
@@ -36,11 +30,11 @@ fn int_value(record: &reddb::storage::query::UnifiedRecord, names: &[&str]) -> i
             return match value {
                 Value::Integer(value) => *value,
                 Value::UnsignedInteger(value) => *value as i64,
-                other => panic!("expected integer {name}, got {other:?} in {record:?}"),
+                other => panic!("{name} {other:?} {record:?}"),
             };
         }
     }
-    panic!("missing any of {names:?} in {record:?}");
+    panic!("{names:?} {record:?}");
 }
 
 fn ids_from(rt: &RedDBRuntime, sql: &str) -> Vec<i64> {
@@ -202,12 +196,7 @@ fn graph_table_function_subqueries_can_reference_ctes_and_nested_subqueries() {
     );
 
     assert_eq!(result.engine, "runtime-graph-tvf-inline");
-    assert_eq!(
-        result.result.records.len(),
-        3,
-        "records={:?}",
-        result.result.records
-    );
+    assert_eq!(result.result.records.len(), 3);
 }
 
 #[test]

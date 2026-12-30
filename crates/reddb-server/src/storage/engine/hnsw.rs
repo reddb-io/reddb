@@ -730,14 +730,14 @@ mod tests {
             hits.into_iter()
                 .map(|hit| {
                     assert!(allowed.contains(&hit.id));
-                    let candidate = index.get_vector(hit.id).expect("stored vector");
+                    let candidate = index.get_vector(hit.id).expect("");
                     let expected = super::super::distance::cosine_distance_simd(&query, candidate);
                     assert_eq!(hit.distance.to_bits(), expected.to_bits());
                     (hit.id, hit.distance.to_bits())
                 })
                 .collect::<Vec<_>>()
         };
-        let restored = HnswIndex::from_bytes(&index.to_bytes()).expect("reload index");
+        let restored = HnswIndex::from_bytes(&index.to_bytes()).expect("");
         assert_eq!(scores(&index), scores(&restored));
     }
 

@@ -241,7 +241,7 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
-        .expect("crates/reddb-types has workspace root two levels up")
+        .expect("")
         .to_path_buf()
 }
 
@@ -281,10 +281,9 @@ fn rust_files_under(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(path) = stack.pop() {
-        let entries =
-            fs::read_dir(&path).unwrap_or_else(|err| panic!("read_dir {}: {err}", path.display()));
+        let entries = fs::read_dir(&path).unwrap_or_else(|err| panic!("{} {err}", path.display()));
         for entry in entries {
-            let path = entry.expect("dir entry").path();
+            let path = entry.expect("").path();
             if path.is_dir() {
                 stack.push(path);
             } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
@@ -453,12 +452,7 @@ fn concept_fingerprints(root: &Path) -> Vec<ConceptFingerprint<'_>> {
             let declaration = type_declarations(non_test_source(&authority_source))
                 .into_iter()
                 .find(|declaration| declaration.name == concept.name)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "{} must declare seeded concept `{}`",
-                        concept.authority_path, concept.name
-                    )
-                });
+                .unwrap_or_else(|| panic!("{} {}", concept.authority_path, concept.name));
             ConceptFingerprint {
                 concept,
                 shape: declaration.shape,
@@ -529,33 +523,18 @@ fn types_crate_owns_the_logical_type_system() {
         "TypeCategory",
         "ValueError",
     ] {
-        assert!(
-            declares_type(&types_rs, name),
-            "reddb-types/src/types.rs must declare the `{name}` enum"
-        );
+        assert!(declares_type(&types_rs, name));
     }
     for name in ["SqlTypeName", "Row"] {
-        assert!(
-            declares_type(&types_rs, name),
-            "reddb-types/src/types.rs must declare the `{name}` struct"
-        );
+        assert!(declares_type(&types_rs, name));
     }
 
     let coerce_rs = read(root.join("crates/reddb-types/src/coerce.rs"));
-    assert!(
-        declares_fn(&coerce_rs, "coerce"),
-        "reddb-types/src/coerce.rs must declare the `coerce` entry point"
-    );
+    assert!(declares_fn(&coerce_rs, "coerce"));
     let cast_rs = read(root.join("crates/reddb-types/src/cast_catalog.rs"));
-    assert!(
-        declares_fn(&cast_rs, "find_cast"),
-        "reddb-types/src/cast_catalog.rs must declare the `find_cast` entry point"
-    );
+    assert!(declares_fn(&cast_rs, "find_cast"));
     let spine_rs = read(root.join("crates/reddb-types/src/coercion_spine.rs"));
-    assert!(
-        declares_fn(&spine_rs, "resolve_function"),
-        "reddb-types/src/coercion_spine.rs must declare the `resolve_function` entry point"
-    );
+    assert!(declares_fn(&spine_rs, "resolve_function"));
 
     let table_rs = read(root.join("crates/reddb-types/src/table.rs"));
     for name in [
@@ -567,10 +546,7 @@ fn types_crate_owns_the_logical_type_system() {
         "ConstraintType",
         "TableDefError",
     ] {
-        assert!(
-            declares_type(&table_rs, name),
-            "reddb-types/src/table.rs must declare `{name}`"
-        );
+        assert!(declares_type(&table_rs, name));
     }
 }
 
@@ -602,18 +578,10 @@ fn engine_and_server_must_not_redeclare_the_logical_type_system() {
         let rel = path.strip_prefix(&root).unwrap_or(path.as_path());
 
         for name in TYPE_NAMES {
-            assert!(
-                !declares_type(text, name),
-                "{} declares `{name}`; re-export `reddb_types::{name}` instead of redeclaring it",
-                rel.display()
-            );
+            assert!(!declares_type(text, name));
         }
         for name in COERCION_FNS {
-            assert!(
-                !declares_fn(text, name),
-                "{} declares coercion entry point `{name}`; call `reddb_types::{name}` instead",
-                rel.display()
-            );
+            assert!(!declares_fn(text, name));
         }
     }
     let schema = root.join("crates/reddb-server/src/storage/schema");
@@ -632,50 +600,34 @@ fn engine_and_server_must_not_redeclare_the_logical_type_system() {
             "ConstraintType",
             "TableDefError",
         ] {
-            assert!(
-                !declares_type(text, name),
-                "{} declares `{name}`; the logical type lives in reddb_types — re-export it",
-                rel.display()
-            );
+            assert!(!declares_type(text, name));
         }
     }
 }
 
 #[test]
 fn engine_and_server_must_not_redeclare_seeded_authority_concepts() {
-    assert_eq!(
-        SEEDED_CONCEPTS.len(),
-        31,
-        "the phase-2 concept seed must stay explicit"
-    );
+    assert_eq!(SEEDED_CONCEPTS.len(), 31);
 
     let root = repo_root();
     let fingerprints = concept_fingerprints(&root);
 
     for concept in SEEDED_CONCEPTS {
-        assert!(
-            concept.removal_slice.starts_with('#'),
-            "seeded concept `{}` needs a removal-slice pointer",
-            concept.name
-        );
+        assert!(concept.removal_slice.starts_with('#'));
         for rel in concept.grandfathered_paths {
             let source = read(root.join(rel));
             let fingerprint = fingerprints
                 .iter()
                 .find(|fingerprint| fingerprint.concept.name == concept.name)
-                .expect("seeded concept fingerprint");
-            assert!(
-                type_declarations(non_test_source(&source))
-                    .iter()
-                    .any(|declaration| {
-                        declaration.name == concept.name
-                            || (fingerprint.has_distinctive_shape
-                                && declaration.has_distinctive_shape
-                                && declaration.shape == fingerprint.shape)
-                    }),
-                "stale grandfather for `{}` at {rel}; remove it from SEEDED_CONCEPTS",
-                concept.name
-            );
+                .expect("");
+            assert!(type_declarations(non_test_source(&source))
+                .iter()
+                .any(|declaration| {
+                    declaration.name == concept.name
+                        || (fingerprint.has_distinctive_shape
+                            && declaration.has_distinctive_shape
+                            && declaration.shape == fingerprint.shape)
+                }));
         }
     }
 
@@ -686,11 +638,7 @@ fn engine_and_server_must_not_redeclare_seeded_authority_concepts() {
         })
         .collect();
 
-    assert!(
-        violations.is_empty(),
-        "runtime authority concept redeclarations:\n{}",
-        violations.join("\n")
-    );
+    assert!(violations.is_empty());
 }
 
 #[test]
@@ -710,10 +658,7 @@ fn server_imports_name_types_keystone_directly() {
         "parametric.rs",
         "cast_catalog.rs",
     ] {
-        assert!(
-            !schema.join(shim).exists(),
-            "retired storage/schema/{shim} shim must not exist"
-        );
+        assert!(!schema.join(shim).exists());
     }
     let retired_paths = [
         "crate::storage::schema::",
@@ -740,23 +685,16 @@ fn server_imports_name_types_keystone_directly() {
                     continue;
                 }
                 if retired_paths.iter().any(|p| line.contains(p)) {
-                    let rel = path.strip_prefix(&root).expect("source under repo root");
+                    let rel = path.strip_prefix(&root).expect("");
                     violations.push(format!("{}:{}", rel.display(), line_index + 1));
                 }
             }
         }
     }
 
-    assert!(
-        violations.is_empty(),
-        "call sites still name retired storage::schema paths:\n{}",
-        violations.join("\n")
-    );
+    assert!(violations.is_empty());
     let mod_rs = read(&schema.join("mod.rs"));
-    assert!(
-        !mod_rs.contains("pub use reddb_types::"),
-        "storage/schema/mod.rs must not re-export the keystone vocabulary"
-    );
+    assert!(!mod_rs.contains("pub use reddb_types::"));
 }
 
 #[test]
@@ -765,10 +703,7 @@ fn renamed_seeded_concept_fixture_fails_the_fence() {
     let fixture_path = root.join("crates/reddb-types/tests/fixtures/renamed_queue_side.rs");
     let violations = concept_violations_in_source(&root, &fixture_path, &read(&fixture_path));
 
-    assert!(
-        violations.iter().any(|violation| {
-            violation.contains("RenamedQueueEnd") && violation.contains("QueueSide")
-        }),
-        "renaming QueueSide must not evade the concept fence: {violations:?}"
-    );
+    assert!(violations.iter().any(|violation| {
+        violation.contains("RenamedQueueEnd") && violation.contains("QueueSide")
+    }));
 }

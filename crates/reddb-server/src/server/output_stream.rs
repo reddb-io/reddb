@@ -1266,14 +1266,11 @@ mod tests {
             h.join().unwrap();
         }
         let (global_after, per_principal_after) = reg.snapshot();
-        assert_eq!(global_after, 0, "global counter leaked");
-        assert!(
-            per_principal_after.is_empty(),
-            "per-principal map leaked: {per_principal_after:?}"
-        );
+        assert_eq!(global_after, 0);
+        assert!(per_principal_after.is_empty());
         assert!(
             observed_max.load(Ordering::SeqCst) <= CAP_GLOBAL,
-            "global cap was breached: observed {} > {}",
+            "{} {}",
             observed_max.load(Ordering::SeqCst),
             CAP_GLOBAL
         );
@@ -1321,7 +1318,7 @@ mod tests {
             "SELECT a FROM t UNION ALL SELECT a FROM u",
             "SELECT a FROM (SELECT a FROM t ORDER  BY name) s",
         ] {
-            assert!(!assess_resumability(query), "{query:?}");
+            assert!(!assess_resumability(query));
         }
         for query in [
             "SELECT\ta FROM t",
@@ -1330,7 +1327,7 @@ mod tests {
             "SELECT a FROM t WHERE a = 'COUNT(1) GROUP BY b'",
             "SELECT a FROM t -- not ORDER BY name",
         ] {
-            assert!(assess_resumability(query), "{query:?}");
+            assert!(assess_resumability(query));
         }
     }
 
@@ -1369,18 +1366,9 @@ mod tests {
         let clock = FakeClock::new(0);
         let a = open_stream(StreamConfig::DEFAULT, 1, false, &clock).unwrap();
         let b = open_stream(StreamConfig::DEFAULT, 1, false, &clock).unwrap();
-        assert_eq!(
-            a.lease_handle.len(),
-            LEASE_HANDLE_BYTES * 2,
-            "handle must be 128 bits hex-encoded: {}",
-            a.lease_handle
-        );
-        assert!(
-            a.lease_handle.chars().all(|c| c.is_ascii_hexdigit()),
-            "handle must be hex: {}",
-            a.lease_handle
-        );
-        assert_ne!(a.lease_handle, b.lease_handle, "handles must differ");
+        assert_eq!(a.lease_handle.len(), LEASE_HANDLE_BYTES * 2);
+        assert!(a.lease_handle.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a.lease_handle, b.lease_handle);
         assert!(b.id > a.id);
     }
 
@@ -1388,10 +1376,7 @@ mod tests {
     fn generate_lease_handle_produces_high_entropy_distinct_values() {
         let mut seen = std::collections::HashSet::new();
         for _ in 0..1024 {
-            assert!(
-                seen.insert(generate_lease_handle()),
-                "duplicate handle in CSPRNG sequence"
-            );
+            assert!(seen.insert(generate_lease_handle()));
         }
     }
 
@@ -1426,16 +1411,9 @@ mod tests {
         let reg = CursorRegistry::default();
         let a = register_default_cursor(&reg, 0);
         let b = register_default_cursor(&reg, 0);
-        assert_eq!(
-            a.len(),
-            CURSOR_TOKEN_BYTES * 2,
-            "token must be 192 bits hex-encoded: {a}"
-        );
-        assert!(
-            a.chars().all(|c| c.is_ascii_hexdigit()),
-            "token must be hex: {a}"
-        );
-        assert_ne!(a, b, "tokens must differ across registrations");
+        assert_eq!(a.len(), CURSOR_TOKEN_BYTES * 2);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
         assert_eq!(reg.len(), 2);
     }
 
@@ -1443,10 +1421,8 @@ mod tests {
     fn cursor_resolves_for_owner_within_ttl() {
         let reg = CursorRegistry::default();
         let token = register_default_cursor(&reg, 1_000);
-        let resume = reg
-            .resolve(&token, "acme", "bearer:abc", 1_500)
-            .expect("live cursor resolves for its owner");
-        assert_eq!(resume.snapshot_lsn, 42, "resume re-pins the same snapshot");
+        let resume = reg.resolve(&token, "acme", "bearer:abc", 1_500).expect("");
+        assert_eq!(resume.snapshot_lsn, 42);
         assert_eq!(resume.query, "SELECT id FROM users ORDER BY rid");
         assert_eq!(resume.expires_at_ms, 2_000);
     }
@@ -1457,8 +1433,7 @@ mod tests {
         let token = register_default_cursor(&reg, 0);
         assert_eq!(
             reg.resolve(&token, "acme", "bearer:abc", 1_000),
-            Err(CursorReject::Expired),
-            "TTL boundary is inclusive — cursor is dead at opened_at + ttl"
+            Err(CursorReject::Expired)
         );
         assert_eq!(
             reg.resolve(&token, "acme", "bearer:abc", 5_000),
@@ -1472,8 +1447,7 @@ mod tests {
         let token = register_default_cursor(&reg, 0);
         assert_eq!(
             reg.resolve(&token, "evil-corp", "bearer:abc", 100),
-            Err(CursorReject::NotFound),
-            "cross-tenant resume must mask existence as NotFound"
+            Err(CursorReject::NotFound)
         );
         assert!(reg.resolve(&token, "acme", "bearer:abc", 100).is_ok());
     }
@@ -1484,8 +1458,7 @@ mod tests {
         let token = register_default_cursor(&reg, 0);
         assert_eq!(
             reg.resolve(&token, "acme", "bearer:other", 100),
-            Err(CursorReject::NotFound),
-            "cross-principal resume must mask existence as NotFound"
+            Err(CursorReject::NotFound)
         );
         assert!(reg.resolve(&token, "acme", "bearer:abc", 100).is_ok());
     }
@@ -1506,8 +1479,7 @@ mod tests {
         let token = register_default_cursor(&reg, 0);
         assert_eq!(
             reg.resolve(&token, "evil-corp", "bearer:abc", 10_000),
-            Err(CursorReject::NotFound),
-            "expired + wrong scope must mask as NotFound, not Expired"
+            Err(CursorReject::NotFound)
         );
     }
 
@@ -1515,31 +1487,22 @@ mod tests {
     fn cancel_tombstones_cursor_and_raises_token() {
         let reg = CursorRegistry::default();
         let token = register_default_cursor(&reg, 0);
-        let live = reg
-            .cancel_token_for(&token)
-            .expect("freshly-minted cursor exposes its token");
-        assert!(!live.is_cancelled(), "token starts un-cancelled");
+        let live = reg.cancel_token_for(&token).expect("");
+        assert!(!live.is_cancelled());
 
-        let returned = reg
-            .cancel(&token, "acme", "bearer:abc")
-            .expect("owner cancels its own cursor");
-        assert!(returned.is_cancelled(), "cancel raises the returned token");
-        assert!(
-            live.is_cancelled(),
-            "the handler-held clone observes the cancel"
-        );
+        let returned = reg.cancel(&token, "acme", "bearer:abc").expect("");
+        assert!(returned.is_cancelled());
+        assert!(live.is_cancelled());
     }
 
     #[test]
     fn cancelled_cursor_rejects_resume_with_cancelled_reason() {
         let reg = CursorRegistry::default();
         let token = register_default_cursor(&reg, 0);
-        reg.cancel(&token, "acme", "bearer:abc")
-            .expect("owner cancels");
+        reg.cancel(&token, "acme", "bearer:abc").expect("");
         assert_eq!(
             reg.resolve(&token, "acme", "bearer:abc", 100),
-            Err(CursorReject::Cancelled),
-            "owner resuming a cancelled cursor sees Cancelled"
+            Err(CursorReject::Cancelled)
         );
     }
 
@@ -1548,9 +1511,7 @@ mod tests {
         let reg = CursorRegistry::default();
         let token = register_default_cursor(&reg, 0);
         assert!(reg.cancel(&token, "acme", "bearer:abc").is_ok());
-        let second = reg
-            .cancel(&token, "acme", "bearer:abc")
-            .expect("re-cancel is a no-op success");
+        let second = reg.cancel(&token, "acme", "bearer:abc").expect("");
         assert!(second.is_cancelled());
     }
 
@@ -1558,13 +1519,10 @@ mod tests {
     fn cancel_cross_tenant_is_masked_as_not_found() {
         let reg = CursorRegistry::default();
         let token = register_default_cursor(&reg, 0);
-        assert!(
-            matches!(
-                reg.cancel(&token, "evil-corp", "bearer:abc"),
-                Err(CursorReject::NotFound)
-            ),
-            "cross-tenant cancel must mask existence as NotFound"
-        );
+        assert!(matches!(
+            reg.cancel(&token, "evil-corp", "bearer:abc"),
+            Err(CursorReject::NotFound)
+        ));
         assert!(reg.resolve(&token, "acme", "bearer:abc", 100).is_ok());
     }
 
@@ -1572,13 +1530,10 @@ mod tests {
     fn cancel_cross_principal_is_masked_as_not_found() {
         let reg = CursorRegistry::default();
         let token = register_default_cursor(&reg, 0);
-        assert!(
-            matches!(
-                reg.cancel(&token, "acme", "bearer:other"),
-                Err(CursorReject::NotFound)
-            ),
-            "cross-principal cancel must mask existence as NotFound"
-        );
+        assert!(matches!(
+            reg.cancel(&token, "acme", "bearer:other"),
+            Err(CursorReject::NotFound)
+        ));
         assert!(reg.resolve(&token, "acme", "bearer:abc", 100).is_ok());
     }
 
@@ -1595,10 +1550,7 @@ mod tests {
     fn generate_cursor_token_produces_high_entropy_distinct_values() {
         let mut seen = std::collections::HashSet::new();
         for _ in 0..1024 {
-            assert!(
-                seen.insert(generate_cursor_token()),
-                "duplicate cursor token in CSPRNG sequence"
-            );
+            assert!(seen.insert(generate_cursor_token()));
         }
     }
 
@@ -1673,15 +1625,11 @@ mod tests {
 
         assert_eq!(consumed, N);
         assert_eq!(producer.total_rows(), N);
-        assert!(
-            sink.flushes() > 1000,
-            "expected the source to stream across many chunks, saw {}",
-            sink.flushes()
-        );
+        assert!(sink.flushes() > 1000, "{}", sink.flushes());
         let max_line = format!("{{\"row\":{{\"id\":{}}}}}\n", N - 1).len();
         assert!(
             sink.max_chunk() <= cfg.production_buffer_bytes() + max_line,
-            "chunk {} exceeded bounded working set {}",
+            "{} {}",
             sink.max_chunk(),
             cfg.production_buffer_bytes() + max_line
         );
@@ -1715,11 +1663,8 @@ mod tests {
         }
 
         assert_eq!(producer.last_flush_reason(), Some(FlushReason::Latency));
-        let rows_before_flush = first_flush_after.expect("a latency flush must occur");
-        assert!(
-            rows_before_flush <= 4,
-            "first chunk flushed only after {rows_before_flush} rows; latency bound not honoured"
-        );
+        let rows_before_flush = first_flush_after.expect("");
+        assert!(rows_before_flush <= 4);
         assert!(rows_before_flush < 1_000_000);
     }
 

@@ -4611,9 +4611,9 @@ mod tests {
                 true
             });
             let summary = manager.resident_summary();
-            assert_eq!(summary.kinds, kinds, "{step}");
-            assert_eq!(summary.cross_refs, cross_refs, "{step}");
-            assert_eq!(summary.visited != 0, visits, "{step}");
+            assert_eq!(summary.kinds, kinds);
+            assert_eq!(summary.cross_refs, cross_refs);
+            assert_eq!(summary.visited != 0, visits);
             cross_refs
         };
 
@@ -4655,11 +4655,7 @@ mod tests {
         for row in 1..=25 {
             hints.remember(id(row), id(row + 100), 10);
             for recent in row.saturating_sub(4).max(1)..=row {
-                assert_eq!(
-                    hints.get(id(recent)),
-                    Some(id(recent + 100)),
-                    "row {recent}"
-                );
+                assert_eq!(hints.get(id(recent)), Some(id(recent + 100)));
             }
             assert!(hints.newer.len() + hints.older.len() <= 10);
         }
@@ -4806,7 +4802,7 @@ mod tests {
         assert_eq!(
             seen,
             Some(true),
-            "the confirmation was lost: {}",
+            "{}",
             manager.backing_delta_refusal(7, 8).reason()
         );
         manager.remember_backing_delete(EntityId::new(3));
@@ -4861,7 +4857,7 @@ mod tests {
                 let blocked = std::thread::spawn(move || {
                     writer.try_with_unshared_backing_delta(7, 8, |_| ((), None))
                 });
-                assert!(blocked.join().expect("writer").is_none());
+                assert!(blocked.join().expect("").is_none());
                 drop(base);
                 assert!(manager
                     .try_with_unshared_backing_delta(7, 8, |_| ((), None))
@@ -4874,11 +4870,11 @@ mod tests {
                 let manager = Arc::clone(&manager);
                 std::thread::spawn(move || {
                     let _base = manager.backing.read();
-                    reading.send(()).expect("announce");
+                    reading.send(()).expect("");
                     std::thread::sleep(scan);
                 })
             };
-            started.recv().expect("reader holds the base");
+            started.recv().expect("");
             let applied = manager.try_with_unshared_backing_delta(7, 8, |_| ((), None));
             assert_eq!(
                 applied.is_some(),
@@ -4886,7 +4882,7 @@ mod tests {
                 "{rows} rows: {}",
                 manager.backing_delta_refusal(7, 8).reason()
             );
-            reader.join().expect("reader");
+            reader.join().expect("");
         }
     }
 
@@ -4907,7 +4903,7 @@ mod tests {
                     ..Default::default()
                 });
                 manager.restore_snapshot_row_layout(&mut entity);
-                let row = entity.data.as_row().expect("row");
+                let row = entity.data.as_row().expect("");
                 assert_eq!(row.get_field(&field), Some(&Value::Integer(id as i64)));
                 assert_eq!(row.get_field("id"), Some(&Value::Integer(id as i64)));
                 assert_eq!(
@@ -4915,7 +4911,7 @@ mod tests {
                     collection.starts_with("red_") || id > 16
                 );
             }
-            assert_eq!(manager.count(), 0, "a projection never adopts payloads");
+            assert_eq!(manager.count(), 0);
             assert_eq!(manager.identity_counters(), identities);
             assert_eq!(
                 manager.recovery_row_schemas.read().len(),
@@ -4955,7 +4951,7 @@ mod tests {
             [20, 30]
         );
         let EntityData::Row(row) = &page[0].data else {
-            panic!("row")
+            panic!()
         };
         assert_eq!(row.get_field("id"), Some(&Value::Integer(20)));
         manager.delete(EntityId::new(30)).unwrap();
@@ -4992,16 +4988,16 @@ mod tests {
             lookup_version(1, "changed", 3, 12),
             lookup_version(2, "deleted", 3, 7),
         ] {
-            manager.insert(entity).expect("old version");
+            manager.insert(entity).expect("");
         }
-        manager.force_seal().expect("seal old versions");
+        manager.force_seal().expect("");
         for entity in [
             lookup_version(3, "changed", 12, 0),
             lookup_version(4, "pending", 4, 0),
             lookup_version(5, "own", 15, 0),
             lookup_version(6, "live", 3, 0),
         ] {
-            manager.insert(entity).expect("new version");
+            manager.insert(entity).expect("");
         }
         std::thread::spawn(move || {
             let snapshot = SnapshotContext {
@@ -5028,8 +5024,7 @@ mod tests {
                         .map(|entity| entity.id);
                     assert_eq!(
                         manager.project_key_entity(key, snapshot, true, |entity| entity.id),
-                        expected,
-                        "key={key}"
+                        expected
                     );
                 }
             }
@@ -5046,7 +5041,7 @@ mod tests {
                 .is_none());
         })
         .join()
-        .expect("snapshot worker");
+        .expect("");
     }
 
     #[test]
@@ -5058,10 +5053,10 @@ mod tests {
                     .map(|id| lookup_version(id, &format!("key-{id}"), 1, 0))
                     .collect(),
             )
-            .expect("rows");
-        manager.force_seal().expect("seal");
+            .expect("");
+        manager.force_seal().expect("");
         for id in 1..=4 {
-            manager.delete(EntityId::new(id)).expect("delete");
+            manager.delete(EntityId::new(id)).expect("");
         }
         assert!(manager.pressure_consolidation_tick());
         drain_maintenance(&manager);
@@ -5086,11 +5081,11 @@ mod tests {
         };
         manager
             .bulk_insert(vec![row(8, "eight"), row(2, "sealed-two"), row(5, "five")])
-            .expect("sealed rows");
-        manager.force_seal().expect("seal");
+            .expect("");
+        manager.force_seal().expect("");
         manager
             .bulk_insert(vec![row(7, "seven"), row(2, "growing-two"), row(1, "one")])
-            .expect("growing rows");
+            .expect("");
 
         let mut expected = manager.query_all(|_| true);
         expected.sort_by_key(|entity| entity.id.raw());
@@ -5107,21 +5102,12 @@ mod tests {
         let mut actual = Vec::new();
         manager.for_each_entity_in_id_order(|entity| {
             assert!(stored_addresses.contains(&(entity as *const UnifiedEntity as usize)));
-            assert!(
-                manager.growing.try_write().is_some(),
-                "topology guard retained"
-            );
-            assert!(
-                manager.sealed.try_write().is_some(),
-                "topology guard retained"
-            );
+            assert!(manager.growing.try_write().is_some());
+            assert!(manager.sealed.try_write().is_some());
             actual.push(format!("{entity:?}"));
             true
         });
-        assert_eq!(
-            actual, expected,
-            "equal IDs retain their original segment order"
-        );
+        assert_eq!(actual, expected);
     }
 
     #[test]
@@ -5135,9 +5121,9 @@ mod tests {
                     id,
                     vec![Value::Integer(id as i64)],
                 ))
-                .expect("row");
+                .expect("");
         }
-        let source = manager.growing.read().as_ref().expect("source").clone();
+        let source = manager.growing.read().as_ref().expect("").clone();
         let handles = Arc::strong_count(&source);
         let mut seen = Vec::new();
         manager.for_each_entity_in_id_order(|entity| {
@@ -5146,10 +5132,7 @@ mod tests {
         });
         assert_eq!(seen, vec![1]);
         assert_eq!(Arc::strong_count(&source), handles);
-        assert!(
-            source.try_write().is_some(),
-            "segment guard retained after early stop"
-        );
+        assert!(source.try_write().is_some());
     }
 
     #[test]
@@ -5175,12 +5158,12 @@ mod tests {
                         })
                         .collect(),
                 )
-                .expect("batch");
+                .expect("");
             if part < 2 {
-                manager.force_seal().expect("seal");
+                manager.force_seal().expect("");
             }
         }
-        let original_growing = manager.growing.read().as_ref().expect("growing").clone();
+        let original_growing = manager.growing.read().as_ref().expect("").clone();
         let mut changed = false;
         let mut seen = Vec::new();
         assert!(manager.scan_batches(
@@ -5188,44 +5171,32 @@ mod tests {
             || true,
             |batch| {
                 assert!(batch.len() <= super::super::segment::SCAN_BATCH_SIZE);
-                assert!(
-                    manager.growing.try_write().is_some(),
-                    "consumer holds no topology guard"
-                );
-                assert!(
-                    original_growing.try_write().is_some(),
-                    "consumer holds no segment guard"
-                );
+                assert!(manager.growing.try_write().is_some());
+                assert!(original_growing.try_write().is_some());
                 for entity in batch {
-                    assert!(manager.get(entity.id).is_some(), "reentrant storage lookup");
+                    assert!(manager.get(entity.id).is_some());
                     seen.push(entity.id.raw());
                 }
                 if !changed {
                     changed = true;
-                    manager.force_seal().expect("seal during scan");
+                    manager.force_seal().expect("");
                     manager
                         .insert(UnifiedEntity::vector(
                             EntityId::new(5000),
                             "vectors",
                             vec![1.0, 0.0],
                         ))
-                        .expect("new write");
+                        .expect("");
                     drain_maintenance(&manager);
                     assert!(manager.stats().consolidation.runs_completed > 0);
-                    assert!(manager
-                        .delete(EntityId::new(1))
-                        .expect("delete after source retirement"));
+                    assert!(manager.delete(EntityId::new(1)).expect(""));
                     assert!(manager.get(EntityId::new(1)).is_none());
                 }
                 true
             }
         ));
         seen.sort_unstable();
-        assert_eq!(
-            seen,
-            (2..=900).collect::<Vec<_>>(),
-            "no duplicate, missing or late candidates"
-        );
+        assert_eq!(seen, (2..=900).collect::<Vec<_>>());
         let mut after = Vec::new();
         assert!(manager.scan_batches(
             None,
@@ -5238,7 +5209,7 @@ mod tests {
         after.sort_unstable();
         let mut expected: Vec<_> = (2..=900).collect();
         expected.push(5000);
-        assert_eq!(after, expected, "adopted entities have scan positions");
+        assert_eq!(after, expected);
     }
 
     #[test]
@@ -5258,15 +5229,13 @@ mod tests {
                     entity
                 });
                 if bulk {
-                    manager
-                        .bulk_insert(entities.into())
-                        .expect("initial versions");
+                    manager.bulk_insert(entities.into()).expect("");
                 } else {
                     for entity in entities {
-                        manager.insert(entity).expect("initial version");
+                        manager.insert(entity).expect("");
                     }
                 }
-                manager.force_seal().expect("seal source");
+                manager.force_seal().expect("");
             }
             let snapshot = SnapshotContext {
                 branch: None,
@@ -5294,19 +5263,16 @@ mod tests {
                             assert!(manager.stats().consolidation.runs_completed > 0);
                         }
                         for (id, xmax) in [(3, 8), (4, 12)] {
-                            let mut entity =
-                                manager.get(EntityId::new(id)).expect("retained version");
+                            let mut entity = manager.get(EntityId::new(id)).expect("");
                             entity.set_xmax(xmax);
-                            manager
-                                .update(entity)
-                                .expect("update after source retirement");
+                            manager.update(entity).expect("");
                         }
                     }
                     true
                 }
             ));
             seen.sort_unstable();
-            assert_eq!(seen, vec![1, 2, 4], "snapshot uses authoritative xmax");
+            assert_eq!(seen, vec![1, 2, 4]);
             let mut again = Vec::new();
             assert!(manager.scan_batches(
                 Some(&snapshot),
@@ -5317,11 +5283,7 @@ mod tests {
                 }
             ));
             again.sort_unstable();
-            assert_eq!(
-                again,
-                vec![1, 2, 4],
-                "old slots do not duplicate relocated versions"
-            );
+            assert_eq!(again, vec![1, 2, 4]);
             let mut current = Vec::new();
             assert!(manager.scan_batches(
                 None,
@@ -5332,11 +5294,7 @@ mod tests {
                 }
             ));
             current.sort_unstable();
-            assert_eq!(
-                current,
-                vec![1, 2],
-                "current view excludes both deleted versions"
-            );
+            assert_eq!(current, vec![1, 2]);
         }
     }
 
@@ -5346,13 +5304,13 @@ mod tests {
         let vector = |id| UnifiedEntity::vector(EntityId::new(id), "mixed", vec![1.0]);
         manager
             .bulk_insert((1..=300).map(vector).collect())
-            .expect("flat");
-        manager.insert(vector(500)).expect("hash insert");
+            .expect("");
+        manager.insert(vector(500)).expect("");
         manager
             .bulk_insert(vec![vector(502), vector(505)])
-            .expect("gapped bulk");
-        manager.delete(EntityId::new(2)).expect("flat delete");
-        manager.delete(EntityId::new(505)).expect("hash delete");
+            .expect("");
+        manager.delete(EntityId::new(2)).expect("");
+        manager.delete(EntityId::new(505)).expect("");
         let mut changed = false;
         let mut seen = Vec::new();
         assert!(manager.scan_batches(
@@ -5362,9 +5320,7 @@ mod tests {
                 seen.extend(batch.iter().map(|entity| entity.id.raw()));
                 if !changed {
                     changed = true;
-                    manager
-                        .insert(vector(700))
-                        .expect("append after cursor boundary");
+                    manager.insert(vector(700)).expect("");
                     manager
                         .update(UnifiedEntity::graph_node(
                             EntityId::new(500),
@@ -5372,7 +5328,7 @@ mod tests {
                             "Node",
                             HashMap::new(),
                         ))
-                        .expect("structural update");
+                        .expect("");
                 }
                 true
             }
@@ -5393,8 +5349,8 @@ mod tests {
             entity.set_xmax(xmax);
             entities.push(entity);
         }
-        manager.bulk_insert(entities).expect("versions");
-        manager.force_seal().expect("seal");
+        manager.bulk_insert(entities).expect("");
+        manager.force_seal().expect("");
         let snapshot = SnapshotContext {
             branch: None,
             snapshot: Snapshot {
@@ -5420,7 +5376,7 @@ mod tests {
                 true
             }
         ));
-        assert_eq!(callbacks, 0, "a stopped batch is not consumed");
+        assert_eq!(callbacks, 0);
         for (view, expected) in [(Some(&snapshot), vec![1, 3, 4]), (None, vec![2, 3])] {
             let mut seen = Vec::new();
             assert!(manager.scan_batches(
@@ -5461,8 +5417,8 @@ mod tests {
                     .map(|id| UnifiedEntity::vector(EntityId::new(id), "mixed", vec![]))
                     .collect(),
             )
-            .expect("vector-only segment");
-        manager.force_seal().expect("seal vectors");
+            .expect("");
+        manager.force_seal().expect("");
         let mut old =
             UnifiedEntity::graph_node(EntityId::new(200), "mixed", "person", Default::default());
         old.set_xmin(3);
@@ -5478,10 +5434,8 @@ mod tests {
             1.0,
             Default::default(),
         );
-        manager
-            .bulk_insert(vec![old, new, edge])
-            .expect("physical graph versions");
-        manager.force_seal().expect("seal graph");
+        manager.bulk_insert(vec![old, new, edge]).expect("");
+        manager.force_seal().expect("");
         manager
             .insert(UnifiedEntity::graph_node(
                 EntityId::new(203),
@@ -5489,7 +5443,7 @@ mod tests {
                 "person",
                 Default::default(),
             ))
-            .expect("growing node");
+            .expect("");
         let snapshot = SnapshotContext {
             branch: None,
             snapshot: Snapshot {
@@ -5574,13 +5528,10 @@ mod tests {
                     false
                 },
             );
-            assert_eq!(
-                visits, 1,
-                "early termination must also stop subsequent segments"
-            );
+            assert_eq!(visits, 1);
         })
         .join()
-        .expect("snapshot worker");
+        .expect("");
     }
 
     #[test]
@@ -5645,11 +5596,7 @@ mod tests {
 
         for (index, (name, _, _, expected_visible)) in cases.iter().enumerate() {
             let row_id = index as u64 + 1;
-            assert_eq!(
-                visible_row_ids.contains(&row_id),
-                *expected_visible,
-                "{name} visibility mismatch"
-            );
+            assert_eq!(visible_row_ids.contains(&row_id), *expected_visible);
         }
     }
 
@@ -5676,11 +5623,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            rows,
-            vec![1],
-            "frameless scan must hide superseded versions"
-        );
+        assert_eq!(rows, vec![1]);
     }
 
     #[test]
@@ -5773,7 +5716,7 @@ mod tests {
                 vec![Value::Integer(value)],
                 vec!["ts".into()],
             ));
-            manager.insert(entity).expect("test row");
+            manager.insert(entity).expect("");
         }
         assert_eq!(manager.stats().sealed_count, 2);
         let project = |entity: &UnifiedEntity| match entity.data.as_row()?.get_field("ts")? {
@@ -5783,7 +5726,7 @@ mod tests {
         let (all, stats) = manager.scan_project_zoned_with_stats(None, &[], project);
         let (legacy, _) = manager.scan_zoned_with_stats(None, &[], |_| true);
         assert_eq!(all, legacy.iter().filter_map(project).collect::<Vec<_>>());
-        assert_eq!(all[0], 200, "growing segment first");
+        assert_eq!(all[0], 200);
         assert!(all[1..3].iter().all(|value| [10, 20].contains(value)));
         assert!(all[3..5].iter().all(|value| [100, 110].contains(value)));
         assert_eq!(stats.segments_total, 3);
@@ -5805,19 +5748,16 @@ mod tests {
         assert_eq!(stats.segments_scanned, 2);
         assert_eq!(stats.segments_pruned, 1);
         let (empty, _) = manager.scan_project_zoned_with_stats(None, &[], |_| None::<u64>);
-        assert!(empty.is_empty(), "projection may reject every candidate");
+        assert!(empty.is_empty());
 
         let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             manager.scan_project_zoned_with_stats(None, &[], |entity| {
                 let value = project(entity)?;
-                assert_ne!(value, 10, "injected projection worker failure");
+                assert_ne!(value, 10);
                 Some(value)
             })
         }));
-        assert!(
-            failure.is_err(),
-            "a failed worker must not return a successful partial scan"
-        );
+        assert!(failure.is_err());
     }
 
     #[test]
@@ -5836,14 +5776,14 @@ mod tests {
             let mut entity = UnifiedEntity::table_row(EntityId::new(id), "accounts", id, vec![]);
             entity.set_xmin(xmin);
             entity.set_xmax(xmax);
-            manager.insert(entity).expect("versioned test row");
+            manager.insert(entity).expect("");
         }
         let mut hidden = UnifiedEntity::table_row(EntityId::new(6), "accounts", 6, vec![]);
         hidden.data = EntityData::Row(RowData::with_names(
             vec![Value::text("pending")],
             vec!["__moderation_status".into()],
         ));
-        manager.insert(hidden).expect("moderated row");
+        manager.insert(hidden).expect("");
         assert_eq!(manager.stats().sealed_count, 2);
         let snapshot = SnapshotContext {
             branch: None,
@@ -5862,11 +5802,8 @@ mod tests {
                 let called = std::sync::Mutex::new(Vec::new());
                 let (rows, stats) = manager.scan_project_zoned_with_stats(view, &[], |entity| {
                     let id = entity.id.raw();
-                    assert!(
-                        expected.contains(&id),
-                        "invisible entity reached projection: {id}"
-                    );
-                    called.lock().expect("callback log").push(id);
+                    assert!(expected.contains(&id));
+                    called.lock().expect("").push(id);
                     Some(id)
                 });
                 let (legacy, _) = manager.scan_zoned_with_stats(view, &[], |_| true);
@@ -5877,18 +5814,18 @@ mod tests {
                         .map(|entity| entity.id.raw())
                         .collect::<Vec<_>>()
                 );
-                assert_eq!(rows[0], 5, "visible growing row first");
-                let mut called = called.into_inner().expect("callback log");
+                assert_eq!(rows[0], 5);
+                let mut called = called.into_inner().expect("");
                 called.sort_unstable();
                 let mut expected = expected;
                 expected.sort_unstable();
-                assert_eq!(called, expected, "each visible row projected exactly once");
+                assert_eq!(called, expected);
                 assert_eq!(stats.segments_total, 3);
                 assert_eq!(stats.segments_scanned, 3);
             }
         })
         .join()
-        .expect("projected scan worker");
+        .expect("");
     }
 
     #[test]
@@ -5991,11 +5928,7 @@ mod tests {
                     manager.set_metadata(id, meta).unwrap();
                 })
             };
-            assert_eq!(
-                finished.recv_timeout(Duration::from_secs(20)),
-                Ok(true),
-                "sealed={sealed}: the scan callback and the queued writer wait for each other"
-            );
+            assert_eq!(finished.recv_timeout(Duration::from_secs(20)), Ok(true));
             scan.join().unwrap();
             writer.join().unwrap();
             assert!(manager.get_metadata(id).unwrap().has("os"));
@@ -6042,11 +5975,7 @@ mod tests {
                 manager.set_metadata(id, meta).unwrap();
             })
         };
-        assert_eq!(
-            finished.recv_timeout(Duration::from_secs(20)),
-            Ok(settled),
-            "the sample taken inside the scan and the queued writer wait for each other"
-        );
+        assert_eq!(finished.recv_timeout(Duration::from_secs(20)), Ok(settled));
         scan.join().unwrap();
         writer.join().unwrap();
         let last = manager.resident_bytes();
@@ -6062,13 +5991,11 @@ mod tests {
                     .unwrap();
             })
         };
-        let (bytes, waited) = result
-            .recv_timeout(Duration::from_secs(20))
-            .expect("the sample waited for the segment's writer");
+        let (bytes, waited) = result.recv_timeout(Duration::from_secs(20)).expect("");
         drop(held);
         sampler.join().unwrap();
         assert_eq!(bytes, last);
-        assert!(waited < Duration::from_secs(5), "waited {waited:?}");
+        assert!(waited < Duration::from_secs(5));
     }
 
     #[test]
@@ -6103,25 +6030,20 @@ mod tests {
         first.created_at = 10;
         let mut second = UnifiedEntity::table_row(EntityId::new(2), "sessions", 2, vec![]);
         second.created_at = 20;
-        manager.insert(first).expect("first session");
-        manager.insert(second).expect("second session");
+        manager.insert(first).expect("");
+        manager.insert(second).expect("");
 
         let mut relative = Metadata::new();
         relative.set("_ttl_ms", MetadataValue::Int(5_000));
-        manager
-            .set_metadata(EntityId::new(1), relative)
-            .expect("relative TTL");
+        manager.set_metadata(EntityId::new(1), relative).expect("");
         let mut absolute = Metadata::new();
         absolute.set("_expires_at", MetadataValue::Timestamp(30_000));
-        manager
-            .set_metadata(EntityId::new(2), absolute)
-            .expect("absolute expiry");
+        manager.set_metadata(EntityId::new(2), absolute).expect("");
 
         assert_eq!(manager.scheduled_metadata_expiry_count(), 2);
         assert_eq!(
             manager.expired_metadata_ids(30_000, 1),
-            vec![EntityId::new(1)],
-            "the deadline index must stop at the requested batch"
+            vec![EntityId::new(1)]
         );
         assert_eq!(
             manager.expired_metadata_ids(30_000, 2),
@@ -6130,16 +6052,13 @@ mod tests {
 
         let mut postponed = Metadata::new();
         postponed.set("_expires_at", MetadataValue::Timestamp(60_000));
-        manager
-            .set_metadata(EntityId::new(1), postponed)
-            .expect("postpone expiry");
+        manager.set_metadata(EntityId::new(1), postponed).expect("");
         assert_eq!(
             manager.expired_metadata_ids(30_000, 2),
-            vec![EntityId::new(2)],
-            "metadata replacement must remove the stale deadline"
+            vec![EntityId::new(2)]
         );
 
-        assert!(manager.delete(EntityId::new(2)).expect("delete session"));
+        assert!(manager.delete(EntityId::new(2)).expect(""));
         assert!(manager
             .expired_metadata_ids(u64::MAX, 2)
             .contains(&EntityId::new(1)));
@@ -6159,8 +6078,7 @@ mod tests {
         anchored.set("_expires_at", MetadataValue::Timestamp(1_700_000_001_942));
         assert_eq!(
             metadata_expiry_deadline_ms(&entity, &anchored),
-            Some(1_700_000_001_942),
-            "authoritative _expires_at must never be clamped down by whole-second created_at * 1000 + _ttl_ms"
+            Some(1_700_000_001_942)
         );
         let mut legacy_ms = Metadata::new();
         legacy_ms.set("_ttl_ms", MetadataValue::Int(1_000));
@@ -6182,10 +6100,10 @@ mod tests {
         let manager = SegmentManager::new("kv_paged_ttl");
         for i in 1u64..=5 {
             let entity = UnifiedEntity::table_row(EntityId::new(i), "kv_paged_ttl", i, vec![]);
-            manager.insert(entity).expect("insert");
+            manager.insert(entity).expect("");
             let mut meta = Metadata::new();
             meta.set("_expires_at", MetadataValue::Timestamp(1_000 + i * 10));
-            manager.set_metadata(EntityId::new(i), meta).expect("meta");
+            manager.set_metadata(EntityId::new(i), meta).expect("");
         }
         let first = manager.expired_metadata_entries_after(2_000, None, 2);
         assert_eq!(
@@ -6216,10 +6134,8 @@ mod tests {
         let mut entity = UnifiedEntity::table_row(EntityId::new(1), "b95_ttl_unit", 1, vec![]);
         let mut meta = Metadata::new();
         meta.set("_expires_at", MetadataValue::Int(1_000));
-        manager.insert(entity.clone()).expect("insert entity");
-        manager
-            .set_metadata(entity.id, meta.clone())
-            .expect("set expiry metadata");
+        manager.insert(entity.clone()).expect("");
+        manager.set_metadata(entity.id, meta.clone()).expect("");
         assert_eq!(manager.scheduled_metadata_expiry_count(), 1);
         assert!(manager.has_any_metadata_expiry_versions());
         manager.remove_metadata_expiry_batch(&[EntityId::new(1)]);
@@ -6291,8 +6207,8 @@ mod tests {
                 )
             })
             .collect();
-        let ids = manager.bulk_insert(entities).expect("bulk insert");
-        manager.force_seal().expect("seal");
+        let ids = manager.bulk_insert(entities).expect("");
+        manager.force_seal().expect("");
         ids
     }
 
@@ -6309,9 +6225,9 @@ mod tests {
     fn drain_maintenance(manager: &SegmentManager) -> usize {
         let mut ticks = 0;
         while manager.consolidation.read().is_some() || ticks == 0 {
-            manager.run_maintenance().expect("maintenance");
+            manager.run_maintenance().expect("");
             ticks += 1;
-            assert!(ticks < 1_000, "consolidation failed to converge");
+            assert!(ticks < 1_000);
         }
         ticks
     }
@@ -6321,16 +6237,16 @@ mod tests {
         let row = |id| UnifiedEntity::table_row(EntityId::new(id), "users", id, vec![]);
         let mut adopted = row(1);
         adopted.sequence_id = 999;
-        manager.restore_snapshot_entity(adopted).expect("restore");
-        manager.force_seal().expect("seal");
+        manager.restore_snapshot_entity(adopted).expect("");
+        manager.force_seal().expect("");
         if create_successor_first {
             manager.get_or_create_growing();
         }
 
-        let mut changed = manager.get(EntityId::new(1)).expect("sealed row");
+        let mut changed = manager.get(EntityId::new(1)).expect("");
         changed.updated_at += 1;
-        manager.update(changed).expect("change sealed row");
-        manager.insert(row(2)).expect("insert after seal");
+        manager.update(changed).expect("");
+        manager.insert(row(2)).expect("");
         let first = manager.reserve_sequence_range(3);
         let batch = (3..=5)
             .map(|id| {
@@ -6339,22 +6255,16 @@ mod tests {
                 next
             })
             .collect();
-        manager
-            .bulk_insert_preserving_sequence(batch)
-            .expect("insert reserved batch");
+        manager.bulk_insert_preserving_sequence(batch).expect("");
         let sequences: Vec<_> = (1..=5)
-            .map(|id| manager.get(EntityId::new(id)).expect("row").sequence_id)
+            .map(|id| manager.get(EntityId::new(id)).expect("").sequence_id)
             .collect();
         assert_eq!(
             manager.with_growing_read(|segment| segment.contains(EntityId::new(1))),
-            Some(false),
-            "the changed row must stay sealed"
+            Some(false)
         );
         assert_eq!(sequences[0], 999);
-        assert!(
-            sequences.windows(2).all(|pair| pair[0] < pair[1]),
-            "reused a sequence after seal: {sequences:?}"
-        );
+        assert!(sequences.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(&sequences[2..], &[first, first + 1, first + 2]);
     }
 
@@ -6372,9 +6282,9 @@ mod tests {
         let manager = SegmentManager::new("users");
         for id in 1..=5 {
             let row = UnifiedEntity::table_row(EntityId::new(id), "users", id, vec![]);
-            manager.insert(row).expect("insert");
+            manager.insert(row).expect("");
             if id % 2 == 0 {
-                manager.force_seal().expect("seal");
+                manager.force_seal().expect("");
             }
         }
         manager
@@ -6419,14 +6329,14 @@ mod tests {
                             scope.spawn(|| {
                                 let id = EntityId::new(4);
                                 if change == "stamp" {
-                                    let mut row = manager.get(id).expect("row 4");
+                                    let mut row = manager.get(id).expect("");
                                     row.set_xmax(9);
-                                    manager.update(row).expect("update");
+                                    manager.update(row).expect("");
                                 } else {
                                     let mut metadata = Metadata::new();
                                     metadata
                                         .set("note", super::super::metadata::MetadataValue::Int(1));
-                                    manager.set_metadata(id, metadata).expect("metadata");
+                                    manager.set_metadata(id, metadata).expect("");
                                 }
                             });
                         });
@@ -6434,9 +6344,9 @@ mod tests {
                     seen.push(row.id.raw());
                 });
                 seen.sort_unstable();
-                assert_eq!(seen, [1, 2, 3, 4, 5], "{change}");
+                assert_eq!(seen, [1, 2, 3, 4, 5]);
                 assert_eq!(manager.count(), 5);
-                let row = manager.get(EntityId::new(4)).expect("row 4");
+                let row = manager.get(EntityId::new(4)).expect("");
                 assert_eq!(row.xmax, if change == "stamp" { 9 } else { 0 });
                 let metadata = manager.get_metadata(EntityId::new(4));
                 assert_eq!(
@@ -6466,10 +6376,10 @@ mod tests {
                 .recv_timeout(std::time::Duration::from_millis(500))
                 .is_ok()
             {
-                sealed.push(manager.growing.write().take().expect("growing segment"));
+                sealed.push(manager.growing.write().take().expect(""));
             }
             drop(sealed);
-            let mut seen = reader.join().expect("reader");
+            let mut seen = reader.join().expect("");
             seen.sort_unstable();
             assert_eq!(seen, [1, 2, 3, 4, 5]);
         });
@@ -6489,22 +6399,22 @@ mod tests {
             );
             let mut ids = seal_bulk_segment(&manager, 5);
             ids.extend(seal_bulk_segment(&manager, 5));
-            manager.run_maintenance().expect("first tick");
+            manager.run_maintenance().expect("");
             assert_eq!(manager.consolidation_progress(), Some(6));
             for position in [1, 8] {
-                let mut row = manager.get(ids[position]).expect("row");
+                let mut row = manager.get(ids[position]).expect("");
                 row.set_xmax(9);
-                manager.update(row).expect("stamp");
-                let mut row = manager.get(ids[position + 1]).expect("row");
+                manager.update(row).expect("");
+                let mut row = manager.get(ids[position + 1]).expect("");
                 row.data = EntityData::Row(RowData::new(vec![Value::Integer(-1)]));
                 let mut metadata = Metadata::new();
                 metadata.set("note", super::super::metadata::MetadataValue::Int(1));
                 manager
                     .update_with_metadata(row, Some(&metadata))
-                    .expect("replace");
+                    .expect("");
             }
-            assert!(manager.delete(ids[3]).expect("delete"));
-            assert!(manager.delete(ids[7]).expect("delete"));
+            assert!(manager.delete(ids[3]).expect(""));
+            assert!(manager.delete(ids[7]).expect(""));
             let state = || {
                 let mut rows: Vec<_> = manager
                     .query_all(|_| true)
@@ -6526,7 +6436,7 @@ mod tests {
 
             drain_maintenance(&manager);
             assert_eq!(manager.stats().consolidation.runs_completed, 1);
-            assert_eq!(state(), before, "tracking: {track_checkpoint_mutations}");
+            assert_eq!(state(), before);
             assert_eq!(manager.count(), 8);
         }
     }
@@ -6538,13 +6448,13 @@ mod tests {
             |id| UnifiedEntity::graph_node(EntityId::new(id), "graph", "node", HashMap::new());
         manager
             .bulk_insert((1..=1024).map(node).collect())
-            .expect("nodes");
+            .expect("");
         let mut hidden = node(1025);
         hidden.set_xmax(5);
-        manager.insert(hidden).expect("hidden version");
+        manager.insert(hidden).expect("");
         manager
             .insert(UnifiedEntity::vector(EntityId::new(1026), "graph", vec![]))
-            .expect("mixed kind");
+            .expect("");
         let mut work = 0;
         let mut delivered = 0;
         assert!(!manager.scan_graph_batches(
@@ -6559,20 +6469,20 @@ mod tests {
                 true
             }
         ));
-        assert_eq!(delivered, 0, "cancelled partial batch must not escape");
+        assert_eq!(delivered, 0);
         let mut seen = Vec::new();
         assert!(manager.scan_graph_batches(None, GraphEntityKind::Node, || true, |batch| {
             assert!(batch.len() <= super::super::segment::SCAN_BATCH_SIZE);
-            assert!(manager.growing.try_write().is_some(), "no topology guard");
-            assert!(manager.sealed.try_write().is_some(), "no sealed guard");
+            assert!(manager.growing.try_write().is_some());
+            assert!(manager.sealed.try_write().is_some());
             if seen.is_empty() {
-                manager.force_seal().expect("seal during delivery");
-                manager.insert(node(2000)).expect("append beyond captured boundary");
+                manager.force_seal().expect("");
+                manager.insert(node(2000)).expect("");
                 let mut updated = node(900);
                 if let EntityKind::GraphNode(node) = &mut updated.kind {
                     node.label = "updated".into();
                 }
-                manager.update(updated).expect("update unread candidate");
+                manager.update(updated).expect("");
             }
             for entity in batch {
                 if entity.id.raw() == 900 {
@@ -6603,10 +6513,10 @@ mod tests {
                     })
                     .collect(),
             )
-            .expect("edges");
-        manager.force_seal().expect("seal");
+            .expect("");
+        manager.force_seal().expect("");
         for id in ids.iter().take(300) {
-            manager.delete(*id).expect("fragment source");
+            manager.delete(*id).expect("");
         }
         let source = Arc::downgrade(&manager.sealed.read()[0]);
         let mut seen = Vec::new();
@@ -6617,36 +6527,30 @@ mod tests {
             |bytes| { metadata_bytes += bytes; Ok::<_, ()>(()) },
             |batch| {
                 assert!(batch.len() <= super::super::segment::SCAN_BATCH_SIZE);
-                assert!(manager.growing.try_write().is_some(), "no growing topology guard");
-                assert!(manager.sealed.try_write().is_some(), "no sealed topology guard");
-                assert!(source.upgrade().expect("source pinned").try_write().is_some(), "no source guard");
+                assert!(manager.growing.try_write().is_some());
+                assert!(manager.sealed.try_write().is_some());
+                assert!(source.upgrade().expect("").try_write().is_some());
                 if !changed {
                     changed = true;
                     drain_maintenance(&manager);
                     assert!(manager.stats().consolidation.runs_completed > 0);
-                    assert!(source.upgrade().is_some(), "retired cursor source remains pinned");
-                    let mut updated = manager.get(EntityId::new(1024)).expect("future edge");
+                    assert!(source.upgrade().is_some());
+                    let mut updated = manager.get(EntityId::new(1024)).expect("");
                     if let EntityKind::GraphEdge(edge) = &mut updated.kind { edge.weight = 2000; }
-                    manager.update(updated).expect("update authoritative merged copy");
+                    manager.update(updated).expect("");
                 }
                 for id in batch {
-                    let entity = manager.get(*id).expect("hydrate current manager");
+                    let entity = manager.get(*id).expect("");
                     if id.raw() == 1024 {
                         assert!(matches!(&entity.kind, EntityKind::GraphEdge(edge) if edge.weight == 2000));
                     }
                     seen.push(id.raw());
                 }
                 Ok(true)
-            }).expect("cursor"));
+            }).expect(""));
         assert_eq!(seen, (301..=1024).collect::<Vec<_>>());
-        assert!(
-            source.upgrade().is_none(),
-            "finished cursor releases retired source"
-        );
-        assert!(
-            metadata_bytes < 4096,
-            "fixed ID buffer plus source handles: {metadata_bytes}"
-        );
+        assert!(source.upgrade().is_none());
+        assert!(metadata_bytes < 4096);
     }
 
     #[test]
@@ -6667,7 +6571,7 @@ mod tests {
                     })
                     .collect(),
             )
-            .expect("edges");
+            .expect("");
         let mut delivered = 0;
         let denied = manager.visit_graph_index_batches(
             GraphEntityKind::Edge,
@@ -6696,11 +6600,8 @@ mod tests {
                     Ok(true)
                 }
             )
-            .expect("cancelled cursor"));
-        assert_eq!(
-            delivered, 0,
-            "cancelled partial batch cannot reach consumer"
-        );
+            .expect(""));
+        assert_eq!(delivered, 0);
         assert!(!manager
             .visit_graph_index_batches(
                 GraphEntityKind::Edge,
@@ -6712,7 +6613,7 @@ mod tests {
                     Ok(false)
                 }
             )
-            .expect("consumer stop"));
+            .expect(""));
         assert_eq!(delivered, super::super::segment::SCAN_BATCH_SIZE);
     }
 
@@ -6721,7 +6622,7 @@ mod tests {
         let manager = consolidating_manager(CONSOLIDATION_ENTITIES_PER_TICK);
         let ids = seal_bulk_segment(&manager, 100);
         for id in ids.iter().take(40) {
-            manager.delete(*id).expect("delete before scan");
+            manager.delete(*id).expect("");
         }
         let source_bytes = manager.resident_bytes();
         let source = Arc::downgrade(&manager.sealed.read()[0]);
@@ -6735,7 +6636,7 @@ mod tests {
                     None,
                     || true,
                     |_| {
-                        ready.send(()).expect("signal captured cursor");
+                        ready.send(()).expect("");
                         let _ = resume.recv();
                         true
                     }
@@ -6747,32 +6648,19 @@ mod tests {
             for _ in 0..2 {
                 waiting
                     .recv_timeout(std::time::Duration::from_secs(10))
-                    .expect("reader ready");
+                    .expect("");
             }
             drain_maintenance(&manager);
-            assert!(
-                source.upgrade().is_some(),
-                "both cursors pin the retired source"
-            );
+            assert!(source.upgrade().is_some());
             let active_bytes = manager.sealed.read()[0].read().resident_bytes();
             let held = manager.resident_bytes();
-            assert!(
-                held >= active_bytes + source_bytes,
-                "retired source remains resident"
-            );
-            release_first.send(()).expect("release first reader");
-            first.join().expect("first reader");
-            assert_eq!(
-                manager.resident_bytes(),
-                held,
-                "one reader still pins the source"
-            );
-            release_last.send(()).expect("release last reader");
-            last.join().expect("last reader");
-            assert!(
-                source.upgrade().is_none(),
-                "accounting must not retain payloads"
-            );
+            assert!(held >= active_bytes + source_bytes);
+            release_first.send(()).expect("");
+            first.join().expect("");
+            assert_eq!(manager.resident_bytes(), held);
+            release_last.send(()).expect("");
+            last.join().expect("");
+            assert!(source.upgrade().is_none());
             assert_eq!(held - manager.resident_bytes(), source_bytes);
             assert_eq!(
                 manager.stats().total_memory_bytes as u64,
@@ -6796,20 +6684,16 @@ mod tests {
             match mode {
                 0 => {
                     for id in [10, 30, 20] {
-                        manager.insert(row(id)).expect("individual row");
+                        manager.insert(row(id)).expect("");
                     }
                 }
                 1 => {
-                    manager.insert(row(10)).expect("individual prefix");
-                    manager
-                        .bulk_insert(vec![row(30), row(31)])
-                        .expect("batch suffix");
+                    manager.insert(row(10)).expect("");
+                    manager.bulk_insert(vec![row(30), row(31)]).expect("");
                 }
                 _ => {
-                    manager
-                        .bulk_insert(vec![row(30), row(31)])
-                        .expect("batch prefix");
-                    manager.insert(row(10)).expect("individual suffix");
+                    manager.bulk_insert(vec![row(30), row(31)]).expect("");
+                    manager.insert(row(10)).expect("");
                 }
             }
             let mut cursor = manager.physical_scan_cursor();
@@ -6831,8 +6715,7 @@ mod tests {
                     vec![10, 20, 30]
                 } else {
                     vec![10, 30, 31]
-                },
-                "mode={mode}"
+                }
             );
         }
     }
@@ -6844,9 +6727,9 @@ mod tests {
             let row = |id| UnifiedEntity::table_row(EntityId::new(id), "users", id, Vec::new());
             manager
                 .bulk_insert((1..=2_000).map(row).collect())
-                .expect("rows");
+                .expect("");
             if sealed {
-                manager.seal_current().expect("seal");
+                manager.seal_current().expect("");
             }
             let mut maintenance = manager.physical_scan_cursor();
             let mut found = Vec::new();
@@ -6859,26 +6742,26 @@ mod tests {
                     batches += 1;
                     if batches == 1 {
                         for id in 1..=100 {
-                            manager.delete(EntityId::new(id)).expect("delete");
+                            manager.delete(EntityId::new(id)).expect("");
                         }
                         left = manager.compact_resident_tombstones(false);
                     }
                     true
                 },
             );
-            assert!(complete && batches > 1, "sealed={sealed}");
-            assert_eq!(found, (1..=2_000).collect::<Vec<_>>(), "sealed={sealed}");
-            assert_eq!(left, 1, "sealed={sealed}");
+            assert!(complete && batches > 1);
+            assert_eq!(found, (1..=2_000).collect::<Vec<_>>());
+            assert_eq!(left, 1);
             let before = manager.resident_bytes();
             assert!(manager.has_deleted_rows());
             assert_eq!(manager.compact_resident_tombstones(false), 0);
             assert!(!manager.has_deleted_rows());
-            assert!(manager.resident_bytes() < before, "sealed={sealed}");
+            assert!(manager.resident_bytes() < before);
             let mut left = HashSet::new();
             while !maintenance.finished() {
                 left.extend(manager.physical_scan_batch(&mut maintenance, &mut 10_000));
             }
-            assert_eq!(left.len(), 1_900, "sealed={sealed}");
+            assert_eq!(left.len(), 1_900);
         }
     }
 
@@ -6888,14 +6771,14 @@ mod tests {
         let row = |id| UnifiedEntity::table_row(EntityId::new(id), "users", id, Vec::new());
         manager
             .bulk_insert((1..=2_000).map(row).collect())
-            .expect("rows");
-        manager.seal_current().expect("seal");
+            .expect("");
+        manager.seal_current().expect("");
         manager
             .bulk_insert((2_001..=4_000).map(row).collect())
-            .expect("rows");
+            .expect("");
         manager
             .delete_batch(&[1, 2_001].map(EntityId::new))
-            .expect("delete");
+            .expect("");
         let mut batches = 0;
         std::thread::scope(|scope| {
             let mut vacuum = None;
@@ -6912,18 +6795,18 @@ mod tests {
                         manager.compact_resident_tombstones_within(wait, false)
                     }));
                     for id in 5_000..5_100 {
-                        manager.insert(row(id)).expect("insert");
+                        manager.insert(row(id)).expect("");
                         let old = EntityId::new(id - 2_990);
-                        assert!(manager.delete(old).expect("delete"));
+                        assert!(manager.delete(old).expect(""));
                         assert!(manager.get(EntityId::new(id)).is_some());
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     }
-                    assert!(!waiting.is_finished(), "VACUUM waits for the search");
+                    assert!(!waiting.is_finished());
                     true
                 },
             );
-            let vacuum = vacuum.expect("one batch at least");
-            assert_eq!(vacuum.join().expect("VACUUM"), 0);
+            let vacuum = vacuum.expect("");
+            assert_eq!(vacuum.join().expect(""), 0);
         });
         assert!(!manager.has_deleted_rows());
         assert_eq!(manager.count(), 4_000 - 2);
@@ -6936,9 +6819,9 @@ mod tests {
             let row = |id| UnifiedEntity::table_row(EntityId::new(id), "users", id, Vec::new());
             manager
                 .bulk_insert((1..=4_000).map(row).collect())
-                .expect("rows");
+                .expect("");
             if sealed {
-                manager.seal_current().expect("seal");
+                manager.seal_current().expect("");
             }
             let mut cleanup = manager.physical_scan_cursor();
             let mut passed = 0;
@@ -6946,7 +6829,7 @@ mod tests {
                 passed += manager.physical_scan_batch(&mut cleanup, &mut 1_000).len();
             }
             let deleted: Vec<_> = (1..=3_500).map(EntityId::new).collect();
-            manager.delete_batch(&deleted).expect("delete");
+            manager.delete_batch(&deleted).expect("");
             manager.compact_resident_tombstones(false);
 
             let mut left = HashSet::new();
@@ -6954,7 +6837,7 @@ mod tests {
                 left.extend(manager.physical_scan_batch(&mut cleanup, &mut 1_000));
             }
             let kept: HashSet<_> = (3_501..=4_000).map(EntityId::new).collect();
-            assert_eq!(left, kept, "sealed={sealed}");
+            assert_eq!(left, kept);
         }
     }
 
@@ -6966,7 +6849,7 @@ mod tests {
         let row = |id| UnifiedEntity::table_row(EntityId::new(id), "users", id, Vec::new());
         let ids = || (2..=8_001).filter(|id| id % 1_000 != 0).map(|id| id ^ 1);
         for id in ids() {
-            manager.restore_snapshot_entity(row(id)).expect("restore");
+            manager.restore_snapshot_entity(row(id)).expect("");
         }
         assert_eq!(manager.sealed.read().len(), 1);
         assert!(manager.sealed.read()[0].read().all_rows_flat());
@@ -6983,13 +6866,13 @@ mod tests {
         assert!(manager.get(EntityId::new(2_001)).is_none());
 
         let deleted: Vec<_> = ids().take(1_500).map(EntityId::new).collect();
-        manager.delete_batch(&deleted).expect("delete");
+        manager.delete_batch(&deleted).expect("");
         let before = manager.resident_bytes();
         manager.free_replayed_deletes();
         assert!(manager.resident_bytes() < before);
         assert_eq!(manager.count(), ids().count() - deleted.len());
         assert!(manager.get(deleted[0]).is_none());
-        let kept = EntityId::new(ids().nth(1_500).expect("row"));
+        let kept = EntityId::new(ids().nth(1_500).expect(""));
         assert!(manager.get(kept).is_some());
     }
 
@@ -7001,13 +6884,13 @@ mod tests {
         let row = |id| UnifiedEntity::table_row(EntityId::new(id), "users", id, Vec::new());
         for first in (1..=6_000).step_by(500) {
             let rows = (first..first + 500).map(row).collect();
-            manager.bulk_insert(rows).expect("insert");
+            manager.bulk_insert(rows).expect("");
         }
         let deleted: Vec<_> = (1..=6_000)
             .filter(|id| id % 2 == 0)
             .map(EntityId::new)
             .collect();
-        manager.delete_batch(&deleted).expect("delete");
+        manager.delete_batch(&deleted).expect("");
         assert_eq!(manager.compact_resident_tombstones(false), 0);
 
         let (growing, sealed) = manager.segments_at_once();
@@ -7020,11 +6903,11 @@ mod tests {
             assert_eq!(found, (id % 2 == 1).then_some(id));
         }
         for id in [6_001, 6_002, 6_010] {
-            manager.insert(row(id)).expect("insert");
+            manager.insert(row(id)).expect("");
         }
         manager
             .bulk_insert((6_020..6_030).map(row).collect())
-            .expect("insert");
+            .expect("");
         let mut seen = Vec::new();
         manager.for_each_entity(|row| {
             seen.push(row.id.raw());
@@ -7064,8 +6947,8 @@ mod tests {
                     for batch in 0..100 {
                         let first = writer * 100_000 + batch * 21 + 1;
                         let rows = (first..first + 20).map(row).collect();
-                        manager.bulk_insert(rows).expect("batch");
-                        manager.insert(row(first + 20)).expect("row");
+                        manager.bulk_insert(rows).expect("");
+                        manager.insert(row(first + 20)).expect("");
                     }
                 });
             }
@@ -7073,7 +6956,7 @@ mod tests {
         assert_eq!(manager.count(), 8 * 2_100);
         assert_eq!(live_ids(&manager).len(), 8 * 2_100);
         let (growing, sealed) = manager.segments_at_once();
-        assert!(sealed.len() >= 30, "{} segments", sealed.len());
+        assert!(sealed.len() >= 30);
         for segment in growing.iter().chain(sealed.iter()) {
             assert!(segment.read().live_entity_count() < 500 + 20 + 8);
         }
@@ -7081,13 +6964,9 @@ mod tests {
         let manager = new(false);
         for first in [1, 1_001, 2_001] {
             let rows = (first..first + 600).map(row).collect();
-            manager.bulk_insert(rows).expect("batch");
+            manager.bulk_insert(rows).expect("");
         }
-        assert_eq!(
-            manager.stats().sealed_count,
-            0,
-            "only where it is asked for"
-        );
+        assert_eq!(manager.stats().sealed_count, 0);
     }
 
     fn growing_tombstones_fixture() -> SegmentManager {
@@ -7105,9 +6984,9 @@ mod tests {
                     })
                     .collect(),
             )
-            .expect("growing rows");
+            .expect("");
         for id in ids.iter().take(48) {
-            manager.delete(*id).expect("physical tombstone");
+            manager.delete(*id).expect("");
         }
         assert_eq!(manager.stats().sealed_count, 0);
         manager
@@ -7128,7 +7007,7 @@ mod tests {
     #[test]
     fn pressure_consolidation_preserves_pinned_growing_source_accounting() {
         let manager = growing_tombstones_fixture();
-        let source = Arc::clone(manager.growing.read().as_ref().expect("growing source"));
+        let source = Arc::clone(manager.growing.read().as_ref().expect(""));
         let weak = Arc::downgrade(&source);
         assert!(manager.pressure_consolidation_tick());
         drain_maintenance(&manager);
@@ -7151,7 +7030,7 @@ mod tests {
                 1,
                 vec![Value::Integer(1)],
             ))
-            .expect("clean row");
+            .expect("");
         assert!(!clean.pressure_consolidation_tick());
         assert_eq!(clean.stats().sealed_count, 0);
         let mut disabled = growing_tombstones_fixture();
@@ -7166,7 +7045,7 @@ mod tests {
         let manager = consolidating_manager(1);
         let ids = seal_bulk_segment(&manager, 100);
         for id in ids.iter().take(40) {
-            manager.delete(*id).expect("delete");
+            manager.delete(*id).expect("");
         }
         let before = manager.resident_bytes();
         assert!(manager.pressure_consolidation_tick());
@@ -7174,19 +7053,13 @@ mod tests {
             .consolidation
             .read()
             .as_ref()
-            .expect("paced merge")
+            .expect("")
             .merged
             .resident_bytes();
         assert!(copied > 0);
-        assert!(
-            manager.resident_bytes() >= before + copied,
-            "unpublished copy consumes memory"
-        );
+        assert!(manager.resident_bytes() >= before + copied);
         drain_maintenance(&manager);
-        assert!(
-            manager.resident_bytes() < before,
-            "completed merge releases the old storage"
-        );
+        assert!(manager.resident_bytes() < before);
     }
 
     #[test]
@@ -7196,7 +7069,7 @@ mod tests {
 
         let bytes_before_delete = manager.resident_bytes();
         for id in ids.iter().take(40) {
-            assert!(manager.delete(*id).expect("delete"));
+            assert!(manager.delete(*id).expect(""));
         }
         let bytes_with_tombstones = manager.resident_bytes();
         assert!(bytes_with_tombstones > bytes_before_delete);
@@ -7213,10 +7086,7 @@ mod tests {
         assert_eq!(stats.consolidation.tombstones_reclaimed, 40);
         assert!(stats.consolidation.bytes_reclaimed > 0);
         let bytes_after = manager.resident_bytes();
-        assert!(
-            bytes_after <= bytes_before_delete,
-            "consolidation must return the tombstones' memory: {bytes_after} > {bytes_before_delete}"
-        );
+        assert!(bytes_after <= bytes_before_delete);
         assert_eq!(
             bytes_with_tombstones - bytes_after,
             stats.consolidation.bytes_reclaimed
@@ -7234,15 +7104,15 @@ mod tests {
         let ids = seal_bulk_segment(&manager, 20);
         seal_bulk_segment(&manager, 20);
         for id in ids.iter().take(10) {
-            assert!(manager.delete(*id).expect("delete"));
+            assert!(manager.delete(*id).expect(""));
         }
 
         let before = live_ids(&manager);
-        let survivor = *ids.last().expect("at least one row");
+        let survivor = *ids.last().expect("");
         let tombstoned = ids[0];
         let mut mid_tick_observations = 0;
         while manager.consolidation.read().is_some() || mid_tick_observations == 0 {
-            manager.run_maintenance().expect("maintenance");
+            manager.run_maintenance().expect("");
             assert_eq!(live_ids(&manager), before);
             assert!(manager.get(survivor).is_some());
             assert!(manager.get(tombstoned).is_none());
@@ -7251,10 +7121,7 @@ mod tests {
             assert!(mid_tick_observations < 1_000);
         }
 
-        assert!(
-            mid_tick_observations > 2,
-            "expected the run to span several ticks, saw {mid_tick_observations}"
-        );
+        assert!(mid_tick_observations > 2);
         assert_eq!(live_ids(&manager), before);
         assert!(manager.get(survivor).is_some());
         assert!(manager.get(tombstoned).is_none());
@@ -7265,7 +7132,7 @@ mod tests {
     fn get_by_kind_reaches_sealed_segments() {
         let manager = consolidating_manager(CONSOLIDATION_ENTITIES_PER_TICK);
         let ids = seal_bulk_segment(&manager, 5);
-        assert!(manager.delete(ids[0]).expect("delete"));
+        assert!(manager.delete(ids[0]).expect(""));
         assert_eq!(manager.get_by_kind("table").len(), 4);
         assert_eq!(manager.get_by_kind("vector").len(), 0);
     }
@@ -7276,24 +7143,20 @@ mod tests {
         let manager = consolidating_manager(PER_TICK);
         let ids = seal_bulk_segment(&manager, 60);
         for id in ids.iter().take(30) {
-            assert!(manager.delete(*id).expect("delete"));
+            assert!(manager.delete(*id).expect(""));
         }
-        manager.run_maintenance().expect("maintenance");
+        manager.run_maintenance().expect("");
         assert_eq!(manager.consolidation_progress(), Some(PER_TICK as u64));
         let mut previous = PER_TICK as u64;
         let mut ticks = 1;
         while let Some(copied) = manager.consolidation_progress() {
-            assert!(
-                copied - previous <= PER_TICK as u64,
-                "tick copied {} entities, bound is {PER_TICK}",
-                copied - previous
-            );
+            assert!(copied - previous <= PER_TICK as u64);
             previous = copied;
-            manager.run_maintenance().expect("maintenance");
+            manager.run_maintenance().expect("");
             ticks += 1;
             assert!(ticks < 100);
         }
-        assert!(ticks >= 8, "consolidation completed in only {ticks} ticks");
+        assert!(ticks >= 8);
         assert_eq!(manager.stats().consolidation.runs_completed, 1);
         assert_eq!(live_ids(&manager).len(), 30);
     }
@@ -7336,26 +7199,26 @@ mod tests {
                 vec![Value::Integer(n as i64)],
             )
         };
-        let new = manager.insert(row(2)).expect("insert");
+        let new = manager.insert(row(2)).expect("");
         read();
         assert_eq!(
             manager.checkpoint_mutations_since(&before),
             Some(vec![new]),
-            "the sealed row {known:?} did not change"
+            "{known:?}"
         );
         assert_eq!(read(), 1);
         let manager = consolidating_manager(CONSOLIDATION_ENTITIES_PER_TICK);
-        let first = manager.insert(row(1)).expect("insert");
+        let first = manager.insert(row(1)).expect("");
         let before = manager.checkpoint_revisions();
         for n in 0..=CHECKPOINT_MUTATIONS_MAX as u64 {
-            manager.insert(row(n + 2)).expect("insert");
+            manager.insert(row(n + 2)).expect("");
         }
-        manager.force_seal().expect("seal");
-        manager.insert(row(1)).expect("insert");
+        manager.force_seal().expect("");
+        manager.insert(row(1)).expect("");
         assert_eq!(manager.checkpoint_revisions().len(), 2, "{first:?}");
         read();
         assert_eq!(manager.checkpoint_mutations_since(&before), None);
-        assert_eq!(read(), 0, "the growing segment was read for nothing");
+        assert_eq!(read(), 0);
     }
 
     #[test]
@@ -7366,12 +7229,12 @@ mod tests {
         let insert = |manager: &SegmentManager, n: u64| {
             let id = manager.next_entity_id();
             let row = UnifiedEntity::table_row(id, "users", n, vec![Value::Integer(n as i64)]);
-            manager.insert(row).expect("insert")
+            manager.insert(row).expect("")
         };
         let stamp = |manager: &SegmentManager, id: EntityId, xmax: u64| {
-            let mut row = manager.get(id).expect("row");
+            let mut row = manager.get(id).expect("");
             row.set_xmax(xmax);
-            manager.update(row).expect("update");
+            manager.update(row).expect("");
         };
         for exhausted in [
             &[false][..],
@@ -7391,7 +7254,7 @@ mod tests {
                         insert(&manager, n);
                     }
                 }
-                manager.force_seal().expect("seal");
+                manager.force_seal().expect("");
                 sealed.push(ids);
             }
             let refused = exhausted.contains(&true);
@@ -7400,10 +7263,10 @@ mod tests {
                 CHECKPOINT_JOURNALS_READ.with(|count| count.set(0));
                 let answer = manager.checkpoint_mutations_since(&before);
                 let expected = (!refused).then(|| changed.iter().copied().collect::<Vec<_>>());
-                assert_eq!(answer, expected, "{exhausted:?}, {what}");
+                assert_eq!(answer, expected);
                 if refused {
                     let read = CHECKPOINT_JOURNALS_READ.with(|count| count.get());
-                    assert_eq!(read, 0, "{exhausted:?}, {what}: read for nothing");
+                    assert_eq!(read, 0);
                 }
             };
             check(&changed, "nothing changed");
@@ -7411,7 +7274,7 @@ mod tests {
                 stamp(&manager, ids[0], 7);
                 changed.insert(ids[0]);
                 check(&changed, "a row is changed");
-                assert!(manager.delete(ids[1]).expect("delete"));
+                assert!(manager.delete(ids[1]).expect(""));
                 changed.insert(ids[1]);
                 check(&changed, "a row is deleted");
                 stamp(&manager, ids[2], 8);
@@ -7422,7 +7285,7 @@ mod tests {
             changed.insert(insert(&manager, 5));
             check(&changed, "a row is inserted");
             let rolled_back = insert(&manager, 6);
-            assert!(manager.delete(rolled_back).expect("delete"));
+            assert!(manager.delete(rolled_back).expect(""));
             changed.insert(rolled_back);
             check(&changed, "an insert is rolled back");
         }
@@ -7435,7 +7298,7 @@ mod tests {
         seal_bulk_segment(&manager, 10);
 
         for _ in 0..5 {
-            manager.run_maintenance().expect("maintenance");
+            manager.run_maintenance().expect("");
         }
 
         assert_eq!(manager.stats().consolidation.runs_started, 0);
@@ -7450,7 +7313,7 @@ mod tests {
         let ids = seal_bulk_segment(&manager, 40);
         seal_bulk_segment(&manager, 40);
         for id in ids.iter().take(20) {
-            assert!(manager.delete(*id).expect("delete"));
+            assert!(manager.delete(*id).expect(""));
         }
 
         let expected = live_ids(&manager);
@@ -7470,7 +7333,7 @@ mod tests {
                             .map(|entity| entity.id.raw())
                             .collect();
                         seen.sort_unstable();
-                        assert_eq!(seen, expected, "reader saw a torn sealed set");
+                        assert_eq!(seen, expected);
                         scans += 1;
                         if stop.load(Ordering::Relaxed) {
                             break;
@@ -7485,8 +7348,8 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
 
         for reader in readers {
-            let scans = reader.join().expect("reader thread");
-            assert!(scans > 0, "reader never got to scan");
+            let scans = reader.join().expect("");
+            assert!(scans > 0);
         }
 
         assert_eq!(manager.stats().consolidation.runs_completed, 1);
@@ -7498,17 +7361,17 @@ mod tests {
         let manager = consolidating_manager(4);
         let ids = seal_bulk_segment(&manager, 20);
         for id in ids.iter().take(6) {
-            assert!(manager.delete(*id).expect("delete"));
+            assert!(manager.delete(*id).expect(""));
         }
-        manager.run_maintenance().expect("maintenance");
+        manager.run_maintenance().expect("");
         assert_eq!(manager.consolidation_progress(), Some(4));
         let doomed = ids[6];
-        assert!(manager.delete(doomed).expect("delete"));
+        assert!(manager.delete(doomed).expect(""));
 
         let expected = live_ids(&manager);
         drain_maintenance(&manager);
 
-        assert!(manager.get(doomed).is_none(), "deleted row came back");
+        assert!(manager.get(doomed).is_none());
         assert_eq!(live_ids(&manager), expected);
     }
 
@@ -7517,7 +7380,7 @@ mod tests {
         let manager = consolidating_manager(3);
         let ids = seal_bulk_segment(&manager, 30);
         for id in ids.iter().take(12) {
-            assert!(manager.delete(*id).expect("delete"));
+            assert!(manager.delete(*id).expect(""));
         }
 
         let before = live_ids(&manager);
@@ -7528,8 +7391,8 @@ mod tests {
             .map(|segment| segment.read().id())
             .collect();
 
-        manager.run_maintenance().expect("maintenance");
-        manager.run_maintenance().expect("maintenance");
+        manager.run_maintenance().expect("");
+        manager.run_maintenance().expect("");
         assert!(manager.consolidation.read().is_some());
         *manager.consolidation.write() = None;
 
@@ -7562,19 +7425,19 @@ mod tests {
                 )
             })
             .collect();
-        let ids = manager.bulk_insert(entities).expect("bulk insert");
+        let ids = manager.bulk_insert(entities).expect("");
 
         let mut meta = Metadata::new();
         meta.set(
             "os",
             super::super::metadata::MetadataValue::String("linux".into()),
         );
-        manager.set_metadata(ids[9], meta).expect("set metadata");
-        manager.force_seal().expect("seal");
+        manager.set_metadata(ids[9], meta).expect("");
+        manager.force_seal().expect("");
 
-        assert!(manager.delete(ids[0]).expect("delete"));
-        assert!(manager.delete(ids[1]).expect("delete"));
-        assert!(manager.delete(ids[2]).expect("delete"));
+        assert!(manager.delete(ids[0]).expect(""));
+        assert!(manager.delete(ids[1]).expect(""));
+        assert!(manager.delete(ids[2]).expect(""));
 
         let before: Vec<UnifiedEntity> = {
             let mut entities = manager.query_all(|_| true);
@@ -7599,14 +7462,8 @@ mod tests {
         for (old, new) in before.iter().zip(after.iter()) {
             assert_eq!(old.id, new.id);
             assert_eq!(columns(old), columns(new));
-            assert_eq!(
-                old.sequence_id, new.sequence_id,
-                "merge must not re-issue sequence ids"
-            );
+            assert_eq!(old.sequence_id, new.sequence_id);
         }
-        assert!(manager
-            .get_metadata(ids[9])
-            .expect("metadata survives the merge")
-            .has("os"));
+        assert!(manager.get_metadata(ids[9]).expect("").has("os"));
     }
 }

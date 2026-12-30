@@ -58,7 +58,7 @@ fn find_row<'a>(
 fn boolean(row: &UnifiedRecord, column: &str) -> bool {
     match row.get(column) {
         Some(Value::Boolean(value)) => *value,
-        other => panic!("expected bool column `{column}`, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -75,10 +75,7 @@ fn names(records: &[UnifiedRecord], field: &str) -> HashSet<String> {
 fn assert_columns(actual: &[String], expected: &[&str]) {
     let actual: HashSet<&str> = actual.iter().map(String::as_str).collect();
     let expected: HashSet<&str> = expected.iter().copied().collect();
-    assert_eq!(
-        actual, expected,
-        "column set must match the typed-relation contract"
-    );
+    assert_eq!(actual, expected);
 }
 
 #[test]
@@ -89,11 +86,8 @@ fn red_timeseries_exposes_timeseries_shaped_columns_for_plain_timeseries() {
     let result = select(&rt, "SELECT * FROM red.timeseries");
     assert_columns(&result.result.columns, &TIMESERIES_COLUMNS);
 
-    let row = find_row(&result.result.records, "name", "events").expect("events row");
-    assert!(
-        boolean(row, "is_hypertable"),
-        "plain CREATE TIMESERIES uses the chunked storage path"
-    );
+    let row = find_row(&result.result.records, "name", "events").expect("");
+    assert!(boolean(row, "is_hypertable"));
     assert_eq!(row.get("time_column"), Some(&Value::text("timestamp")));
     assert_eq!(
         row.get("chunk_interval_ms"),
@@ -117,11 +111,8 @@ fn red_timeseries_reports_hypertable_chunk_metadata() {
     );
 
     let result = select(&rt, "SELECT * FROM red.timeseries");
-    let row = find_row(&result.result.records, "name", "metrics").expect("metrics row");
-    assert!(
-        boolean(row, "is_hypertable"),
-        "CREATE HYPERTABLE rows must report is_hypertable = true"
-    );
+    let row = find_row(&result.result.records, "name", "metrics").expect("");
+    assert!(boolean(row, "is_hypertable"));
     assert_eq!(row.get("time_column"), Some(&Value::text("ts")));
     assert_eq!(
         row.get("chunk_interval_ms"),
@@ -142,22 +133,10 @@ fn red_timeseries_skips_other_models() {
 
     let result = select(&rt, "SELECT name FROM red.timeseries");
     let names = names(&result.result.records, "name");
-    assert!(
-        names.contains("samples"),
-        "samples missing from red.timeseries: {names:?}"
-    );
-    assert!(
-        !names.contains("plain_table"),
-        "red.timeseries must not include tables: {names:?}"
-    );
-    assert!(
-        !names.contains("plain_docs"),
-        "red.timeseries must not include documents: {names:?}"
-    );
-    assert!(
-        !names.contains("plain_metrics"),
-        "red.timeseries must not include metric collections: {names:?}"
-    );
+    assert!(names.contains("samples"));
+    assert!(!names.contains("plain_table"));
+    assert!(!names.contains("plain_docs"));
+    assert!(!names.contains("plain_metrics"));
 }
 
 #[test]
@@ -175,14 +154,8 @@ fn red_timeseries_respects_tenant_scope() {
             .records,
         "name",
     );
-    assert!(
-        visible.contains("globex_events"),
-        "globex sees its own timeseries: {visible:?}"
-    );
-    assert!(
-        !visible.contains("acme_events"),
-        "globex must not see acme's timeseries: {visible:?}"
-    );
+    assert!(visible.contains("globex_events"));
+    assert!(!visible.contains("acme_events"));
 
     exec(&rt, "SET TENANT NULL");
     let admin = names(
@@ -203,17 +176,13 @@ fn red_metrics_exposes_metric_descriptor_shaped_columns() {
     let result = select(&rt, "SELECT * FROM red.metrics");
     assert_columns(&result.result.columns, &METRICS_COLUMNS);
 
-    let row =
-        find_row(&result.result.records, "path", "infra.cpu.usage").expect("infra.cpu.usage row");
+    let row = find_row(&result.result.records, "path", "infra.cpu.usage").expect("");
     assert_eq!(row.get("kind"), Some(&Value::text("gauge")));
     assert_eq!(row.get("role"), Some(&Value::text("metric")));
     assert!(matches!(row.get("labels"), Some(Value::Null)));
     assert!(matches!(row.get("unit"), Some(Value::Null)));
     assert!(matches!(row.get("retention_ms"), Some(Value::Null)));
-    assert!(
-        boolean(row, "supports_prometheus_query"),
-        "metric descriptors are queryable via the Prometheus adapter"
-    );
+    assert!(boolean(row, "supports_prometheus_query"));
     assert!(matches!(
         row.get("created_at_ms"),
         Some(Value::TimestampMs(_))
@@ -231,14 +200,8 @@ fn red_metrics_skips_collection_rows() {
 
     let result = select(&rt, "SELECT path FROM red.metrics");
     let paths = names(&result.result.records, "path");
-    assert!(
-        paths.contains("app.requests.total"),
-        "descriptor missing: {paths:?}"
-    );
-    assert!(
-        !paths.contains("app_metrics"),
-        "red.metrics must not include metric collections, only descriptors: {paths:?}"
-    );
+    assert!(paths.contains("app.requests.total"));
+    assert!(!paths.contains("app_metrics"));
 }
 
 #[test]
@@ -256,12 +219,6 @@ fn red_metrics_does_not_collide_with_red_analytics_metrics_rewrite() {
         .iter()
         .map(String::as_str)
         .collect();
-    assert!(
-        columns.contains("path") && columns.contains("kind"),
-        "red.analytics.metrics must still resolve to the descriptor catalog: {columns:?}"
-    );
-    assert!(
-        !columns.contains("supports_prometheus_query"),
-        "red.analytics.metrics must not pick up red.metrics columns: {columns:?}"
-    );
+    assert!(columns.contains("path") && columns.contains("kind"));
+    assert!(!columns.contains("supports_prometheus_query"));
 }

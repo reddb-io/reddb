@@ -25,7 +25,7 @@ impl TablePlanHost for TableHost<'_> {
         records: Vec<UnifiedRecord>,
         document_gate: bool,
     ) -> Result<Vec<UnifiedRecord>, String> {
-        assert!(!document_gate, "fixture admits plain table plans only");
+        assert!(!document_gate);
         let mut output = Vec::with_capacity(records.len());
         for record in records {
             if super::super::record_filters::matches_where(&record, self.query, Some(self.contract))
@@ -41,25 +41,19 @@ impl TablePlanHost for TableHost<'_> {
         node: &CanonicalLogicalNode,
         records: &mut Vec<UnifiedRecord>,
     ) -> Result<(), String> {
-        assert_eq!(
-            node.operator, "sort",
-            "fixture admits plain table plans only"
-        );
+        assert_eq!(node.operator, "sort");
         super::super::record_ordering::sort_records(records, self.query, Some(self.contract));
         Ok(())
     }
     fn rank_records(&self, _: &mut Vec<UnifiedRecord>) {
-        panic!("fixture does not admit ranked plans")
+        panic!()
     }
     fn project_records(
         &self,
         node: &CanonicalLogicalNode,
         mut records: Vec<UnifiedRecord>,
     ) -> Result<Vec<UnifiedRecord>, String> {
-        assert_eq!(
-            node.operator, "projection",
-            "fixture admits plain table plans only"
-        );
+        assert_eq!(node.operator, "projection");
         let columns = reddb_rql::sql_lowering::effective_table_projections(self.query);
         reddb_engine::query::runtime::window_phase::apply_with_host(
             &self.projections,
@@ -91,8 +85,7 @@ pub(super) fn verify_recovered(
         projections: Host::new(Some(contract)),
     };
     let plan = build_table_plan_with_host(&host, &query);
-    let projected =
-        execute_table_plan_with_host(&host, &plan, &query).expect("recovered canonical table plan");
+    let projected = execute_table_plan_with_host(&host, &plan, &query).expect("");
     let expected = if updated {
         [(3, 20, 8), (2, 15, 6)]
     } else {
@@ -120,10 +113,7 @@ pub(super) fn verify_recovered(
 
 impl TablePlanningHost for TableHost<'_> {
     fn access_path(&self, query: &TableQuery) -> AccessPathDecision {
-        assert_eq!(
-            query.table, "orders",
-            "fixture admits its recovered table only"
-        );
+        assert_eq!(query.table, "orders");
         AccessPathDecision {
             path: "table_scan",
             index_hint: None,
@@ -138,7 +128,7 @@ impl TablePlanningHost for TableHost<'_> {
         false
     }
     fn filter_cardinality(&self, _: &TableQuery, document_path: bool) -> CardinalityEstimate {
-        assert!(!document_path, "fixture admits plain table plans only");
+        assert!(!document_path);
         CardinalityEstimate::full_scan(self.records.len() as f64)
     }
     fn is_document_projection(&self, _: &TableQuery) -> bool {

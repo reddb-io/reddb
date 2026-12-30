@@ -1973,7 +1973,7 @@ mod tests {
         let signals = FakeSignals::uniform(1_000_000, 100);
 
         let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        assert!(plan.is_empty(), "balanced homogeneous cluster is a no-op");
+        assert!(plan.is_empty());
     }
 
     #[test]
@@ -1984,11 +1984,7 @@ mod tests {
         let signals = FakeSignals::uniform(1_000_000, 100);
 
         let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        assert_eq!(
-            plan.capacity_moves().count(),
-            2,
-            "two ranges move off node-a"
-        );
+        assert_eq!(plan.capacity_moves().count(), 2);
         for mv in plan.capacity_moves() {
             assert_eq!(mv.from, ident("CN=node-a"));
             assert_ne!(mv.to, ident("CN=node-a"));
@@ -2019,10 +2015,7 @@ mod tests {
             .plan_rebalance_scoped(&members, &catalog, &signals, &authorities)
             .unwrap();
 
-        assert!(
-            !plan.moves.is_empty(),
-            "skewed ownership should plan movement"
-        );
+        assert!(!plan.moves.is_empty());
         for planned in &plan.moves {
             assert_eq!(planned.placement_authority.collection_group(), &group);
             assert_eq!(
@@ -2050,15 +2043,12 @@ mod tests {
             .with_capacity("CN=node-small", MemberCapacity::with_disk(1_000));
 
         let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        assert!(!plan.no_moves(), "imbalanced cluster must plan moves");
+        assert!(!plan.no_moves());
         let to_big = plan
             .capacity_moves()
             .filter(|m| m.to == ident("CN=node-big"))
             .count();
-        assert!(
-            (4..=5).contains(&to_big),
-            "node-big should receive ~4/5 of 6 ranges, got {to_big}"
-        );
+        assert!((4..=5).contains(&to_big));
         for mv in plan.capacity_moves() {
             assert_eq!(mv.from, ident("CN=node-small"));
             assert_eq!(mv.to, ident("CN=node-big"));
@@ -2083,10 +2073,7 @@ mod tests {
             .capacity_moves()
             .filter(|m| m.to == ident("CN=node-pref"))
             .count();
-        assert!(
-            to_pref >= 2,
-            "higher operator weight pulls more ranges, got {to_pref}"
-        );
+        assert!(to_pref >= 2);
     }
 
     #[test]
@@ -2111,10 +2098,7 @@ mod tests {
         assert_eq!(replacement.range_id, RangeId::new(1));
         assert_eq!(replacement.replace, ident("CN=node-b"));
         assert_eq!(replacement.with, ident("CN=node-c"));
-        assert!(
-            plan.warnings.is_empty(),
-            "satisfiable spread is not degraded"
-        );
+        assert!(plan.warnings.is_empty());
     }
 
     #[test]
@@ -2130,10 +2114,7 @@ mod tests {
 
         let plan = planner.plan_rebalance(&members, &catalog, &signals);
 
-        assert!(
-            plan.replica_replacements.is_empty(),
-            "no distinct-domain member exists"
-        );
+        assert!(plan.replica_replacements.is_empty());
         assert_eq!(plan.warnings.len(), 1);
         assert_eq!(
             plan.warnings[0],
@@ -2145,14 +2126,8 @@ mod tests {
             }
         );
         let warning = plan.warnings[0].to_string();
-        assert!(
-            warning.contains("orders/1"),
-            "warning names range: {warning}"
-        );
-        assert!(
-            warning.contains("zone=zone-1"),
-            "warning names violated domain: {warning}"
-        );
+        assert!(warning.contains("orders/1"));
+        assert!(warning.contains("zone=zone-1"));
     }
 
     #[test]
@@ -2208,10 +2183,7 @@ mod tests {
             .count();
         let small = MemberCapacity::with_disk(1_000);
         let expanded = MemberCapacity::with_disk(8_000);
-        assert!(
-            expanded.weighted_capacity() > small.weighted_capacity(),
-            "expanding disk raises placement weight",
-        );
+        assert!(expanded.weighted_capacity() > small.weighted_capacity());
         let after_signals = FakeSignals::uniform(1_000, 100)
             .with_capacity("CN=node-a", MemberCapacity::with_disk(3_000))
             .with_capacity("CN=node-b", expanded);
@@ -2220,17 +2192,10 @@ mod tests {
             .capacity_moves()
             .filter(|m| m.to == ident("CN=node-b"))
             .count();
-        assert!(
-            after_to_b > before_to_b,
-            "expanded disk pulls more ranges on the next plan ({before_to_b} -> {after_to_b})",
-        );
+        assert!(after_to_b > before_to_b);
         for i in 1..=6 {
             let range = catalog.range(&orders, RangeId::new(i)).unwrap();
-            assert_eq!(
-                range.owner(),
-                &ident("CN=node-a"),
-                "range {i} stayed on node-a; planning moved nothing",
-            );
+            assert_eq!(range.owner(), &ident("CN=node-a"));
         }
     }
 
@@ -2277,20 +2242,16 @@ mod tests {
             );
 
         let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        assert_eq!(plan.capacity_moves().count(), 0, "capacity is balanced");
-        assert_eq!(plan.hotspots.len(), 1, "the hot range is surfaced");
+        assert_eq!(plan.capacity_moves().count(), 0);
+        assert_eq!(plan.hotspots.len(), 1);
         assert_eq!(plan.hotspots[0].range_id, RangeId::new(1));
         assert_eq!(plan.hotspots[0].owner, ident("CN=node-a"));
         assert_eq!(plan.hotspots[0].traffic, 2_000);
         let relief: Vec<_> = plan.hotspot_moves().collect();
-        assert_eq!(relief.len(), 1, "a relief move is planned");
+        assert_eq!(relief.len(), 1);
         assert_eq!(relief[0].range_id, RangeId::new(1));
         assert_eq!(relief[0].from, ident("CN=node-a"));
-        assert_eq!(
-            relief[0].to,
-            ident("CN=node-b"),
-            "quietest target, tie -> lowest id"
-        );
+        assert_eq!(relief[0].to, ident("CN=node-b"));
         assert_eq!(relief[0].reason, MoveReason::HotspotRelief);
     }
 
@@ -2326,7 +2287,7 @@ mod tests {
             );
 
         let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        assert!(plan.is_empty(), "balanced, even-traffic cluster is a no-op");
+        assert!(plan.is_empty());
     }
 
     #[test]
@@ -2343,7 +2304,7 @@ mod tests {
             .collect();
 
         let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        assert!(!plan.no_moves(), "skewed cluster does plan moves");
+        assert!(!plan.no_moves());
         for (i, snap) in before.iter().enumerate() {
             let r = catalog.range(&orders, RangeId::new(i as u64 + 1)).unwrap();
             assert_eq!(&(r.owner().clone(), r.epoch(), r.version()), snap);
@@ -2359,10 +2320,7 @@ mod tests {
         let signals = FakeSignals::uniform(1_000, 100);
 
         let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        assert!(
-            plan.no_moves(),
-            "draining owner's ranges are not rebalanced"
-        );
+        assert!(plan.no_moves());
     }
 
     #[test]
@@ -2373,10 +2331,7 @@ mod tests {
         let signals = FakeSignals::uniform(1_000, 100);
 
         let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        assert!(
-            plan.no_moves(),
-            "nowhere to move ranges in a one-member cluster"
-        );
+        assert!(plan.no_moves());
     }
 
     fn layout_member(node_id: &str, port: u16, spec: &str, is_witness: bool) -> MemberLayoutView {
@@ -2390,7 +2345,7 @@ mod tests {
             failure_domains: crate::cluster::failure_domain::FailureDomainMap::parse_member_spec(
                 spec,
             )
-            .expect("invariant: valid test failure domain spec"),
+            .expect(""),
         }
     }
 
@@ -2461,7 +2416,7 @@ mod tests {
                     ..crate::cluster::placement_policy::PlacementPolicyLayer::default()
                 },
             )
-            .expect("invariant: db policy valid");
+            .expect("");
         store
             .set_partition_policy(
                 "prod",
@@ -2473,7 +2428,7 @@ mod tests {
                     ..crate::cluster::placement_policy::PlacementPolicyLayer::default()
                 },
             )
-            .expect("invariant: eu partition policy valid");
+            .expect("");
 
         let accounts = collection("accounts");
         let specs = vec![
@@ -2484,14 +2439,14 @@ mod tests {
                     crate::cluster::ownership::RangeBound::key([0x00, 0x00]),
                     crate::cluster::ownership::RangeBound::key([0x20, 0x00]),
                 )
-                .expect("bounds"),
+                .expect(""),
             )
             .with_range_bounds(
                 RangeBounds::new(
                     crate::cluster::ownership::RangeBound::key(b"eu:00"),
                     crate::cluster::ownership::RangeBound::key(b"eu:ff"),
                 )
-                .expect("rb"),
+                .expect(""),
             )
             .with_logical_partition_id("eu:p0"),
             PlannedRangeSpec::new(
@@ -2501,14 +2456,14 @@ mod tests {
                     crate::cluster::ownership::RangeBound::key([0x20, 0x00]),
                     crate::cluster::ownership::RangeBound::key([0x40, 0x00]),
                 )
-                .expect("bounds"),
+                .expect(""),
             )
             .with_range_bounds(
                 RangeBounds::new(
                     crate::cluster::ownership::RangeBound::key(b"us:00"),
                     crate::cluster::ownership::RangeBound::key(b"us:ff"),
                 )
-                .expect("rb"),
+                .expect(""),
             )
             .with_logical_partition_id("us:p0"),
         ];
@@ -2517,23 +2472,23 @@ mod tests {
         let plan = plan_collection_placement_with_policy(
             "prod", &accounts, &specs, &store, &catalog, &members,
         )
-        .expect("invariant: policy-compliant placement succeeds");
+        .expect("");
         assert_eq!(plan.colocated_with, None);
         assert_eq!(plan.ranges.len(), 2);
 
         let by_id: BTreeMap<&str, &MemberLayoutView> =
             members.iter().map(|m| (m.node_id.as_str(), m)).collect();
         for range in &plan.ranges {
-            assert_eq!(1 + range.replicas().len(), 3, "exact RF=3");
+            assert_eq!(1 + range.replicas().len(), 3);
             let mut zones = BTreeSet::new();
             let mut regions = BTreeSet::new();
             for node in std::iter::once(range.owner()).chain(range.replicas().iter()) {
                 let view = by_id[node.as_str()];
-                assert!(view.is_active_data_member(), "never place on witness/drain");
-                zones.insert(view.failure_domains.zone().expect("zone"));
-                regions.insert(view.failure_domains.region().expect("region"));
+                assert!(view.is_active_data_member());
+                zones.insert(view.failure_domains.zone().expect(""));
+                regions.insert(view.failure_domains.region().expect(""));
             }
-            assert_eq!(zones.len(), 3, "strict SpreadLevel::Zone across 3 copies");
+            assert_eq!(zones.len(), 3);
             assert!(regions.contains("us-east") && regions.contains("eu-west"));
         }
         assert_eq!(
@@ -2580,7 +2535,7 @@ mod tests {
                     crate::cluster::ownership::RangeBound::Min,
                     crate::cluster::ownership::RangeBound::key([0x20, 0x00]),
                 )
-                .expect("b0"),
+                .expect(""),
             )
             .with_logical_partition_id("p0"),
             PlannedRangeSpec::new(
@@ -2590,7 +2545,7 @@ mod tests {
                     crate::cluster::ownership::RangeBound::key([0x20, 0x00]),
                     crate::cluster::ownership::RangeBound::Max,
                 )
-                .expect("b1"),
+                .expect(""),
             )
             .with_logical_partition_id("p1"),
         ]
@@ -2636,13 +2591,13 @@ mod tests {
                     ..crate::cluster::placement_policy::PlacementPolicyLayer::default()
                 },
             )
-            .expect("invariant: db policy valid");
+            .expect("");
         store
             .set_colocate_with("prod", "ai_credit_ledger", "accounts")
-            .expect("invariant: colocate ai_credit_ledger -> accounts");
+            .expect("");
         store
             .set_colocate_with("prod", "agent_vectors", "agent_memories")
-            .expect("invariant: colocate agent_vectors -> agent_memories");
+            .expect("");
         (members, store)
     }
 
@@ -2664,11 +2619,9 @@ mod tests {
             &ownership,
             &members,
         )
-        .expect("invariant: parent accounts places cleanly");
+        .expect("");
         for entry in &parent_plan.ranges {
-            ownership
-                .apply_update(entry.clone())
-                .expect("invariant: admit parent range");
+            ownership.apply_update(entry.clone()).expect("");
         }
 
         let ledger_specs = two_range_account_specs(110, 111);
@@ -2680,7 +2633,7 @@ mod tests {
             &ownership,
             &members,
         )
-        .expect("invariant: colocated child places cleanly");
+        .expect("");
         assert_eq!(child_plan.colocated_with, Some(accounts));
         assert_eq!(child_plan.ranges.len(), parent_plan.ranges.len());
         for (parent_range, child_range) in parent_plan.ranges.iter().zip(child_plan.ranges.iter()) {
@@ -2699,16 +2652,16 @@ mod tests {
                 crate::cluster::ownership::RangeBound::key(b"org:a"),
                 crate::cluster::ownership::RangeBound::key(b"org:z"),
             )
-            .expect("mem bounds"),
+            .expect(""),
         )
         .with_logical_partition_id("org_az")];
         let mem_plan = plan_collection_placement_with_policy(
             "prod", &memories, &mem_specs, &store, &ownership, &members,
         )
-        .expect("invariant: agent_memories places cleanly");
+        .expect("");
         ownership
             .apply_update(mem_plan.ranges[0].clone())
-            .expect("invariant: admit agent_memories");
+            .expect("");
         let vec_specs = vec![PlannedRangeSpec::new(
             RangeId::new(200),
             ShardKeyMode::Ordered,
@@ -2718,7 +2671,7 @@ mod tests {
         let vec_plan = plan_collection_placement_with_policy(
             "prod", &vectors, &vec_specs, &store, &ownership, &members,
         )
-        .expect("invariant: agent_vectors colocates onto agent_memories");
+        .expect("");
         assert_eq!(vec_plan.ranges[0].owner(), mem_plan.ranges[0].owner());
         assert_eq!(vec_plan.ranges[0].replicas(), mem_plan.ranges[0].replicas());
     }
@@ -2754,11 +2707,9 @@ mod tests {
             &ownership,
             &members,
         )
-        .expect("invariant: parent accounts places cleanly");
+        .expect("");
         for entry in &parent_plan.ranges {
-            ownership
-                .apply_update(entry.clone())
-                .expect("invariant: admit parent range");
+            ownership.apply_update(entry.clone()).expect("");
         }
         assert_eq!(
             plan_collection_placement_with_policy(
@@ -2784,7 +2735,7 @@ mod tests {
                     crate::cluster::ownership::RangeBound::Min,
                     crate::cluster::ownership::RangeBound::key([0x10, 0x00]),
                 )
-                .expect("shifted0"),
+                .expect(""),
             )
             .with_logical_partition_id("p0"),
             PlannedRangeSpec::new(
@@ -2794,7 +2745,7 @@ mod tests {
                     crate::cluster::ownership::RangeBound::key([0x10, 0x00]),
                     crate::cluster::ownership::RangeBound::Max,
                 )
-                .expect("shifted1"),
+                .expect(""),
             )
             .with_logical_partition_id("p1"),
         ];

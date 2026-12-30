@@ -833,10 +833,7 @@ mod tests {
             };
             let before = p.pos;
             let term = p.parse_term();
-            assert!(
-                term.is_err() || p.pos > before,
-                "parse_term({junk:?}) succeeded without consuming input: {term:?}"
-            );
+            assert!(term.is_err() || p.pos > before);
         }
     }
 
@@ -971,7 +968,7 @@ mod tests {
         )
         .unwrap();
         let QueryExpr::Graph(graph) = q.to_query_expr() else {
-            panic!("SPARQL should lower to GraphQuery");
+            panic!();
         };
 
         assert_eq!(graph.limit, Some(3));

@@ -6,14 +6,14 @@ use runtime_ext::RuntimeTestExt;
 
 #[test]
 fn small_bulk_append_with_pending_writer_keeps_checkpoint_bounded() {
-    let directory = tempfile::tempdir().expect("temporary database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("bulk-append.rdb");
     let options = || {
         RedDBOptions::persistent(&path)
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
-            .expect("paged profile")
+            .expect("")
     };
-    let runtime = RedDBRuntime::with_options(options()).expect("runtime");
+    let runtime = RedDBRuntime::with_options(options()).expect("");
     for query in [
         "SET CONFIG runtime.mvcc.autovacuum.enabled = false",
         "CREATE TABLE ingest_payload (id INT, n INT, payload TEXT)",
@@ -41,37 +41,33 @@ fn small_bulk_append_with_pending_writer_keeps_checkpoint_bounded() {
             "INSERT INTO ingest_payload (id,n,payload) VALUES {rows}"
         ));
     }
-    runtime.checkpoint().expect("baseline");
-    runtime.checkpoint().expect("retire baseline generation");
+    runtime.checkpoint().expect("");
+    runtime.checkpoint().expect("");
     set_current_connection_id(9364);
     runtime.exec("BEGIN");
     runtime.exec("UPDATE ingest_payload SET n=999 WHERE id=1999");
     set_current_connection_id(9365);
     runtime.exec("INSERT INTO ingest_payload (id,n,payload) VALUES (2000,7,'new'),(2001,8,'new')");
-    let pager = runtime.db().store().pager().expect("pager").clone();
+    let pager = runtime.db().store().pager().expect("").clone();
     let before = pager.cache_stats();
-    runtime
-        .db()
-        .store()
-        .persist()
-        .expect("checkpoint beside writer");
+    runtime.db().store().persist().expect("");
     let after = pager.cache_stats();
     let reads = after.hits + after.misses - before.hits - before.misses;
     eprintln!("small bulk append checkpoint page reads: {reads}");
-    runtime.checkpoint().expect("publish runtime metadata");
+    runtime.checkpoint().expect("");
     set_current_connection_id(9364);
     runtime.exec("ROLLBACK");
     set_current_connection_id(0);
     drop(pager);
     drop(runtime);
-    let recovered = RedDBRuntime::with_options(options()).expect("cold reopen");
+    let recovered = RedDBRuntime::with_options(options()).expect("");
     for (id, expected) in [(1999, "0"), (2000, "7"), (2001, "8")] {
         let result = recovered.exec(&format!("SELECT n FROM ingest_payload WHERE id={id}"));
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
-            result.result.records[0].get("n").expect("n").to_string(),
+            result.result.records[0].get("n").expect("").to_string(),
             expected
         );
     }
-    assert!(reads < 512, "small append scanned payload history: {reads}");
+    assert!(reads < 512);
 }

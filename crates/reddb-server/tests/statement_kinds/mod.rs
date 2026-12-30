@@ -378,5 +378,5 @@ fn every_kind_of_statement_has_a_line() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }

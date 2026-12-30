@@ -79,10 +79,7 @@ mod tests {
         let key1 = pbkdf2_sha256(b"password1", salt, &params);
         let key2 = pbkdf2_sha256(b"password2", salt, &params);
 
-        assert_ne!(
-            key1, key2,
-            "Different passwords must produce different keys"
-        );
+        assert_ne!(key1, key2);
     }
 
     #[test]
@@ -96,7 +93,7 @@ mod tests {
         let key1 = pbkdf2_sha256(password, b"salt1", &params);
         let key2 = pbkdf2_sha256(password, b"salt2", &params);
 
-        assert_ne!(key1, key2, "Different salts must produce different keys");
+        assert_ne!(key1, key2);
     }
 
     #[test]
@@ -111,7 +108,7 @@ mod tests {
         let key1 = pbkdf2_sha256(password, salt, &params);
         let key2 = pbkdf2_sha256(password, salt, &params);
 
-        assert_eq!(key1, key2, "Same inputs must produce same outputs");
+        assert_eq!(key1, key2);
     }
 
     #[test]
@@ -145,7 +142,7 @@ mod tests {
             0xb7, 0x0b, 0xe1, 0x7b,
         ];
 
-        assert_eq!(dk, expected, "PBKDF2-SHA256 known vector mismatch");
+        assert_eq!(dk, expected);
     }
 
     #[test]
@@ -164,6 +161,6 @@ mod tests {
             0x95, 0x47, 0x4c, 0x43,
         ];
 
-        assert_eq!(dk, expected, "PBKDF2-SHA256 known vector (iter=2) mismatch");
+        assert_eq!(dk, expected);
     }
 }

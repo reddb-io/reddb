@@ -436,7 +436,7 @@ mod tests {
                 assert_eq!(previous_version.value(), 1);
                 assert_eq!(new_version.value(), 2);
             }
-            other => panic!("expected Allowed, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         let range = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(range.owner(), &ident("CN=node-z"));

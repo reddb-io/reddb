@@ -2,7 +2,7 @@ use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 fn runtime(statements: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in statements {
         change(&runtime, sql);
     }
@@ -17,7 +17,7 @@ fn change(runtime: &RedDBRuntime, sql: &str) {
 
 fn refused(runtime: &RedDBRuntime, sql: &str) -> String {
     match runtime.execute_query(sql) {
-        Ok(_) => panic!("{sql} was accepted"),
+        Ok(_) => panic!("{sql}"),
         Err(error) => error.to_string(),
     }
 }
@@ -28,7 +28,7 @@ fn stored(runtime: &RedDBRuntime, from: &str) -> Value {
         .execute_query(&sql)
         .unwrap_or_else(|error| panic!("{sql}: {error}"));
     let records = &result.result.records;
-    assert_eq!(records.len(), 1, "{sql}");
+    assert_eq!(records.len(), 1);
     records[0].get("v").cloned().unwrap_or(Value::Null)
 }
 
@@ -93,12 +93,12 @@ fn an_insert_stores_the_converted_constant() {
         match expected {
             Some(expected) => {
                 change(&runtime, &sql);
-                assert_eq!(stored(&runtime, "c"), expected, "{kind}: {sql}");
+                assert_eq!(stored(&runtime, "c"), expected);
             }
             None => {
                 refused(&runtime, &sql);
-                let left = runtime.execute_query("SELECT id FROM c").expect("read");
-                assert!(left.result.records.is_empty(), "{sql}");
+                let left = runtime.execute_query("SELECT id FROM c").expect("");
+                assert!(left.result.records.is_empty());
             }
         }
     }
@@ -120,11 +120,11 @@ fn an_update_stores_the_converted_constant() {
             match &expected {
                 Some(expected) => {
                     change(&runtime, &sql);
-                    assert_eq!(&stored(&runtime, "c"), expected, "{kind}: {sql}");
+                    assert_eq!(&stored(&runtime, "c"), expected);
                 }
                 None => {
                     refused(&runtime, &sql);
-                    assert_eq!(stored(&runtime, "c"), Value::Null, "{sql}");
+                    assert_eq!(stored(&runtime, "c"), Value::Null);
                 }
             }
         }
@@ -145,7 +145,7 @@ fn a_parameter_and_a_document_are_converted_too() {
     };
     let insert = "INSERT INTO c (id, v) VALUES (1, CAST($1 AS INTEGER))";
     let error = run(insert, Value::text("x")).expect_err("no number");
-    assert!(error.contains("CAST"), "{error}");
+    assert!(error.contains("CAST"));
     run(insert, Value::Float(2.9)).expect(insert);
     assert_eq!(stored(&runtime, "c"), Value::text("2"));
     let update = "UPDATE c SET v = CAST($1 AS INTEGER)";
@@ -177,9 +177,9 @@ fn dates_and_times_are_stored_as_readable_text() {
             &runtime,
             &format!("INSERT INTO c (id, v) SELECT id, {column} FROM s"),
         );
-        assert_eq!(stored(&runtime, "c"), expected, "INSERT {column}");
+        assert_eq!(stored(&runtime, "c"), expected);
         change(&runtime, "ALTER TABLE s ADD COLUMN v TEXT");
         change(&runtime, &format!("UPDATE s SET v = {column}"));
-        assert_eq!(stored(&runtime, "s"), expected, "UPDATE {column}");
+        assert_eq!(stored(&runtime, "s"), expected);
     }
 }

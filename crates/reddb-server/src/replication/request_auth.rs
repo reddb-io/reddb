@@ -82,14 +82,11 @@ mod tests {
     fn configured_requests_carry_sensitive_bearer_metadata() {
         let auth =
             ReplicaRequestAuth::from_values(Some("replica_a".into()), Some("test-key".into()))
-                .expect("valid test credentials");
+                .expect("");
         assert_eq!(auth.principal(), Some("replica_a"));
         let request = auth.request(());
-        let header = request
-            .metadata()
-            .get("authorization")
-            .expect("bearer header");
-        assert_eq!(header.to_str().expect("ASCII header"), "Bearer test-key");
+        let header = request.metadata().get("authorization").expect("");
+        assert_eq!(header.to_str().expect(""), "Bearer test-key");
         assert!(header.is_sensitive());
     }
 
@@ -107,14 +104,14 @@ mod tests {
                 key.map(str::to_string),
             )
             .err()
-            .expect("invalid credentials rejected");
+            .expect("");
             assert!(!error.contains("test-key") && !error.contains("secret"));
         }
     }
 
     #[test]
     fn absent_credentials_do_not_invent_an_identity() {
-        let auth = ReplicaRequestAuth::from_values(None, None).expect("unconfigured");
+        let auth = ReplicaRequestAuth::from_values(None, None).expect("");
         assert!(auth.principal().is_none());
         assert!(auth.request(()).metadata().get("authorization").is_none());
     }

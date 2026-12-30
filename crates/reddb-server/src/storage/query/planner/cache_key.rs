@@ -440,17 +440,11 @@ mod tests {
         ];
         for q in queries {
             let (fk, fb) = normalize_and_extract(q);
-            assert_eq!(fk, normalize_cache_key(q), "cache_key mismatch for: {q}");
+            assert_eq!(fk, normalize_cache_key(q));
             let sep = extract_literal_bindings(q).unwrap();
-            assert_eq!(
-                fb.len(),
-                sep.len(),
-                "bind count mismatch for {q}: fused={:?} sep={:?}",
-                fb,
-                sep
-            );
+            assert_eq!(fb.len(), sep.len());
             for (a, b) in fb.iter().zip(sep.iter()) {
-                assert_eq!(format!("{a:?}"), format!("{b:?}"), "bind mismatch for {q}");
+                assert_eq!(format!("{a:?}"), format!("{b:?}"));
             }
         }
     }
@@ -473,9 +467,9 @@ mod tests {
         ];
         for q in queries {
             let (fk, fb) = normalize_and_extract(q);
-            assert_eq!(fk, normalize_cache_key(q), "cache_key mismatch for: {q}");
-            let sep = extract_literal_bindings(q).expect("lexer bindings");
-            assert_eq!(fb, sep, "UTF-8 binding mismatch for: {q}");
+            assert_eq!(fk, normalize_cache_key(q));
+            let sep = extract_literal_bindings(q).expect("");
+            assert_eq!(fb, sep);
         }
         let (_, binds) = normalize_and_extract("UPDATE docs SET name = 'd''água' WHERE id = 7");
         assert_eq!(binds, vec![Value::text("d'água"), Value::Integer(7)]);

@@ -215,8 +215,8 @@ mod tests {
     #[test]
     fn round_trips_all_parameter_value_variants() {
         let request = all_values_request();
-        let encoded = encode_typed_insert(&request).expect("encode");
-        assert_eq!(decode_typed_insert(&encoded).expect("decode"), request);
+        let encoded = encode_typed_insert(&request).expect("");
+        assert_eq!(decode_typed_insert(&encoded).expect(""), request);
     }
 
     #[test]
@@ -235,7 +235,7 @@ mod tests {
             ],
         };
         assert_eq!(
-            encode_typed_insert(&request).expect("encode"),
+            encode_typed_insert(&request).expect(""),
             vec![
                 0x01, 0x05, 0x00, b'u', b's', b'e', b'r', b's', 0x02, 0x00, 0x04, 0x00, b'n', b'a',
                 b'm', b'e', 0x04, 0x03, 0x00, 0x00, 0x00, b'A', b'd', b'a', 0x03, 0x00, b'a', b'g',
@@ -250,8 +250,8 @@ mod tests {
             collection: "defaults".into(),
             fields: Vec::new(),
         };
-        let encoded = encode_typed_insert(&request).expect("encode");
-        assert_eq!(decode_typed_insert(&encoded).expect("decode"), request);
+        let encoded = encode_typed_insert(&request).expect("");
+        assert_eq!(decode_typed_insert(&encoded).expect(""), request);
     }
 
     #[test]
@@ -285,7 +285,7 @@ mod tests {
             Err(TypedInsertError::EmptyFieldName)
         );
 
-        let mut encoded = encode_typed_insert(&all_values_request()).expect("encode");
+        let mut encoded = encode_typed_insert(&all_values_request()).expect("");
         encoded.push(0);
         assert_eq!(
             decode_typed_insert(&encoded),
@@ -304,12 +304,9 @@ mod tests {
             Err(TypedInsertError::InvalidUtf8("collection"))
         );
 
-        let encoded = encode_typed_insert(&all_values_request()).expect("encode");
+        let encoded = encode_typed_insert(&all_values_request()).expect("");
         for len in 0..encoded.len() {
-            assert!(
-                decode_typed_insert(&encoded[..len]).is_err(),
-                "prefix {len} unexpectedly decoded"
-            );
+            assert!(decode_typed_insert(&encoded[..len]).is_err());
         }
     }
 }

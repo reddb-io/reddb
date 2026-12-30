@@ -33,7 +33,7 @@ enum Named {
 const NAMED: [Named; 3] = [Named::Within, Named::Session, Named::Local];
 
 fn people(mode: PolicyEnforcementMode) -> (RedDBRuntime, Arc<AuthStore>) {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE hidden (id INT, note TEXT)",
         "INSERT INTO hidden (id, note) VALUES (1, 'x')",
@@ -103,9 +103,9 @@ fn run(
         Named::Within => execute(&format!("WITHIN TENANT 'acme' {sql}")),
         Named::Session => execute("SET TENANT 'acme'").and_then(|_| execute(sql)),
         Named::Local => {
-            execute("BEGIN").expect("begin");
+            execute("BEGIN").expect("");
             let answer = execute("SET LOCAL TENANT 'acme'").and_then(|_| execute(sql));
-            execute("ROLLBACK").expect("rollback");
+            execute("ROLLBACK").expect("");
             answer
         }
     };
@@ -139,17 +139,11 @@ fn a_ban_holds_whatever_tenant_a_statement_names() {
                     "SET CONFIG app.closed = 'z'",
                 ] {
                     let answer = run(&runtime, &login, Role::Write, named, sql);
-                    assert!(
-                        answer.is_err(),
-                        "{mode:?} {name} {named:?} {sql}: {answer:?}"
-                    );
+                    assert!(answer.is_err());
                 }
                 let sql = "SELECT CONFIG('app.closed') AS value";
                 if let Ok(answer) = run(&runtime, &login, Role::Write, named, sql) {
-                    assert!(
-                        !answer.contains("\"x\""),
-                        "{mode:?} {name} {named:?} {answer}"
-                    );
+                    assert!(!answer.contains("\"x\""));
                 }
                 let sql = "SELECT id FROM notes";
                 run(&runtime, &login, Role::Write, named, sql)
@@ -178,13 +172,13 @@ fn the_rights_are_those_of_the_login() {
             "SHOW EFFECTIVE PERMISSIONS FOR bare",
         ] {
             let answer = run(&runtime, &bare, Role::Write, named, sql);
-            assert!(answer.is_err(), "{named:?} {sql}: {answer:?}");
+            assert!(answer.is_err());
         }
     }
     let (runtime, store) = people(PolicyEnforcementMode::PolicyOnly);
     store
         .create_user("alone", "password", Role::Write)
-        .expect("user");
+        .expect("");
     let alone = UserId::platform("alone");
     for policy in ["p_name", "p_notes"] {
         store
@@ -212,15 +206,15 @@ fn conditions_see_the_login_and_the_named_tenant() {
         {"effect":"allow","actions":["select"],"resources":["table:hidden"],"condition":{"platform_scoped":true}},
         {"effect":"allow","actions":["tenant:assume"],"resources":["tenant:*"]}]}"#;
     store
-        .put_policy(Policy::from_json_str(json).expect("policy"))
-        .expect("put");
+        .put_policy(Policy::from_json_str(json).expect(""))
+        .expect("");
     store
         .create_user("watcher", "password", Role::Write)
-        .expect("user");
+        .expect("");
     let watcher = UserId::platform("watcher");
     store
         .attach_policy(PrincipalRef::User(watcher.clone()), "p_only_platform")
-        .expect("attach");
+        .expect("");
     for named in NAMED {
         run(
             &runtime,
@@ -249,7 +243,7 @@ fn a_kept_answer_belongs_to_one_login() {
                     run(&runtime, &person, Role::Write, named, sql).expect(sql);
                 }
                 let answer = run(&runtime, &login, Role::Write, named, sql);
-                assert!(answer.is_err(), "{mode:?} {named:?} {sql}: {answer:?}");
+                assert!(answer.is_err());
             }
         }
     }
@@ -261,11 +255,11 @@ fn a_revoke_from_everyone_stays_in_the_named_tenant() {
     let (runtime, store) = people(PolicyEnforcementMode::PolicyOnly);
     store
         .create_user("root", "password", Role::Admin)
-        .expect("user");
+        .expect("");
     let root = UserId::platform("root");
     store
         .attach_policy(PrincipalRef::User(root.clone()), "p_all")
-        .expect("attach");
+        .expect("");
     for tenant in ["acme", "globex"] {
         for sql in ["GRANT SELECT ON TABLE notes TO PUBLIC"] {
             let sql = format!("WITHIN TENANT '{tenant}' {sql}");
@@ -279,19 +273,19 @@ fn a_revoke_from_everyone_stays_in_the_named_tenant() {
         Named::Session,
         "REVOKE SELECT ON TABLE notes FROM PUBLIC",
     )
-    .expect("revoke");
+    .expect("");
     let notes = Resource::table_from_name("notes");
     for (tenant, expected) in [("acme", false), ("globex", true)] {
         let reader = UserId::scoped(tenant, "reader");
         let context = AuthzContext::of(&reader, Role::Read);
         let allowed = store.check_grant(&context, Action::Select, &notes).is_ok();
-        assert_eq!(allowed, expected, "{tenant}");
+        assert_eq!(allowed, expected);
     }
 }
 
 #[test]
 fn the_audit_log_names_the_login() {
-    let folder = tempfile::tempdir().expect("folder");
+    let folder = tempfile::tempdir().expect("");
     let audit = crate::runtime::audit_log::AuditLogger::for_data_path(&folder.path().join("data"));
     let note = |login: UserId, tenant: Option<&str>| {
         set_current_auth_principal(login, Role::Write);
@@ -307,11 +301,11 @@ fn the_audit_log_names_the_login() {
     note(UserId::platform("ana"), None);
     note(UserId::scoped("acme", "ana"), None);
     assert!(audit.wait_idle(std::time::Duration::from_secs(10)));
-    let written = std::fs::read_to_string(audit.path()).expect("audit log");
+    let written = std::fs::read_to_string(audit.path()).expect("");
     let logins: Vec<_> = written
         .lines()
         .map(|line| {
-            let event: serde_json::Value = serde_json::from_str(line).expect("line");
+            let event: serde_json::Value = serde_json::from_str(line).expect("");
             event["detail"]["login"].as_str().map(str::to_string)
         })
         .collect();
@@ -360,8 +354,8 @@ fn production_lines(source: &str) -> Vec<(usize, &str)> {
 }
 
 fn rust_files(folder: &Path, found: &mut Vec<std::path::PathBuf>) {
-    for entry in std::fs::read_dir(folder).expect("folder") {
-        let path = entry.expect("entry").path();
+    for entry in std::fs::read_dir(folder).expect("") {
+        let path = entry.expect("").path();
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         if path.is_dir() {
             rust_files(&path, found);
@@ -396,7 +390,7 @@ fn nothing_else_makes_an_account_for_the_caller() {
     }
     let mut wrong = Vec::new();
     for path in files {
-        let name = path.strip_prefix(&source).expect("below src");
+        let name = path.strip_prefix(&source).expect("");
         let name = name.to_string_lossy().replace('\\', "/");
         let text = std::fs::read_to_string(&path).expect("source");
         let lines: Vec<_> = production_lines(&text)

@@ -76,7 +76,7 @@ mod tests {
                 "INSERT INTO candidate_budget (id,bucket) VALUES {rows}"
             ));
         }
-        runtime.flush().expect("settle fixture WAL");
+        runtime.flush().expect("");
         drop(runtime.background_tasks.take());
         runtime.refresh_memory_accounting();
         runtime
@@ -96,10 +96,7 @@ mod tests {
             "candidate_bucket",
             &7i64.to_le_bytes(),
         );
-        assert!(
-            candidates.is_err(),
-            "4096 HASH IDs must not be copied with only 4096 bytes of shared headroom"
-        );
+        assert!(candidates.is_err());
         assert!(candidates.unwrap_err().contains("memory budget"));
         drop(held);
         assert_eq!(
@@ -201,7 +198,7 @@ mod tests {
         drop(one);
         let error =
             try_hash_eq_lookup(&filter, "candidate_budget", runtime.index_store_ref()).unwrap_err();
-        assert!(error.to_string().contains("memory budget"), "{error}");
+        assert!(error.to_string().contains("memory budget"));
         assert_eq!(query_bytes(&runtime), baseline);
         drop(held);
         let result = try_hash_eq_lookup(&filter, "candidate_budget", runtime.index_store_ref())
@@ -300,7 +297,7 @@ mod tests {
                         barrier.wait();
                         match result {
                             Ok(candidates) => assert_eq!(candidates.into_iter().count(), 4096),
-                            Err(error) => assert!(error.contains("memory budget"), "{error}"),
+                            Err(error) => assert!(error.contains("memory budget")),
                         }
                     }));
                 }
@@ -381,12 +378,9 @@ mod tests {
             &store,
         )
         .unwrap_err();
-        assert!(
-            union_error
-                .to_string()
-                .contains("index candidate memory budget"),
-            "{union_error}"
-        );
+        assert!(union_error
+            .to_string()
+            .contains("index candidate memory budget"));
 
         let mut runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory().with_memory_budget(16 * 1024 * 1024),
@@ -398,7 +392,7 @@ mod tests {
         ] {
             runtime.exec(sql);
         }
-        runtime.flush().expect("settle fixture WAL");
+        runtime.flush().expect("");
         drop(runtime.background_tasks.take());
         let before = runtime.exec("SELECT id, bucket FROM candidate_denial ORDER BY id");
         let baseline = query_bytes(&runtime);
@@ -409,7 +403,7 @@ mod tests {
             let held = leave_headroom(&runtime, 0);
             let pressure_baseline = query_bytes(&runtime);
             let error = runtime.exec_err(sql);
-            assert!(error.to_string().contains("budget"), "{sql}: {error}");
+            assert!(error.to_string().contains("budget"));
             assert_eq!(query_bytes(&runtime), pressure_baseline);
             drop(held);
             assert_eq!(query_bytes(&runtime), baseline);
@@ -461,18 +455,11 @@ mod tests {
         assert_eq!(candidates, expected);
         let charge = query_bytes(&runtime);
         candidates.truncate(1);
-        assert_eq!(
-            query_bytes(&runtime),
-            charge,
-            "truncate retains vector capacity"
-        );
+        assert_eq!(query_bytes(&runtime), charge);
         let weak = std::sync::Arc::downgrade(&runtime.inner);
         let accounting = std::sync::Arc::clone(&runtime.inner.memory_accounting);
         drop(runtime);
-        assert!(
-            weak.upgrade().is_none(),
-            "candidate owner must retain only accounting"
-        );
+        assert!(weak.upgrade().is_none());
         assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), charge);
         assert_eq!(candidates.into_iter().count(), 1);
         assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), 0);

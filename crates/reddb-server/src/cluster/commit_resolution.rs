@@ -246,11 +246,11 @@ mod tests {
     #[test]
     fn data_model_durability_partition() {
         for m in DURABLE {
-            assert!(m.is_durable(), "{} should be durable", m.label());
+            assert!(m.is_durable(), "{}", m.label());
             assert!(!m.allows_ephemeral_local());
         }
         for m in LOCAL_ELIGIBLE {
-            assert!(!m.is_durable(), "{} should not be durable", m.label());
+            assert!(!m.is_durable(), "{}", m.label());
             assert!(m.allows_ephemeral_local());
         }
     }
@@ -272,7 +272,7 @@ mod tests {
             CollectionDataModel::Transactional,
             HaIntent::Declared,
         )
-        .expect("quorum default is durable under HA");
+        .expect("");
         assert_eq!(r.effective, CommitPolicy::Quorum);
         assert_eq!(r.source, ResolutionSource::ClusterDefault);
         assert_eq!(r.guardrail, GuardrailDisposition::Satisfied);
@@ -290,7 +290,7 @@ mod tests {
             CollectionDataModel::Audit,
             HaIntent::Declared,
         )
-        .expect("override quorum is durable");
+        .expect("");
         assert_eq!(r.effective, CommitPolicy::Quorum);
         assert_eq!(r.source, ResolutionSource::CollectionOverride);
         assert_eq!(r.guardrail, GuardrailDisposition::Satisfied);
@@ -304,10 +304,9 @@ mod tests {
             CollectionDataModel::Transactional,
             HaIntent::None,
         )
-        .expect("non-HA local floor resolves");
+        .expect("");
 
-        let r = resolve_request_commit_policy(floor, Some(CommitPolicy::Quorum))
-            .expect("request may strengthen local floor to quorum");
+        let r = resolve_request_commit_policy(floor, Some(CommitPolicy::Quorum)).expect("");
         assert_eq!(r.effective, CommitPolicy::Quorum);
         assert_eq!(r.source, ResolutionSource::RequestOverride);
     }
@@ -320,7 +319,7 @@ mod tests {
             CollectionDataModel::Transactional,
             HaIntent::Declared,
         )
-        .expect("quorum floor resolves");
+        .expect("");
 
         let err = resolve_request_commit_policy(floor, Some(CommitPolicy::AckN(1)))
             .expect_err("request may not weaken quorum floor");
@@ -338,7 +337,7 @@ mod tests {
     fn local_commit_allowed_for_ephemeral_cache_under_ha() {
         for m in LOCAL_ELIGIBLE {
             let r = resolve_commit_policy(CommitPolicy::Local, None, m, HaIntent::Declared)
-                .unwrap_or_else(|e| panic!("{} local should be allowed: {e}", m.label()));
+                .unwrap_or_else(|e| panic!("{} {e}", m.label()));
             assert_eq!(r.effective, CommitPolicy::Local);
             assert_eq!(r.guardrail, GuardrailDisposition::EphemeralLocalAllowed);
             assert_eq!(
@@ -352,7 +351,7 @@ mod tests {
                 m,
                 HaIntent::Declared,
             )
-            .expect("ack_n=0 is local-eligible for ephemeral/cache");
+            .expect("");
             assert_eq!(r.guardrail, GuardrailDisposition::EphemeralLocalAllowed);
         }
     }
@@ -390,8 +389,7 @@ mod tests {
     #[test]
     fn local_commit_allowed_for_durable_when_ha_not_declared() {
         for m in DURABLE {
-            let r = resolve_commit_policy(CommitPolicy::Local, None, m, HaIntent::None)
-                .expect("guardrail off without HA intent");
+            let r = resolve_commit_policy(CommitPolicy::Local, None, m, HaIntent::None).expect("");
             assert_eq!(r.effective, CommitPolicy::Local);
             assert_eq!(r.guardrail, GuardrailDisposition::NotApplicable);
         }

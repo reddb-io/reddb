@@ -7,7 +7,7 @@ fn mock_ai_provider_serves_openai_compatible_embeddings_and_counts_inputs() {
         dup_text_count: 1,
         ..MockAiProviderConfig::default()
     })
-    .expect("mock provider should start");
+    .expect("");
 
     let response = post_json(
         &format!("{}/embeddings", provider.api_base()),
@@ -15,16 +15,8 @@ fn mock_ai_provider_serves_openai_compatible_embeddings_and_counts_inputs() {
     );
 
     assert_eq!(response.status, 200);
-    assert!(
-        response.body.contains(r#""object":"list""#),
-        "{}",
-        response.body
-    );
-    assert!(
-        response.body.contains(r#""embedding""#),
-        "{}",
-        response.body
-    );
+    assert!(response.body.contains(r#""object":"list""#));
+    assert!(response.body.contains(r#""embedding""#));
 
     let counters = provider.counters();
     assert_eq!(counters.total_requests, 1);
@@ -44,7 +36,7 @@ fn mock_ai_provider_can_return_rate_limit_and_server_errors() {
             error_kind: kind,
             ..MockAiProviderConfig::default()
         })
-        .expect("mock provider should start");
+        .expect("");
 
         let response = post_json(
             &format!("{}/embeddings", provider.api_base()),
@@ -108,13 +100,10 @@ fn post_json(url: &str, body: &str) -> HttpResponse {
         .post(url)
         .header("content-type", "application/json")
         .send(body)
-        .expect("mock request should complete");
+        .expect("");
     HttpResponse {
         status: response.status().as_u16(),
-        body: response
-            .body_mut()
-            .read_to_string()
-            .expect("response body should read"),
+        body: response.body_mut().read_to_string().expect(""),
     }
 }
 

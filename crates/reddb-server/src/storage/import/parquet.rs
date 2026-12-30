@@ -473,7 +473,7 @@ mod tests {
         if let Value::Float(f) = values[0] {
             assert!((f - 2.5).abs() < 0.001);
         } else {
-            panic!("Expected float");
+            panic!();
         }
     }
 

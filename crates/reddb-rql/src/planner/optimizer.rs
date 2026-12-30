@@ -493,10 +493,10 @@ mod tests {
 
         let optimized = optimizer.optimize_with_hints(join, &hints);
         let QueryExpr::Join(join) = optimized else {
-            panic!("expected join query");
+            panic!();
         };
         let QueryExpr::Table(left) = join.left.as_ref() else {
-            panic!("expected table on left side");
+            panic!();
         };
 
         assert_eq!(left.table, "large");
@@ -518,12 +518,9 @@ mod tests {
 
         let (optimized, passes) = optimizer.optimize(QueryExpr::Table(table));
         let QueryExpr::Table(table) = optimized else {
-            panic!("expected table query");
+            panic!();
         };
-        let hint = table
-            .expand
-            .and_then(|expand| expand.index_hint)
-            .expect("expected optimizer index hint");
+        let hint = table.expand.and_then(|expand| expand.index_hint).expect("");
 
         assert!(passes.iter().any(|pass| pass == "IndexSelection"));
         assert_eq!(hint.method, IndexHintMethod::Hash);
@@ -537,7 +534,7 @@ mod tests {
             low: Value::Integer(1),
             high: Value::Integer(9),
         })
-        .expect("expected range hint");
+        .expect("");
         assert_eq!(range.method, IndexHintMethod::BTree);
         assert_eq!(range.column, "score");
 
@@ -545,7 +542,7 @@ mod tests {
             field: FieldRef::edge_prop("e", "kind"),
             values: vec![Value::text("http"), Value::text("ssh")],
         })
-        .expect("expected bitmap hint");
+        .expect("");
         assert_eq!(bitmap.method, IndexHintMethod::Bitmap);
         assert_eq!(bitmap.column, "kind");
 
@@ -563,7 +560,7 @@ mod tests {
                 value: Value::Integer(1),
             }),
         ))
-        .expect("expected right-side AND hint");
+        .expect("");
         assert_eq!(fallback_right.method, IndexHintMethod::Hash);
         assert_eq!(fallback_right.column, "n.id");
     }

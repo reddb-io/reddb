@@ -182,13 +182,9 @@ mod tests {
         reg.heartbeat("orders", "workers", "w1", 3, t1);
 
         let snap = reg.snapshot(t1, TTL_MS);
-        assert_eq!(
-            snap.len(),
-            1,
-            "heartbeat must update in place, not duplicate"
-        );
+        assert_eq!(snap.len(), 1);
         let row = &snap[0];
-        assert_eq!(row.registered_at_ns, t0, "registered_at is sticky");
+        assert_eq!(row.registered_at_ns, t0);
         assert_eq!(row.last_heartbeat_ns, t1);
         assert_eq!(row.last_seen_age_ms, 0);
         assert_eq!(row.lease_count, 3);
@@ -223,7 +219,7 @@ mod tests {
 
         assert_eq!(reg.len(), 3);
         let pruned = reg.prune_expired(t0, TTL_MS);
-        assert_eq!(pruned, 1, "only the >2*TTL entry is dropped");
+        assert_eq!(pruned, 1);
         let names: Vec<_> = reg
             .snapshot(t0, TTL_MS)
             .into_iter()
@@ -246,7 +242,7 @@ mod tests {
         assert_eq!(counts[&("orders".into(), "workers".into())], 2);
         assert_eq!(counts[&("orders".into(), "audit".into())], 1);
         assert_eq!(counts[&("billing".into(), "workers".into())], 1);
-        assert_eq!(counts.len(), 3, "stale ghost does not create a new bucket");
+        assert_eq!(counts.len(), 3);
     }
 
     #[test]
@@ -260,24 +256,18 @@ mod tests {
         let by_consumer: HashMap<String, ConsumerPresence> =
             snap.into_iter().map(|p| (p.consumer.clone(), p)).collect();
 
-        assert_eq!(
-            by_consumer["idle_poller"].state,
-            PresenceState::Active,
-            "zero pending must not demote an actively-heartbeating consumer"
-        );
+        assert_eq!(by_consumer["idle_poller"].state, PresenceState::Active);
         assert_eq!(by_consumer["idle_poller"].lease_count, 0);
         assert_eq!(
             by_consumer["stuck_with_leases"].state,
-            PresenceState::Expired,
-            "non-zero pending must not promote a consumer that stopped beating"
+            PresenceState::Expired
         );
         assert_eq!(by_consumer["stuck_with_leases"].lease_count, 5);
 
         let counts = reg.count_active_by_group(t0, TTL_MS);
         assert_eq!(
             counts.get(&("q".into(), "g".into())).copied().unwrap_or(0),
-            1,
-            "active count must reflect heartbeats, not pending deliveries"
+            1
         );
     }
 
@@ -288,7 +278,7 @@ mod tests {
         reg.heartbeat("q", "g", "w1", 0, t0);
         reg.heartbeat("q", "g", "w2", 0, t0);
         assert!(reg.deregister("q", "g", "w1"));
-        assert!(!reg.deregister("q", "g", "w1"), "second deregister no-ops");
+        assert!(!reg.deregister("q", "g", "w1"));
         let names: Vec<_> = reg
             .snapshot(t0, TTL_MS)
             .into_iter()

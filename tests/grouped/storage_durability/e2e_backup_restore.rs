@@ -42,7 +42,7 @@ fn archived_snapshot_manifest_carries_sha256() {
 
     let loaded = reddb::storage::wal::load_snapshot_manifest(&LocalBackend, &key)
         .unwrap()
-        .expect("manifest");
+        .expect("");
     assert_eq!(loaded.snapshot_sha256.as_deref(), Some(computed.as_str()));
 }
 
@@ -79,11 +79,9 @@ fn pitr_restore_succeeds_from_clean_snapshot() {
         snapshot_dir.to_string_lossy().to_string(),
         work.join("wal").to_string_lossy().to_string(),
     );
-    let result = recovery
-        .restore_to(150, &restore_path)
-        .expect("clean restore must succeed");
+    let result = recovery.restore_to(150, &restore_path).expect("");
     assert_eq!(result.snapshot_used, 1);
-    assert!(restore_path.exists(), "restore destination must exist");
+    assert!(restore_path.exists());
 }
 
 #[test]
@@ -139,10 +137,7 @@ fn pitr_restore_fails_closed_when_snapshot_bytes_corrupted() {
         .restore_to(150, &restore_path)
         .expect_err("corrupted snapshot must fail closed");
     let msg = err.to_string().to_lowercase();
-    assert!(
-        msg.contains("integrity") || msg.contains("sha256") || msg.contains("checksum"),
-        "expected integrity error, got: {msg}"
-    );
+    assert!(msg.contains("integrity") || msg.contains("sha256") || msg.contains("checksum"));
 }
 
 #[test]
@@ -177,8 +172,6 @@ fn pitr_restore_proceeds_when_manifest_predates_checksum_field() {
         snapshot_dir.to_string_lossy().to_string(),
         work.join("wal").to_string_lossy().to_string(),
     );
-    let result = recovery
-        .restore_to(150, &restore_path)
-        .expect("legacy manifest must restore with warning, not fail");
+    let result = recovery.restore_to(150, &restore_path).expect("");
     assert_eq!(result.snapshot_used, 1);
 }

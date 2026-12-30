@@ -313,11 +313,11 @@ mod tests {
     fn trunk_publication_does_not_extend_a_file_with_free_pages() {
         let mut list = FreeList::new();
         list.free_batch(&[100, 101, 102]);
-        let trunks = list.flush_to_trunks(0, || panic!("must reuse a free page"));
+        let trunks = list.flush_to_trunks(0, || panic!());
         assert_eq!(trunks.len(), 1);
         assert_eq!(trunks[0].page_id(), 102);
         let mut loaded = FreeList::new();
-        loaded.load_from_trunk(&trunks[0]).expect("load trunk");
+        loaded.load_from_trunk(&trunks[0]).expect("");
         let mut pages = Vec::new();
         while let Some(id) = loaded.allocate() {
             pages.push(id);
@@ -376,13 +376,13 @@ mod tests {
         let mut fl = FreeList::new();
         fl.free_batch(&[99, 72, 98, 97, 70, 99, 95]);
         let new_count = fl.drain_contiguous_tail(100, 67);
-        assert_eq!(new_count, 97, "pages 97, 98, 99 form contiguous tail");
-        assert_eq!(fl.total_free(), 3, "interior free pages 70, 72, 95 stay");
+        assert_eq!(new_count, 97);
+        assert_eq!(fl.total_free(), 3);
         assert!(fl.is_dirty());
-        let trunks = fl.flush_to_trunks(0, || panic!("must reuse free page"));
+        let trunks = fl.flush_to_trunks(0, || panic!());
         assert_eq!(trunks.len(), 1);
         let mut reloaded = FreeList::new();
-        reloaded.load_from_trunk(&trunks[0]).expect("load trunk");
+        reloaded.load_from_trunk(&trunks[0]).expect("");
         assert_eq!(reloaded.allocate(), Some(70));
         assert_eq!(reloaded.allocate(), Some(72));
         assert_eq!(reloaded.allocate(), Some(95));
@@ -464,23 +464,17 @@ mod tests {
     fn consuming_a_trunk_does_not_count_its_free_ids_twice() {
         let mut list = FreeList::new();
         list.free_batch(&[100, 101, 102, 103]);
-        let trunk = list.flush_to_trunks(0, || panic!("must reuse a free page"));
+        let trunk = list.flush_to_trunks(0, || panic!());
         assert_eq!(trunk.len(), 1);
         assert_eq!(list.total_free(), 3);
-        list.load_from_trunk(&trunk[0]).expect("load own trunk");
-        assert_eq!(
-            list.total_free(),
-            4,
-            "only the consumed trunk becomes newly free"
-        );
+        list.load_from_trunk(&trunk[0]).expect("");
+        assert_eq!(list.total_free(), 4);
         let ids: Vec<_> = std::iter::from_fn(|| list.allocate()).collect();
         assert_eq!(ids.len(), 4);
         assert_eq!(list.total_free(), 0);
 
         let mut reopened = FreeList::from_header(trunk[0].page_id(), 0);
-        reopened
-            .load_from_trunk(&trunk[0])
-            .expect("learn reopened IDs");
+        reopened.load_from_trunk(&trunk[0]).expect("");
         assert_eq!(reopened.total_free(), 4);
     }
 
@@ -490,12 +484,12 @@ mod tests {
             let mut list = FreeList::new();
             let ids: Vec<_> = (100..9100).collect();
             list.free_batch(&ids);
-            let trunks = list.flush_to_trunks(0, || panic!("must reuse free pages"));
+            let trunks = list.flush_to_trunks(0, || panic!());
             if reopen {
                 list = FreeList::from_header(list.trunk_head(), 0);
             }
             list.merge_all_trunks(|id| trunks.iter().find(|page| page.page_id() == id).cloned())
-                .expect("merge all trunks");
+                .expect("");
             assert_eq!(list.total_free(), ids.len() as u32);
             let allocated: std::collections::BTreeSet<_> =
                 std::iter::from_fn(|| list.allocate()).collect();

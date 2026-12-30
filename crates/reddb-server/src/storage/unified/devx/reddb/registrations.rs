@@ -180,13 +180,13 @@ mod tests {
         let broken = JsonValue::String("[{\"name\"".into());
         db.store
             .try_set_storage_metadata(AGGREGATES, &broken)
-            .expect("store");
-        let before = db.store.try_get_storage_metadata(AGGREGATES).expect("read");
+            .expect("");
+        let before = db.store.try_get_storage_metadata(AGGREGATES).expect("");
         let spec = ContinuousAggregateSpec::from_durations("a", "s", "1m", vec![], "0s", "1d");
-        db.continuous_aggregates().register(spec.expect("spec"));
+        db.continuous_aggregates().register(spec.expect(""));
         let error = db.save_aggregate("a").expect_err("the list is broken");
-        assert!(error.to_string().contains("can't be read"), "{error}");
-        let after = db.store.try_get_storage_metadata(AGGREGATES).expect("read");
+        assert!(error.to_string().contains("can't be read"));
+        let after = db.store.try_get_storage_metadata(AGGREGATES).expect("");
         assert_eq!(after, before);
     }
 }

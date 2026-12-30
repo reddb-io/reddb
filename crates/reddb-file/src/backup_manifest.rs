@@ -925,8 +925,8 @@ mod tests {
             ("data.rdb", "", ""),
             ("", "", ""),
         ] {
-            assert_eq!(remote_key_folder(key, true), path, "{key}");
-            assert_eq!(remote_key_folder(key, false), object, "{key}");
+            assert_eq!(remote_key_folder(key, true), path);
+            assert_eq!(remote_key_folder(key, false), object);
         }
     }
 

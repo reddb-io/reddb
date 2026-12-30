@@ -655,7 +655,7 @@ mod tests {
     use super::*;
 
     fn parser(input: &str) -> Parser<'_> {
-        Parser::new(input).unwrap_or_else(|err| panic!("failed to lex {input:?}: {err:?}"))
+        Parser::new(input).unwrap_or_else(|err| panic!("{input:?} {err:?}"))
     }
 
     #[test]
@@ -664,7 +664,7 @@ mod tests {
             "GRANT SELECT, UPDATE (id, email) ON public.users TO PUBLIC, GROUP analysts, tenant.alice WITH GRANT OPTION",
         )
         .parse_grant_statement()
-        .expect("grant");
+        .expect("");
 
         assert_eq!(grant.actions, vec!["SELECT", "UPDATE"]);
         assert_eq!(
@@ -694,7 +694,7 @@ mod tests {
             "REVOKE GRANT OPTION FOR ALL PRIVILEGES (id) ON FUNCTION public.recalc FROM GROUP analysts",
         )
         .parse_revoke_statement()
-        .expect("revoke");
+        .expect("");
 
         assert!(revoke.grant_option_for);
         assert!(revoke.all);
@@ -710,7 +710,7 @@ mod tests {
 
         let revoke = parser("REVOKE USAGE ON SCHEMA analytics FROM bob")
             .parse_revoke_statement()
-            .expect("revoke without grant option");
+            .expect("");
         assert!(!revoke.grant_option_for);
         assert_eq!(revoke.object_kind, GrantObjectKind::Schema);
         assert_eq!(revoke.objects[0].name, "analytics");
@@ -721,22 +721,22 @@ mod tests {
         let err = parser("GRANT SELECT ON TABLE users TO alice WITH OPTION")
             .parse_grant_statement()
             .unwrap_err();
-        assert!(err.to_string().contains("expected: GRANT"), "{err}");
+        assert!(err.to_string().contains("expected: GRANT"));
 
         let err = parser("GRANT SELECT ON TABLE users TO alice WITH GRANT")
             .parse_grant_statement()
             .unwrap_err();
-        assert!(err.to_string().contains("expected: OPTION"), "{err}");
+        assert!(err.to_string().contains("expected: OPTION"));
 
         let err = parser("REVOKE GRANT SELECT ON TABLE users FROM alice")
             .parse_revoke_statement()
             .unwrap_err();
-        assert!(err.to_string().contains("expected: OPTION"), "{err}");
+        assert!(err.to_string().contains("expected: OPTION"));
 
         let err = parser("REVOKE GRANT OPTION SELECT ON TABLE users FROM alice")
             .parse_revoke_statement()
             .unwrap_err();
-        assert!(err.to_string().contains("expected: FOR"), "{err}");
+        assert!(err.to_string().contains("expected: FOR"));
     }
 
     #[test]
@@ -745,8 +745,8 @@ mod tests {
             "ALTER USER tenant.bob VALID UNTIL '2030-01-01' CONNECTION LIMIT 10 ENABLE \
              SET search_path TO 'public,analytics' ADD GROUP analysts DROP GROUP temp PASSWORD 'pw'",
         );
-        p.expect(Token::Alter).expect("ALTER");
-        let stmt = p.parse_alter_user_statement().expect("alter user");
+        p.expect(Token::Alter).expect("");
+        let stmt = p.parse_alter_user_statement().expect("");
 
         assert_eq!(stmt.tenant.as_deref(), Some("tenant"));
         assert_eq!(stmt.username, "bob");
@@ -777,37 +777,37 @@ mod tests {
         ));
 
         let mut p = parser("ALTER USER alice");
-        p.expect(Token::Alter).expect("ALTER");
+        p.expect(Token::Alter).expect("");
         let err = p.parse_alter_user_statement().unwrap_err();
-        assert!(err.to_string().contains("expected:"), "{err}");
+        assert!(err.to_string().contains("expected:"));
 
         let mut p = parser("ALTER USER alice ADD ROLE analysts");
-        p.expect(Token::Alter).expect("ALTER");
+        p.expect(Token::Alter).expect("");
         let err = p.parse_alter_user_statement().unwrap_err();
-        assert!(err.to_string().contains("expected: GROUP"), "{err}");
+        assert!(err.to_string().contains("expected: GROUP"));
     }
 
     #[test]
     fn parse_create_user_statement_covers_role_and_password_errors() {
         let mut p = parser("CREATE USER tenant.alice WITH PASSWORD 'pw' ROLE admin");
-        p.expect(Token::Create).expect("CREATE");
-        let stmt = p.parse_create_user_statement().expect("create user");
+        p.expect(Token::Create).expect("");
+        let stmt = p.parse_create_user_statement().expect("");
         assert_eq!(stmt.tenant.as_deref(), Some("tenant"));
         assert_eq!(stmt.username, "alice");
         assert_eq!(stmt.password, "pw");
         assert_eq!(stmt.role, "admin");
 
         let mut p = parser("CREATE USER bob PASSWORD 'pw'");
-        p.expect(Token::Create).expect("CREATE");
-        let stmt = p.parse_create_user_statement().expect("create user");
+        p.expect(Token::Create).expect("");
+        let stmt = p.parse_create_user_statement().expect("");
         assert_eq!(stmt.tenant, None);
         assert_eq!(stmt.username, "bob");
         assert_eq!(stmt.role, "read");
 
         let mut p = parser("CREATE USER alice ROLE write");
-        p.expect(Token::Create).expect("CREATE");
+        p.expect(Token::Create).expect("");
         let err = p.parse_create_user_statement().unwrap_err();
-        assert!(err.to_string().contains("expected: PASSWORD"), "{err}");
+        assert!(err.to_string().contains("expected: PASSWORD"));
     }
 
     #[test]
@@ -815,20 +815,20 @@ mod tests {
         assert!(matches!(
             parser("'readonly' AS '{\"Statement\":[]}'")
                 .parse_create_iam_policy_after_keywords()
-                .expect("create iam policy"),
+                .expect(""),
             QueryExpr::CreateIamPolicy { ref id, ref json }
                 if id == "readonly" && json == "{\"Statement\":[]}"
         ));
         assert!(matches!(
             parser("'readonly'")
                 .parse_drop_iam_policy_after_keywords()
-                .expect("drop iam policy"),
+                .expect(""),
             QueryExpr::DropIamPolicy { ref id } if id == "readonly"
         ));
         assert!(matches!(
             parser("LINT POLICY JSON '{\"Statement\":[]}'")
                 .parse_lint_policy()
-                .expect("lint json"),
+                .expect(""),
             QueryExpr::LintPolicy {
                 source: LintPolicySource::Json(ref json),
             } if json == "{\"Statement\":[]}"
@@ -836,7 +836,7 @@ mod tests {
         assert!(matches!(
             parser("LINT POLICY 'readonly'")
                 .parse_lint_policy()
-                .expect("lint id"),
+                .expect(""),
             QueryExpr::LintPolicy {
                 source: LintPolicySource::Id(ref id),
             } if id == "readonly"
@@ -844,7 +844,7 @@ mod tests {
         assert!(matches!(
             parser("MIGRATE POLICY MODE TO 'policy_only' DRY RUN")
                 .parse_migrate_policy_mode()
-                .expect("migrate policy mode"),
+                .expect(""),
             QueryExpr::MigratePolicyMode { ref target, dry_run }
                 if target == "policy_only" && dry_run
         ));
@@ -852,7 +852,7 @@ mod tests {
         assert!(matches!(
             parser("ATTACH POLICY 'readonly' TO USER tenant.alice")
                 .parse_attach_policy()
-                .expect("attach policy"),
+                .expect(""),
             QueryExpr::AttachPolicy {
                 ref policy_id,
                 principal: PolicyPrincipalRef::User(ref user),
@@ -863,7 +863,7 @@ mod tests {
         assert!(matches!(
             parser("DETACH POLICY 'readonly' FROM GROUP analysts")
                 .parse_detach_policy()
-                .expect("detach policy"),
+                .expect(""),
             QueryExpr::DetachPolicy {
                 ref policy_id,
                 principal: PolicyPrincipalRef::Group(ref group),
@@ -874,22 +874,22 @@ mod tests {
     #[test]
     fn parse_show_and_simulate_helpers_cover_resources_and_action_errors() {
         let mut p = parser("SHOW POLICIES FOR USER tenant.alice");
-        p.advance().expect("SHOW");
+        p.advance().expect("");
         assert!(matches!(
             p.parse_show_iam_after_show()
-                .expect("show policies")
-                .expect("iam show"),
+                .expect("")
+                .expect(""),
             QueryExpr::ShowPolicies {
                 filter: Some(PolicyPrincipalRef::User(ref user)),
             } if user.tenant.as_deref() == Some("tenant") && user.username == "alice"
         ));
 
         let mut p = parser("SHOW EFFECTIVE PERMISSIONS FOR alice ON TABLE:public.orders");
-        p.advance().expect("SHOW");
+        p.advance().expect("");
         assert!(matches!(
             p.parse_show_iam_after_show()
-                .expect("show effective")
-                .expect("iam show"),
+                .expect("")
+                .expect(""),
             QueryExpr::ShowEffectivePermissions {
                 ref user,
                 resource: Some(ref resource),
@@ -902,7 +902,7 @@ mod tests {
         assert!(matches!(
             parser("SIMULATE alice ACTION DELETE ON 'table:public.orders'")
                 .parse_simulate_policy()
-                .expect("simulate"),
+                .expect(""),
             QueryExpr::SimulatePolicy {
                 ref user,
                 ref action,
@@ -916,25 +916,22 @@ mod tests {
         let err = parser("SIMULATE alice ACTION 42 ON table:public.orders")
             .parse_simulate_policy()
             .unwrap_err();
-        assert!(
-            err.to_string().contains("expected: action keyword"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("expected: action keyword"));
 
         let err = parser("SIMULATE alice ACTION SELECT ON 'missing-colon'")
             .parse_simulate_policy()
             .unwrap_err();
-        assert!(err.to_string().contains("kind:name"), "{err}");
+        assert!(err.to_string().contains("kind:name"));
     }
 
     #[test]
     fn parse_grant_and_revoke_unmask_privileges() {
         let QueryExpr::Grant(grant_table) =
             crate::parser::parse("GRANT UNMASK ON TABLE users TO analyst")
-                .expect("grant unmask table")
+                .expect("")
                 .query
         else {
-            panic!("expected Grant");
+            panic!();
         };
         assert_eq!(grant_table.actions, vec!["UNMASK".to_string()]);
         assert_eq!(grant_table.columns, None);
@@ -945,10 +942,10 @@ mod tests {
 
         let QueryExpr::Grant(grant_cols) =
             crate::parser::parse("GRANT UNMASK (email, phone) ON TABLE users TO analyst")
-                .expect("grant unmask columns")
+                .expect("")
                 .query
         else {
-            panic!("expected Grant");
+            panic!();
         };
         assert_eq!(grant_cols.actions, vec!["UNMASK".to_string()]);
         assert_eq!(
@@ -958,10 +955,10 @@ mod tests {
 
         let QueryExpr::Revoke(revoke_cols) =
             crate::parser::parse("REVOKE UNMASK (email) ON TABLE users FROM analyst")
-                .expect("revoke unmask columns")
+                .expect("")
                 .query
         else {
-            panic!("expected Revoke");
+            panic!();
         };
         assert_eq!(revoke_cols.actions, vec!["UNMASK".to_string()]);
         assert_eq!(revoke_cols.columns, Some(vec!["email".to_string()]));

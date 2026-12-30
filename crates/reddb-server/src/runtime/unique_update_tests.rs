@@ -7,7 +7,7 @@ fn run(runtime: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
 }
 
 fn table(columns: &str, more: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     run(&runtime, &format!("CREATE TABLE t ({columns})"));
     for sql in more {
         run(&runtime, sql);
@@ -93,7 +93,7 @@ fn one_update_gives_no_two_rows_the_same_unique_key() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }
 
 #[test]
@@ -109,7 +109,7 @@ fn a_right_update_of_a_unique_column_is_not_refused() {
     ];
     for (columns, update) in cases {
         let runtime = table(columns, &[]);
-        assert_eq!(run(&runtime, update).affected_rows, 3, "{update}");
+        assert_eq!(run(&runtime, update).affected_rows, 3);
     }
 }
 
@@ -119,11 +119,11 @@ fn rows_that_exchange_their_keys_keep_them_different() {
         let runtime = table(COLUMN, &[]);
         let before = rows(&runtime);
         if runtime.execute_query(update).is_err() {
-            assert_eq!(rows(&runtime), before, "{update}");
+            assert_eq!(rows(&runtime), before);
         }
         let different = run(&runtime, "SELECT COUNT(DISTINCT v) AS n FROM t").result;
         let different = different.records[0].get("n").map(|n| n.to_string());
-        assert_eq!(different.as_deref(), Some("3"), "{update}");
+        assert_eq!(different.as_deref(), Some("3"));
     }
 }
 
@@ -139,7 +139,7 @@ fn an_upsert_of_several_rows_keeps_a_unique_column() {
 
 #[test]
 fn a_refused_large_update_changes_no_row() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     run(&runtime, "CREATE TABLE t (id INT, v INT UNIQUE)");
     let count = 20_000;
     let ids: Vec<i32> = (0..count).collect();
@@ -160,8 +160,8 @@ fn a_refused_large_update_changes_no_row() {
         );
         let error = runtime.execute_query(&update).map(|_| ());
         let error = error.expect_err(&update).to_string();
-        assert!(error.contains("uniq_v"), "{error}");
-        assert_eq!(moved().as_deref(), Some("0"), "{update}");
+        assert!(error.contains("uniq_v"));
+        assert_eq!(moved().as_deref(), Some("0"));
     }
     run(&runtime, "UPDATE t SET v = v + 100000");
     assert_eq!(moved(), Some(count.to_string()));
@@ -169,16 +169,16 @@ fn a_refused_large_update_changes_no_row() {
 
 #[test]
 fn rows_with_the_same_key_can_be_read_changed_and_repaired() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let open = || {
         let options = RedDBOptions::persistent(directory.path().join("data.rdb"));
-        RedDBRuntime::with_options(options).expect("runtime")
+        RedDBRuntime::with_options(options).expect("")
     };
     let runtime = open();
     run(&runtime, &format!("CREATE TABLE t ({COLUMN})"));
     run(&runtime, "INSERT INTO t (id, a, v) VALUES (1, 1, 1)");
     let store = runtime.db().store();
-    let manager = store.get_collection("t").expect("t");
+    let manager = store.get_collection("t").expect("");
     let first = manager.query_all(|_| true).remove(0);
     let mut second = first.clone();
     second.id = store.next_entity_id();
@@ -187,14 +187,14 @@ fn rows_with_the_same_key_can_be_read_changed_and_repaired() {
         *row_id = second.id.raw();
     }
     let crate::storage::EntityData::Row(row) = &mut second.data else {
-        panic!("no row")
+        panic!()
     };
-    let names = row.schema.clone().expect("names");
-    let id = names.iter().position(|name| name == "id").expect("id");
+    let names = row.schema.clone().expect("");
+    let id = names.iter().position(|name| name == "id").expect("");
     row.columns[id] = Value::Integer(2);
-    store.insert_auto("t", second).expect("second row");
+    store.insert_auto("t", second).expect("");
     assert_eq!(rows(&runtime), ["1 1 1", "2 1 1"]);
-    runtime.checkpoint().expect("saved");
+    runtime.checkpoint().expect("");
     drop((manager, store, runtime));
 
     let runtime = open();

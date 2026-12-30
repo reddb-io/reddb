@@ -183,7 +183,7 @@ mod tests {
             .try_reserve_query_buffer(available as usize - 1536)
             .unwrap();
         assert_eq!(
-            buffer.append(1, |_| panic!("encoder must not run on refusal")),
+            buffer.append(1, |_| panic!()),
             Err(QueryBufferError::MemoryBudget)
         );
         assert_eq!(buffer.len(), 1024);
@@ -235,10 +235,7 @@ mod tests {
             let result = receive.recv_timeout(std::time::Duration::from_secs(2));
             drop(reservations);
             worker.join().unwrap();
-            assert_eq!(
-                result.expect("growth must not acquire sampler mutex").len(),
-                2048
-            );
+            assert_eq!(result.expect("").len(), 2048);
         });
         assert_eq!(runtime.inner.memory_reservations.lock().samples, samples);
         assert_eq!(
@@ -258,12 +255,12 @@ mod tests {
         let mutation = runtime.try_reserve_memory_growth(available - 4096).unwrap();
         runtime.refresh_memory_accounting();
         assert_eq!(
-            buffer.append(8192, |_| panic!("mutation owns the headroom")),
+            buffer.append(8192, |_| panic!()),
             Err(QueryBufferError::MemoryBudget)
         );
         drop(mutation);
         assert_eq!(
-            buffer.append(8192, |_| panic!("not reconciled yet")),
+            buffer.append(8192, |_| panic!()),
             Err(QueryBufferError::MemoryBudget)
         );
         runtime.refresh_memory_accounting();
@@ -289,7 +286,7 @@ mod tests {
         let runtime = runtime();
         let mut buffer = GrowingQueryBuffer::new(&runtime, 16);
         assert_eq!(
-            buffer.append(17, |_| panic!("over limit")),
+            buffer.append(17, |_| panic!()),
             Err(QueryBufferError::ResultLimit)
         );
         assert_eq!(
@@ -300,7 +297,7 @@ mod tests {
         );
         buffer.append(16, |out| out.resize(16, 1)).unwrap();
         assert_eq!(
-            buffer.append(usize::MAX, |_| panic!("overflow")),
+            buffer.append(usize::MAX, |_| panic!()),
             Err(QueryBufferError::ResultLimit)
         );
         assert_eq!(buffer.finish().len(), 16);

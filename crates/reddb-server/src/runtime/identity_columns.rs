@@ -353,119 +353,88 @@ mod tests {
 
     fn read_id_for_name(runtime: &RedDBRuntime, table: &str, name: &str) -> i64 {
         let sql = format!("SELECT id FROM {table} WHERE name = '{name}'");
-        let answer = runtime
-            .execute_query(&sql)
-            .expect("invariant: query inserted row");
-        assert_eq!(
-            answer.result.records.len(),
-            1,
-            "expected 1 row for '{name}'"
-        );
+        let answer = runtime.exec(&sql);
+        assert_eq!(answer.result.records.len(), 1);
         match answer.result.records[0].get("id") {
             Some(Value::Integer(id) | Value::BigInt(id)) => *id,
-            other => panic!("expected integer id for '{name}', got {other:?}"),
+            other => panic!("{name} {other:?}"),
         }
     }
 
     #[test]
     fn bulk_insert_advances_serial_counter_immediately_and_across_checkpoint_reopen() {
-        let dir = tempfile::tempdir().expect("invariant: create temp dir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("bulk_serial.rdb");
 
         {
             let rt = Arc::new(
-                RedDBRuntime::with_options(
-                    RedDBOptions::embedded_single_file(&path)
-                        .expect("invariant: embedded single-file options"),
-                )
-                .expect("invariant: open embedded runtime"),
+                RedDBRuntime::with_options(RedDBOptions::embedded_single_file(&path).expect(""))
+                    .expect(""),
             );
             rt.execute_query("CREATE TABLE items (id SERIAL PRIMARY KEY, name TEXT)")
-                .expect("invariant: create SERIAL table");
+                .expect("");
 
             let mut session = EmbeddedRpcSession::new(Arc::clone(&rt));
             let (resp, closed) = session.handle(
                 r#"{"jsonrpc":"2.0","id":1,"method":"bulk_insert","params":{"collection":"items","payloads":[{"id":500,"name":"mid"},{"id":3175705,"name":"high"},{"id":100,"name":"low"}]}}"#,
             );
-            assert!(!closed, "bulk_insert must not close session");
-            assert!(
-                resp.contains("\"affected\":3") && !resp.contains("\"error\""),
-                "unexpected bulk_insert response: {resp}"
-            );
+            assert!(!closed);
+            assert!(resp.contains("\"affected\":3") && !resp.contains("\"error\""));
             rt.execute_query("INSERT INTO items (name) VALUES ('after_bulk')")
-                .expect("invariant: insert after bulk_insert");
+                .expect("");
             assert_eq!(read_id_for_name(&rt, "items", "after_bulk"), 3_175_706);
             let (resp_lower, _) = session.handle(
                 r#"{"jsonrpc":"2.0","id":2,"method":"bulk_insert","params":{"collection":"items","payloads":[{"id":42,"name":"older"}]}}"#,
             );
-            assert!(
-                resp_lower.contains("\"affected\":1") && !resp_lower.contains("\"error\""),
-                "unexpected lower bulk_insert response: {resp_lower}"
-            );
+            assert!(resp_lower.contains("\"affected\":1") && !resp_lower.contains("\"error\""));
             rt.execute_query("INSERT INTO items (name) VALUES ('after_lower')")
-                .expect("invariant: insert after lower bulk_insert");
+                .expect("");
             assert_eq!(read_id_for_name(&rt, "items", "after_lower"), 3_175_707);
             let (resp_fail, _) = session.handle(
                 r#"{"jsonrpc":"2.0","id":3,"method":"bulk_insert","params":{"collection":"items","payloads":[{"id":9999999,"name":"rolled_back"},{"id":100,"name":"dup_pk"}]}}"#,
             );
-            assert!(
-                resp_fail.contains("\"error\""),
-                "duplicate PK bulk_insert must fail: {resp_fail}"
-            );
+            assert!(resp_fail.contains("\"error\""));
             rt.execute_query("INSERT INTO items (name) VALUES ('after_failed')")
-                .expect("invariant: insert after failed bulk_insert");
+                .expect("");
             assert_eq!(read_id_for_name(&rt, "items", "after_failed"), 3_175_708);
 
             drop(session);
-            rt.checkpoint()
-                .expect("invariant: checkpoint before reopen");
+            rt.checkpoint().expect("");
         }
-        let reopened = RedDBRuntime::with_options(
-            RedDBOptions::embedded_single_file(&path)
-                .expect("invariant: reopen embedded single-file options"),
-        )
-        .expect("invariant: reopen embedded runtime");
-        reopened
-            .execute_query("INSERT INTO items (name) VALUES ('after_reopen')")
-            .expect("invariant: insert after checkpoint + reopen");
+        let reopened =
+            RedDBRuntime::with_options(RedDBOptions::embedded_single_file(&path).expect(""))
+                .expect("");
+        reopened.exec("INSERT INTO items (name) VALUES ('after_reopen')");
         assert_eq!(
             read_id_for_name(&reopened, "items", "after_reopen"),
             3_175_709
         );
         assert_eq!(
-            reopened
-                .identity_values("items")
-                .expect("invariant: read persisted identity values"),
+            reopened.identity_values("items").expect(""),
             vec![("id".to_string(), 3_175_709)]
         );
     }
 
     #[test]
     fn bulk_insert_advances_bigserial_and_ignores_non_positive_values() {
-        let rt = Arc::new(RedDBRuntime::memory_only().expect("invariant: memory_only runtime"));
+        let rt = Arc::new(RedDBRuntime::memory_only().expect(""));
         rt.execute_query("CREATE TABLE events (id BIGSERIAL PRIMARY KEY, name TEXT)")
-            .expect("invariant: create BIGSERIAL table");
+            .expect("");
 
         let mut session = EmbeddedRpcSession::new(Arc::clone(&rt));
         let (resp_nonpos, _) = session.handle(
             r#"{"jsonrpc":"2.0","id":1,"method":"bulk_insert","params":{"collection":"events","payloads":[{"id":0,"name":"zero"},{"id":-7,"name":"neg"}]}}"#,
         );
-        assert!(
-            resp_nonpos.contains("\"affected\":2") && !resp_nonpos.contains("\"error\""),
-            "unexpected non-positive bulk_insert response: {resp_nonpos}"
-        );
+        assert!(resp_nonpos.contains("\"affected\":2") && !resp_nonpos.contains("\"error\""));
         rt.execute_query("INSERT INTO events (name) VALUES ('first_gen')")
-            .expect("invariant: first generated BIGSERIAL");
+            .expect("");
         assert_eq!(read_id_for_name(&rt, "events", "first_gen"), 1);
         let (resp_big, _) = session.handle(
             r#"{"jsonrpc":"2.0","id":2,"method":"bulk_insert","params":{"collection":"events","payloads":[{"id":5000000000,"name":"big"}]}}"#,
         );
-        assert!(
-            resp_big.contains("\"affected\":1") && !resp_big.contains("\"error\""),
-            "unexpected BIGSERIAL bulk_insert response: {resp_big}"
-        );
+        assert!(resp_big.contains("\"affected\":1") && !resp_big.contains("\"error\""));
         rt.execute_query("INSERT INTO events (name) VALUES ('after_big')")
-            .expect("invariant: generated BIGSERIAL above 5e9");
+            .expect("");
         assert_eq!(read_id_for_name(&rt, "events", "after_big"), 5_000_000_001);
     }
 }

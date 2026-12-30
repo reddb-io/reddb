@@ -253,18 +253,12 @@ mod tests {
         assert_eq!(plan.total_bytes, aligned_end - aligned_start);
         let mut cursor = aligned_start;
         for r in &plan.ranges {
-            assert_eq!(r.start, cursor, "ranges must be contiguous");
+            assert_eq!(r.start, cursor);
             assert!(r.len > 0);
             assert_eq!(r.start % page, 0);
             assert_eq!(r.len % page, 0);
             let first_pmd_inside = (r.start + pmd - 1) & !(pmd - 1);
-            assert!(
-                first_pmd_inside + pmd > r.start + r.len,
-                "range [{:#x}, {:#x}) illegally spans full PMD at {:#x}",
-                r.start,
-                r.start + r.len,
-                first_pmd_inside
-            );
+            assert!(first_pmd_inside + pmd > r.start + r.len);
             cursor += r.len;
         }
         assert_eq!(cursor, aligned_end);
@@ -320,7 +314,7 @@ mod tests {
     #[test]
     fn safe_slice_wrapper_runs_without_error() {
         let mut scratch = vec![0x55u8; 64 * 1024];
-        let report = advise_discardable_slice_pmd_safe(&mut scratch).expect("pmd-safe advise");
+        let report = advise_discardable_slice_pmd_safe(&mut scratch).expect("");
         #[cfg(not(target_os = "linux"))]
         assert_eq!(report, PageGiveReport::default());
         #[cfg(target_os = "linux")]
@@ -349,8 +343,7 @@ mod tests {
         assert!(!pagegive_enabled());
         assert!(!pagegive_stats_snapshot().enabled);
         let mut scratch = vec![0xAAu8; 64 * 1024];
-        let report =
-            advise_discardable_slice_pmd_safe(&mut scratch).expect("disabled advise succeeds");
+        let report = advise_discardable_slice_pmd_safe(&mut scratch).expect("");
         assert_eq!(report, PageGiveReport::default());
 
         TEST_PAGEGIVE_DISABLED.with(|cell| cell.set(Some(false)));

@@ -325,7 +325,7 @@ mod tests {
     fn parse_round_trip_grpc_bytes() {
         let t = fixture();
         let bytes = encode_topology(&t);
-        let m = TopologyConsumer::consume_bytes(&bytes, None).expect("consume");
+        let m = TopologyConsumer::consume_bytes(&bytes, None).expect("");
         assert_eq!(m.epoch, 7);
         assert_eq!(m.primary, t.primary);
         assert_eq!(m.replicas, t.replicas);
@@ -335,7 +335,7 @@ mod tests {
     fn parse_round_trip_hello_ack_field() {
         let t = fixture();
         let field = encode_topology_for_hello_ack(&t);
-        let m = TopologyConsumer::consume_hello_ack(&field, None).expect("consume");
+        let m = TopologyConsumer::consume_hello_ack(&field, None).expect("");
         assert_eq!(m.epoch, 7);
         assert_eq!(m.primary, t.primary);
         assert_eq!(m.replicas, t.replicas);
@@ -348,7 +348,7 @@ mod tests {
         let b = encode_topology(&t);
         assert_eq!(a, b);
         let field = encode_topology_for_hello_ack(&t);
-        let recovered = decode_base64(&field).expect("base64");
+        let recovered = decode_base64(&field).expect("");
         assert_eq!(recovered, a);
     }
 
@@ -382,13 +382,11 @@ mod tests {
             ],
         );
         let m = TopologyConsumer::consume(t.clone(), Some(seed));
-        assert_eq!(m.replicas.len(), 2, "URI-only replica must be dropped");
-        assert!(
-            m.replicas
-                .iter()
-                .all(|r| r.addr != "replica-stale.example.com:5050"),
-            "stale URI replica must not appear in membership"
-        );
+        assert_eq!(m.replicas.len(), 2);
+        assert!(m
+            .replicas
+            .iter()
+            .all(|r| r.addr != "replica-stale.example.com:5050"));
     }
 
     #[test]
@@ -412,7 +410,7 @@ mod tests {
             .replicas
             .iter()
             .find(|r| r.addr == "replica-a.example.com:5050")
-            .expect("advertised replica must be present");
+            .expect("");
         assert_eq!(merged_a.region, "us-east-1");
         assert!(merged_a.healthy);
         assert_eq!(merged_a.lag_ms, 12);
@@ -485,10 +483,7 @@ mod tests {
         bytes.extend_from_slice(&body);
         assert_eq!(bytes.len(), TOPOLOGY_HEADER_SIZE + body.len());
         let err = TopologyConsumer::consume_bytes(&bytes, None).unwrap_err();
-        assert!(
-            matches!(err, ConsumeError::StringTooLong { .. }),
-            "expected StringTooLong, got {err:?}"
-        );
+        assert!(matches!(err, ConsumeError::StringTooLong { .. }));
         assert!(!err.is_recoverable());
     }
 
@@ -503,10 +498,7 @@ mod tests {
         bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&body);
         let err = TopologyConsumer::consume_bytes(&bytes, None).unwrap_err();
-        assert!(
-            matches!(err, ConsumeError::InvalidUtf8),
-            "expected InvalidUtf8, got {err:?}"
-        );
+        assert!(matches!(err, ConsumeError::InvalidUtf8));
     }
 
     #[test]
@@ -553,7 +545,7 @@ mod tests {
     fn fake_clock_first_call_refreshes_immediately() {
         let clock = std::sync::Arc::new(FakeClock::new());
         let mut s = scheduler_with(clock.clone(), Duration::from_secs(30));
-        assert!(s.should_refresh_now(), "first call must refresh");
+        assert!(s.should_refresh_now());
     }
 
     #[test]
@@ -563,15 +555,9 @@ mod tests {
         assert!(s.should_refresh_now());
         s.mark_refreshed();
         clock.advance(Duration::from_millis(29_999));
-        assert!(
-            !s.should_refresh_now(),
-            "must not refresh before interval elapsed"
-        );
+        assert!(!s.should_refresh_now());
         clock.advance(Duration::from_millis(2));
-        assert!(
-            s.should_refresh_now(),
-            "must refresh once interval has elapsed"
-        );
+        assert!(s.should_refresh_now());
     }
 
     #[test]
@@ -583,7 +569,7 @@ mod tests {
         clock.advance(Duration::from_millis(100));
         assert!(!s.should_refresh_now());
         s.force_now();
-        assert!(s.should_refresh_now(), "force_now must override the timer");
+        assert!(s.should_refresh_now());
         s.mark_refreshed();
         clock.advance(Duration::from_millis(100));
         assert!(!s.should_refresh_now());

@@ -320,7 +320,7 @@ mod tests {
             "[0:2]={one}",
             r#"{"a}"#,
         ] {
-            assert!(decode_text_array(25, invalid).is_err(), "{invalid}");
+            assert!(decode_text_array(25, invalid).is_err());
         }
     }
 

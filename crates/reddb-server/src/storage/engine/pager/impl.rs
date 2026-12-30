@@ -798,20 +798,20 @@ mod tests {
     }
 
     fn version(page: &Page) -> u64 {
-        u64::from_le_bytes(page.content()[..8].try_into().expect("version"))
+        u64::from_le_bytes(page.content()[..8].try_into().expect(""))
     }
 
     #[test]
     fn a_miss_reads_the_published_page_while_another_thread_holds_the_epoch() {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("data.rdb");
-        let writer = Pager::open(&path, Default::default()).expect("pager");
+        let writer = Pager::open(&path, Default::default()).expect("");
         let id = writer
             .allocate_page(PageType::BTreeLeaf)
-            .expect("allocate")
+            .expect("")
             .page_id();
-        writer.write_page(id, versioned(id, 7)).expect("write");
-        writer.sync().expect("publish");
+        writer.write_page(id, versioned(id, 7)).expect("");
+        writer.sync().expect("");
         drop(writer);
         let pager = Arc::new(
             Pager::open(
@@ -821,7 +821,7 @@ mod tests {
                     ..Default::default()
                 },
             )
-            .expect("reopen"),
+            .expect(""),
         );
         let epoch = pager.lock_ownership_mutations();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -829,21 +829,21 @@ mod tests {
         let reader = std::thread::spawn(move || {
             done_tx
                 .send(reader_pager.read_page(id).map(|page| version(&page)))
-                .expect("signal read");
+                .expect("");
         });
         let read = done_rx
             .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("a reader waited for another thread's ownership epoch");
-        assert_eq!(read.expect("read"), 7);
+            .expect("");
+        assert_eq!(read.expect(""), 7);
         drop(epoch);
-        reader.join().expect("reader");
+        reader.join().expect("");
     }
 
     #[test]
     fn a_miss_outside_the_epoch_never_misses_a_finished_write() {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = tempfile::tempdir().expect("");
         let pager = Arc::new(
             Pager::open(
                 directory.path().join("data.rdb"),
@@ -852,20 +852,20 @@ mod tests {
                     ..Default::default()
                 },
             )
-            .expect("pager"),
+            .expect(""),
         );
         let ids: Vec<u32> = (0..pager.cache_capacity() * 4)
             .map(|_| {
                 pager
                     .allocate_page(PageType::BTreeLeaf)
-                    .expect("allocate")
+                    .expect("")
                     .page_id()
             })
             .collect();
         for &id in &ids {
-            pager.write_page(id, versioned(id, 0)).expect("seed");
+            pager.write_page(id, versioned(id, 0)).expect("");
         }
-        pager.sync().expect("publish");
+        pager.sync().expect("");
 
         let written: Arc<Vec<AtomicU64>> =
             Arc::new(ids.iter().map(|_| AtomicU64::new(0)).collect());
@@ -885,10 +885,10 @@ mod tests {
                     while !done.load(Ordering::Acquire) {
                         at = (at + 7) % ids.len();
                         let floor = written[at].load(Ordering::SeqCst);
-                        let page = pager.read_page(ids[at]).expect("read");
+                        let page = pager.read_page(ids[at]).expect("");
                         assert!(
                             version(&page) >= floor,
-                            "page {} read at version {} after version {floor} was written",
+                            "{} {} {floor}",
                             ids[at],
                             version(&page)
                         );
@@ -900,7 +900,7 @@ mod tests {
         let epoch = pager.lock_ownership_mutations();
         for round in 1..=40u64 {
             for (at, &id) in ids.iter().enumerate() {
-                pager.write_page(id, versioned(id, round)).expect("write");
+                pager.write_page(id, versioned(id, round)).expect("");
                 written[at].store(round, Ordering::SeqCst);
             }
         }
@@ -908,44 +908,33 @@ mod tests {
         drop(epoch);
         done.store(true, Ordering::Release);
         for reader in readers {
-            reader.join().expect("reader saw a stale page");
+            reader.join().expect("");
         }
-        assert!(
-            during_epoch > 0,
-            "no read finished while the epoch was held"
-        );
+        assert!(during_epoch > 0);
     }
 
     #[test]
     fn ownership_scope_serializes_other_allocators_and_fences_errors() {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let pager = Arc::new(
-            Pager::open(directory.path().join("data.rdb"), Default::default()).expect("pager"),
-        );
+        let directory = tempfile::tempdir().expect("");
+        let pager =
+            Arc::new(Pager::open(directory.path().join("data.rdb"), Default::default()).expect(""));
         let scope = pager.lock_ownership_mutations();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let other_pager = Arc::clone(&pager);
         let worker = std::thread::spawn(move || {
-            started_tx.send(()).expect("signal worker started");
+            started_tx.send(()).expect("");
             let page = other_pager.allocate_page(PageType::BTreeLeaf);
-            done_tx
-                .send(page.map(|page| page.page_id()))
-                .expect("signal allocation");
+            done_tx.send(page.map(|page| page.page_id())).expect("");
         });
-        started_rx.recv().expect("worker started");
+        started_rx.recv().expect("");
         assert!(done_rx
             .recv_timeout(std::time::Duration::from_millis(100))
             .is_err());
-        let own = pager
-            .allocate_page(PageType::BTreeLeaf)
-            .expect("reentrant allocation");
+        let own = pager.allocate_page(PageType::BTreeLeaf).expect("");
         drop(scope);
-        let other = done_rx
-            .recv()
-            .expect("worker result")
-            .expect("other allocation");
-        worker.join().expect("worker");
+        let other = done_rx.recv().expect("").expect("");
+        worker.join().expect("");
         assert_ne!(own.page_id(), other);
         pager.fence_interrupted_ownership();
         assert!(pager.allocate_page(PageType::BTreeLeaf).is_err());
@@ -970,9 +959,8 @@ mod tests {
 
     fn read_zone(path: &Path) -> Vec<u8> {
         let mut zone = vec![0u8; SUPERBLOCK_ZONE_SIZE];
-        let mut file = File::open(path).expect("open() should succeed");
-        file.read_exact(&mut zone)
-            .expect("read_exact() should succeed");
+        let mut file = File::open(path).expect("");
+        file.read_exact(&mut zone).expect("");
         zone
     }
 
@@ -980,41 +968,39 @@ mod tests {
         pager
             .core
             .with_file(reddb_engine::storage::pager_io::read_superblock_zone)
-            .expect("owned pager file")
-            .expect("superblock read")
+            .expect("")
+            .expect("")
     }
 
     #[test]
     fn read_only_dwb_recovery_survives_cache_eviction_without_writing() {
-        let directory = tempfile::tempdir().expect("fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("data.rdb");
-        let writer = Pager::open_default(&path).expect("writer");
+        let writer = Pager::open_default(&path).expect("");
         let mut pages = Vec::new();
         for _ in 0..100 {
-            let mut page = writer.allocate_page(PageType::Overflow).expect("allocate");
+            let mut page = writer.allocate_page(PageType::Overflow).expect("");
             page.update_checksum();
-            writer
-                .write_page(page.page_id(), page.clone())
-                .expect("page");
+            writer.write_page(page.page_id(), page.clone()).expect("");
             pages.push(page);
         }
-        writer.sync().expect("checkpoint");
+        writer.sync().expect("");
         drop(writer);
-        let mut staged = pages.last().expect("tail page").clone();
+        let mut staged = pages.last().expect("").clone();
         staged.content_mut()[0] = 123;
         staged.update_checksum();
         let frame = reddb_file::encode_paged_dwb_frame([(staged.page_id(), staged.as_bytes())]);
-        let mut file = OpenOptions::new().write(true).open(&path).expect("fixture");
+        let mut file = OpenOptions::new().write(true).open(&path).expect("");
         file.seek(SeekFrom::Start(
             u64::from(reddb_engine::storage::pager_io::DWB_ZONE_START_PAGE) * PAGE_SIZE as u64,
         ))
-        .expect("DWB offset");
-        file.write_all(&frame).expect("stage durable image");
+        .expect("");
+        file.write_all(&frame).expect("");
         file.set_len(u64::from(staged.page_id()) * PAGE_SIZE as u64)
-            .expect("truncate tail");
-        file.sync_all().expect("fixture sync");
+            .expect("");
+        file.sync_all().expect("");
         drop(file);
-        let before = std::fs::read(&path).expect("source bytes");
+        let before = std::fs::read(&path).expect("");
         for _ in 0..2 {
             let reader = Pager::open(
                 &path,
@@ -1025,55 +1011,47 @@ mod tests {
                     ..Default::default()
                 },
             )
-            .expect("read-only DWB recovery");
+            .expect("");
             for page in &pages[..pages.len() - 1] {
-                reader
-                    .read_page(page.page_id())
-                    .expect("evict ordinary cache entries");
+                reader.read_page(page.page_id()).expect("");
             }
             assert_eq!(
-                reader
-                    .read_page(staged.page_id())
-                    .expect("recovered tail")
-                    .as_bytes(),
+                reader.read_page(staged.page_id()).expect("").as_bytes(),
                 staged.as_bytes()
             );
             assert!(reader.write_page(staged.page_id(), staged.clone()).is_err());
             drop(reader);
-            assert_eq!(std::fs::read(&path).expect("unchanged source"), before);
+            assert_eq!(std::fs::read(&path).expect(""), before);
         }
-        let writer = Pager::open_default(&path).expect("ordinary DWB recovery");
+        let writer = Pager::open_default(&path).expect("");
         assert_eq!(
-            writer
-                .read_page(staged.page_id())
-                .expect("durable tail")
-                .as_bytes(),
+            writer.read_page(staged.page_id()).expect("").as_bytes(),
             staged.as_bytes()
         );
     }
 
     #[test]
     fn read_only_dwb_retains_raw_pages_for_host_authentication() {
-        let directory = tempfile::tempdir().expect("fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("data.rdb");
-        let writer = Pager::open_default(&path).expect("writer");
+        let writer = Pager::open_default(&path).expect("");
         let id = writer
             .allocate_page(PageType::Overflow)
-            .expect("page")
+            .expect("")
             .page_id();
-        writer.sync().expect("checkpoint");
+        writer.sync().expect("");
         drop(writer);
         let raw = [91; PAGE_SIZE];
         let frame = reddb_file::encode_paged_dwb_frame([(id, &raw)]);
-        let mut file = OpenOptions::new().write(true).open(&path).expect("fixture");
+        let mut file = OpenOptions::new().write(true).open(&path).expect("");
         file.seek(SeekFrom::Start(
             u64::from(DWB_ZONE_START_PAGE) * PAGE_SIZE as u64,
         ))
-        .expect("DWB offset");
-        file.write_all(&frame).expect("staged raw frame");
-        file.sync_all().expect("fixture sync");
+        .expect("");
+        file.write_all(&frame).expect("");
+        file.sync_all().expect("");
         drop(file);
-        let before = std::fs::read(&path).expect("source");
+        let before = std::fs::read(&path).expect("");
         let reader = Pager::open(
             &path,
             PagerConfig {
@@ -1082,28 +1060,19 @@ mod tests {
                 ..Default::default()
             },
         )
-        .expect("raw DWB recovery");
-        assert_eq!(
-            reader
-                .read_page_no_checksum(id)
-                .expect("raw image")
-                .as_bytes(),
-            &raw
-        );
-        assert!(
-            reader.read_page(id).is_err(),
-            "normal reads still require a page checksum"
-        );
+        .expect("");
+        assert_eq!(reader.read_page_no_checksum(id).expect("").as_bytes(), &raw);
+        assert!(reader.read_page(id).is_err());
         drop(reader);
-        assert_eq!(std::fs::read(&path).expect("unchanged source"), before);
+        assert_eq!(std::fs::read(&path).expect(""), before);
     }
 
     #[test]
     fn read_only_recovery_refuses_excess_images_without_writing() {
-        let directory = tempfile::tempdir().expect("fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("data.rdb");
-        drop(Pager::open_default(&path).expect("writer"));
-        let before = std::fs::read(&path).expect("source");
+        drop(Pager::open_default(&path).expect(""));
+        let before = std::fs::read(&path).expect("");
         let reader = Pager::open(
             &path,
             PagerConfig {
@@ -1113,7 +1082,7 @@ mod tests {
                 ..Default::default()
             },
         )
-        .expect("reader");
+        .expect("");
         let limit = reddb_engine::storage::pager_io::DWB_MAX_PAGES_PER_FRAME;
         for index in 0..=limit {
             let id = reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE + index as u32;
@@ -1121,7 +1090,7 @@ mod tests {
             page.update_checksum();
             let result = reader.restore_read_only_page(id, page);
             if index < limit {
-                result.expect("within recovery budget");
+                result.expect("");
             } else {
                 assert!(result
                     .expect_err("bounded recovery")
@@ -1130,20 +1099,17 @@ mod tests {
             }
         }
         drop(reader);
-        assert_eq!(std::fs::read(&path).expect("unchanged source"), before);
+        assert_eq!(std::fs::read(&path).expect(""), before);
     }
 
     fn poke_slot(path: &Path, copy_index: usize, bytes: &[u8]) {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .open(path)
-            .expect("open() should succeed");
+        let mut file = OpenOptions::new().write(true).open(path).expect("");
         file.seek(SeekFrom::Start(reddb_file::paged_superblock_slot_offset(
             copy_index,
         )))
-        .expect("operation should succeed");
-        file.write_all(bytes).expect("write_all() should succeed");
-        file.sync_all().expect("sync_all() should succeed");
+        .expect("");
+        file.write_all(bytes).expect("");
+        file.sync_all().expect("");
     }
 
     fn stamp_pre_phase3_layout(path: &Path, page_count: u32) {
@@ -1151,17 +1117,15 @@ mod tests {
         for copy_index in 0..reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT {
             let start = copy_index * SUPERBLOCK_SLOT_SIZE;
             let mut slot = zone[start..start + SUPERBLOCK_SLOT_SIZE].to_vec();
-            let generation = reddb_file::paged_superblock_slot_generation(&slot, copy_index)
-                .expect("fresh store should publish both slots");
+            let generation =
+                reddb_file::paged_superblock_slot_generation(&slot, copy_index).expect("");
             reddb_file::set_database_header_version(
                 &mut slot,
                 reddb_file::PAGE_DWB_ZONE_FILE_VERSION - 1,
             )
-            .expect("set_database_header_version() should succeed");
-            reddb_file::set_database_header_page_count(&mut slot, page_count)
-                .expect("set_database_header_page_count() should succeed");
-            reddb_file::seal_paged_superblock_slot(&mut slot, copy_index, generation)
-                .expect("seal_paged_superblock_slot() should succeed");
+            .expect("");
+            reddb_file::set_database_header_page_count(&mut slot, page_count).expect("");
+            reddb_file::seal_paged_superblock_slot(&mut slot, copy_index, generation).expect("");
             poke_slot(path, copy_index, &slot);
         }
     }
@@ -1169,32 +1133,30 @@ mod tests {
     #[test]
     fn open_refuses_future_database_version() {
         let path = temp_db_path("future-version");
-        let pager = Pager::open_default(&path).expect("open_default() should succeed");
+        let pager = Pager::open_default(&path).expect("");
         drop(pager);
-        let selection = reddb_file::select_paged_superblock(&read_zone(&path))
-            .expect("operation should succeed");
+        let selection = reddb_file::select_paged_superblock(&read_zone(&path)).expect("");
         let mut slot = vec![0u8; SUPERBLOCK_SLOT_SIZE];
-        reddb_file::init_database_header_page(&mut slot, 1)
-            .expect("init_database_header_page() should succeed");
+        reddb_file::init_database_header_page(&mut slot, 1).expect("");
         reddb_file::set_database_header_version(&mut slot, reddb_file::PAGE_FILE_VERSION + 1)
-            .expect("operation should succeed");
+            .expect("");
         reddb_file::seal_paged_superblock_slot(
             &mut slot,
             selection.copy_index,
             selection.generation + 1,
         )
-        .expect("operation should succeed");
+        .expect("");
         poke_slot(&path, selection.copy_index, &slot);
 
         let err = match Pager::open_default(&path) {
-            Ok(_) => panic!("future database version should be rejected"),
+            Ok(_) => panic!(),
             Err(err) => err,
         };
         match err {
             PagerError::InvalidDatabase(msg) => {
-                assert!(msg.contains("newer than supported"), "{msg}");
+                assert!(msg.contains("newer than supported"));
             }
-            other => panic!("expected InvalidDatabase, got {other:?}"),
+            other => panic!("{other:?}"),
         }
 
         cleanup(&path);
@@ -1203,20 +1165,17 @@ mod tests {
     #[test]
     fn a_fresh_store_publishes_both_superblock_copies() {
         let path = temp_db_path("fresh-pair");
-        let pager = Pager::open_default(&path).expect("open_default() should succeed");
+        let pager = Pager::open_default(&path).expect("");
         drop(pager);
 
         let zone = read_zone(&path);
         for copy_index in 0..reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT {
             let start = copy_index * SUPERBLOCK_SLOT_SIZE;
-            assert!(
-                reddb_file::paged_superblock_slot_generation(
-                    &zone[start..start + SUPERBLOCK_SLOT_SIZE],
-                    copy_index
-                )
-                .is_some(),
-                "copy {copy_index} must be valid on a fresh store"
-            );
+            assert!(reddb_file::paged_superblock_slot_generation(
+                &zone[start..start + SUPERBLOCK_SLOT_SIZE],
+                copy_index
+            )
+            .is_some());
         }
         cleanup(&path);
     }
@@ -1224,22 +1183,15 @@ mod tests {
     #[test]
     fn an_update_writes_the_stale_copy_and_leaves_the_newest_one_intact() {
         let path = temp_db_path("ping-pong");
-        let pager = Pager::open_default(&path).expect("open_default() should succeed");
-        let before = reddb_file::select_paged_superblock(&read_owned_zone(&pager))
-            .expect("operation should succeed");
+        let pager = Pager::open_default(&path).expect("");
+        let before = reddb_file::select_paged_superblock(&read_owned_zone(&pager)).expect("");
 
-        pager
-            .allocate_page(PageType::BTreeLeaf)
-            .expect("allocate_page() should succeed");
-        pager.sync().expect("sync() should succeed");
+        pager.allocate_page(PageType::BTreeLeaf).expect("");
+        pager.sync().expect("");
 
         let zone = read_owned_zone(&pager);
-        let after = reddb_file::select_paged_superblock(&zone)
-            .expect("select_paged_superblock() should succeed");
-        assert_ne!(
-            after.copy_index, before.copy_index,
-            "an update must target the stale copy"
-        );
+        let after = reddb_file::select_paged_superblock(&zone).expect("");
+        assert_ne!(after.copy_index, before.copy_index);
         assert!(after.generation > before.generation);
         let start = before.copy_index * SUPERBLOCK_SLOT_SIZE;
         assert_eq!(
@@ -1272,7 +1224,7 @@ mod tests {
     #[test]
     fn failed_trunk_fence_is_completed_by_the_next_pager() {
         let path = temp_db_path("retry-trunk-fence");
-        let pager = Pager::open_default(&path).expect("pager");
+        let pager = Pager::open_default(&path).expect("");
         let page = pager.allocate_page(PageType::BTreeLeaf).unwrap().page_id();
         pager.sync().unwrap();
         pager.free_page(page).unwrap();
@@ -1287,10 +1239,10 @@ mod tests {
         let error = pager
             .allocate_page(PageType::BTreeLeaf)
             .expect_err("a failed fence stops this pager");
-        assert!(error.to_string().contains("reopen"), "{error}");
+        assert!(error.to_string().contains("reopen"));
         drop(pager);
 
-        let pager = Pager::open_default(&path).expect("reopen");
+        let pager = Pager::open_default(&path).expect("");
         assert_eq!(pager.physical_header().unwrap(), published);
         assert_eq!(pager.header().unwrap().freelist_head, trunk);
         pager.update_physical_header(staged).unwrap();
@@ -1303,14 +1255,8 @@ mod tests {
             let header =
                 reddb_file::decode_database_header(&zone[start..start + SUPERBLOCK_SLOT_SIZE])
                     .unwrap();
-            assert_ne!(
-                header.freelist_head, trunk,
-                "copy {copy} still owns consumed trunk"
-            );
-            assert_eq!(
-                header.physical, published,
-                "copy {copy} leaked a checkpoint"
-            );
+            assert_ne!(header.freelist_head, trunk);
+            assert_eq!(header.physical, published);
         }
         assert_eq!(pager.physical_header().unwrap(), staged);
         pager.sync().unwrap();
@@ -1324,43 +1270,43 @@ mod tests {
     #[test]
     fn failed_unjournaled_trunk_write_requires_reopen_and_preserves_free_pages() {
         let path = temp_db_path("failed-trunk-rewrite");
-        let pager = Pager::open_default(&path).expect("pager");
+        let pager = Pager::open_default(&path).expect("");
         let mut pages = std::collections::HashSet::new();
         for _ in 0..8 {
             pages.insert(
                 pager
                     .allocate_page(PageType::BTreeLeaf)
-                    .expect("seed page")
+                    .expect("")
                     .page_id(),
             );
         }
-        pager.sync().expect("persist seed");
+        pager.sync().expect("");
         for &id in &pages {
-            pager.free_page(id).expect("free seed page");
+            pager.free_page(id).expect("");
         }
-        pager.sync().expect("persist free list");
-        let baseline = pager.page_count().expect("page count");
+        pager.sync().expect("");
+        let baseline = pager.page_count().expect("");
         fail_trunk_write(&pager);
         let error = pager
             .allocate_page(PageType::BTreeLeaf)
             .expect_err("writeback must stay fenced");
-        assert!(error.to_string().contains("reopen"), "{error}");
+        assert!(error.to_string().contains("reopen"));
         drop(pager);
 
-        let recovered = Pager::open_default(&path).expect("recover protected write");
+        let recovered = Pager::open_default(&path).expect("");
         let mut reused = std::collections::HashSet::new();
         for _ in 0..pages.len() {
             let id = recovered
                 .allocate_page(PageType::BTreeLeaf)
-                .expect("reuse after recovery")
+                .expect("")
                 .page_id();
             if id >= baseline {
                 break;
             }
-            assert!(pages.contains(&id), "unexpected free page {id}");
-            assert!(reused.insert(id), "duplicate reuse {id}");
+            assert!(pages.contains(&id));
+            assert!(reused.insert(id));
         }
-        assert!(reused.len() >= pages.len() - 1, "lost free-page remainder");
+        assert!(reused.len() >= pages.len() - 1);
         drop(recovered);
         cleanup(&path);
     }
@@ -1368,43 +1314,38 @@ mod tests {
     #[test]
     fn sibling_superblock_recovery_does_not_reallocate_live_reused_pages() {
         let path = temp_db_path("reused-allocator-pair");
-        let pager = Pager::open_default(&path).expect("pager");
+        let pager = Pager::open_default(&path).expect("");
         let mut pages = Vec::new();
         for _ in 0..32 {
             pages.push(
                 pager
                     .allocate_page(PageType::BTreeLeaf)
-                    .expect("allocate")
+                    .expect("")
                     .page_id(),
             );
         }
-        pager.sync().expect("seed");
+        pager.sync().expect("");
         for id in pages {
-            pager.free_page(id).expect("free");
+            pager.free_page(id).expect("");
         }
-        pager.sync().expect("publish free list");
+        pager.sync().expect("");
         let mut live = std::collections::HashSet::new();
         for _ in 0..8 {
-            let page = pager.allocate_page(PageType::BTreeLeaf).expect("reuse");
+            let page = pager.allocate_page(PageType::BTreeLeaf).expect("");
             live.insert(page.page_id());
-            pager
-                .write_page(page.page_id(), page)
-                .expect("write valid page");
+            pager.write_page(page.page_id(), page).expect("");
         }
-        pager.sync().expect("publish reused ownership");
+        pager.sync().expect("");
         drop(pager);
-        let selection = reddb_file::select_paged_superblock(&read_zone(&path)).expect("superblock");
+        let selection = reddb_file::select_paged_superblock(&read_zone(&path)).expect("");
         poke_slot(&path, selection.copy_index, &[0; SUPERBLOCK_SLOT_SIZE]);
-        let recovered = Pager::open_default(&path).expect("sibling recovery");
+        let recovered = Pager::open_default(&path).expect("");
         for _ in 0..64 {
             let id = recovered
                 .allocate_page(PageType::BTreeLeaf)
-                .expect("allocate after recovery")
+                .expect("")
                 .page_id();
-            assert!(
-                !live.contains(&id),
-                "sibling allocator still considers live page {id} free"
-            );
+            assert!(!live.contains(&id));
         }
         drop(recovered);
         cleanup(&path);
@@ -1414,15 +1355,12 @@ mod tests {
     fn open_recovers_from_the_older_copy_when_the_newest_is_torn() {
         let path = temp_db_path("torn-newest");
         {
-            let pager = Pager::open_default(&path).expect("open_default() should succeed");
-            pager
-                .allocate_page(PageType::BTreeLeaf)
-                .expect("allocate_page() should succeed");
-            pager.sync().expect("sync() should succeed");
+            let pager = Pager::open_default(&path).expect("");
+            pager.allocate_page(PageType::BTreeLeaf).expect("");
+            pager.sync().expect("");
         }
 
-        let newest = reddb_file::select_paged_superblock(&read_zone(&path))
-            .expect("operation should succeed");
+        let newest = reddb_file::select_paged_superblock(&read_zone(&path)).expect("");
         let mut torn = vec![0u8; SUPERBLOCK_SLOT_SIZE];
         torn.copy_from_slice(
             &read_zone(&path)[newest.copy_index * SUPERBLOCK_SLOT_SIZE
@@ -1431,7 +1369,7 @@ mod tests {
         torn[64] ^= 0xFF;
         poke_slot(&path, newest.copy_index, &torn);
 
-        let before = std::fs::read(&path).expect("torn source");
+        let before = std::fs::read(&path).expect("");
         let reader = Pager::open(
             &path,
             PagerConfig {
@@ -1440,13 +1378,13 @@ mod tests {
                 ..Default::default()
             },
         )
-        .expect("read-only fallback to older superblock");
-        assert!(reader.page_count().expect("read-only page count") >= 3);
+        .expect("");
+        assert!(reader.page_count().expect("") >= 3);
         drop(reader);
-        assert_eq!(std::fs::read(&path).expect("preserved torn source"), before);
+        assert_eq!(std::fs::read(&path).expect(""), before);
 
-        let pager = Pager::open_default(&path).expect("older copy must root the store");
-        assert!(pager.page_count().expect("page_count() should succeed") >= 3);
+        let pager = Pager::open_default(&path).expect("");
+        assert!(pager.page_count().expect("") >= 3);
         drop(pager);
         cleanup(&path);
     }
@@ -1455,7 +1393,7 @@ mod tests {
     fn open_refuses_didactically_when_both_superblock_copies_are_invalid() {
         let path = temp_db_path("both-invalid");
         {
-            let _ = Pager::open_default(&path).expect("open_default() should succeed");
+            let _ = Pager::open_default(&path).expect("");
         }
 
         let zone = read_zone(&path);
@@ -1467,15 +1405,15 @@ mod tests {
         }
 
         let err = match Pager::open_default(&path) {
-            Ok(_) => panic!("a rootless store must not open"),
+            Ok(_) => panic!(),
             Err(err) => err,
         };
         let rendered = err.to_string();
         assert!(matches!(err, PagerError::SuperblockZoneUnrecoverable(_)));
-        assert!(rendered.contains("superblock zone"), "{rendered}");
-        assert!(rendered.contains("Preserve the database"), "{rendered}");
-        assert!(rendered.contains("verified backup"), "{rendered}");
-        assert!(!rendered.contains("salvage"), "{rendered}");
+        assert!(rendered.contains("superblock zone"));
+        assert!(rendered.contains("Preserve the database"));
+        assert!(rendered.contains("verified backup"));
+        assert!(!rendered.contains("salvage"));
 
         cleanup(&path);
     }
@@ -1484,19 +1422,19 @@ mod tests {
     fn open_refuses_a_legacy_sidecar_store_and_names_the_migration_tool() {
         let path = temp_db_path("legacy-sidecar");
         {
-            let _ = Pager::open_default(&path).expect("open_default() should succeed");
+            let _ = Pager::open_default(&path).expect("");
         }
 
         let sidecar = reddb_file::layout::retired::pager_header_path_v0(&path);
-        std::fs::write(&sidecar, b"legacy header shadow").expect("write() should succeed");
+        std::fs::write(&sidecar, b"legacy header shadow").expect("");
 
         let err = match Pager::open_default(&path) {
-            Ok(_) => panic!("legacy stores need migration first"),
+            Ok(_) => panic!(),
             Err(err) => err,
         };
         let rendered = err.to_string();
         assert!(matches!(err, PagerError::LegacySidecarStore { .. }));
-        assert!(rendered.contains("migration tool"), "{rendered}");
+        assert!(rendered.contains("migration tool"));
 
         let _ = std::fs::remove_file(&sidecar);
         cleanup(&path);
@@ -1506,17 +1444,17 @@ mod tests {
     fn pre_phase3_large_store_without_sidecar_routes_to_migration() {
         let path = temp_db_path("pre-phase3-large");
         {
-            let _ = Pager::open_default(&path).expect("open_default() should succeed");
+            let _ = Pager::open_default(&path).expect("");
         }
         stamp_pre_phase3_layout(&path, FIRST_ALLOCATABLE_PAGE);
 
         let err = match Pager::open_default(&path) {
-            Ok(_) => panic!("pre-phase-3 stores need migration first"),
+            Ok(_) => panic!(),
             Err(err) => err,
         };
         let rendered = err.to_string();
         assert!(matches!(err, PagerError::LegacyPagedStore { .. }));
-        assert!(rendered.contains("migration tool"), "{rendered}");
+        assert!(rendered.contains("migration tool"));
 
         cleanup(&path);
     }
@@ -1525,18 +1463,18 @@ mod tests {
     fn pre_phase3_small_store_without_sidecar_routes_to_migration() {
         let path = temp_db_path("pre-phase3-small");
         {
-            let _ = Pager::open_default(&path).expect("open_default() should succeed");
+            let _ = Pager::open_default(&path).expect("");
         }
         stamp_pre_phase3_layout(&path, 3);
         OpenOptions::new()
             .write(true)
             .open(&path)
-            .expect("open() should succeed")
+            .expect("")
             .set_len(3 * PAGE_SIZE as u64)
-            .expect("set_len() should succeed");
+            .expect("");
 
         let err = match Pager::open_default(&path) {
-            Ok(_) => panic!("pre-phase-3 stores need migration first"),
+            Ok(_) => panic!(),
             Err(err) => err,
         };
         assert!(matches!(err, PagerError::LegacyPagedStore { .. }));
@@ -1548,24 +1486,19 @@ mod tests {
     fn no_phase_one_sidecar_survives_a_create_write_reopen_cycle() {
         let path = temp_db_path("census");
         {
-            let pager = Pager::open_default(&path).expect("open_default() should succeed");
-            let page = pager
-                .allocate_page(PageType::BTreeLeaf)
-                .expect("allocate_page() should succeed");
-            pager
-                .write_page(page.page_id(), page)
-                .expect("operation should succeed");
-            pager.sync().expect("sync() should succeed");
+            let pager = Pager::open_default(&path).expect("");
+            let page = pager.allocate_page(PageType::BTreeLeaf).expect("");
+            pager.write_page(page.page_id(), page).expect("");
+            pager.sync().expect("");
         }
         {
-            let pager = Pager::open_default(&path).expect("open_default() should succeed");
-            pager.sync().expect("sync() should succeed");
+            let pager = Pager::open_default(&path).expect("");
+            pager.sync().expect("");
         }
 
         assert_eq!(
             reddb_file::layout::retired::first_present_phase1_sidecar(&path),
-            None,
-            "the pager must never create a retired phase-1 sidecar"
+            None
         );
         cleanup(&path);
     }
@@ -1575,25 +1508,21 @@ mod tests {
         let path = temp_db_path("wave6a-coalesced");
         let mut page_ids = Vec::new();
         {
-            let pager = Pager::open_default(&path).expect("open_default() should succeed");
+            let pager = Pager::open_default(&path).expect("");
             for seq in 0..12u64 {
-                let mut page = pager
-                    .allocate_page(PageType::BTreeLeaf)
-                    .expect("allocate_page() should succeed");
+                let mut page = pager.allocate_page(PageType::BTreeLeaf).expect("");
                 let id = page.page_id();
                 page.content_mut()[..8].copy_from_slice(&seq.to_le_bytes());
-                pager
-                    .write_page(id, page)
-                    .expect("write_page() should succeed");
+                pager.write_page(id, page).expect("");
                 page_ids.push(id);
             }
-            pager.sync().expect("sync() should succeed");
+            pager.sync().expect("");
         }
         let _ = std::fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
             &path,
         ));
         {
-            let pager = Pager::open_default(&path).expect("reopen should succeed");
+            let pager = Pager::open_default(&path).expect("");
             pager.configure_read_stream(reddb_file::read_stream::ReadStreamConfig::new(
                 16, 4, PAGE_SIZE,
             ));
@@ -1601,17 +1530,11 @@ mod tests {
                 pager.prefetch_hint(id);
             }
             let snap_mid = pager.read_stream_snapshot();
-            assert!(
-                snap_mid.current_distance >= 8,
-                "sequential prefetch hints should ramp lookahead distance, got {}",
-                snap_mid.current_distance
-            );
+            assert!(snap_mid.current_distance >= 8);
             assert!(snap_mid.pages_prefetched >= 6);
             pager.set_readahead_ceiling(4);
             assert_eq!(pager.read_stream_snapshot().current_distance, 4);
-            let batched = pager
-                .read_pages_coalesced(&page_ids)
-                .expect("read_pages_coalesced() should succeed");
+            let batched = pager.read_pages_coalesced(&page_ids).expect("");
             assert_eq!(batched.len(), page_ids.len());
             for (idx, (&id, page)) in page_ids.iter().zip(batched.iter()).enumerate() {
                 assert_eq!(page.page_id(), id);
@@ -1620,10 +1543,7 @@ mod tests {
 
             let snap_end = pager.read_stream_snapshot();
             assert_eq!(snap_end.pages_read_batched, page_ids.len() as u64);
-            assert!(
-                snap_end.pages_coalesced > 0,
-                "contiguous pages must be coalesced into fewer syscalls"
-            );
+            assert!(snap_end.pages_coalesced > 0);
             pager.record_read_stream_hit();
             assert!(pager.read_stream_snapshot().current_distance <= 2);
         }
@@ -1636,32 +1556,32 @@ mod tests {
         let path = temp_db_path("read-stream-cached");
         cleanup(&path);
         let ids: Vec<u32> = {
-            let pager = Pager::open_default(&path).expect("open");
+            let pager = Pager::open_default(&path).expect("");
             let ids = (0..8)
                 .map(|_| {
-                    let page = pager.allocate_page(PageType::BTreeLeaf).expect("allocate");
+                    let page = pager.allocate_page(PageType::BTreeLeaf).expect("");
                     let id = page.page_id();
-                    pager.write_page(id, page).expect("write");
+                    pager.write_page(id, page).expect("");
                     id
                 })
                 .collect();
-            pager.sync().expect("sync");
+            pager.sync().expect("");
             ids
         };
         let _ = std::fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
             &path,
         ));
-        let pager = Pager::open_default(&path).expect("reopen");
+        let pager = Pager::open_default(&path).expect("");
         pager.prefetch_hint(ids[0]);
         let cold = pager.read_stream_snapshot().runs_submitted;
-        assert!(cold > 0, "a page on disk gets its read-ahead");
+        assert!(cold > 0);
         for id in &ids {
-            pager.read_page(*id).expect("read");
+            pager.read_page(*id).expect("");
         }
         for id in &ids {
             pager
                 .with_read_page(ids[0], |_| pager.prefetch_hint(*id))
-                .expect("borrow");
+                .expect("");
         }
         assert_eq!(pager.read_stream_snapshot().runs_submitted, cold);
         drop(pager);
@@ -1675,15 +1595,15 @@ mod tests {
 
         let mut page_ids = Vec::new();
         {
-            let pager = Pager::open_default(&path).expect("open");
+            let pager = Pager::open_default(&path).expect("");
             for i in 0..16u64 {
-                let mut page = pager.allocate_page(PageType::BTreeLeaf).expect("allocate");
+                let mut page = pager.allocate_page(PageType::BTreeLeaf).expect("");
                 let id = page.page_id();
                 page.content_mut()[..8].copy_from_slice(&i.to_le_bytes());
-                pager.write_page(id, page).expect("write");
+                pager.write_page(id, page).expect("");
                 page_ids.push(id);
             }
-            pager.sync().expect("sync");
+            pager.sync().expect("");
         }
         let _ = std::fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
             &path,
@@ -1698,7 +1618,7 @@ mod tests {
                 },
                 cfg,
             )
-            .expect("reopen with explicit read_stream config");
+            .expect("");
             let initial = pager.read_stream_snapshot();
             assert_eq!(initial.max_readahead_distance, 24);
             assert_eq!(initial.effective_combine_pages, 8);
@@ -1707,40 +1627,21 @@ mod tests {
                 pager.prefetch_hint(id);
             }
             let ramped = pager.read_stream_snapshot();
-            assert!(
-                ramped.current_distance >= 8,
-                "expected ramped lookahead >= 8, got {}",
-                ramped.current_distance
-            );
+            assert!(ramped.current_distance >= 8);
             assert!(ramped.runs_submitted > 0);
             assert!(ramped.pages_prefetched > 0);
-            assert!(
-                ramped.io_uring_submissions > 0 || ramped.fadvise_hits > 0,
-                "expected nonzero io_uring submissions or fadvise hits"
-            );
-            let _ = pager.read_page(page_ids[0]).expect("cold read");
+            assert!(ramped.io_uring_submissions > 0 || ramped.fadvise_hits > 0);
+            let _ = pager.read_page(page_ids[0]).expect("");
             let before_hit_dist = pager.read_stream_snapshot().current_distance;
-            let _ = pager.read_page(page_ids[0]).expect("warm cache hit");
+            let _ = pager.read_page(page_ids[0]).expect("");
             let after_hit = pager.read_stream_snapshot();
-            assert!(
-                after_hit.cache_hit_decays >= 1,
-                "warm Pager::read_page cache hit must trigger read_stream hit-decay callback"
-            );
-            assert!(
-                after_hit.current_distance < before_hit_dist,
-                "lookahead distance must decay on cache hit ({before_hit_dist} -> {})",
-                after_hit.current_distance
-            );
-            let pages = pager
-                .read_pages_coalesced(&page_ids[..4])
-                .expect("coalesced read");
+            assert!(after_hit.cache_hit_decays >= 1);
+            assert!(after_hit.current_distance < before_hit_dist);
+            let pages = pager.read_pages_coalesced(&page_ids[..4]).expect("");
             assert_eq!(pages.len(), 4);
             let final_snap = pager.read_stream_snapshot();
             assert!(final_snap.pages_read_batched >= 4);
-            assert!(
-                final_snap.io_uring_completions > 0 || final_snap.preadv_hits > 0,
-                "expected nonzero io_uring completions or preadv hits"
-            );
+            assert!(final_snap.io_uring_completions > 0 || final_snap.preadv_hits > 0);
         }
 
         cleanup(&path);
@@ -1753,23 +1654,20 @@ mod tests {
 
         let before = reddb_file::global_write_governor().snapshot();
         {
-            let pager = Pager::open_default(&path).expect("open");
+            let pager = Pager::open_default(&path).expect("");
             for i in 0..32u64 {
-                let mut page = pager.allocate_page(PageType::BTreeLeaf).expect("allocate");
+                let mut page = pager.allocate_page(PageType::BTreeLeaf).expect("");
                 let id = page.page_id();
                 page.content_mut()[..8].copy_from_slice(&i.to_le_bytes());
-                pager.write_page(id, page).expect("write");
+                pager.write_page(id, page).expect("");
             }
-            pager.sync().expect("sync");
+            pager.sync().expect("");
         }
         let after = reddb_file::global_write_governor().snapshot();
-        assert!(
-            after.enabled,
-            "global write governor should default enabled"
-        );
+        assert!(after.enabled);
         assert!(
             after.bytes_recorded_total >= before.bytes_recorded_total + (32 * PAGE_SIZE as u64),
-            "expected live paged writes to record >= {} bytes, delta was {}",
+            "{} {}",
             32 * PAGE_SIZE as u64,
             after
                 .bytes_recorded_total
@@ -1793,12 +1691,12 @@ mod tests {
         let before_bulk = scan_ring_stats_snapshot();
 
         {
-            let pager = Arc::new(Pager::open_default(&path).expect("open seed"));
+            let pager = Arc::new(Pager::open_default(&path).expect(""));
             for idx in 0..8u64 {
-                let mut page = pager.allocate_page(PageType::Overflow).expect("alloc hot");
+                let mut page = pager.allocate_page(PageType::Overflow).expect("");
                 let id = page.page_id();
                 page.content_mut()[..8].copy_from_slice(&(0xCAFE_0000 + idx).to_le_bytes());
-                pager.write_page(id, page).expect("write hot");
+                pager.write_page(id, page).expect("");
                 hot_ids.push(id);
             }
             let tree = BTree::new(Arc::clone(&pager));
@@ -1809,16 +1707,13 @@ mod tests {
                     (key, val)
                 })
                 .collect();
-            tree.bulk_insert_sorted(&items).expect("bulk load");
+            tree.bulk_insert_sorted(&items).expect("");
             root_id = tree.root_page_id();
-            pager.sync().expect("sync seed");
+            pager.sync().expect("");
         }
 
         let after_bulk = scan_ring_stats_snapshot();
-        assert!(
-            after_bulk.bulk_write_pages_total > before_bulk.bulk_write_pages_total,
-            "bulk_insert_sorted (>= 64 items) must route writes through BulkWrite ring"
-        );
+        assert!(after_bulk.bulk_write_pages_total > before_bulk.bulk_write_pages_total);
         {
             let pager = Arc::new(
                 Pager::open(
@@ -1829,52 +1724,40 @@ mod tests {
                         ..Default::default()
                     },
                 )
-                .expect("reopen tight cache"),
+                .expect(""),
             );
             for &id in &hot_ids {
-                let _ = pager.read_page(id).expect("cold hot load");
-                let (_, was_hit) = pager.core.read_page_observed(id).expect("warm hot");
-                assert!(was_hit, "hot page {id} must be warm before scan");
+                let _ = pager.read_page(id).expect("");
+                let (_, was_hit) = pager.core.read_page_observed(id).expect("");
+                assert!(was_hit);
             }
 
             let before_scan = scan_ring_stats_snapshot();
             let tree = BTree::with_root(Arc::clone(&pager), root_id);
-            let mut cursor = tree.cursor_first().expect("cursor_first");
+            let mut cursor = tree.cursor_first().expect("");
             let mut seen = 0usize;
-            while let Some((k, _)) = cursor.next().expect("scan row") {
+            while let Some((k, _)) = cursor.next().expect("") {
                 assert_eq!(k, (seen as u64).to_be_bytes());
                 seen += 1;
             }
             assert_eq!(seen, expected_rows);
 
             let after_scan = scan_ring_stats_snapshot();
-            assert!(
-                after_scan.bulk_read_reads_total > before_scan.bulk_read_reads_total,
-                "cursor_first full scan must increment live BulkRead ring counter"
-            );
-            assert!(
-                after_scan.recycled_pages_total > before_scan.recycled_pages_total,
-                "multi-leaf sequential scan must recycle its own BulkRead ring slots"
-            );
+            assert!(after_scan.bulk_read_reads_total > before_scan.bulk_read_reads_total);
+            assert!(after_scan.recycled_pages_total > before_scan.recycled_pages_total);
             for &id in &hot_ids {
-                let (_, still_hot) = pager.core.read_page_observed(id).expect("re-read hot");
-                assert!(
-                    still_hot,
-                    "hot OLTP page {id} was evicted by sequential scan despite BulkRead ring"
-                );
+                let (_, still_hot) = pager.core.read_page_observed(id).expect("");
+                assert!(still_hot);
             }
             let before_seek = scan_ring_stats_snapshot();
-            let mut seek_cur = tree.cursor_seek(&50u64.to_be_bytes()).expect("cursor_seek");
+            let mut seek_cur = tree.cursor_seek(&50u64.to_be_bytes()).expect("");
             let mut seek_seen = 0usize;
-            while seek_cur.next().expect("seek row").is_some() {
+            while seek_cur.next().expect("").is_some() {
                 seek_seen += 1;
             }
             assert_eq!(seek_seen, expected_rows - 50);
             let after_seek = scan_ring_stats_snapshot();
-            assert!(
-                after_seek.bulk_read_reads_total > before_seek.bulk_read_reads_total,
-                "multi-leaf cursor_seek range scan must promote to BulkRead ring"
-            );
+            assert!(after_seek.bulk_read_reads_total > before_seek.bulk_read_reads_total);
         }
 
         cleanup(&path);
@@ -1897,14 +1780,12 @@ mod tests {
         let extra_page_id: u32;
 
         {
-            let pager = Arc::new(Pager::open_default(&path).expect("open seed"));
-            let extra = pager
-                .allocate_page(PageType::Overflow)
-                .expect("alloc extra");
+            let pager = Arc::new(Pager::open_default(&path).expect(""));
+            let extra = pager.allocate_page(PageType::Overflow).expect("");
             extra_page_id = extra.page_id();
-            pager.write_page(extra_page_id, extra).expect("write extra");
+            pager.write_page(extra_page_id, extra).expect("");
 
-            let tree = BTree::new_verified(Arc::clone(&pager)).expect("verified tree");
+            let tree = BTree::new_verified(Arc::clone(&pager)).expect("");
             for i in 0..300u64 {
                 let k = i.to_be_bytes().to_vec();
                 let v = if i == 150 {
@@ -1914,15 +1795,12 @@ mod tests {
                 } else {
                     vec![(i % 200) as u8; 256]
                 };
-                tree.insert(&k, &v).expect("insert");
+                tree.insert(&k, &v).expect("");
             }
-            let (r, proof) = tree
-                .seal_page_proofs()
-                .expect("seal")
-                .expect("proof root present");
+            let (r, proof) = tree.seal_page_proofs().expect("").expect("");
             root_id = r;
             sealed_proof = proof;
-            pager.sync().expect("sync");
+            pager.sync().expect("");
         }
         {
             let pager = Arc::new(
@@ -1933,41 +1811,31 @@ mod tests {
                         ..Default::default()
                     },
                 )
-                .expect("reopen"),
+                .expect(""),
             );
-            let tree = BTree::with_verified_root(Arc::clone(&pager), root_id, sealed_proof)
-                .expect("open verified");
+            let tree =
+                BTree::with_verified_root(Arc::clone(&pager), root_id, sealed_proof).expect("");
+            assert_eq!(tree.get(&inline_key).expect(""), Some(inline_val.clone()));
             assert_eq!(
-                tree.get(&inline_key).expect("cold inline"),
-                Some(inline_val.clone())
-            );
-            assert_eq!(
-                tree.get(&overflow_key).expect("cold overflow"),
+                tree.get(&overflow_key).expect(""),
                 Some(overflow_val.clone())
             );
-            assert_eq!(tree.get(&missing_key).expect("cold missing"), None);
+            assert_eq!(tree.get(&missing_key).expect(""), None);
             let before = borrowed_page_stats_snapshot();
-            assert_eq!(
-                tree.get(&inline_key).expect("warm inline"),
-                Some(inline_val)
-            );
-            assert_eq!(
-                tree.get(&overflow_key).expect("warm overflow"),
-                Some(overflow_val)
-            );
-            assert_eq!(tree.get(&missing_key).expect("warm missing"), None);
+            assert_eq!(tree.get(&inline_key).expect(""), Some(inline_val));
+            assert_eq!(tree.get(&overflow_key).expect(""), Some(overflow_val));
+            assert_eq!(tree.get(&missing_key).expect(""), None);
             let after = borrowed_page_stats_snapshot();
             assert!(
                 after.borrowed_hits_total >= before.borrowed_hits_total + 4,
-                "expected >= 4 zero-clone borrowed page hits across warm verified lookups, got delta {}",
+                "{}",
                 after
                     .borrowed_hits_total
                     .saturating_sub(before.borrowed_hits_total)
             );
             assert!(
                 after.bytes_clone_avoided_total
-                    >= before.bytes_clone_avoided_total + (4 * PAGE_SIZE as u64),
-                "expected >= 64 KiB of Page::clone avoided"
+                    >= before.bytes_clone_avoided_total + (4 * PAGE_SIZE as u64)
             );
         }
         {
@@ -1975,16 +1843,13 @@ mod tests {
             staged.content_mut()[0] = 0x7E;
             staged.update_checksum();
             let frame = reddb_file::encode_paged_dwb_frame([(extra_page_id, staged.as_bytes())]);
-            let mut file = OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .expect("dwb open");
+            let mut file = OpenOptions::new().write(true).open(&path).expect("");
             file.seek(SeekFrom::Start(
                 u64::from(DWB_ZONE_START_PAGE) * PAGE_SIZE as u64,
             ))
-            .expect("dwb seek");
-            file.write_all(&frame).expect("stage dwb");
-            file.sync_all().expect("sync dwb");
+            .expect("");
+            file.write_all(&frame).expect("");
+            file.sync_all().expect("");
             drop(file);
 
             let reader = Pager::open(
@@ -1996,14 +1861,14 @@ mod tests {
                     ..Default::default()
                 },
             )
-            .expect("read-only reopen");
+            .expect("");
             let mut calls = 0usize;
             let marker = reader
                 .with_read_page(extra_page_id, |page| {
                     calls += 1;
                     page.content()[0]
                 })
-                .expect("borrowed read-only overlay hit");
+                .expect("");
             assert_eq!(calls, 1);
             assert_eq!(marker, 0x7E);
         }

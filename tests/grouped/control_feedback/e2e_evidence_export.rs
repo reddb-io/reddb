@@ -38,7 +38,7 @@ fn evidence_export_policy(id: &str) -> Policy {
 #[test]
 fn evidence_export_filters_metadata_hashes_and_records_control_events() {
     cleanup_scope();
-    let rt = RedDBRuntime::in_memory().expect("runtime should open");
+    let rt = RedDBRuntime::in_memory().expect("");
     let auth = Arc::new(AuthStore::new(AuthConfig::default()));
     auth.create_user_in_tenant(Some("acme"), "ops", "ops-password", Role::Admin)
         .unwrap();
@@ -67,7 +67,7 @@ fn evidence_export_filters_metadata_hashes_and_records_control_events() {
                 evidence_type: Some("schema.ddl".to_string()),
             },
         })
-        .expect("evidence export should be authorized");
+        .expect("");
 
     assert_eq!(export.filters.scope.as_deref(), Some("acme"));
     assert_eq!(export.event_count, 1);
@@ -84,7 +84,7 @@ fn evidence_export_filters_metadata_hashes_and_records_control_events() {
     assert!(export.events[0].integrity_hash.starts_with("blake3:"));
 
     let body = format!("{export:?}");
-    assert!(!body.contains("ops-password"), "{body}");
+    assert!(!body.contains("ops-password"));
 
     let implicit_scope = rt
         .export_evidence(EvidenceExportRequest {
@@ -97,7 +97,7 @@ fn evidence_export_filters_metadata_hashes_and_records_control_events() {
                 evidence_type: Some("schema.ddl".to_string()),
             },
         })
-        .expect("active tenant should become the export scope");
+        .expect("");
     assert_eq!(implicit_scope.filters.scope.as_deref(), Some("acme"));
     assert_eq!(implicit_scope.event_count, 1);
 
@@ -115,15 +115,11 @@ fn evidence_export_filters_metadata_hashes_and_records_control_events() {
         "SELECT kind, action, resource, outcome FROM red.control_events \
              WHERE kind = 'evidence.export'",
     );
-    assert!(
-        exported.result.records.iter().any(|row| {
-            row.get("action") == Some(&Value::text("evidence_export"))
-                && row.get("resource") == Some(&Value::text("evidence:control_events"))
-                && row.get("outcome") == Some(&Value::text("allowed"))
-        }),
-        "{:?}",
-        exported.result.records
-    );
+    assert!(exported.result.records.iter().any(|row| {
+        row.get("action") == Some(&Value::text("evidence_export"))
+            && row.get("resource") == Some(&Value::text("evidence:control_events"))
+            && row.get("outcome") == Some(&Value::text("allowed"))
+    }));
 
     cleanup_scope();
 }
@@ -131,7 +127,7 @@ fn evidence_export_filters_metadata_hashes_and_records_control_events() {
 #[test]
 fn evidence_export_denial_is_policy_checked_and_recorded() {
     cleanup_scope();
-    let rt = RedDBRuntime::in_memory().expect("runtime should open");
+    let rt = RedDBRuntime::in_memory().expect("");
     let auth = Arc::new(AuthStore::new(AuthConfig::default()));
     auth.create_user_in_tenant(Some("acme"), "reader", "reader-password", Role::Read)
         .unwrap();
@@ -144,23 +140,18 @@ fn evidence_export_denial_is_policy_checked_and_recorded() {
         .expect_err("export should require evidence policy");
     assert!(
         err.to_string().contains("evidence:export")
-            && err.to_string().contains("evidence:control_events"),
-        "{err}"
+            && err.to_string().contains("evidence:control_events")
     );
 
     let denied = rt.exec(
         "SELECT kind, action, resource, outcome FROM red.control_events \
              WHERE kind = 'evidence.export'",
     );
-    assert!(
-        denied.result.records.iter().any(|row| {
-            row.get("action") == Some(&Value::text("evidence_export"))
-                && row.get("resource") == Some(&Value::text("evidence:control_events"))
-                && row.get("outcome") == Some(&Value::text("denied"))
-        }),
-        "{:?}",
-        denied.result.records
-    );
+    assert!(denied.result.records.iter().any(|row| {
+        row.get("action") == Some(&Value::text("evidence_export"))
+            && row.get("resource") == Some(&Value::text("evidence:control_events"))
+            && row.get("outcome") == Some(&Value::text("denied"))
+    }));
 
     cleanup_scope();
 }

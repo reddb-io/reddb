@@ -270,7 +270,7 @@ mod tests {
         let timestamps: Vec<u64> = (0..1000).map(|i| 1_000_000 + i * 1000).collect();
         let encoded = delta_encode_timestamps(&timestamps);
         for &dod in &encoded[2..] {
-            assert_eq!(dod, 0, "Regular intervals should have zero delta-of-delta");
+            assert_eq!(dod, 0);
         }
     }
 
@@ -350,10 +350,7 @@ mod tests {
         let data: Vec<u8> = (0..4096).map(|i| (i % 8) as u8).collect();
         let compressed = zstd_compress(&data);
         assert_eq!(compressed[0], 1);
-        assert!(
-            compressed.len() < data.len() / 2,
-            "zstd should compress ≥2x on repetitive input"
-        );
+        assert!(compressed.len() < data.len() / 2);
         let decompressed = zstd_decompress(&compressed).unwrap();
         assert_eq!(decompressed, data);
     }

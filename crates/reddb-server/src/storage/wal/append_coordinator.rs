@@ -284,14 +284,14 @@ mod tests {
             .collect();
         assert_eq!(recs.len() as u64, WRITERS * PER_WRITER * 2);
         for w in recs.windows(2) {
-            assert!(w[1].0 > w[0].0, "LSNs must be strictly increasing");
+            assert!(w[1].0 > w[0].0);
         }
         for chunk in recs.chunks_exact(2) {
             match (&chunk[0].1, &chunk[1].1) {
                 (WalRecord::Begin { tx_id: a }, WalRecord::Commit { tx_id: b }) => {
-                    assert_eq!(a, b, "Begin/Commit pair tx_id mismatch");
+                    assert_eq!(a, b);
                 }
-                other => panic!("unexpected record pair: {other:?}"),
+                other => panic!("{other:?}"),
             }
         }
     }
@@ -351,7 +351,7 @@ mod tests {
             .leader_in_progress
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok();
-        assert!(acquired, "test must own the leader flag");
+        assert!(acquired);
         let _ = coord.drive_drain(&wal);
         coord.leader_in_progress.store(false, Ordering::Release);
         assert_eq!(coord.durable_lsn(), initial);

@@ -157,7 +157,7 @@ mod tests {
     fn temp_path() -> std::path::PathBuf {
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("clock")
+            .expect("")
             .as_nanos();
         std::env::temp_dir().join(format!("reddb-file-zone-map-{suffix}.zonemap"))
     }
@@ -174,8 +174,8 @@ mod tests {
             row_count: 50,
         }];
 
-        write_zone_map_sidecar(&path, 4, &zones).expect("write");
-        let (column_count, decoded) = read_zone_map_sidecar(&path).expect("read");
+        write_zone_map_sidecar(&path, 4, &zones).expect("");
+        let (column_count, decoded) = read_zone_map_sidecar(&path).expect("");
         assert_eq!(column_count, 4);
         assert_eq!(decoded, zones);
 

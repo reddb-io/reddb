@@ -15,7 +15,7 @@ use serde_json::{json, Value as JsonValue};
 fn text(row: &UnifiedRecord, column: &str) -> String {
     match row.get(column) {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text column {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -42,8 +42,8 @@ fn quoted_namespaced_key_round_trips_through_sql_set_and_get() {
 fn url_encoded_namespaced_key_round_trips_through_http_kv_endpoints() {
     let (_db, rt) = support::persistent_runtime("kv-namespaced-http");
     let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("");
     server.serve_in_background_on(listener);
 
     let put = http_json(
@@ -52,7 +52,7 @@ fn url_encoded_namespaced_key_round_trips_through_http_kv_endpoints() {
         "/collections/settings/kvs/characters%3Ahansel",
         Some(json!({"value":"trail"})),
     );
-    assert_eq!(put["ok"].as_bool(), Some(true), "{put}");
+    assert_eq!(put["ok"].as_bool(), Some(true));
 
     let get = http_json(
         addr,
@@ -70,7 +70,7 @@ fn url_encoded_namespaced_key_round_trips_through_http_kv_endpoints() {
         "/v1/kv/settings/characters%3Ahansel",
         Some(json!({"value":"trail"})),
     );
-    assert_eq!(v1_put["ok"].as_bool(), Some(true), "{v1_put}");
+    assert_eq!(v1_put["ok"].as_bool(), Some(true));
 
     let v1_get = http_json(addr, "GET", "/v1/kv/settings/characters%3Ahansel", None);
     assert_eq!(v1_get["key"], json!("characters:hansel"));
@@ -91,14 +91,8 @@ fn unquoted_namespaced_key_in_sql_suggests_quoting_with_the_offending_key() {
 
     let err = rt.exec_err("KV GET characters:hansel");
     let message = err.to_string();
-    assert!(
-        message.contains("quote"),
-        "expected guidance to mention quoting; got: {message}"
-    );
-    assert!(
-        message.contains("'characters:hansel'"),
-        "expected guidance to echo the quoted key form; got: {message}"
-    );
+    assert!(message.contains("quote"));
+    assert!(message.contains("'characters:hansel'"));
 }
 
 fn http_json(
@@ -120,24 +114,23 @@ fn http_json(
         body
     );
 
-    let mut stream = TcpStream::connect(addr).expect("connect");
+    let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set read timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.flush().expect("flush request");
+        .expect("");
+    stream.write_all(request.as_bytes()).expect("");
+    stream.flush().expect("");
 
     let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read response");
+    stream.read_to_string(&mut response).expect("");
     assert!(
         response.starts_with("HTTP/1.1 200")
             || response.starts_with("HTTP/1.1 201")
-            || response.starts_with("HTTP/1.1 204"),
-        "expected success for {method} {path}, got:\n{response}"
+            || response.starts_with("HTTP/1.1 204")
     );
     let body = response
         .split_once("\r\n\r\n")
         .map(|(_, body)| body)
-        .expect("HTTP response body");
-    serde_json::from_str(body).expect("json body")
+        .expect("");
+    serde_json::from_str(body).expect("")
 }

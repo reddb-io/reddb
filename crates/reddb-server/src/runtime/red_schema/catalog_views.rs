@@ -1939,15 +1939,15 @@ mod scoped_stats_memory_tests {
 
     #[test]
     fn memory_budget_stats_do_not_materialize_unrelated_wal_payloads() {
-        let directory = tempfile::tempdir().expect("stats fixture");
+        let directory = tempfile::tempdir().expect("");
         let runtime = RedDBRuntime::with_options(
             crate::RedDBOptions::persistent(directory.path().join("stats.rdb"))
                 .with_bounded_disk_residency(false)
                 .with_memory_budget(128 * 1024 * 1024),
         )
-        .expect("persistent runtime");
+        .expect("");
         runtime.exec("CREATE TABLE stats_payload (payload TEXT)");
-        runtime.checkpoint().expect("initial checkpoint");
+        runtime.checkpoint().expect("");
         let observe = || {
             runtime
                 .exec(
@@ -1962,37 +1962,28 @@ mod scoped_stats_memory_tests {
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;
-                char::from(b'!' + u8::try_from(state >> 58).expect("six random bits"))
+                char::from(b'!' + u8::try_from(state >> 58).expect(""))
             })
             .collect();
         runtime.exec_params(
             "INSERT INTO stats_payload (payload) VALUES ($1)",
             &[Value::text(payload)],
         );
-        assert!(
-            runtime
-                .db()
-                .embedded_pending_wal_records()
-                .expect("native WAL")
-                > 0
-        );
+        assert!(runtime.db().embedded_pending_wal_records().expect("") > 0);
         let (after, measured) = measure_allocations(observe);
         assert_eq!(before.result.records.len(), after.result.records.len());
         eprintln!(
             "memory budget stats allocation bytes: {} -> {}",
             baseline.allocated_bytes, measured.allocated_bytes
         );
-        assert!(
-            measured.allocated_bytes <= baseline.allocated_bytes + 256 * 1024,
-            "memory counters must not materialize unrelated WAL payloads: {baseline:?} -> {measured:?}"
-        );
+        assert!(measured.allocated_bytes <= baseline.allocated_bytes + 256 * 1024);
     }
 
     #[test]
     fn collection_stats_do_not_clone_unrelated_database_rows() {
         let store = UnifiedStore::new();
-        store.create_collection("target").expect("target");
-        store.create_collection("unrelated").expect("unrelated");
+        store.create_collection("target").expect("");
+        store.create_collection("unrelated").expect("");
         let schema = Arc::new(
             STATS_COLUMNS
                 .iter()
@@ -2001,17 +1992,16 @@ mod scoped_stats_memory_tests {
         );
         let observe = || {
             let mut rows = Vec::new();
-            append_document_stats(&mut rows, &schema, &store, "target").expect("stats");
-            append_kv_stats(&mut rows, &schema, &store, "target").expect("stats");
-            append_graph_stats(&mut rows, &schema, &store, "target").expect("stats");
-            append_vector_stats(&mut rows, &schema, &store, "target", None, None).expect("stats");
-            append_queue_stats(&mut rows, &schema, &store, "target", &HashMap::new())
-                .expect("stats");
-            append_timeseries_stats(&mut rows, &schema, &store, "target").expect("stats");
+            append_document_stats(&mut rows, &schema, &store, "target").expect("");
+            append_kv_stats(&mut rows, &schema, &store, "target").expect("");
+            append_graph_stats(&mut rows, &schema, &store, "target").expect("");
+            append_vector_stats(&mut rows, &schema, &store, "target", None, None).expect("");
+            append_queue_stats(&mut rows, &schema, &store, "target", &HashMap::new()).expect("");
+            append_timeseries_stats(&mut rows, &schema, &store, "target").expect("");
             rows
         };
         let (before, baseline) = measure_allocations(observe);
-        let manager = store.get_collection("unrelated").expect("manager");
+        let manager = store.get_collection("unrelated").expect("");
         for id in 1..=2048 {
             manager
                 .insert(crate::storage::UnifiedEntity::table_row(
@@ -2020,7 +2010,7 @@ mod scoped_stats_memory_tests {
                     id,
                     (0..16).map(reddb_types::Value::Integer).collect(),
                 ))
-                .expect("unrelated row");
+                .expect("");
         }
         let (after, measured) = measure_allocations(observe);
         assert_eq!(format!("{before:?}"), format!("{after:?}"));
@@ -2028,21 +2018,15 @@ mod scoped_stats_memory_tests {
             "stats allocation bytes: {} -> {}",
             baseline.allocated_bytes, measured.allocated_bytes
         );
-        assert!(measured.allocated_bytes <= baseline.allocated_bytes + 65536,
-            "profiling one collection must not allocate copies of every other collection: {baseline:?} -> {measured:?}");
+        assert!(measured.allocated_bytes <= baseline.allocated_bytes + 65536);
     }
 
     #[test]
     fn document_observation_does_not_clone_payloads_to_infer_types() {
         let observe = |payload_bytes| {
-            let runtime =
-                RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime");
+            let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
             runtime.exec("CREATE DOCUMENT target");
-            let manager = runtime
-                .db()
-                .store()
-                .get_collection("target")
-                .expect("manager");
+            let manager = runtime.db().store().get_collection("target").expect("");
             for id in 1..=128 {
                 let mut entity = crate::storage::UnifiedEntity::table_row(
                     crate::storage::EntityId::new(id),
@@ -2058,7 +2042,7 @@ mod scoped_stats_memory_tests {
                         ],
                         vec!["body".into(), "attachment".into()],
                     ));
-                manager.insert(entity).expect("document row");
+                manager.insert(entity).expect("");
             }
             let visible = HashSet::from(["target".to_string()]);
             measure_allocations(|| {
@@ -2070,13 +2054,13 @@ mod scoped_stats_memory_tests {
                         .collect(),
                 );
                 append_document_stats(&mut stats, &schema, runtime.db().store().as_ref(), "target")
-                    .expect("stats");
+                    .expect("");
                 let documents = crate::runtime::red_schema::model_views::documents_snapshot(
                     &runtime,
                     None,
                     Some(&visible),
                 )
-                .expect("document catalog");
+                .expect("");
                 assert_eq!(documents.len(), 1);
                 assert_eq!(
                     documents[0].get("document_count"),
@@ -2088,7 +2072,7 @@ mod scoped_stats_memory_tests {
                 );
                 (
                     columns_snapshot(&runtime, &runtime.ai_scope(), Some(&visible), None)
-                        .expect("column catalog"),
+                        .expect(""),
                     stats,
                 )
             })
@@ -2100,8 +2084,7 @@ mod scoped_stats_memory_tests {
             "document catalog allocation bytes: {} -> {}",
             baseline.allocated_bytes, measured.allocated_bytes
         );
-        assert!(measured.allocated_bytes <= baseline.allocated_bytes + 65536,
-            "document catalog observation must not copy stored payloads: {baseline:?} -> {measured:?}");
+        assert!(measured.allocated_bytes <= baseline.allocated_bytes + 65536);
     }
 }
 
@@ -2113,18 +2096,16 @@ mod scoped_index_introspection_io_tests {
 
     #[test]
     fn show_indexes_on_does_not_read_unrelated_collection_payloads() {
-        let directory = tempfile::tempdir().expect("index introspection fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(directory.path().join("indexes.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
         {
-            let runtime = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("");
             runtime.exec("CREATE TABLE target (id INT, value TEXT)");
             runtime.exec("CREATE INDEX target_value_idx ON target (value) USING HASH");
             let store = runtime.db().store();
-            store
-                .create_collection("unrelated_payloads")
-                .expect("unrelated collection");
+            store.create_collection("unrelated_payloads").expect("");
             for id in 1..=4_096 {
                 store
                     .insert(
@@ -2136,26 +2117,20 @@ mod scoped_index_introspection_io_tests {
                             vec![Value::text(format!("payload-{id:08}-{}", "x".repeat(512)))],
                         ),
                     )
-                    .expect("unrelated payload");
+                    .expect("");
             }
-            runtime.checkpoint().expect("persist fixture");
+            runtime.checkpoint().expect("");
         }
 
-        let runtime = RedDBRuntime::with_options(options).expect("cold reopen");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         let (result, read_bytes) =
             measure_pager_read_bytes(|| runtime.exec("SHOW INDEXES ON target"));
-        assert!(
-            result
-                .result
-                .records
-                .iter()
-                .any(|record| record.get("name") == Some(&Value::text("target_value_idx"))),
-            "target index remains visible"
-        );
-        assert!(
-            read_bytes <= 64 * 1024,
-            "SHOW INDEXES ON target read {read_bytes} bytes from unrelated payloads"
-        );
+        assert!(result
+            .result
+            .records
+            .iter()
+            .any(|record| record.get("name") == Some(&Value::text("target_value_idx"))));
+        assert!(read_bytes <= 64 * 1024);
     }
 }
 
@@ -2167,18 +2142,16 @@ mod scoped_collection_introspection_io_tests {
     use crate::storage::{EntityId, UnifiedEntity};
 
     fn persistent_fixture() -> (tempfile::TempDir, RedDBRuntime) {
-        let directory = tempfile::tempdir().expect("collection introspection fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(directory.path().join("collections.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
         {
-            let runtime = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("");
             runtime.exec("CREATE TABLE target (id INT, value TEXT)");
             runtime.exec("INSERT INTO target (id, value) VALUES (1, 'kept')");
             let store = runtime.db().store();
-            store
-                .create_collection("unrelated_payloads")
-                .expect("unrelated collection");
+            store.create_collection("unrelated_payloads").expect("");
             for id in 1..=4_096 {
                 store
                     .insert(
@@ -2190,12 +2163,12 @@ mod scoped_collection_introspection_io_tests {
                             vec![Value::text(format!("payload-{id:08}-{}", "x".repeat(512)))],
                         ),
                     )
-                    .expect("unrelated payload");
+                    .expect("");
             }
-            runtime.checkpoint().expect("persist fixture");
+            runtime.checkpoint().expect("");
         }
 
-        let runtime = RedDBRuntime::with_options(options).expect("cold reopen");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         (directory, runtime)
     }
 
@@ -2210,20 +2183,17 @@ mod scoped_collection_introspection_io_tests {
             result.result.records[0].get("name"),
             Some(&Value::text("target"))
         );
-        assert!(
-            read_bytes <= 64 * 1024,
-            "filtered red.collections read {read_bytes} bytes from unrelated collection pages"
-        );
+        assert!(read_bytes <= 64 * 1024);
     }
 
     #[test]
     fn red_columns_for_one_collection_does_not_read_the_documents_of_others() {
-        let directory = tempfile::tempdir().expect("folder");
+        let directory = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(directory.path().join("columns.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
         {
-            let runtime = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("");
             for (name, count) in [("small", 1_u64), ("large", 8_000)] {
                 runtime.exec(&format!("CREATE DOCUMENT {name}"));
                 let documents: Vec<String> = (0..count)
@@ -2246,9 +2216,9 @@ mod scoped_collection_introspection_io_tests {
                     ));
                 }
             }
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
         }
-        let runtime = RedDBRuntime::with_options(options).expect("cold reopen");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         let read = |sql: &str| {
             let (result, memory) = measure_allocations(|| runtime.execute_query(sql).expect(sql));
             let mut names: Vec<String> = result
@@ -2268,10 +2238,7 @@ mod scoped_collection_introspection_io_tests {
         assert_eq!(names, ["small"]);
         let (names, all) = read("SELECT * FROM red.columns");
         assert_eq!(names, ["large", "small"]);
-        assert!(
-            one * 2 < all,
-            "one collection: {one} bytes, all: {all} bytes"
-        );
+        assert!(one * 2 < all);
     }
 
     #[test]
@@ -2280,22 +2247,19 @@ mod scoped_collection_introspection_io_tests {
         for sql in ["SHOW CREATE TABLE target", "DESCRIBE target"] {
             let (result, read_bytes) =
                 measure_pager_read_bytes(|| runtime.execute_query(sql).expect(sql));
-            assert!(!result.result.records.is_empty(), "{sql} answers");
-            assert!(
-                read_bytes <= 64 * 1024,
-                "{sql} read {read_bytes} bytes from unrelated collection pages"
-            );
+            assert!(!result.result.records.is_empty());
+            assert!(read_bytes <= 64 * 1024);
         }
         for sql in ["SHOW CREATE TABLE absent", "DESCRIBE absent"] {
             let error = runtime.execute_query(sql).expect_err(sql).to_string();
-            assert!(error.contains("COLLECTION_NOT_FOUND"), "{sql}: {error}");
+            assert!(error.contains("COLLECTION_NOT_FOUND"));
         }
         for sql in [
             "SHOW CREATE TABLE unrelated_payloads",
             "DESCRIBE unrelated_payloads",
         ] {
             let error = runtime.execute_query(sql).expect_err(sql).to_string();
-            assert!(error.contains("NOT_APPLICABLE"), "{sql}: {error}");
+            assert!(error.contains("NOT_APPLICABLE"));
         }
     }
 
@@ -2317,10 +2281,7 @@ mod scoped_collection_introspection_io_tests {
             entities("unrelated_payloads"),
             Some(Value::UnsignedInteger(4_096))
         );
-        assert!(
-            read_bytes <= 64 * 1024,
-            "listing red.collections read {read_bytes} bytes of collection payloads"
-        );
+        assert!(read_bytes <= 64 * 1024);
     }
 
     #[test]
@@ -2334,10 +2295,7 @@ mod scoped_collection_introspection_io_tests {
             result.result.records[0].get("name"),
             Some(&Value::text("target"))
         );
-        assert!(
-            read_bytes <= 64 * 1024,
-            "projected red.collections measured unrequested disk bytes and read {read_bytes} bytes"
-        );
+        assert!(read_bytes <= 64 * 1024);
     }
 
     #[test]
@@ -2357,13 +2315,9 @@ mod scoped_collection_introspection_io_tests {
         );
         assert_eq!(
             result.result.records[0].get("on_disk_bytes"),
-            Some(&Value::Null),
-            "large trees must report unknown rather than synchronously walking every page"
+            Some(&Value::Null)
         );
-        assert!(
-            read_bytes <= 2 * 1024 * 1024,
-            "large red.collections disk accounting read {read_bytes} bytes"
-        );
+        assert!(read_bytes <= 2 * 1024 * 1024);
     }
 
     #[test]

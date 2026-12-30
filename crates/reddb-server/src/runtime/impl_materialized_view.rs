@@ -1159,33 +1159,24 @@ mod universal_ttl_tests {
 
     #[test]
     fn ledger_rejects_per_row_ttl_and_retention_policies() {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         rt.exec("CREATE COLLECTION audit KIND blockchain");
 
         let ttl_err = rt.exec_err("INSERT INTO audit (action) VALUES ('login') WITH TTL 60s");
-        assert!(
-            format!("{ttl_err:?}").contains("hash chain"),
-            "unexpected error: {ttl_err:?}"
-        );
+        assert!(format!("{ttl_err:?}").contains("hash chain"));
 
         let exp_err = rt
             .exec_err("INSERT INTO audit (action) VALUES ('login') WITH EXPIRES AT 9999999999000");
-        assert!(
-            format!("{exp_err:?}").contains("hash chain"),
-            "unexpected error: {exp_err:?}"
-        );
+        assert!(format!("{exp_err:?}").contains("hash chain"));
 
         let ret_err = rt.exec_err("ALTER COLLECTION audit SET RETENTION 7d");
-        assert!(
-            format!("{ret_err:?}").contains("hash chain"),
-            "unexpected error: {ret_err:?}"
-        );
+        assert!(format!("{ret_err:?}").contains("hash chain"));
         rt.exec("INSERT INTO audit (action) VALUES ('login')");
     }
 
     #[test]
     fn graph_node_ttl_expiry_cascades_incident_edges() {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         rt.exec("CREATE GRAPH social");
         rt.exec(
             "INSERT INTO social NODE (label, node_type) VALUES ('alice', 'Person') WITH EXPIRES AT 1000000",
@@ -1195,13 +1186,10 @@ mod universal_ttl_tests {
         rt.exec("INSERT INTO social EDGE (from, to, label) VALUES ('alice', 'bob', 'KNOWS')");
         rt.exec("INSERT INTO social EDGE (from, to, label) VALUES ('bob', 'carol', 'KNOWS')");
         let swept = rt.sweep_individual_ttl_tick_at(64, 2_000_000);
-        assert_eq!(
-            swept, 2,
-            "expected expired node alice + incident edge alice->bob to be swept"
-        );
+        assert_eq!(swept, 2);
 
         let store = rt.db().store();
-        let manager = store.get_collection("social").expect("social graph");
+        let manager = store.get_collection("social").expect("");
         let mut remaining_nodes = Vec::new();
         let mut remaining_edges = Vec::new();
         for entity in manager.query_all(|_| true) {
@@ -1217,36 +1205,27 @@ mod universal_ttl_tests {
         }
         remaining_nodes.sort();
         assert_eq!(remaining_nodes, vec!["bob", "carol"]);
-        assert_eq!(
-            remaining_edges.len(),
-            1,
-            "only bob->carol edge should remain, got {remaining_edges:?}"
-        );
+        assert_eq!(remaining_edges.len(), 1);
     }
 
     #[test]
     fn hypertable_retention_sweep_drops_expired_chunks_in_o1() {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         rt.exec("CREATE HYPERTABLE telemetry TIME_COLUMN ts CHUNK_INTERVAL '1s' TTL '5s'");
         let db = rt.db();
         let ht = db.hypertables();
-        ht.route("telemetry", 1_000 * 1_000_000).expect("old chunk");
-        ht.route("telemetry", 100_000 * 1_000_000)
-            .expect("fresh chunk");
+        ht.route("telemetry", 1_000 * 1_000_000).expect("");
+        ht.route("telemetry", 100_000 * 1_000_000).expect("");
         assert_eq!(ht.show_chunks("telemetry").len(), 2);
         rt.sweep_retention_tick_at(64, 100_000);
         assert_eq!(ht.show_chunks("telemetry").len(), 1);
         let state = rt.inner.retention_sweeper.read().get("telemetry");
-        assert!(
-            state.segments_retired_total >= 1,
-            "expected at least 1 retired chunk, got {}",
-            state.segments_retired_total
-        );
+        assert!(state.segments_retired_total >= 1);
     }
 
     #[test]
     fn stream_retention_sweep_expires_old_entries_in_order() {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1263,12 +1242,9 @@ mod universal_ttl_tests {
 
         rt.sweep_retention_tick_at(64, now_ms);
         let state = rt.inner.retention_sweeper.read().get("events");
-        assert_eq!(
-            state.rows_swept_total, 1,
-            "expected 1 expired stream row swept"
-        );
+        assert_eq!(state.rows_swept_total, 1);
         let rows = rt.exec("SELECT payload FROM events").result.records;
-        assert_eq!(rows.len(), 1, "only fresh event should remain: {rows:?}");
+        assert_eq!(rows.len(), 1);
         assert_eq!(
             rows[0].get("payload"),
             Some(&reddb_types::Value::text("fresh"))
@@ -1277,7 +1253,7 @@ mod universal_ttl_tests {
 
     #[test]
     fn b67_sql_with_ttl_anchors_exact_ms_deadline_across_second_boundary() {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         rt.exec("CREATE TABLE ttl_exact (id INT, note TEXT)");
         let before_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1290,28 +1266,24 @@ mod universal_ttl_tests {
             .as_millis() as u64;
 
         let db = rt.db();
-        let manager = db.store().get_collection("ttl_exact").expect("manager");
+        let manager = db.store().get_collection("ttl_exact").expect("");
         let entries = manager.metadata_expiry_entries();
         assert_eq!(entries.len(), 1);
         let (deadline, id) = entries[0];
         assert!(
             deadline >= before_ms.saturating_add(1_000)
                 && deadline <= after_ms.saturating_add(1_000),
-            "1s TTL deadline {deadline} must stay within exact-ms [{}, {}]",
+            "{deadline} {} {}",
             before_ms.saturating_add(1_000),
             after_ms.saturating_add(1_000)
         );
-        let entity = manager.get(id).expect("entity");
-        assert!(
-            !db.try_entity_expired_at("ttl_exact", &entity, before_ms.saturating_add(500))
-                .expect("check 500ms"),
-            "1s TTL must never expire at 500 ms"
-        );
-        assert!(
-            db.try_entity_expired_at("ttl_exact", &entity, after_ms.saturating_add(1_000))
-                .expect("check 1000ms"),
-            "1s TTL must be expired once 1000 ms has elapsed"
-        );
+        let entity = manager.get(id).expect("");
+        assert!(!db
+            .try_entity_expired_at("ttl_exact", &entity, before_ms.saturating_add(500))
+            .expect(""));
+        assert!(db
+            .try_entity_expired_at("ttl_exact", &entity, after_ms.saturating_add(1_000))
+            .expect(""));
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -1326,15 +1298,14 @@ mod universal_ttl_tests {
         use crate::replication::FailoverProfile;
         use reddb_file::{DurableControlPlaneKind, FileControlPlaneLog};
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("starvation.rdb");
         let cp_path = dir.path().join("control_plane.log");
         let tokio_rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("tokio");
-        let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&db_path))
-            .expect("open runtime");
+            .expect("");
+        let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&db_path)).expect("");
         let peers = vec![
             ClusterPeerInfo::data(
                 "node-1",
@@ -1374,7 +1345,7 @@ mod universal_ttl_tests {
         let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
         coordinator
             .attach_runtime(rt.clone(), tokio_rt.handle().clone())
-            .expect("attach coordinator");
+            .expect("");
 
         rt.exec("CREATE KV starve_kv");
         let split = PRODUCTION_HASH_SLOT_COUNT / 2;
@@ -1411,11 +1382,11 @@ mod universal_ttl_tests {
             ],
             time_bucket_ns: None,
         })
-        .expect("serialize event");
+        .expect("");
         let entry = cp_log
             .append(1, DurableControlPlaneKind::OwnershipTransition, payload)
-            .expect("append");
-        cp_log.commit_entry(&entry).expect("commit");
+            .expect("");
+        cp_log.commit_entry(&entry).expect("");
         coordinator.sync_from_control_log(&cp_log);
         let mut mirror_keys = Vec::new();
         let mut owned_keys = Vec::new();
@@ -1437,38 +1408,29 @@ mod universal_ttl_tests {
         let store = rt.db().store();
         for (i, key) in mirror_keys.iter().enumerate() {
             rt.exec(&format!("KV PUT starve_kv.{key} = 'm'"));
-            let (_, id) = rt
-                .get_kv("starve_kv", key)
-                .expect("get mirror key")
-                .expect("mirror key exists");
+            let (_, id) = rt.get_kv("starve_kv", key).expect("").expect("");
             let mut meta = crate::storage::unified::Metadata::new();
             meta.set(
                 "_expires_at",
                 crate::storage::unified::MetadataValue::Timestamp(1_000 + i as u64),
             );
-            store.set_metadata("starve_kv", id, meta).expect("set meta");
+            store.set_metadata("starve_kv", id, meta).expect("");
         }
         for (i, key) in owned_keys.iter().enumerate() {
             rt.exec(&format!("KV PUT starve_kv.{key} = 'o'"));
-            let (_, id) = rt
-                .get_kv("starve_kv", key)
-                .expect("get owned key")
-                .expect("owned key exists");
+            let (_, id) = rt.get_kv("starve_kv", key).expect("").expect("");
             let mut meta = crate::storage::unified::Metadata::new();
             meta.set(
                 "_expires_at",
                 crate::storage::unified::MetadataValue::Timestamp(2_000 + i as u64),
             );
-            store.set_metadata("starve_kv", id, meta).expect("set meta");
+            store.set_metadata("starve_kv", id, meta).expect("");
         }
         let swept = rt.sweep_individual_ttl_tick_at(8, 5_000);
-        assert_eq!(swept, 5, "all 5 owned rows must be swept in one tick");
-        let manager = store.get_collection("starve_kv").expect("manager");
+        assert_eq!(swept, 5);
+        let manager = store.get_collection("starve_kv").expect("");
         let visible_remaining = manager.scan(None, |_| true).len();
-        assert_eq!(
-            visible_remaining, 80,
-            "all 80 hot-mirror rows must remain untouched until their owner replicates deletes"
-        );
+        assert_eq!(visible_remaining, 80);
         supervisor.stop();
     }
 
@@ -1489,7 +1451,7 @@ mod universal_ttl_tests {
         use crate::replication::{CommitPolicy, FailoverProfile};
         use reddb_file::{DurableControlPlaneKind, FileControlPlaneLog};
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let node_ids = ["n1", "n2", "n3"];
         let db_paths: Vec<_> = (0..3)
             .map(|i| dir.path().join(format!("{}.rdb", node_ids[i])))
@@ -1498,13 +1460,13 @@ mod universal_ttl_tests {
             .worker_threads(4)
             .enable_all()
             .build()
-            .expect("cluster tokio runtime");
+            .expect("");
         cluster_rt.block_on(async {
             let mut listeners = Vec::new();
             let mut addrs = Vec::new();
             for _ in 0..3 {
-                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-                addrs.push(listener.local_addr().expect("addr").to_string());
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+                addrs.push(listener.local_addr().expect("").to_string());
                 listeners.push(listener);
             }
             let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
@@ -1550,11 +1512,11 @@ mod universal_ttl_tests {
                 ranges,
                 time_bucket_ns: None,
             })
-            .expect("serialize catalog");
+            .expect("");
             let cp_entry = cp_log
                 .append(1, DurableControlPlaneKind::OwnershipTransition, payload)
-                .expect("append catalog");
-            cp_log.commit_entry(&cp_entry).expect("commit catalog");
+                .expect("");
+            cp_log.commit_entry(&cp_entry).expect("");
 
             let mut runtimes = Vec::new();
             let mut coords = Vec::new();
@@ -1565,9 +1527,9 @@ mod universal_ttl_tests {
                 let mut rt = RedDBRuntime::with_options(
                     crate::RedDBOptions::persistent(&db_paths[i])
                         .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
-                        .expect("cluster preset"),
+                        .expect(""),
                 )
-                .expect("persistent runtime");
+                .expect("");
                 rt.stop_background_tasks_for_test();
                 let sup_cfg = SupervisorConfig::from_failover_profile(
                     node_ids[i],
@@ -1589,7 +1551,7 @@ mod universal_ttl_tests {
                 let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
                 coord
                     .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                    .expect("attach coordinator");
+                    .expect("");
                 coord.sync_from_control_log(&cp_log);
                 rt.exec("CREATE KV bench_kv");
 
@@ -1619,7 +1581,7 @@ mod universal_ttl_tests {
                     let sql = format!("KV PUT bench_kv.ttl_{i:02} = 'v_{i}' EXPIRE 2s");
                     coord0
                         .intercept_query(&sql, &[], Some(CommitPolicy::Quorum), 0, false)
-                        .expect("quorum ttl put");
+                        .expect("");
                 }
                 coord0
                     .intercept_query(
@@ -1629,10 +1591,10 @@ mod universal_ttl_tests {
                         0,
                         false,
                     )
-                    .expect("quorum permanent put");
+                    .expect("");
             })
             .await
-            .expect("seed cluster ttl");
+            .expect("");
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
                 let counts: Vec<usize> = runtimes
@@ -1647,10 +1609,7 @@ mod universal_ttl_tests {
                 if counts == vec![31, 31, 31] {
                     break;
                 }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "expected 31 replicated rows on all 3 nodes before sweep, got {counts:?}"
-                );
+                assert!(std::time::Instant::now() < deadline);
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
             let future_ms = std::time::SystemTime::now()
@@ -1665,13 +1624,10 @@ mod universal_ttl_tests {
                     rt_clone.sweep_individual_ttl_tick_at(256, future_ms)
                 })
                 .await
-                .expect("sweep join");
+                .expect("");
                 total_swept += swept;
             }
-            assert_eq!(
-                total_swept, 30,
-                "exactly 30 owned expired rows must be swept across the 3 range owners"
-            );
+            assert_eq!(total_swept, 30);
             let converge_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
                 let visible_counts: Vec<usize> = runtimes
@@ -1686,10 +1642,7 @@ mod universal_ttl_tests {
                 if visible_counts == vec![1, 1, 1] {
                     break;
                 }
-                assert!(
-                    std::time::Instant::now() < converge_deadline,
-                    "hot mirrors must reclaim all 30 expired rows via replicated deletes; remaining visible counts={visible_counts:?}"
-                );
+                assert!(std::time::Instant::now() < converge_deadline);
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
 
@@ -1701,8 +1654,8 @@ mod universal_ttl_tests {
                 sup.stop();
             }
             for rt in &runtimes {
-                rt.checkpoint().expect("checkpoint");
-                rt.graceful_shutdown(true).expect("shutdown");
+                rt.checkpoint().expect("");
+                rt.graceful_shutdown(true).expect("");
                 rt.detach_cluster_coordinator();
             }
             drop(coords);
@@ -1714,55 +1667,27 @@ mod universal_ttl_tests {
             let reopened = RedDBRuntime::with_options(
                 crate::RedDBOptions::persistent(path)
                     .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
-                    .expect("reopen cluster preset"),
+                    .expect(""),
             )
-            .unwrap_or_else(|err| panic!("reopen runtime {}: {err}", node_ids[i]));
-            let manager = reopened
-                .db()
-                .store()
-                .get_collection("bench_kv")
-                .expect("bench_kv exists");
+            .unwrap_or_else(|err| panic!("{} {err}", node_ids[i]));
+            let manager = reopened.db().store().get_collection("bench_kv").expect("");
             let visible_count = manager.scan(None, |_| true).len();
-            assert_eq!(
-                visible_count, 1,
-                "node {} must have exactly 1 live row (`ttl_z`) after restart, got {visible_count}",
-                node_ids[i]
-            );
-            assert_eq!(
-                manager.scheduled_metadata_expiry_count(),
-                0,
-                "node {} must have 0 scheduled TTL expiries after restart",
-                node_ids[i]
-            );
+            assert_eq!(visible_count, 1);
+            assert_eq!(manager.scheduled_metadata_expiry_count(), 0);
             let list = reopened.exec("KV LIST bench_kv PREFIX ttl_").result.records;
-            assert_eq!(
-                list.len(),
-                1,
-                "node {} post-restart KV LIST must return only ttl_z",
-                node_ids[i]
-            );
+            assert_eq!(list.len(), 1);
             assert_eq!(list[0].get("key"), Some(&reddb_types::Value::text("ttl_z")));
             let sql_rows = reopened
                 .exec("SELECT key, value FROM bench_kv ORDER BY key")
                 .result
                 .records;
-            assert_eq!(
-                sql_rows.len(),
-                1,
-                "node {} post-restart SQL SELECT must return only ttl_z",
-                node_ids[i]
-            );
+            assert_eq!(sql_rows.len(), 1);
             assert_eq!(
                 sql_rows[0].get("key"),
                 Some(&reddb_types::Value::text("ttl_z"))
             );
-            assert_eq!(
-                reopened
-                    .get_kv("bench_kv", "ttl_00")
-                    .expect("post-restart kv get"),
-                None
-            );
-            reopened.graceful_shutdown(true).expect("reopen shutdown");
+            assert_eq!(reopened.get_kv("bench_kv", "ttl_00").expect(""), None);
+            reopened.graceful_shutdown(true).expect("");
         }
     }
 }

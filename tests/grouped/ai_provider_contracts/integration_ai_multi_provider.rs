@@ -15,16 +15,16 @@ use std::time::Duration;
 
 fn assert_local_models_disabled_error(msg: &str) {
     let lower = msg.to_ascii_lowercase();
-    assert!(lower.contains("local"), "{msg}");
-    assert!(lower.contains("local-models"), "{msg}");
-    assert!(lower.contains("feature"), "{msg}");
-    assert!(lower.contains("ollama"), "{msg}");
+    assert!(lower.contains("local"));
+    assert!(lower.contains("local-models"));
+    assert!(lower.contains("feature"));
+    assert!(lower.contains("ollama"));
 }
 
 fn spawn_http_server(rt: RedDBRuntime) -> String {
     let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("local addr");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("");
     server.serve_in_background_on(listener);
     addr.to_string()
 }
@@ -48,20 +48,20 @@ fn post_json(addr: &str, path: &str, body: &str) -> (u16, String) {
         body
     );
 
-    let mut stream = TcpStream::connect(addr).expect("connect");
+    let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set read timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.flush().expect("flush request");
+        .expect("");
+    stream.write_all(request.as_bytes()).expect("");
+    stream.flush().expect("");
 
     let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read response");
+    stream.read_to_string(&mut response).expect("");
     let status = response
         .split_whitespace()
         .nth(1)
         .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or_else(|| panic!("missing status in response: {response}"));
+        .unwrap_or_else(|| panic!("{response}"));
     let body = response
         .split_once("\r\n\r\n")
         .map(|(_, body)| body.to_string())
@@ -84,26 +84,20 @@ fn parse_provider_accepts_all_readme_keywords() {
         "ollama",
         "local",
     ] {
-        parse_provider(name).unwrap_or_else(|e| panic!("parse_provider({name}) failed: {e}"));
+        parse_provider(name).unwrap_or_else(|e| panic!("{name} {e}"));
     }
 }
 
 #[test]
 fn parse_provider_accepts_minimax_and_resolves_openai_compatible_base() {
-    let provider = parse_provider("minimax").expect("minimax should parse");
+    let provider = parse_provider("minimax").expect("");
     assert_eq!(provider, AiProvider::MiniMax);
     assert_eq!(provider.token(), "minimax");
-    assert!(
-        provider.is_openai_compatible(),
-        "minimax uses the OpenAI-compatible transport"
-    );
+    assert!(provider.is_openai_compatible());
     let base = provider.default_api_base();
-    assert!(base.starts_with("https://"), "{base}");
-    assert!(base.ends_with("/v1"), "{base}");
-    assert_eq!(
-        parse_provider("mini_max").expect("mini_max alias"),
-        AiProvider::MiniMax
-    );
+    assert!(base.starts_with("https://"));
+    assert!(base.ends_with("/v1"));
+    assert_eq!(parse_provider("mini_max").expect(""), AiProvider::MiniMax);
 }
 
 #[test]
@@ -115,24 +109,15 @@ fn ddl_modality_gate_rejects_incapable_and_accepts_capable() {
         .expect_err("local cannot generate");
     let msg = err.to_string();
     let lower = msg.to_ascii_lowercase();
-    assert!(
-        lower.contains("local"),
-        "error must name the provider: {msg}"
-    );
-    assert!(
-        lower.contains("generate"),
-        "error must name the modality: {msg}"
-    );
-    assert!(
-        lower.contains("cannot serve") || lower.contains("invalid"),
-        "error must explain the rejection: {msg}"
-    );
+    assert!(lower.contains("local"));
+    assert!(lower.contains("generate"));
+    assert!(lower.contains("cannot serve") || lower.contains("invalid"));
     registry
         .validate_policy_modality("minimax", "abab6.5s-chat", Modality::Vision)
-        .expect("minimax serves vision");
+        .expect("");
     registry
         .validate_policy_modality("minimax", "embo-01", Modality::Embed)
-        .expect("minimax serves embeddings");
+        .expect("");
 }
 
 #[test]
@@ -150,7 +135,7 @@ fn ddl_modality_gate_honours_override_and_unknown_conservative_default() {
     let registry = registry.with_modality_override("brand-new-llm", upgraded);
     registry
         .validate_policy_modality("brand-new-llm", "m", Modality::Vision)
-        .expect("override grants vision");
+        .expect("");
     assert!(registry
         .validate_policy_modality("brand-new-llm", "m", Modality::Embed)
         .is_err());
@@ -172,18 +157,9 @@ fn grpc_embeddings_rejects_anthropic_with_clear_message() {
         .expect_err("anthropic embeddings should be rejected");
     let msg = err.to_string();
     let lower = msg.to_ascii_lowercase();
-    assert!(
-        lower.contains("anthropic"),
-        "error must name the provider: {msg}"
-    );
-    assert!(
-        lower.contains("does not offer") || lower.contains("does not"),
-        "error must explain that anthropic has no embeddings product: {msg}"
-    );
-    assert!(
-        lower.contains("openai") || lower.contains("compatible"),
-        "error must point operator at an alternative: {msg}"
-    );
+    assert!(lower.contains("anthropic"));
+    assert!(lower.contains("does not offer") || lower.contains("does not"));
+    assert!(lower.contains("openai") || lower.contains("compatible"));
 }
 
 #[test]
@@ -201,14 +177,8 @@ fn grpc_embeddings_huggingface_dispatches_to_hf_client() {
     let err = grpc_embeddings(&rt, &JsonValue::Object(payload))
         .expect_err("hf embeddings should fail without an api key / server");
     let lower = err.to_string().to_ascii_lowercase();
-    assert!(
-        !lower.contains("not yet available"),
-        "must NOT use the legacy unsupported-provider message: {err}",
-    );
-    assert!(
-        lower.contains("huggingface") || lower.contains("api key"),
-        "error must surface the HF dispatch path: {err}"
-    );
+    assert!(!lower.contains("not yet available"));
+    assert!(lower.contains("huggingface") || lower.contains("api key"));
 }
 
 #[test]
@@ -226,7 +196,7 @@ fn http_embeddings_rejects_local_when_local_models_feature_is_disabled() {
         r#"{"provider":"local","inputs":["hello"]}"#,
     );
 
-    assert_eq!(status, 501, "unexpected response body: {body}");
+    assert_eq!(status, 501);
     assert_local_models_disabled_error(&body);
     clear_local_embedding_backend_for_tests();
 }
@@ -240,10 +210,10 @@ fn http_prompt_rejects_local_because_generation_is_out_of_scope() {
         r#"{"provider":"local","prompt":"hello"}"#,
     );
 
-    assert_eq!(status, 400, "unexpected response body: {body}");
+    assert_eq!(status, 400);
     let lower = body.to_ascii_lowercase();
-    assert!(lower.contains("out of scope"), "{body}");
-    assert!(lower.contains("embeddings-only"), "{body}");
+    assert!(lower.contains("out of scope"));
+    assert!(lower.contains("embeddings-only"));
 }
 
 #[test]
@@ -285,10 +255,7 @@ fn grpc_embeddings_rejects_when_no_input_shape_is_provided() {
     payload.insert("provider".to_string(), JsonValue::String("openai".into()));
     let err = grpc_embeddings(&rt, &JsonValue::Object(payload)).unwrap_err();
     let msg = err.to_string();
-    assert!(
-        msg.contains("input") && msg.contains("source_query"),
-        "error must list every supported shape: {msg}"
-    );
+    assert!(msg.contains("input") && msg.contains("source_query"));
 }
 
 #[test]
@@ -305,10 +272,7 @@ fn grpc_embeddings_rejects_source_query_with_unknown_mode() {
         JsonValue::String("garbage".into()),
     );
     let err = grpc_embeddings(&rt, &JsonValue::Object(payload)).unwrap_err();
-    assert!(
-        err.to_string().contains("source_mode"),
-        "error must mention source_mode: {err}"
-    );
+    assert!(err.to_string().contains("source_mode"));
 }
 
 #[test]
@@ -326,11 +290,8 @@ fn search_similar_rejects_incompatible_provider() {
         })
         .expect_err("anthropic SEARCH SIMILAR must be rejected");
     let msg = err.to_string();
-    assert!(msg.contains("anthropic"), "{msg}");
-    assert!(
-        msg.to_ascii_lowercase().contains("not yet available"),
-        "{msg}"
-    );
+    assert!(msg.contains("anthropic"));
+    assert!(msg.to_ascii_lowercase().contains("not yet available"));
 }
 
 #[test]

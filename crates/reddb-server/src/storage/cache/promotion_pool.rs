@@ -380,7 +380,7 @@ mod tests {
             }
             if Instant::now() > deadline {
                 panic!(
-                    "did not converge: submitted={submitted} queued={} dropped={} completed={} depth={} outright={}",
+                    "{submitted} {} {} {} {} {}",
                     m.queued_total, m.dropped_total, m.completed_total, m.queue_depth, outright
                 );
             }

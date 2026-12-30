@@ -78,7 +78,7 @@ fn search(rt: &RedDBRuntime, query: &str) -> reddb::runtime::ContextSearchResult
         min_score: Some(0.0),
         ..Default::default()
     })
-    .expect("search_context should succeed")
+    .expect("")
 }
 
 #[test]
@@ -87,20 +87,13 @@ fn issue_557_retrieval_surfaces_rows_bucket() {
     seed_multi_model(&rt);
     let result = search(&rt, "gateway");
 
-    assert!(
-        !result.tables.is_empty(),
-        "rows bucket must surface the seeded incident — got {:#?}",
-        result.summary
-    );
+    assert!(!result.tables.is_empty());
     let collections: Vec<_> = result
         .tables
         .iter()
         .map(|e| e.collection.as_str())
         .collect();
-    assert!(
-        collections.contains(&"incidents"),
-        "rows bucket should name the 'incidents' collection, got {collections:?}"
-    );
+    assert!(collections.contains(&"incidents"));
 }
 
 #[test]
@@ -109,20 +102,13 @@ fn issue_557_retrieval_surfaces_documents_bucket() {
     seed_multi_model(&rt);
     let result = search(&rt, "gateway");
 
-    assert!(
-        !result.documents.is_empty(),
-        "documents bucket must surface the seeded runbook — got {:#?}",
-        result.summary
-    );
+    assert!(!result.documents.is_empty());
     let collections: Vec<_> = result
         .documents
         .iter()
         .map(|e| e.collection.as_str())
         .collect();
-    assert!(
-        collections.contains(&"runbooks"),
-        "documents bucket should name the 'runbooks' collection, got {collections:?}"
-    );
+    assert!(collections.contains(&"runbooks"));
 }
 
 #[test]
@@ -131,20 +117,13 @@ fn issue_557_retrieval_surfaces_kv_bucket() {
     seed_multi_model(&rt);
     let result = search(&rt, "gateway");
 
-    assert!(
-        !result.key_values.is_empty(),
-        "kv bucket must surface the seeded setting — got {:#?}",
-        result.summary
-    );
+    assert!(!result.key_values.is_empty());
     let collections: Vec<_> = result
         .key_values
         .iter()
         .map(|e| e.collection.as_str())
         .collect();
-    assert!(
-        collections.contains(&"settings"),
-        "kv bucket should name the 'settings' collection, got {collections:?}"
-    );
+    assert!(collections.contains(&"settings"));
 }
 
 #[test]
@@ -153,11 +132,7 @@ fn issue_557_retrieval_surfaces_graph_bucket() {
     seed_multi_model(&rt);
     let result = search(&rt, "gateway");
 
-    assert!(
-        !result.graph.nodes.is_empty(),
-        "graph bucket must surface the seeded node — got {:#?}",
-        result.summary
-    );
+    assert!(!result.graph.nodes.is_empty());
 }
 
 #[test]
@@ -166,20 +141,13 @@ fn issue_557_retrieval_surfaces_vectors_bucket() {
     seed_multi_model(&rt);
     let result = search(&rt, "gateway");
 
-    assert!(
-        !result.vectors.is_empty(),
-        "vectors bucket must surface the seeded note — got {:#?}",
-        result.summary
-    );
+    assert!(!result.vectors.is_empty());
     let collections: Vec<_> = result
         .vectors
         .iter()
         .map(|e| e.collection.as_str())
         .collect();
-    assert!(
-        collections.contains(&"notes"),
-        "vectors bucket should name the 'notes' collection, got {collections:?}"
-    );
+    assert!(collections.contains(&"notes"));
 }
 
 #[test]
@@ -187,22 +155,14 @@ fn issue_557_deterministic_count_routes_to_sql_engine() {
     let rt = open_rt();
     seed_multi_model(&rt);
     let result = rt.exec("SELECT COUNT(*) AS count FROM incidents");
-    assert_eq!(
-        result.engine, "runtime-table",
-        "deterministic aggregate must land on the runtime-table engine, got {:?}",
-        result.engine
-    );
-    let record = result
-        .result
-        .records
-        .first()
-        .expect("COUNT(*) returns one record");
+    assert_eq!(result.engine, "runtime-table");
+    let record = result.result.records.first().expect("");
     let count = match record.get("count") {
         Some(Value::Integer(n)) => *n,
-        Some(Value::UnsignedInteger(n)) => i64::try_from(*n).expect("count fits i64"),
-        other => panic!("count column should be integer-valued, got {other:?}"),
+        Some(Value::UnsignedInteger(n)) => i64::try_from(*n).expect(""),
+        other => panic!("{other:?}"),
     };
-    assert_eq!(count, 2, "COUNT(*) over incidents must equal 2");
+    assert_eq!(count, 2);
 }
 
 #[test]
@@ -218,23 +178,15 @@ fn issue_557_deterministic_sum_routes_to_sql_engine() {
     );
 
     let result = rt.exec("SELECT SUM(amount) AS total FROM orders");
-    assert_eq!(
-        result.engine, "runtime-table",
-        "SUM must route to runtime-table, got {:?}",
-        result.engine
-    );
-    let record = result
-        .result
-        .records
-        .first()
-        .expect("SUM returns one record");
+    assert_eq!(result.engine, "runtime-table");
+    let record = result.result.records.first().expect("");
     let total = match record.get("total") {
         Some(Value::Integer(n)) => *n,
-        Some(Value::UnsignedInteger(n)) => i64::try_from(*n).expect("total fits i64"),
+        Some(Value::UnsignedInteger(n)) => i64::try_from(*n).expect(""),
         Some(Value::Float(f)) => *f as i64,
-        other => panic!("total column should be numeric, got {other:?}"),
+        other => panic!("{other:?}"),
     };
-    assert_eq!(total, 42, "SUM(amount) = 10 + 25 + 7 must equal 42");
+    assert_eq!(total, 42);
 }
 
 #[test]
@@ -243,19 +195,7 @@ fn issue_557_engine_marker_distinguishes_sql_from_ai_paths() {
     seed_multi_model(&rt);
     let sql_result = rt.exec("SELECT COUNT(*) AS count FROM incidents");
     assert_eq!(sql_result.engine, "runtime-table");
-    let sql_record = sql_result
-        .result
-        .records
-        .first()
-        .expect("SQL returns one record");
-    assert!(
-        sql_record.get("provider").is_none(),
-        "engine-derived records must NOT carry a 'provider' attribution column — \
-         that column is the LLM-derived signal"
-    );
-    assert!(
-        sql_record.get("answer").is_none(),
-        "engine-derived records must NOT carry an 'answer' column — that column \
-         is the LLM-derived signal"
-    );
+    let sql_record = sql_result.result.records.first().expect("");
+    assert!(sql_record.get("provider").is_none());
+    assert!(sql_record.get("answer").is_none());
 }

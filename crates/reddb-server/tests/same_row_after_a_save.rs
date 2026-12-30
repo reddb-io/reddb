@@ -90,7 +90,7 @@ fn open(directory: &tempfile::TempDir, server: &str) -> RedDBRuntime {
         "primary" => options.with_replication(ReplicationConfig::primary()),
         _ => options,
     };
-    RedDBRuntime::with_options(options).expect("runtime")
+    RedDBRuntime::with_options(options).expect("")
 }
 
 fn on(runtime: &RedDBRuntime, client: u64, sql: &str) -> Result<(), String> {
@@ -109,7 +109,7 @@ fn left(runtime: &RedDBRuntime) -> Vec<Vec<String>> {
     set_current_connection_id(3);
     let answer = runtime
         .execute_query("SELECT n, a, b FROM t WHERE id = 1")
-        .expect("read");
+        .expect("");
     let rows = answer.result.records.iter();
     rows.map(|row| {
         let value = |name: &str| {
@@ -144,7 +144,7 @@ fn filled(directory: &tempfile::TempDir, server: &str, kind: (&str, &str, &str))
     let runtime = open(directory, server);
     on(&runtime, FIRST, kind.1).expect(kind.1);
     on(&runtime, FIRST, kind.2).expect(kind.2);
-    runtime.checkpoint().expect("checkpoint");
+    runtime.checkpoint().expect("");
     runtime
 }
 
@@ -154,16 +154,16 @@ fn two_transactions_change_one_row(server: &str) {
         for change in &CHANGES {
             for crossed in [false, true] {
                 for save in SAVES {
-                    let directory = tempfile::tempdir().expect("directory");
+                    let directory = tempfile::tempdir().expect("");
                     let runtime = filled(&directory, server, kind);
                     let save_now = |moment| {
                         if save == moment {
-                            runtime.checkpoint().expect("checkpoint");
+                            runtime.checkpoint().expect("");
                         }
                     };
                     for client in [SECOND, FIRST] {
-                        on(&runtime, client, "BEGIN").expect("BEGIN");
-                        on(&runtime, client, "SELECT n FROM t WHERE id = 1").expect("read");
+                        on(&runtime, client, "BEGIN").expect("");
+                        on(&runtime, client, "SELECT n FROM t WHERE id = 1").expect("");
                     }
                     let end = |client, written: bool| {
                         let sql = if written { "COMMIT" } else { "ROLLBACK" };
@@ -226,7 +226,7 @@ fn a_transaction_that_stays_open_still_knows_who_came_first() {
     for kind in KINDS {
         for server in SERVERS {
             for many in [false, true] {
-                let directory = tempfile::tempdir().expect("directory");
+                let directory = tempfile::tempdir().expect("");
                 let runtime = filled(&directory, server, kind);
                 let ok = |client: u64, sql: &str| {
                     on(&runtime, client, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
@@ -237,7 +237,7 @@ fn a_transaction_that_stays_open_still_knows_who_came_first() {
                         _ => format!(r#"({{"id": {id}, "n": 0, "a": 0, "b": 0}})"#),
                     };
                     let rows: Vec<_> = (start..start + 500).map(row).collect();
-                    let (into, _) = kind.2.split_once("VALUES").expect("VALUES");
+                    let (into, _) = kind.2.split_once("VALUES").expect("");
                     ok(3, &format!("{into} VALUES {}", rows.join(", ")));
                 }
                 for client in [SECOND, 4] {
@@ -249,7 +249,7 @@ fn a_transaction_that_stays_open_still_knows_who_came_first() {
                     if many {
                         ok(FIRST, "UPDATE t SET b = b + 1 WHERE id >= 100");
                     }
-                    runtime.checkpoint().expect("checkpoint");
+                    runtime.checkpoint().expect("");
                     ok(FIRST, "VACUUM t");
                 }
                 let case = format!("{}, {server}, many {many}", kind.0);
@@ -264,8 +264,8 @@ fn a_transaction_that_stays_open_still_knows_who_came_first() {
                     "RESULT OPEN {case}: {written:?} {end:?} {:?}",
                     left(&runtime)
                 );
-                assert!(end.is_err(), "{case}: both changes were confirmed");
-                assert_eq!(left(&runtime), rows(Some([1, 0, 0])), "{case}");
+                assert!(end.is_err());
+                assert_eq!(left(&runtime), rows(Some([1, 0, 0])));
             }
         }
     }
@@ -288,7 +288,7 @@ fn a_third_writer_hides_nobody() {
                             "{}, {server}, save {save}, third {third} {third_ends:?}, first COMMIT {commit}",
                             kind.0
                         );
-                        let directory = tempfile::tempdir().expect("directory");
+                        let directory = tempfile::tempdir().expect("");
                         let runtime = filled(&directory, server, kind);
                         let ok = |client: u64, sql: &str| {
                             on(&runtime, client, sql)
@@ -307,7 +307,7 @@ fn a_third_writer_hides_nobody() {
                             ok(FIRST, "COMMIT");
                         }
                         if save == "before the third" {
-                            runtime.checkpoint().expect("checkpoint");
+                            runtime.checkpoint().expect("");
                         }
                         let third = on(&runtime, 4, third);
                         if commit == "after the third" {
@@ -317,19 +317,19 @@ fn a_third_writer_hides_nobody() {
                             ok(4, end);
                         }
                         if save == "before the last COMMIT" {
-                            runtime.checkpoint().expect("checkpoint");
+                            runtime.checkpoint().expect("");
                         }
                         let end = on(&runtime, SECOND, "COMMIT");
                         println!(
                             "RESULT THREE {case}: {third:?} {end:?} {:?}",
                             left(&runtime)
                         );
-                        assert_eq!(end.is_ok(), !between, "{case}: {end:?}");
+                        assert_eq!(end.is_ok(), !between);
                         let expected = rows(Some([0, if between { 10 } else { 20 }, 0]));
-                        assert_eq!(left(&runtime), expected, "{case}");
+                        assert_eq!(left(&runtime), expected);
                         if third.is_ok() && third_ends.is_none() {
-                            assert!(on(&runtime, 4, "COMMIT").is_err(), "{case}");
-                            assert_eq!(left(&runtime), expected, "{case}, at the end");
+                            assert!(on(&runtime, 4, "COMMIT").is_err());
+                            assert_eq!(left(&runtime), expected);
                         }
                     }
                 }
@@ -343,7 +343,7 @@ fn who_did_not_come_second_is_not_refused() {
     for kind in KINDS {
         for server in SERVERS {
             for save in [false, true] {
-                let directory = tempfile::tempdir().expect("directory");
+                let directory = tempfile::tempdir().expect("");
                 let runtime = filled(&directory, server, kind);
                 let ok = |client: u64, sql: &str| {
                     on(&runtime, client, sql).unwrap_or_else(|error| {
@@ -356,7 +356,7 @@ fn who_did_not_come_second_is_not_refused() {
                     ("ROLLBACK", DELETE, None),
                 ] {
                     for crossed in [false, true] {
-                        let directory = tempfile::tempdir().expect("directory");
+                        let directory = tempfile::tempdir().expect("");
                         let runtime = filled(&directory, server, kind);
                         let ok = |client: u64, sql: &str| {
                             on(&runtime, client, sql).unwrap_or_else(|error| {
@@ -383,18 +383,13 @@ fn who_did_not_come_second_is_not_refused() {
                             ok(FIRST, "COMMIT");
                         }
                         if save {
-                            runtime.checkpoint().expect("checkpoint");
+                            runtime.checkpoint().expect("");
                         }
                         if !crossed {
                             ok(SECOND, second);
                         }
                         ok(SECOND, "COMMIT");
-                        assert_eq!(
-                            left(&runtime),
-                            rows(then),
-                            "{}, {server}, {save}, {undo}, {crossed}, {second}",
-                            kind.0
-                        );
+                        assert_eq!(left(&runtime), rows(then));
                     }
                 }
                 ok(3, "CREATE QUEUE jobs");
@@ -402,7 +397,7 @@ fn who_did_not_come_second_is_not_refused() {
                 ok(SECOND, "SELECT n FROM t WHERE id = 1");
                 ok(3, "QUEUE PUSH jobs 'one'");
                 if save {
-                    runtime.checkpoint().expect("checkpoint");
+                    runtime.checkpoint().expect("");
                 }
                 ok(SECOND, "QUEUE POP jobs");
                 ok(SECOND, "COMMIT");
@@ -416,7 +411,7 @@ fn a_truncated_table_stays_empty() {
     for server in SERVERS {
         for save in [false, true] {
             for second in [ADD, "UPDATE t SET a = 20 WHERE id = 1"] {
-                let directory = tempfile::tempdir().expect("directory");
+                let directory = tempfile::tempdir().expect("");
                 let runtime = filled(&directory, server, KINDS[0]);
                 let ok = |client: u64, sql: &str| {
                     on(&runtime, client, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
@@ -425,7 +420,7 @@ fn a_truncated_table_stays_empty() {
                 ok(SECOND, second);
                 let truncated = on(&runtime, FIRST, "TRUNCATE TABLE t");
                 if save {
-                    runtime.checkpoint().expect("checkpoint");
+                    runtime.checkpoint().expect("");
                 }
                 let end = on(&runtime, SECOND, "COMMIT");
                 let found = left(&runtime);
@@ -443,7 +438,7 @@ fn a_start_after_a_kill_finds_one_version() {
     for kind in KINDS {
         for change in &CHANGES {
             for end in ["COMMIT", "ROLLBACK"] {
-                let directory = tempfile::tempdir().expect("directory");
+                let directory = tempfile::tempdir().expect("");
                 let runtime = filled(&directory, "default", kind);
                 let ok = |client: u64, sql: &str| {
                     on(&runtime, client, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
@@ -453,30 +448,30 @@ fn a_start_after_a_kill_finds_one_version() {
                 for sql in change.first {
                     ok(FIRST, sql);
                 }
-                runtime.checkpoint().expect("checkpoint");
+                runtime.checkpoint().expect("");
                 let written = on(&runtime, SECOND, change.second);
-                runtime.checkpoint().expect("checkpoint");
+                runtime.checkpoint().expect("");
                 let end = written.and_then(|()| on(&runtime, SECOND, end));
-                let copy = tempfile::tempdir().expect("directory");
+                let copy = tempfile::tempdir().expect("");
                 copy_files(directory.path(), copy.path());
                 let started = open(&copy, "default");
                 let case = format!("{}, {}, {end:?}", kind.0, change.name);
-                assert_eq!(left(&runtime), rows(change.only_first), "{case}");
-                assert_eq!(left(&started), rows(change.only_first), "{case}, started");
+                assert_eq!(left(&runtime), rows(change.only_first));
+                assert_eq!(left(&started), rows(change.only_first));
             }
         }
     }
 }
 
 fn copy_files(from: &std::path::Path, to: &std::path::Path) {
-    for entry in std::fs::read_dir(from).expect("directory") {
-        let entry = entry.expect("entry");
+    for entry in std::fs::read_dir(from).expect("") {
+        let entry = entry.expect("");
         let to = to.join(entry.file_name());
-        if entry.file_type().expect("type").is_dir() {
-            std::fs::create_dir_all(&to).expect("directory");
+        if entry.file_type().expect("").is_dir() {
+            std::fs::create_dir_all(&to).expect("");
             copy_files(&entry.path(), &to);
         } else {
-            std::fs::copy(entry.path(), &to).expect("copy");
+            std::fs::copy(entry.path(), &to).expect("");
         }
     }
 }
@@ -494,37 +489,37 @@ fn a_commit_reads_no_page_of_its_rows() {
         } else {
             count
         };
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let runtime = filled(&directory, server, KINDS[0]);
         for start in (100..100 + count).step_by(1_000) {
             let rows: Vec<_> = (start..start + 1_000)
                 .map(|id| format!("({id}, 0, 0, 0)"))
                 .collect();
             let sql = format!("INSERT INTO t (id, n, a, b) VALUES {}", rows.join(", "));
-            on(&runtime, FIRST, &sql).expect("INSERT");
+            on(&runtime, FIRST, &sql).expect("");
         }
         for (what, sql) in [
             ("one row", ADD),
             ("all rows", "UPDATE t SET n = n + 1 WHERE id >= 100"),
         ] {
             for save in [false, true] {
-                runtime.checkpoint().expect("checkpoint");
-                on(&runtime, SECOND, "BEGIN").expect("BEGIN");
+                runtime.checkpoint().expect("");
+                on(&runtime, SECOND, "BEGIN").expect("");
                 let (_, statement) =
                     scan_metrics::capture(|| on(&runtime, SECOND, sql).expect(sql));
                 if save {
-                    runtime.checkpoint().expect("checkpoint");
+                    runtime.checkpoint().expect("");
                 }
                 let begin = std::time::Instant::now();
                 let (_, commit) = scan_metrics::capture(|| {
-                    on(&runtime, SECOND, "COMMIT").expect("COMMIT");
+                    on(&runtime, SECOND, "COMMIT").expect("");
                 });
                 let took = begin.elapsed();
                 println!(
                     "RESULT PAGES {server}|{what} of {count}|checkpoint before COMMIT {save}|UPDATE {}|COMMIT {} in {took:?}",
                     statement.logical_page_reads, commit.logical_page_reads
                 );
-                assert!(commit.logical_page_reads < 50, "{server}, {what}, {save}");
+                assert!(commit.logical_page_reads < 50);
             }
         }
     }
@@ -540,12 +535,12 @@ fn a_rollback_after_a_checkpoint_undoes_the_change() {
                 .take(7)
                 .map(|change| (change.name, change.second))
             {
-                let directory = tempfile::tempdir().expect("directory");
+                let directory = tempfile::tempdir().expect("");
                 let runtime = filled(&directory, server, kind);
-                on(&runtime, SECOND, "BEGIN").expect("BEGIN");
+                on(&runtime, SECOND, "BEGIN").expect("");
                 on(&runtime, SECOND, sql).expect(sql);
-                runtime.checkpoint().expect("checkpoint");
-                on(&runtime, SECOND, "ROLLBACK").expect("ROLLBACK");
+                runtime.checkpoint().expect("");
+                on(&runtime, SECOND, "ROLLBACK").expect("");
                 let found = left(&runtime);
                 let again = on(&runtime, FIRST, "UPDATE t SET n = n + 5 WHERE id = 1");
                 let after = left(&runtime);
@@ -576,7 +571,7 @@ fn what_a_transaction_reads_after_a_checkpoint() {
                 " ISOLATION LEVEL SERIALIZABLE",
             ] {
                 for save in [false, true] {
-                    let directory = tempfile::tempdir().expect("directory");
+                    let directory = tempfile::tempdir().expect("");
                     let runtime = filled(&directory, server, kind);
                     let read = |client: u64, id: u8| {
                         set_current_connection_id(client);
@@ -608,14 +603,14 @@ fn what_a_transaction_reads_after_a_checkpoint() {
                             },
                         )
                     };
-                    on(&runtime, SECOND, &format!("BEGIN{level}")).expect("BEGIN");
+                    on(&runtime, SECOND, &format!("BEGIN{level}")).expect("");
                     let before = read(SECOND, 1);
-                    on(&runtime, FIRST, "BEGIN").expect("BEGIN");
-                    on(&runtime, FIRST, "UPDATE t SET n = 1 WHERE id = 1").expect("one");
-                    on(&runtime, FIRST, "UPDATE t SET n = 1 WHERE id = 2").expect("two");
-                    on(&runtime, FIRST, "COMMIT").expect("COMMIT");
+                    on(&runtime, FIRST, "BEGIN").expect("");
+                    on(&runtime, FIRST, "UPDATE t SET n = 1 WHERE id = 1").expect("");
+                    on(&runtime, FIRST, "UPDATE t SET n = 1 WHERE id = 2").expect("");
+                    on(&runtime, FIRST, "COMMIT").expect("");
                     if save {
-                        runtime.checkpoint().expect("checkpoint");
+                        runtime.checkpoint().expect("");
                     }
                     let (again, other, all) = (read(SECOND, 1), read(SECOND, 2), sum(SECOND));
                     let written = on(&runtime, SECOND, "UPDATE t SET n = n + 1 WHERE id = 1");

@@ -29,17 +29,9 @@ fn dotted_tenant_path_filters_reads() {
 
     set_current_connection_id(201);
     set_current_tenant("acme".to_string());
-    assert_eq!(
-        row_count(&rt, "SELECT * FROM events"),
-        2,
-        "acme should see 2 rows via metadata.tenant path"
-    );
+    assert_eq!(row_count(&rt, "SELECT * FROM events"), 2);
     set_current_tenant("globex".to_string());
-    assert_eq!(
-        row_count(&rt, "SELECT * FROM events"),
-        1,
-        "globex should see 1 row via metadata.tenant path"
-    );
+    assert_eq!(row_count(&rt, "SELECT * FROM events"), 1);
 
     clear_current_connection_id();
 }

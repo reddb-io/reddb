@@ -143,18 +143,18 @@ mod tests {
             None,
             None,
         )
-        .expect("apply");
+        .expect("");
 
         let by_id: HashMap<i64, i64> = rows
             .iter()
             .map(|r| {
                 let id = match r.get("id").unwrap() {
                     Value::Integer(v) => *v,
-                    _ => panic!("id"),
+                    _ => panic!(),
                 };
                 let rn = match r.get("rn").unwrap() {
                     Value::Integer(v) => *v,
-                    _ => panic!("rn"),
+                    _ => panic!(),
                 };
                 (id, rn)
             })
@@ -188,7 +188,7 @@ mod tests {
             None,
             None,
         )
-        .expect("apply");
+        .expect("");
 
         let result: HashMap<i64, (i64, i64)> = rows
             .iter()
@@ -237,7 +237,7 @@ mod tests {
             None,
             None,
         )
-        .expect("apply");
+        .expect("");
 
         let by_id: HashMap<i64, Value> = rows
             .iter()
@@ -278,7 +278,7 @@ mod tests {
             None,
             None,
         )
-        .expect("apply");
+        .expect("");
 
         let by_id: HashMap<i64, Value> = rows
             .iter()
@@ -327,7 +327,7 @@ mod tests {
             None,
             None,
         )
-        .expect("apply");
+        .expect("");
 
         let by_id: HashMap<i64, Value> = rows
             .iter()

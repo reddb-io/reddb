@@ -18,7 +18,7 @@ fn run_query(path: &std::path::Path, sql: &str, extra: &[&str]) -> (String, Stri
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .expect("spawn red");
+        .expect("");
     (
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -28,11 +28,11 @@ fn run_query(path: &std::path::Path, sql: &str, extra: &[&str]) -> (String, Stri
 
 fn seed(path: &std::path::Path) {
     let (_o, e, c) = run_query(path, "CREATE TABLE t (id INTEGER, name TEXT)", &["--json"]);
-    assert_eq!(c, 0, "create: {e}");
+    assert_eq!(c, 0);
     for (id, name) in [(1, "alice"), (2, "bob"), (3, "carol")] {
         let sql = format!("INSERT INTO t (id, name) VALUES ({id}, '{name}')");
         let (_o, e, c) = run_query(path, &sql, &["--json"]);
-        assert_eq!(c, 0, "insert {id}: {e}");
+        assert_eq!(c, 0);
     }
 }
 
@@ -41,8 +41,8 @@ fn legacy_no_param_select_still_works() {
     let path = support::temp_db_file("cli-param-legacy");
     seed(&path);
     let (stdout, stderr, code) = run_query(&path, "SELECT * FROM t", &["--json"]);
-    assert_eq!(code, 0, "stderr={stderr}");
-    assert!(stdout.contains("alice"), "stdout: {stdout}");
+    assert_eq!(code, 0);
+    assert!(stdout.contains("alice"));
 }
 
 #[test]
@@ -54,9 +54,9 @@ fn single_int_param_binds_dollar_one() {
         "SELECT * FROM t WHERE id = $1",
         &["--param", "2", "--json"],
     );
-    assert_eq!(code, 0, "stderr={stderr}");
-    assert!(stdout.contains("bob"), "stdout: {stdout}");
-    assert!(!stdout.contains("alice"), "stdout: {stdout}");
+    assert_eq!(code, 0);
+    assert!(stdout.contains("bob"));
+    assert!(!stdout.contains("alice"));
 }
 
 #[test]
@@ -68,9 +68,9 @@ fn auto_typed_string_param_falls_back_to_text() {
         "SELECT * FROM t WHERE name = $1",
         &["--param", "alice", "--json"],
     );
-    assert_eq!(code, 0, "stderr={stderr}");
-    assert!(stdout.contains("alice"), "stdout: {stdout}");
-    assert!(!stdout.contains("bob"), "stdout: {stdout}");
+    assert_eq!(code, 0);
+    assert!(stdout.contains("alice"));
+    assert!(!stdout.contains("bob"));
 }
 
 #[test]
@@ -82,9 +82,9 @@ fn multiple_params_bind_positional_order() {
         "SELECT * FROM t WHERE id = $1 AND name = $2",
         &["--param", "1", "--param", "alice", "--json"],
     );
-    assert_eq!(code, 0, "stderr={stderr}");
-    assert!(stdout.contains("alice"), "stdout: {stdout}");
-    assert!(!stdout.contains("bob"), "stdout: {stdout}");
+    assert_eq!(code, 0);
+    assert!(stdout.contains("alice"));
+    assert!(!stdout.contains("bob"));
 }
 
 #[test]
@@ -96,17 +96,14 @@ fn param_type_text_keeps_numeric_string_as_text() {
         "INSERT INTO t (id, name) VALUES (42, '42')",
         &["--json"],
     );
-    assert_eq!(c, 0, "insert: {e}");
+    assert_eq!(c, 0);
     let (stdout, stderr, code) = run_query(
         &path,
         "SELECT * FROM t WHERE name = $1",
         &["--param", "42", "--param-type", "text", "--json"],
     );
-    assert_eq!(code, 0, "stderr={stderr}");
-    assert!(
-        stdout.contains("\"42\""),
-        "expected text bind row: {stdout}"
-    );
+    assert_eq!(code, 0);
+    assert!(stdout.contains("\"42\""));
 }
 
 #[test]
@@ -121,8 +118,8 @@ fn param_at_file_loads_json_content() {
         "SELECT * FROM t WHERE id = $1",
         &["--param", &at, "--json"],
     );
-    assert_eq!(code, 0, "stderr={stderr}");
-    assert!(stdout.contains("alice"), "stdout: {stdout}");
+    assert_eq!(code, 0);
+    assert!(stdout.contains("alice"));
 }
 
 #[test]
@@ -134,6 +131,6 @@ fn arity_mismatch_is_a_clear_error() {
         "SELECT * FROM t WHERE id = $1 AND name = $2",
         &["--param", "1"],
     );
-    assert_ne!(code, 0, "should fail with arity mismatch");
-    assert!(!stderr.is_empty(), "stderr should explain: {stderr}");
+    assert_ne!(code, 0);
+    assert!(!stderr.is_empty());
 }

@@ -182,7 +182,7 @@ mod tests {
             json: false,
         };
         let err = run(args).unwrap_err();
-        assert!(err.contains("--vault"), "got: {err}");
+        assert!(err.contains("--vault"));
     }
 
     #[test]

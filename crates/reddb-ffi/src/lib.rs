@@ -936,7 +936,7 @@ mod tests {
     use std::thread;
 
     unsafe fn call(handle: *mut ReddbHandle, request: &str) -> String {
-        let request = CString::new(request).expect("request has no NUL byte");
+        let request = CString::new(request).expect("");
         let mut response = ptr::null_mut();
         let mut error = ptr::null_mut();
         let status = unsafe { reddb_call(handle, request.as_ptr(), &mut response, &mut error) };
@@ -945,8 +945,8 @@ mod tests {
     }
 
     unsafe fn invoke(handle: *mut ReddbHandle, method: &str, params: &str) -> String {
-        let method = CString::new(method).expect("method has no NUL byte");
-        let params = CString::new(params).expect("params have no NUL byte");
+        let method = CString::new(method).expect("");
+        let params = CString::new(params).expect("");
         let mut result = ptr::null_mut();
         let mut error = ptr::null_mut();
         let status = unsafe {
@@ -963,7 +963,7 @@ mod tests {
     }
 
     unsafe fn exec_sql(handle: *mut ReddbHandle, sql: &str) -> u64 {
-        let sql = CString::new(sql).expect("sql has no NUL byte");
+        let sql = CString::new(sql).expect("");
         let mut affected = 0u64;
         let mut error = ptr::null_mut();
         let status = unsafe { reddb_exec(handle, sql.as_ptr(), &mut affected, &mut error) };
@@ -972,7 +972,7 @@ mod tests {
     }
 
     unsafe fn prepare_sql(handle: *mut ReddbHandle, sql: &str) -> *mut ReddbStmt {
-        let sql = CString::new(sql).expect("sql has no NUL byte");
+        let sql = CString::new(sql).expect("");
         let mut stmt = ptr::null_mut();
         let mut error = ptr::null_mut();
         let status = unsafe { reddb_prepare(handle, sql.as_ptr(), &mut stmt, &mut error) };
@@ -993,7 +993,7 @@ mod tests {
     }
 
     unsafe fn open(path: Option<&str>) -> *mut ReddbHandle {
-        let path = path.map(|value| CString::new(value).expect("path has no NUL byte"));
+        let path = path.map(|value| CString::new(value).expect(""));
         let mut handle = ptr::null_mut();
         let mut error = ptr::null_mut();
         let status = unsafe {
@@ -1044,18 +1044,18 @@ mod tests {
             .spawn(|| unsafe {
                 let handle = open(None);
                 let result = invoke(handle, "query", r#"{"sql":"SELECT 1 AS one"}"#);
-                assert!(result.contains(r#""one":1"#), "{result}");
+                assert!(result.contains(r#""one":1"#));
                 close(handle);
             })
-            .expect("spawn small-stack caller");
-        caller.join().expect("small-stack caller completes");
+            .expect("");
+        caller.join().expect("");
     }
 
     #[test]
     fn a_statement_that_needs_more_stack_leaves_the_callers_thread() {
         let engine = stack::run_with_lifecycle_stack(|| OpenEngine::open(None))
-            .expect("lifecycle thread")
-            .expect("engine");
+            .expect("")
+            .expect("");
         let engine = Arc::new(engine);
         fn fits_below_4_mib(engine: &OpenEngine, text: &str) -> bool {
             if !stack::has_sufficient_stack(4 * 1024 * 1024) {
@@ -1071,9 +1071,9 @@ mod tests {
             thread::Builder::new()
                 .stack_size(4 * 1024 * 1024)
                 .spawn(move || fits_below_4_mib(&engine, &text))
-                .expect("caller")
+                .expect("")
                 .join()
-                .expect("caller")
+                .expect("")
         };
         assert!(fits("SELECT id FROM t JOIN u ON t.id = u.id".into()));
         assert!(!fits(format!(
@@ -1090,7 +1090,7 @@ mod tests {
                 runtime.execute_query(sql).expect(sql);
             }
         })
-        .expect("lifecycle thread");
+        .expect("");
         assert!(!fits("SELECT id FROM v".into()));
     }
 
@@ -1099,11 +1099,10 @@ mod tests {
         unsafe {
             let handle = open(None);
             let result = invoke(handle, "query", r#"{"sql":"SELECT 1 AS one"}"#);
-            assert!(result.contains(r#""one":1"#), "{result}");
+            assert!(result.contains(r#""one":1"#));
 
-            let method = CString::new("query").expect("method has no NUL byte");
-            let params =
-                CString::new(r#"{"sql":"SELEKT invalid"}"#).expect("params have no NUL byte");
+            let method = CString::new("query").expect("");
+            let params = CString::new(r#"{"sql":"SELEKT invalid"}"#).expect("");
             let mut result = ptr::null_mut();
             let mut error = ptr::null_mut();
             let status = reddb_invoke(
@@ -1116,26 +1115,26 @@ mod tests {
             assert_eq!(status, ReddbStatus::CallError as c_int);
             assert!(result.is_null());
             let error = take(error);
-            assert!(error.contains("QUERY_ERROR"), "{error}");
+            assert!(error.contains("QUERY_ERROR"));
             close(handle);
         }
     }
 
     #[test]
     fn opens_an_existing_paged_database() {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("paged.rdb");
         let options = RedDBOptions::persistent(&path).with_bounded_disk_residency(true);
-        drop(RedDBRuntime::with_options(options).expect("create paged store"));
+        drop(RedDBRuntime::with_options(options).expect(""));
         unsafe {
-            let handle = open(Some(path.to_str().expect("UTF-8 path")));
+            let handle = open(Some(path.to_str().expect("")));
             close(handle);
         }
     }
 
     #[test]
     fn single_file_survives_close_and_reopen() {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("ffi-contract.rdb");
         let path_text = path.to_string_lossy().into_owned();
         unsafe {
@@ -1160,8 +1159,8 @@ mod tests {
         }
 
         let artifacts = std::fs::read_dir(directory.path())
-            .expect("list database directory")
-            .map(|entry| entry.expect("directory entry").path())
+            .expect("")
+            .map(|entry| entry.expect("").path())
             .collect::<Vec<_>>();
         assert_eq!(artifacts, [path]);
     }
@@ -1210,7 +1209,7 @@ mod tests {
             assert_eq!(reddb_stmt_affected_rows(st_ins), 1);
             assert_eq!(reddb_stmt_reset(st_ins), ReddbStatus::Ok as c_int);
             assert_eq!(reddb_stmt_clear_bindings(st_ins), ReddbStatus::Ok as c_int);
-            let label2 = CString::new("second-row").expect("cstring");
+            let label2 = CString::new("second-row").expect("");
             assert_eq!(
                 reddb_stmt_bind_int64(st_ins, 1, 99),
                 ReddbStatus::Ok as c_int
@@ -1261,7 +1260,7 @@ mod tests {
             assert!(!text_ptr.is_null());
             let borrowed_text =
                 std::str::from_utf8(std::slice::from_raw_parts(text_ptr.cast::<u8>(), text_len))
-                    .expect("utf8");
+                    .expect("");
             assert_eq!(borrowed_text, "hello-binary");
             let mut blob_len = 0usize;
             let blob_ptr = reddb_stmt_column_blob(st_sel, 4, &mut blob_len);
@@ -1300,7 +1299,7 @@ mod tests {
 
     #[test]
     fn concurrent_threads_share_one_handle_for_binary_prepared_and_rpc_calls() {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("concurrent.rdb");
         let path_text = path.to_string_lossy().into_owned();
         unsafe {
@@ -1339,13 +1338,13 @@ mod tests {
                 })
                 .collect();
             for w in writers {
-                w.join().expect("writer thread");
+                w.join().expect("");
             }
             let prep_resp = call(
                 handle,
                 r#"{"jsonrpc":"2.0","id":1,"method":"prepare","params":{"sql":"SELECT id, val, payload FROM conc_bench WHERE id = $1"}}"#,
             );
-            let prep_json = json::from_str::<JsonValue>(&prep_resp).expect("valid prepare json");
+            let prep_json = json::from_str::<JsonValue>(&prep_resp).expect("");
             let rpc_prep_id = prep_json
                 .get("result")
                 .and_then(|r| r.get("prepared_id"))
@@ -1356,8 +1355,8 @@ mod tests {
                         n as u64
                     }
                 })
-                .expect("prepared_id present");
-            assert!(rpc_prep_id >= 1, "{prep_resp}");
+                .expect("");
+            assert!(rpc_prep_id >= 1);
 
             let readers: Vec<_> = (0..8usize)
                 .map(|tid| {
@@ -1393,14 +1392,14 @@ mod tests {
                                     r#"{{"jsonrpc":"2.0","id":1,"method":"execute_prepared","params":{{"prepared_id":{rpc_prep_id},"binds":[{id}]}}}}"#
                                 );
                                 let resp = call(h, &req);
-                                assert!(resp.contains(&format!("worker-{tid}-payload")), "{resp}");
+                                assert!(resp.contains(&format!("worker-{tid}-payload")));
                             }
                         }
                     })
                 })
                 .collect();
             for r in readers {
-                r.join().expect("reader thread");
+                r.join().expect("");
             }
             let st_cnt = prepare_sql(handle, "SELECT COUNT(*) AS n FROM conc_bench");
             let mut err = ptr::null_mut();
@@ -1419,7 +1418,7 @@ mod tests {
 
     #[test]
     fn clean_readonly_reopen_leaves_file_untouched_and_preserves_data() {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("clean-reopen.rdb");
         let path_text = path.to_string_lossy().into_owned();
         unsafe {
@@ -1431,7 +1430,7 @@ mod tests {
             exec_sql(h1, "INSERT INTO ro_check (id, name) VALUES (1, 'alpha')");
             close(h1);
 
-            let bytes_after_write = std::fs::read(&path).expect("read .rdb");
+            let bytes_after_write = std::fs::read(&path).expect("");
             let h2 = open(Some(&path_text));
             let st = prepare_sql(h2, "SELECT COUNT(*) AS n FROM ro_check");
             let mut err = ptr::null_mut();
@@ -1440,11 +1439,8 @@ mod tests {
             reddb_stmt_finalize(st);
             close(h2);
 
-            let bytes_after_ro = std::fs::read(&path).expect("read .rdb after ro");
-            assert_eq!(
-                bytes_after_ro, bytes_after_write,
-                "pure read-only open+query+close must not dirty or rewrite an already-checkpointed .rdb"
-            );
+            let bytes_after_ro = std::fs::read(&path).expect("");
+            assert_eq!(bytes_after_ro, bytes_after_write);
         }
     }
 
@@ -1493,13 +1489,13 @@ mod tests {
                                 "query",
                                 r#"{"sql":"SELECT COUNT(*) AS n FROM tiny_stack"}"#,
                             );
-                            assert!(res.contains("20"), "{res}");
+                            assert!(res.contains("20"));
                         })
-                        .expect("spawn tiny-stack worker")
+                        .expect("")
                 })
                 .collect();
             for t in threads {
-                t.join().expect("tiny-stack worker completes");
+                t.join().expect("");
             }
             close(handle);
         }
@@ -1542,15 +1538,15 @@ mod tests {
                 "query.open",
                 r#"{"sql":"SELECT id FROM tx_cur ORDER BY id"}"#,
             );
-            let opened_json = json::from_str::<JsonValue>(&opened).expect("json");
+            let opened_json = json::from_str::<JsonValue>(&opened).expect("");
             #[allow(clippy::cast_possible_truncation)]
-            let cid = opened_json["cursor_id"].as_f64().expect("cursor_id") as u64;
+            let cid = opened_json["cursor_id"].as_f64().expect("") as u64;
             let page1 = invoke(
                 handle,
                 "query.next",
                 &format!(r#"{{"cursor_id":{cid},"batch_size":2}}"#),
             );
-            assert!(page1.contains(r#""done":false"#), "{page1}");
+            assert!(page1.contains(r#""done":false"#));
             let _ = invoke(handle, "query.close", &format!(r#"{{"cursor_id":{cid}}}"#));
             let st_grp = prepare_sql(
                 handle,
@@ -1607,7 +1603,7 @@ mod tests {
                 handle,
                 r#"{"jsonrpc":"2.0","id":9,"method":"close","params":{}}"#,
             );
-            assert!(closed.contains("__close__"), "{closed}");
+            assert!(closed.contains("__close__"));
             assert_eq!(reddb_stmt_reset(st_auto), ReddbStatus::Ok as c_int);
             assert_eq!(
                 reddb_stmt_step(st_auto, &mut err),
@@ -1632,23 +1628,14 @@ mod tests {
 
             let sync_req = r#"{"jsonrpc":"2.0","id":20,"method":"sync.row.v1","params":{"drafts":"note_drafts","id":"one","draft":null,"server":{"id":"one","revision":"v1","body":"original"}}}"#;
             let ok_sync = call(handle, sync_req);
-            assert!(
-                ok_sync.contains("\"synced\""),
-                "autocommit sync.row.v1 should succeed: {ok_sync}"
-            );
+            assert!(ok_sync.contains("\"synced\""));
             let begin_resp = call(
                 handle,
                 r#"{"jsonrpc":"2.0","id":21,"method":"query","params":{"sql":"BEGIN"}}"#,
             );
-            assert!(
-                !begin_resp.contains("\"error\""),
-                "RPC BEGIN should succeed: {begin_resp}"
-            );
+            assert!(!begin_resp.contains("\"error\""));
             let rejected = call(handle, sync_req);
-            assert!(
-                rejected.contains("\"error\"") && rejected.contains("autocommit"),
-                "sync.row.v1 inside SQL BEGIN must reject with autocommit error: {rejected}"
-            );
+            assert!(rejected.contains("\"error\"") && rejected.contains("autocommit"));
             exec_sql(
                 handle,
                 "UPDATE note_drafts SET body = 'uncommitted' WHERE id = 'one'",
@@ -1657,41 +1644,26 @@ mod tests {
                 handle,
                 r#"{"jsonrpc":"2.0","id":22,"method":"query","params":{"sql":"SELECT body FROM note_drafts WHERE id = 'one'"}}"#,
             );
-            assert!(
-                in_tx.contains("uncommitted"),
-                "query inside SQL BEGIN must see uncommitted update: {in_tx}"
-            );
+            assert!(in_tx.contains("uncommitted"));
             let rb_resp = call(
                 handle,
                 r#"{"jsonrpc":"2.0","id":23,"method":"query","params":{"sql":"ROLLBACK"}}"#,
             );
-            assert!(
-                !rb_resp.contains("\"error\""),
-                "RPC ROLLBACK should succeed: {rb_resp}"
-            );
+            assert!(!rb_resp.contains("\"error\""));
             let after_rb = call(
                 handle,
                 r#"{"jsonrpc":"2.0","id":24,"method":"query","params":{"sql":"SELECT body FROM note_drafts WHERE id = 'one'"}}"#,
             );
-            assert!(
-                after_rb.contains("original"),
-                "ROLLBACK must restore original row: {after_rb}"
-            );
+            assert!(after_rb.contains("original"));
             exec_sql(handle, "BEGIN");
             let rejected_exec = call(handle, sync_req);
-            assert!(
-                rejected_exec.contains("\"error\"") && rejected_exec.contains("autocommit"),
-                "sync.row.v1 inside reddb_exec(BEGIN) must reject with autocommit error: {rejected_exec}"
-            );
+            assert!(rejected_exec.contains("\"error\"") && rejected_exec.contains("autocommit"));
             exec_sql(handle, "ROLLBACK");
             let after_sync = call(
                 handle,
                 r#"{"jsonrpc":"2.0","id":25,"method":"sync.row.v1","params":{"drafts":"note_drafts","id":"one","draft":{"id":"one","base_rev":"v1","revision":"v1","body":"original"},"server":{"id":"one","revision":"v1","body":"original"}}}"#,
             );
-            assert!(
-                after_sync.contains("\"synced\""),
-                "sync.row.v1 must succeed after ROLLBACK: {after_sync}"
-            );
+            assert!(after_sync.contains("\"synced\""));
 
             close(handle);
         }
@@ -1699,7 +1671,7 @@ mod tests {
 
     #[test]
     fn b72a_ffi_txn_100x_prepared_insert_hits_fast_path_and_persists() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b72a-ffi-txn.rdb");
         let path_text = path.to_string_lossy().into_owned();
         unsafe {
@@ -1736,16 +1708,12 @@ mod tests {
                 assert_eq!(
                     reddb_stmt_step(stmt, &mut err),
                     REDDB_DONE,
-                    "row {i} failed: {}",
+                    "{i} {}",
                     take(err)
                 );
                 assert_eq!(reddb_stmt_affected_rows(stmt), 1);
             }
-            assert_eq!(
-                (&*stmt).fast_insert_hit_counts(),
-                (100, 100),
-                "all 100 prepared INSERT steps inside BEGIN..COMMIT must hit typed fast path"
-            );
+            assert_eq!((&*stmt).fast_insert_hit_counts(), (100, 100));
             let ryw = prepare_sql(h1, "SELECT tag, n FROM bench_tx WHERE id = $1");
             assert_eq!(reddb_stmt_bind_int64(ryw, 1, 73), ReddbStatus::Ok as c_int);
             let mut err = ptr::null_mut();
@@ -1753,7 +1721,7 @@ mod tests {
             let mut k_len = 0usize;
             let k_ptr = reddb_stmt_column_text(ryw, 0, &mut k_len);
             let k_str = std::str::from_utf8(std::slice::from_raw_parts(k_ptr.cast::<u8>(), k_len))
-                .expect("utf8");
+                .expect("");
             assert_eq!(k_str, "key-073");
             assert_eq!(reddb_stmt_column_int64(ryw, 1), 73 * 7);
             reddb_stmt_finalize(ryw);
@@ -1842,8 +1810,7 @@ mod tests {
             assert!(
                 err_msg.to_ascii_lowercase().contains("unique")
                     || err_msg.to_ascii_lowercase().contains("primary")
-                    || err_msg.to_ascii_lowercase().contains("duplicate"),
-                "unexpected conflict error: {err_msg}"
+                    || err_msg.to_ascii_lowercase().contains("duplicate")
             );
             assert_eq!((&*stmt).fast_insert_hit_counts(), (49, 49));
             let mid = prepare_sql(handle, "SELECT COUNT(*) AS n FROM guard_tx");
@@ -1873,10 +1840,7 @@ mod tests {
                 ReddbStatus::CallError as c_int
             );
             let ro_msg = take(err);
-            assert!(
-                ro_msg.to_ascii_lowercase().contains("read-only"),
-                "expected read-only rejection, got: {ro_msg}"
-            );
+            assert!(ro_msg.to_ascii_lowercase().contains("read-only"));
             exec_sql(handle, "ROLLBACK");
             exec_sql(
                 handle,
@@ -1953,25 +1917,25 @@ mod tests {
     unsafe fn stmt_col_text(stmt: *const ReddbStmt, col: u32) -> String {
         let mut len = 0usize;
         let ptr = reddb_stmt_column_text(stmt, col, &mut len);
-        assert!(!ptr.is_null(), "expected non-null text at col {col}");
+        assert!(!ptr.is_null());
         std::str::from_utf8(std::slice::from_raw_parts(ptr.cast::<u8>(), len))
-            .expect("valid utf8")
+            .expect("")
             .to_string()
     }
 
     unsafe fn stmt_col_name(stmt: *const ReddbStmt, col: u32) -> String {
         let mut len = 0usize;
         let ptr = reddb_stmt_column_name(stmt, col, &mut len);
-        assert!(!ptr.is_null(), "expected non-null column name at col {col}");
+        assert!(!ptr.is_null());
         std::str::from_utf8(std::slice::from_raw_parts(ptr.cast::<u8>(), len))
-            .expect("valid utf8")
+            .expect("")
             .to_string()
     }
 
     #[test]
     #[allow(clippy::too_many_lines)]
     fn b80a_embedded_doc_prepared_select_hits_fast_path_and_matches_full_sql() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b80a-doc-fast-select.rdb");
         let path_text = path.to_string_lossy().into_owned();
         unsafe {
@@ -1992,7 +1956,7 @@ mod tests {
             exec_sql(h1, "BEGIN");
             for i in 1..=200i64 {
                 let doc_id = format!("doc-{i:04}");
-                let idx = usize::try_from(i).expect("non-negative idx");
+                let idx = usize::try_from(i).expect("");
                 let region = regions[idx % regions.len()];
                 let tier = tiers[idx % tiers.len()];
                 let score = i * 3;
@@ -2019,7 +1983,7 @@ mod tests {
                 assert_eq!(
                     reddb_stmt_step(pre_stmt, &mut err),
                     REDDB_ROW,
-                    "row {key} failed: {}",
+                    "{key} {}",
                     take(err)
                 );
                 assert_eq!(reddb_stmt_column_count(pre_stmt), 6);
@@ -2033,13 +1997,13 @@ mod tests {
                 assert_eq!(stmt_col_text(pre_stmt, 0), key);
                 assert_eq!(
                     stmt_col_text(pre_stmt, 1),
-                    regions[usize::try_from(i).expect("idx") % regions.len()]
+                    regions[usize::try_from(i).expect("") % regions.len()]
                 );
                 assert_eq!(reddb_stmt_column_int64(pre_stmt, 2), i * 3);
                 assert!((reddb_stmt_column_double(pre_stmt, 3) - (i as f64) * 1.25).abs() < 1e-6);
                 assert_eq!(
                     stmt_col_text(pre_stmt, 4),
-                    tiers[usize::try_from(i).expect("idx") % tiers.len()]
+                    tiers[usize::try_from(i).expect("") % tiers.len()]
                 );
                 if i % 2 == 0 {
                     assert_eq!(
@@ -2076,13 +2040,13 @@ mod tests {
                 assert_eq!(stmt_col_text(full_stmt, 0), key);
                 assert_eq!(
                     stmt_col_text(full_stmt, 1),
-                    regions[usize::try_from(i).expect("idx") % regions.len()]
+                    regions[usize::try_from(i).expect("") % regions.len()]
                 );
                 assert_eq!(reddb_stmt_column_int64(full_stmt, 2), i * 3);
                 assert!((reddb_stmt_column_double(full_stmt, 3) - (i as f64) * 1.25).abs() < 1e-6);
                 assert_eq!(
                     stmt_col_text(full_stmt, 4),
-                    tiers[usize::try_from(i).expect("idx") % tiers.len()]
+                    tiers[usize::try_from(i).expect("") % tiers.len()]
                 );
                 assert_eq!(
                     reddb_stmt_column_type(full_stmt, 5),
@@ -2105,11 +2069,7 @@ mod tests {
                     ),
                     ReddbStatus::Ok as c_int
                 );
-                assert_eq!(
-                    reddb_stmt_step(pre_stmt, &mut err),
-                    REDDB_DONE,
-                    "missing key {missing:?} unexpectedly matched"
-                );
+                assert_eq!(reddb_stmt_step(pre_stmt, &mut err), REDDB_DONE);
                 assert_eq!(reddb_stmt_column_count(pre_stmt), 0);
             }
             for &(key, expected_id) in &[
@@ -2128,36 +2088,24 @@ mod tests {
                         assert_eq!(
                             reddb_stmt_step(pre_stmt, &mut err),
                             REDDB_ROW,
-                            "rebind cycle {key} failed: {}",
+                            "{key} {}",
                             take(err)
                         );
                         assert_eq!(stmt_col_text(pre_stmt, 0), key);
                         assert_eq!(
                             stmt_col_text(pre_stmt, 1),
-                            regions[usize::try_from(i).expect("idx") % regions.len()]
+                            regions[usize::try_from(i).expect("") % regions.len()]
                         );
                         assert_eq!(reddb_stmt_column_int64(pre_stmt, 2), i * 3);
-                        assert_eq!(
-                            reddb_stmt_step(pre_stmt, &mut err),
-                            REDDB_DONE,
-                            "rebind cycle {key} must exhaust after 1 row"
-                        );
+                        assert_eq!(reddb_stmt_step(pre_stmt, &mut err), REDDB_DONE);
                     }
                     None => {
-                        assert_eq!(
-                            reddb_stmt_step(pre_stmt, &mut err),
-                            REDDB_DONE,
-                            "rebind cycle miss {key} must return immediate DONE"
-                        );
+                        assert_eq!(reddb_stmt_step(pre_stmt, &mut err), REDDB_DONE);
                         assert_eq!(reddb_stmt_column_count(pre_stmt), 0);
                     }
                 }
             }
-            assert_eq!(
-                (&*pre_stmt).fast_select_hit_counts(),
-                (12, 12),
-                "all hits, misses, and rebind cycle steps must execute on compiled DOCUMENT fast select token"
-            );
+            assert_eq!((&*pre_stmt).fast_select_hit_counts(), (12, 12));
             let alias_stmt = prepare_sql(
                 h1,
                 "SELECT doc_id AS doc_key, meta.tier AS tier_label, score AS pts FROM docs WHERE doc_id = $1",
@@ -2229,7 +2177,7 @@ mod tests {
                     r#"{{"jsonrpc":"2.0","id":1,"method":"query","params":{{"sql":"SELECT doc_id, region, score, amount, meta.tier, note FROM docs WHERE doc_id = '{key}'"}}}}"#
                 );
                 let resp = call(h1, &req);
-                assert!(resp.contains(&key), "rpc miss: {resp}");
+                assert!(resp.contains(&key));
             }
             let rpc_us = t_rpc.elapsed().as_secs_f64() * 1e6 / (n_iters as f64);
             eprintln!(
@@ -2267,11 +2215,7 @@ mod tests {
             assert_eq!(reddb_stmt_column_int64(tbl_stmt, 0), 7);
             assert_eq!(stmt_col_text(tbl_stmt, 1), "seven");
             assert_eq!(reddb_stmt_column_int64(tbl_stmt, 2), 70);
-            assert_eq!(
-                (&*tbl_stmt).fast_select_hit_counts(),
-                (1, 0),
-                "TABLE prepared SELECT must also hit FastSelectRows directly"
-            );
+            assert_eq!((&*tbl_stmt).fast_select_hit_counts(), (1, 0));
             reddb_stmt_finalize(tbl_stmt);
 
             reddb_stmt_finalize(pre_stmt);
@@ -2297,31 +2241,23 @@ mod tests {
                         assert_eq!(
                             reddb_stmt_step(reopen_stmt, &mut err),
                             REDDB_ROW,
-                            "post-reopen {key} failed: {}",
+                            "{key} {}",
                             take(err)
                         );
                         assert_eq!(stmt_col_text(reopen_stmt, 0), key);
                         assert_eq!(
                             stmt_col_text(reopen_stmt, 1),
-                            regions[usize::try_from(i).expect("idx") % regions.len()]
+                            regions[usize::try_from(i).expect("") % regions.len()]
                         );
                         assert_eq!(reddb_stmt_column_int64(reopen_stmt, 2), i * 3);
                         assert_eq!(
                             stmt_col_text(reopen_stmt, 4),
-                            tiers[usize::try_from(i).expect("idx") % tiers.len()]
+                            tiers[usize::try_from(i).expect("") % tiers.len()]
                         );
-                        assert_eq!(
-                            reddb_stmt_step(reopen_stmt, &mut err),
-                            REDDB_DONE,
-                            "post-reopen {key} must exhaust after 1 row"
-                        );
+                        assert_eq!(reddb_stmt_step(reopen_stmt, &mut err), REDDB_DONE);
                     }
                     None => {
-                        assert_eq!(
-                            reddb_stmt_step(reopen_stmt, &mut err),
-                            REDDB_DONE,
-                            "post-reopen miss {key} must return immediate DONE"
-                        );
+                        assert_eq!(reddb_stmt_step(reopen_stmt, &mut err), REDDB_DONE);
                         assert_eq!(reddb_stmt_column_count(reopen_stmt), 0);
                     }
                 }
@@ -2448,11 +2384,7 @@ mod tests {
             );
             assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_ROW, "{}", take(err));
             assert_eq!(reddb_stmt_column_int64(stmt, 2), 10);
-            assert_eq!(
-                (&*stmt).fast_select_hit_counts(),
-                (5, 5),
-                "DROP INDEX must invalidate compiled fast-select token"
-            );
+            assert_eq!((&*stmt).fast_select_hit_counts(), (5, 5));
             exec_sql(
                 handle,
                 "CREATE INDEX idx_tx_docs_id ON tx_docs (doc_id) USING HASH",
@@ -2464,11 +2396,7 @@ mod tests {
             );
             assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_ROW, "{}", take(err));
             assert_eq!(reddb_stmt_column_int64(stmt, 2), 10);
-            assert_eq!(
-                (&*stmt).fast_select_hit_counts(),
-                (6, 6),
-                "CREATE INDEX must transparently re-enable compiled fast-select token"
-            );
+            assert_eq!((&*stmt).fast_select_hit_counts(), (6, 6));
             let star_stmt = prepare_sql(handle, "SELECT * FROM tx_docs WHERE doc_id = $1");
             assert_eq!(
                 reddb_stmt_bind_text(star_stmt, 1, d1.as_ptr().cast::<c_char>(), d1.len()),
@@ -2502,11 +2430,7 @@ mod tests {
                 "{}",
                 take(err)
             );
-            assert_eq!(
-                (&*mask_stmt).fast_select_hit_counts(),
-                (0, 0),
-                "table with MASKED WITH column must decline compiled fast-select token"
-            );
+            assert_eq!((&*mask_stmt).fast_select_hit_counts(), (0, 0));
             assert_eq!(stmt_col_text(mask_stmt, 1), "alice@example.com");
             exec_sql(
                 handle,
@@ -2537,11 +2461,7 @@ mod tests {
             if !err.is_null() {
                 let _ = take(err);
             }
-            assert_eq!(
-                (&*stmt).fast_select_hit_counts(),
-                (6, 6),
-                "RLS-enabled collection must decline compiled fast-select token"
-            );
+            assert_eq!((&*stmt).fast_select_hit_counts(), (6, 6));
 
             reddb_stmt_finalize(stmt);
             close(handle);
@@ -2549,14 +2469,14 @@ mod tests {
     }
 
     unsafe fn open_kv_slot(handle: *mut ReddbHandle, collection: &str) -> *mut ReddbKvSlot {
-        let col = CString::new(collection).expect("valid C collection");
+        let col = CString::new(collection).expect("");
         let mut slot = ptr::null_mut();
         let mut error = ptr::null_mut();
         let status = reddb_kv_open(handle, col.as_ptr(), &mut slot, &mut error);
         assert_eq!(
             status,
             ReddbStatus::Ok as c_int,
-            "reddb_kv_open({collection}) failed: {}",
+            "{collection} {}",
             take(error)
         );
         assert!(!slot.is_null());
@@ -2574,12 +2494,7 @@ mod tests {
             ttl_ms,
             &mut error,
         );
-        assert_eq!(
-            status,
-            ReddbStatus::Ok as c_int,
-            "kv_put_text({key}) failed: {}",
-            take(error)
-        );
+        assert_eq!(status, ReddbStatus::Ok as c_int, "{key} {}", take(error));
     }
 
     unsafe fn kv_get_opt_str(slot: *mut ReddbKvSlot, key: &str) -> Option<String> {
@@ -2589,43 +2504,31 @@ mod tests {
             assert!(error.is_null());
             return None;
         }
-        assert_eq!(
-            code,
-            REDDB_ROW,
-            "kv_get({key}) failed ({code}): {}",
-            take(error)
-        );
+        assert_eq!(code, REDDB_ROW, "{key} {code} {}", take(error));
         let mut len = 0usize;
         let ptr = reddb_kv_value_text(slot, &mut len);
-        assert!(!ptr.is_null(), "expected text for key {key}");
+        assert!(!ptr.is_null());
         let text = std::str::from_utf8(std::slice::from_raw_parts(ptr.cast::<u8>(), len))
-            .expect("valid utf8")
+            .expect("")
             .to_string();
         Some(text)
     }
 
     unsafe fn assert_kv_open_rejected(handle: *mut ReddbHandle, collection: &str, needle: &str) {
-        let col = CString::new(collection).expect("cstr");
+        let col = CString::new(collection).expect("");
         let mut slot = ptr::null_mut();
         let mut error = ptr::null_mut();
         let status = reddb_kv_open(handle, col.as_ptr(), &mut slot, &mut error);
-        assert_eq!(
-            status,
-            ReddbStatus::CallError as c_int,
-            "collection {collection} must be rejected"
-        );
+        assert_eq!(status, ReddbStatus::CallError as c_int);
         assert!(slot.is_null());
         let msg = take(error).to_ascii_lowercase();
-        assert!(
-            msg.contains(needle),
-            "expected error for {collection} to mention {needle:?}, got: {msg}"
-        );
+        assert!(msg.contains(needle));
     }
 
     #[test]
     #[allow(clippy::too_many_lines)]
     fn b80b_typed_kv_get_put_hit_miss_ttl_and_reopen_parity() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b80b-typed-kv.rdb");
         let path_text = path.to_string_lossy().into_owned();
         unsafe {
@@ -2634,19 +2537,19 @@ mod tests {
             exec_sql(h1, "CREATE TABLE not_kv_tbl (id INTEGER PRIMARY KEY)");
             exec_sql(h1, "CREATE DOCUMENT not_kv_doc");
             {
-                let engine = (&*h1).get_engine().expect("engine");
+                let engine = (&*h1).get_engine().expect("");
                 let mut vault_contract = engine
                     .runtime
                     .db()
                     .collection_contract("bench_kv")
-                    .expect("kv contract");
+                    .expect("");
                 vault_contract.name = "sec_vault".to_string();
                 vault_contract.declared_model = reddb_server::catalog::CollectionModel::VAULT;
                 engine
                     .runtime
                     .db()
                     .save_collection_contract(vault_contract)
-                    .expect("save vault contract");
+                    .expect("");
             }
             assert_kv_open_rejected(h1, "sec_vault", "vault");
             assert_kv_open_rejected(h1, "red.vault", "reserved");
@@ -2741,8 +2644,7 @@ mod tests {
 
             assert_eq!(
                 reddb_kv_get(slot, b"k_null".as_ptr().cast::<c_char>(), 6, &mut err),
-                REDDB_ROW,
-                "stored NULL must be a HIT (REDDB_ROW), not a miss"
+                REDDB_ROW
             );
             assert_eq!(reddb_kv_value_type(slot), ReddbValueType::Null as c_int);
             assert_eq!(kv_get_opt_str(slot, "k_absent"), None);
@@ -2778,11 +2680,7 @@ mod tests {
                 Some("ephemeral")
             );
             std::thread::sleep(std::time::Duration::from_millis(2_080));
-            assert_eq!(
-                kv_get_opt_str(slot, "ttl_short"),
-                None,
-                "expired TTL key must return REDDB_DONE"
-            );
+            assert_eq!(kv_get_opt_str(slot, "ttl_short"), None);
             assert_eq!(
                 kv_get_opt_str(slot, "ttl_long").as_deref(),
                 Some("durable_ttl")
@@ -2791,27 +2689,26 @@ mod tests {
             kv_put_str(drift_slot, "x", "1", 0);
             exec_sql(h1, "DROP COLLECTION drift_kv");
             {
-                let engine = (&*h1).get_engine().expect("engine");
+                let engine = (&*h1).get_engine().expect("");
                 let mut vault_contract = engine
                     .runtime
                     .db()
                     .collection_contract("bench_kv")
-                    .expect("kv contract");
+                    .expect("");
                 vault_contract.name = "drift_kv".to_string();
                 vault_contract.declared_model = reddb_server::catalog::CollectionModel::VAULT;
                 engine
                     .runtime
                     .db()
                     .save_collection_contract(vault_contract)
-                    .expect("save drift vault contract");
+                    .expect("");
             }
             assert_eq!(
                 reddb_kv_get(drift_slot, b"x".as_ptr().cast::<c_char>(), 1, &mut err),
-                ReddbStatus::CallError as c_int,
-                "live KV slot must fail closed after collection becomes VAULT"
+                ReddbStatus::CallError as c_int
             );
             let drift_err = take(err).to_ascii_lowercase();
-            assert!(drift_err.contains("vault"), "got: {drift_err}");
+            assert!(drift_err.contains("vault"));
             reddb_kv_close(drift_slot);
 
             reddb_kv_close(slot);
@@ -2833,18 +2730,18 @@ mod tests {
                 h2,
                 r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"sql":"KV GET bench_kv.k_text"}}"#,
             );
-            assert!(kv_get_rpc.contains("hello-typed-kv"), "{kv_get_rpc}");
+            assert!(kv_get_rpc.contains("hello-typed-kv"));
             let kv_list_rpc = call(
                 h2,
                 r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"sql":"KV LIST bench_kv"}}"#,
             );
-            assert!(kv_list_rpc.contains("hello-typed-kv"), "{kv_list_rpc}");
-            assert!(!kv_list_rpc.contains("ephemeral"), "{kv_list_rpc}");
+            assert!(kv_list_rpc.contains("hello-typed-kv"));
+            assert!(!kv_list_rpc.contains("ephemeral"));
             let select_rpc = call(
                 h2,
                 r#"{"jsonrpc":"2.0","id":3,"method":"query","params":{"sql":"SELECT key, value FROM bench_kv WHERE key = 'k_text'"}}"#,
             );
-            assert!(select_rpc.contains("hello-typed-kv"), "{select_rpc}");
+            assert!(select_rpc.contains("hello-typed-kv"));
 
             reddb_kv_close(slot2);
             close(h2);
@@ -2854,7 +2751,7 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn b80b_typed_kv_txn_rollback_savepoint_and_commit_acid() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b80b-typed-kv-acid.rdb");
         let path_text = path.to_string_lossy().into_owned();
         unsafe {
@@ -2950,16 +2847,16 @@ mod tests {
                     r#"{{"jsonrpc":"2.0","id":9,"method":"query","params":{{"sql":"{sql}"}}}}"#
                 );
                 let resp = call(h2, &req);
-                assert!(resp.contains(expected), "{sql} -> {resp}");
+                assert!(resp.contains(expected));
             }
             let absent_resp = call(
                 h2,
                 r#"{"jsonrpc":"2.0","id":10,"method":"query","params":{"sql":"KV LIST acid_kv"}}"#,
             );
-            assert!(!absent_resp.contains("uncommitted_new"), "{absent_resp}");
-            assert!(!absent_resp.contains("overwritten_a"), "{absent_resp}");
-            assert!(!absent_resp.contains("val_b"), "{absent_resp}");
-            assert!(!absent_resp.contains("val_c"), "{absent_resp}");
+            assert!(!absent_resp.contains("uncommitted_new"));
+            assert!(!absent_resp.contains("overwritten_a"));
+            assert!(!absent_resp.contains("val_b"));
+            assert!(!absent_resp.contains("val_c"));
 
             reddb_kv_close(slot2);
             close(h2);
@@ -2968,7 +2865,7 @@ mod tests {
 
     #[test]
     fn b80b_typed_kv_concurrent_8t_and_paired_latency_sanity() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b80b-typed-kv-8t.rdb");
         let path_text = path.to_string_lossy().into_owned();
         unsafe {
@@ -2985,7 +2882,7 @@ mod tests {
             let t_typed = std::time::Instant::now();
             for iter in 0..n_iters {
                 let k = format!("k_{:04}", (iter % 256) + 1);
-                let got = kv_get_opt_str(seed_slot, &k).expect("typed kv hit");
+                let got = kv_get_opt_str(seed_slot, &k).expect("");
                 assert!(got.starts_with(&format!("v_{:04}_", (iter % 256) + 1)));
             }
             let typed_us = t_typed.elapsed().as_secs_f64() * 1e6 / (n_iters as f64);
@@ -3015,7 +2912,7 @@ mod tests {
                         for iter in 0..200usize {
                             let idx = ((tid * 37 + iter) % 256) + 1;
                             let k = format!("k_{idx:04}");
-                            let got = kv_get_opt_str(slot, &k).expect("concurrent hit");
+                            let got = kv_get_opt_str(slot, &k).expect("");
                             assert!(got.starts_with(&format!("v_{idx:04}_")));
                             if iter % 25 == 0 {
                                 assert_eq!(kv_get_opt_str(slot, "k_missing_9999"), None);
@@ -3033,7 +2930,7 @@ mod tests {
                 }));
             }
             for t in threads {
-                t.join().expect("worker thread joined cleanly");
+                t.join().expect("");
             }
             close(handle);
             let h2 = open(Some(&path_text));
@@ -3055,7 +2952,7 @@ mod tests {
 
     #[test]
     fn b88d_ffi_fresh_embedded_timeseries_fields_without_close() {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("b88d-ffi-fresh.rdb");
         let path_text = path.to_string_lossy().into_owned();
         unsafe {
@@ -3070,17 +2967,17 @@ mod tests {
                 handle,
                 r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"sql":"INSERT INTO ticks (metric, value, timestamp, region, units) VALUES ('cpu', 2.0, 1700000000000000001, 'b', 80)"}}"#,
             );
-            assert!(inserted.contains(r#""id":1"#), "{inserted}");
-            assert!(!inserted.contains(r#""error""#), "{inserted}");
+            assert!(inserted.contains(r#""id":1"#));
+            assert!(!inserted.contains(r#""error""#));
 
             let selected = call(
                 handle,
                 r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"sql":"SELECT region, units FROM ticks ORDER BY units"}}"#,
             );
-            assert!(selected.contains(r#""region":"a""#), "{selected}");
-            assert!(selected.contains(r#""units":40"#), "{selected}");
-            assert!(selected.contains(r#""region":"b""#), "{selected}");
-            assert!(selected.contains(r#""units":80"#), "{selected}");
+            assert!(selected.contains(r#""region":"a""#));
+            assert!(selected.contains(r#""units":40"#));
+            assert!(selected.contains(r#""region":"b""#));
+            assert!(selected.contains(r#""units":80"#));
 
             close(handle);
             let reopened = open(Some(&path_text));
@@ -3088,10 +2985,10 @@ mod tests {
                 reopened,
                 r#"{"jsonrpc":"2.0","id":3,"method":"query","params":{"sql":"SELECT region, units FROM ticks ORDER BY units"}}"#,
             );
-            assert!(after.contains(r#""region":"a""#), "{after}");
-            assert!(after.contains(r#""units":40"#), "{after}");
-            assert!(after.contains(r#""region":"b""#), "{after}");
-            assert!(after.contains(r#""units":80"#), "{after}");
+            assert!(after.contains(r#""region":"a""#));
+            assert!(after.contains(r#""units":40"#));
+            assert!(after.contains(r#""region":"b""#));
+            assert!(after.contains(r#""units":80"#));
             close(reopened);
         }
     }

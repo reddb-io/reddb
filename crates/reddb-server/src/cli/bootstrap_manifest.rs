@@ -1048,26 +1048,25 @@ mod tests {
         tempfile::TempDir,
         std::path::PathBuf,
     ) {
-        let runtime =
-            RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("");
         let auth = Arc::new(AuthStore::new(AuthConfig::default()));
-        let manifest_dir = tempfile::tempdir().expect("create manifest test dir");
+        let manifest_dir = tempfile::tempdir().expect("");
         let manifest_path = manifest_dir.path().join("manifest.json");
         (runtime, auth, manifest_dir, manifest_path)
     }
 
     fn write_manifest(path: &std::path::Path, body: &str) {
-        std::fs::write(path, body).expect("write manifest");
+        std::fs::write(path, body).expect("");
     }
 
     #[test]
     fn bootstrap_intent_manifest_reads_password_files() {
         let (_runtime, _auth, _manifest_dir, path) = manifest_test_env();
-        let dir = path.parent().expect("manifest parent");
+        let dir = path.parent().expect("");
         let head_password = dir.join(format!("head-secret-{}", std::process::id()));
         let customer_password = dir.join(format!("customer-secret-{}", std::process::id()));
-        std::fs::write(&head_password, "head-pass\n").expect("write head secret");
-        std::fs::write(&customer_password, "customer-pass\r\n").expect("write customer secret");
+        std::fs::write(&head_password, "head-pass\n").expect("");
+        std::fs::write(&customer_password, "customer-pass\r\n").expect("");
 
         let manifest = ::serde_json::json!({
             "bootstrap": {
@@ -1082,14 +1081,11 @@ mod tests {
                 },
             },
         });
-        write_manifest(
-            &path,
-            &::serde_json::to_string(&manifest).expect("serialize manifest"),
-        );
+        write_manifest(&path, &::serde_json::to_string(&manifest).expect(""));
 
         let config = super::bootstrap_config_from_manifest_file(&path)
-            .expect("parse intent manifest")
-            .expect("intent present");
+            .expect("")
+            .expect("");
         assert_eq!(config.preset.as_deref(), Some("cloud"));
         assert_eq!(config.cloud_head_admin.as_deref(), Some("head"));
         assert_eq!(
@@ -1101,10 +1097,7 @@ mod tests {
             config.customer_admin_password.as_deref(),
             Some("customer-pass")
         );
-        assert!(
-            config.manifest.is_none(),
-            "intent manifests must not recurse back into manifest apply"
-        );
+        assert!(config.manifest.is_none());
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&head_password);
@@ -1129,7 +1122,7 @@ mod tests {
 
         let err = super::bootstrap_config_from_manifest_file(&path)
             .expect_err("inline manifest secret must be rejected");
-        assert!(err.contains("password_file"), "got: {err}");
+        assert!(err.contains("password_file"));
 
         let _ = std::fs::remove_file(&path);
     }
@@ -1146,16 +1139,12 @@ mod tests {
         );
 
         let actor =
-            apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path).expect("apply");
+            apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path).expect("");
         assert_eq!(actor, "ops");
-        assert!(
-            auth.get_user(None, "ops").is_some(),
-            "admin must be created"
-        );
+        assert!(auth.get_user(None, "ops").is_some());
         assert_eq!(
             runtime.db().store().get_config("app.feature.x"),
-            Some(Value::text("on".to_string())),
-            "initial config must be written on owner apply"
+            Some(Value::text("on".to_string()))
         );
 
         let _ = std::fs::remove_file(&path);
@@ -1165,7 +1154,7 @@ mod tests {
     fn owner_apply_reads_user_password_file() {
         let (runtime, auth, _manifest_dir, path) = manifest_test_env();
         let password_path = path.with_extension("secret");
-        std::fs::write(&password_path, "hunter2\n").expect("write secret");
+        std::fs::write(&password_path, "hunter2\n").expect("");
         let manifest = ::serde_json::json!({
             "users": [{
                 "username": "ops",
@@ -1173,14 +1162,10 @@ mod tests {
                 "role": "admin",
             }],
         });
-        write_manifest(
-            &path,
-            &::serde_json::to_string(&manifest).expect("serialize manifest"),
-        );
+        write_manifest(&path, &::serde_json::to_string(&manifest).expect(""));
 
-        apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path).expect("apply");
-        auth.authenticate("ops", "hunter2")
-            .expect("password must come from mounted file");
+        apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path).expect("");
+        auth.authenticate("ops", "hunter2").expect("");
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&password_path);
@@ -1194,7 +1179,7 @@ mod tests {
             "app.feature.x",
             Value::text("operator".to_string()),
         )
-        .expect("seed operator config");
+        .expect("");
 
         write_manifest(
             &path,
@@ -1203,12 +1188,11 @@ mod tests {
                 "config": [{"key":"app.feature.x","value":"manifest"}]
             }"#,
         );
-        apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path).expect("apply");
+        apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path).expect("");
 
         assert_eq!(
             runtime.db().store().get_config("app.feature.x"),
-            Some(Value::text("operator".to_string())),
-            "manifest must not overwrite a later operator change"
+            Some(Value::text("operator".to_string()))
         );
 
         let _ = std::fs::remove_file(&path);
@@ -1224,11 +1208,11 @@ mod tests {
                 "config": [{"key":"app.feature.x","value":"on"}]
             }"#,
         );
-        apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path).expect("first");
+        apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path).expect("");
 
         let err = apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path)
             .expect_err("duplicate apply must be rejected");
-        assert!(err.contains("already exists"), "got: {err}");
+        assert!(err.contains("already exists"));
 
         let _ = std::fs::remove_file(&path);
     }
@@ -1279,16 +1263,10 @@ mod tests {
         );
 
         let actor =
-            apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path).expect("apply");
+            apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path).expect("");
         assert_eq!(actor, "cloud-admin");
-        assert!(
-            auth.get_user(None, "cloud-admin").is_some(),
-            "cloud/head admin must be created"
-        );
-        assert!(
-            auth.get_user(None, "customer-admin").is_some(),
-            "customer admin must be created"
-        );
+        assert!(auth.get_user(None, "cloud-admin").is_some());
+        assert!(auth.get_user(None, "customer-admin").is_some());
 
         let customer = UserId::platform("customer-admin");
         let cloud_admin = UserId::platform("cloud-admin");
@@ -1298,10 +1276,7 @@ mod tests {
             "user:password:change",
             "user:role:update",
         ] {
-            assert!(
-                !auth.check_user_lifecycle_authz(&customer, Role::Admin, action, &cloud_admin),
-                "customer admin must be denied {action} on the cloud admin"
-            );
+            assert!(!auth.check_user_lifecycle_authz(&customer, Role::Admin, action, &cloud_admin));
         }
         let other = UserId::platform("some-tenant-user");
         for action in [
@@ -1310,10 +1285,7 @@ mod tests {
             "user:password:change",
             "user:role:update",
         ] {
-            assert!(
-                auth.check_user_lifecycle_authz(&customer, Role::Admin, action, &other),
-                "customer admin must retain {action} on non-protected users"
-            );
+            assert!(auth.check_user_lifecycle_authz(&customer, Role::Admin, action, &other));
         }
 
         let _ = std::fs::remove_file(&path);
@@ -1338,8 +1310,8 @@ mod tests {
         );
 
         match result {
-            Ok(_) => panic!("manifest accepted policy condition.system_owned"),
-            Err(err) => assert!(err.contains("system_owned"), "got: {err}"),
+            Ok(_) => panic!(),
+            Err(err) => assert!(err.contains("system_owned")),
         }
     }
 
@@ -1359,8 +1331,8 @@ mod tests {
         );
 
         match result {
-            Ok(_) => panic!("manifest accepted users[0].system_owned"),
-            Err(err) => assert!(err.contains("users[0].system_owned"), "got: {err}"),
+            Ok(_) => panic!(),
+            Err(err) => assert!(err.contains("users[0].system_owned")),
         }
     }
 }

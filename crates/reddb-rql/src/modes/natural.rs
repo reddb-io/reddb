@@ -617,7 +617,7 @@ mod tests {
     fn graph(expr: QueryExpr) -> GraphQuery {
         match expr {
             QueryExpr::Graph(graph) => graph,
-            other => panic!("expected graph query, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -735,7 +735,7 @@ mod tests {
 
         for (input, expected) in cases {
             let q = NaturalParser::parse(input).unwrap();
-            assert_eq!(q.intent, expected, "{input}");
+            assert_eq!(q.intent, expected);
         }
     }
 
@@ -800,7 +800,7 @@ mod tests {
 
         for (input, expected) in cases {
             let q = NaturalParser::parse(input).unwrap();
-            assert_eq!(q.limit, expected, "{input}");
+            assert_eq!(q.limit, expected);
         }
     }
 
@@ -831,7 +831,7 @@ mod tests {
 
         for (input, expected) in cases {
             let q = NaturalParser::parse(input).unwrap();
-            assert_eq!(q.relationship, Some(expected), "{input}");
+            assert_eq!(q.relationship, Some(expected));
         }
     }
 
@@ -851,7 +851,7 @@ mod tests {
 
         for (input, expected) in cases {
             let q = NaturalParser::parse(input).unwrap();
-            assert_eq!(q.relationship, Some(expected), "{input}");
+            assert_eq!(q.relationship, Some(expected));
         }
 
         let unrelated = NaturalParser::parse("find domains certificates").unwrap();
@@ -886,7 +886,7 @@ mod tests {
                 assert_eq!(alias, "e0");
                 assert_eq!(name, "count");
             }
-            other => panic!("unexpected projection: {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -922,15 +922,11 @@ mod tests {
             };
             let graph = graph(q.to_query_expr());
 
-            assert_eq!(graph.pattern.edges.len(), 1, "{debug_name}");
+            assert_eq!(graph.pattern.edges.len(), 1);
             let edge = &graph.pattern.edges[0];
-            assert_eq!(edge.from, "source", "{debug_name}");
-            assert_eq!(edge.to, "target", "{debug_name}");
-            assert_eq!(
-                edge.edge_label.as_deref(),
-                Some(expected_label),
-                "{debug_name}"
-            );
+            assert_eq!(edge.from, "source");
+            assert_eq!(edge.to, "target");
+            assert_eq!(edge.edge_label.as_deref(), Some(expected_label));
         }
     }
 

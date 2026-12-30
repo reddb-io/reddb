@@ -26,7 +26,7 @@ fn commit(rt: &RedDBRuntime) -> String {
         allow_empty: true,
         ..Default::default()
     })
-    .expect("commit")
+    .expect("")
     .hash
 }
 
@@ -36,26 +36,26 @@ fn checkout(rt: &RedDBRuntime, branch: &str) {
         target: CheckoutTarget::Branch(branch.into()),
         force: false,
     })
-    .expect("checkout");
+    .expect("");
 }
 
 fn value(rt: &RedDBRuntime, query: &str, field: &str) -> Value {
     let result = rt.exec(query);
-    assert_eq!(result.result.records.len(), 1, "{query}: {result:?}");
-    result.result.records[0].get(field).expect("field").clone()
+    assert_eq!(result.result.records.len(), 1);
+    result.result.records[0].get(field).expect("").clone()
 }
 
 #[test]
 fn config_native_branches_merge_rollback_and_recovery() {
     for paged in [false, true] {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("config.rdb");
         let options = || {
             let options = RedDBOptions::persistent(&path);
             if paged {
                 options
                     .with_storage_profile(reddb::StorageDeployPreset::Serverless.selection())
-                    .expect("profile")
+                    .expect("")
             } else {
                 options
             }
@@ -63,17 +63,17 @@ fn config_native_branches_merge_rollback_and_recovery() {
         set_current_connection_id(9101);
         let base;
         {
-            let rt = RedDBRuntime::with_options(options()).expect("runtime");
+            let rt = RedDBRuntime::with_options(options()).expect("");
             rt.exec("PUT CONFIG items theme = 'old'");
             rt.exec("PUT CONFIG items theme = 'base'");
-            rt.vcs_set_versioned("items", true).expect("versioned");
+            rt.vcs_set_versioned("items", true).expect("");
             base = commit(&rt);
             rt.vcs_branch_create(CreateBranchInput {
                 connection_id: 9101,
                 name: "agent".into(),
                 from: None,
             })
-            .expect("fork");
+            .expect("");
             checkout(&rt, "agent");
             rt.exec("ROTATE CONFIG items theme = 'agent'");
             assert_eq!(
@@ -114,7 +114,7 @@ fn config_native_branches_merge_rollback_and_recovery() {
                     opts: MergeOpts::default(),
                     author: author(),
                 })
-                .expect("merge");
+                .expect("");
             assert!(merged.merge_commit.is_some());
             assert_eq!(
                 value(&rt, "GET CONFIG items theme", "value"),
@@ -135,9 +135,9 @@ fn config_native_branches_merge_rollback_and_recovery() {
                 value(&rt, "GET CONFIG items theme", "value"),
                 Value::text("agent")
             );
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().expect("");
         }
-        let rt = RedDBRuntime::with_options(options()).expect("reopen");
+        let rt = RedDBRuntime::with_options(options()).expect("");
         checkout(&rt, "agent");
         assert_eq!(
             value(&rt, "GET CONFIG items theme", "value"),
@@ -160,14 +160,14 @@ fn config_native_branches_merge_rollback_and_recovery() {
 #[test]
 fn metrics_remote_write_branches_and_queries_recover_history() {
     for paged in [false, true] {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("metrics.rdb");
         let options = || {
             let options = RedDBOptions::persistent(&path);
             if paged {
                 options
                     .with_storage_profile(reddb::StorageDeployPreset::Serverless.selection())
-                    .expect("profile")
+                    .expect("")
             } else {
                 options
             }
@@ -179,7 +179,7 @@ fn metrics_remote_write_branches_and_queries_recover_history() {
                 target: CheckoutTarget::Branch(branch.into()),
                 force: false,
             })
-            .expect("HTTP branch");
+            .expect("");
         };
         let insert = |rt: &RedDBRuntime, sample: f64, timestamp: i64| {
             let request = prometheus::WriteRequest {
@@ -189,12 +189,12 @@ fn metrics_remote_write_branches_and_queries_recover_history() {
                 }],
             };
             let (status, body) = prometheus::post_remote_write(rt.clone(), "items", &request);
-            assert_eq!(status, 204, "remote write: {body}");
+            assert_eq!(status, 204);
         };
         let query = |rt: &RedDBRuntime, expected: &str| {
             let (status, body) = prometheus::get(rt.clone(), "/api/v1/query?query=requests_total");
-            assert_eq!(status, 200, "Prometheus query: {body}");
-            let json: serde_json::Value = serde_json::from_str(&body).expect("response");
+            assert_eq!(status, 200);
+            let json: serde_json::Value = serde_json::from_str(&body).expect("");
             assert_eq!(
                 json["data"]["result"][0]["value"][1].as_str(),
                 Some(expected)
@@ -203,17 +203,17 @@ fn metrics_remote_write_branches_and_queries_recover_history() {
         let (base, source, target, merged);
         set_current_connection_id(9101);
         {
-            let rt = RedDBRuntime::with_options(options()).expect("runtime");
+            let rt = RedDBRuntime::with_options(options()).expect("");
             rt.exec("CREATE METRICS items RETENTION 1 d DOWNSAMPLE 60s:raw:avg");
             insert(&rt, 1.0, 1_704_067_200_000);
-            rt.vcs_set_versioned("items", true).expect("versioned");
+            rt.vcs_set_versioned("items", true).expect("");
             base = commit(&rt);
             rt.vcs_branch_create(CreateBranchInput {
                 connection_id: 9101,
                 name: "agent".into(),
                 from: None,
             })
-            .expect("fork");
+            .expect("");
             select_branch(&rt, "agent");
             insert(&rt, 2.0, 1_704_067_201_000);
             source = commit(&rt);
@@ -230,21 +230,15 @@ fn metrics_remote_write_branches_and_queries_recover_history() {
                     opts: MergeOpts::default(),
                     author: author(),
                 })
-                .expect("merge")
+                .expect("")
                 .merge_commit
-                .expect("merge commit")
+                .expect("")
                 .hash;
-            assert_eq!(
-                rt.scan_collection("items", None, 10)
-                    .expect("merged samples")
-                    .total,
-                3
-            );
-            rt.apply_retention_policy()
-                .expect("preserve pinned raw samples");
-            rt.checkpoint().expect("checkpoint");
+            assert_eq!(rt.scan_collection("items", None, 10).expect("").total, 3);
+            rt.apply_retention_policy().expect("");
+            rt.checkpoint().expect("");
         }
-        let rt = RedDBRuntime::with_options(options()).expect("reopen");
+        let rt = RedDBRuntime::with_options(options()).expect("");
         select_branch(&rt, "main");
         query(&rt, "3");
         select_branch(&rt, "agent");
@@ -289,17 +283,17 @@ fn independently_created_keys_conflict_instead_of_duplicating_state() {
             "GET CONFIG items shared",
         ),
     ] {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         set_current_connection_id(9101);
         rt.exec(create);
-        rt.vcs_set_versioned("items", true).expect("versioned");
+        rt.vcs_set_versioned("items", true).expect("");
         commit(&rt);
         rt.vcs_branch_create(CreateBranchInput {
             connection_id: 9101,
             name: "agent".into(),
             from: None,
         })
-        .expect("fork");
+        .expect("");
         checkout(&rt, "agent");
         rt.exec(source_write);
         commit(&rt);
@@ -313,22 +307,17 @@ fn independently_created_keys_conflict_instead_of_duplicating_state() {
                 opts: MergeOpts::default(),
                 author: author(),
             })
-            .expect("merge");
+            .expect("");
         assert_eq!(outcome.conflicts.len(), 1);
         assert_eq!(value(&rt, read, "value"), Value::text("main"));
         rt.vcs_conflict_resolve(
             &outcome.conflicts[0].id,
             reddb::json::Value::String("theirs".into()),
         )
-        .expect("resolve key");
+        .expect("");
         commit(&rt);
         assert_eq!(value(&rt, read, "value"), Value::text("agent"));
-        assert_eq!(
-            rt.scan_collection("items", None, 10)
-                .expect("unique key")
-                .total,
-            1
-        );
+        assert_eq!(rt.scan_collection("items", None, 10).expect("").total, 1);
         checkout(&rt, "agent");
         assert_eq!(value(&rt, read, "value"), Value::text("agent"));
         clear_current_connection_id();
@@ -338,7 +327,7 @@ fn independently_created_keys_conflict_instead_of_duplicating_state() {
 #[test]
 fn vault_rotations_keep_branch_history_and_sealed_merge_payloads() {
     for operational in [false, true] {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("vault.rdb");
         let open = || {
             let profile = if operational {
@@ -355,15 +344,15 @@ fn vault_rotations_keep_branch_history_and_sealed_merge_payloads() {
             let rt = RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path)
                     .with_storage_profile(profile)
-                    .expect("profile"),
+                    .expect(""),
             )
-            .expect("runtime");
+            .expect("");
             let auth = reddb::auth::AuthStore::with_vault_certificate(
                 reddb::auth::AuthConfig::default(),
-                rt.db().store().pager().expect("pager").clone(),
+                rt.db().store().pager().expect("").clone(),
                 "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
             )
-            .expect("synthetic certificate");
+            .expect("");
             auth.ensure_vault_secret_key();
             rt.set_auth_store(std::sync::Arc::new(auth));
             rt
@@ -373,7 +362,7 @@ fn vault_rotations_keep_branch_history_and_sealed_merge_payloads() {
         {
             let rt = open();
             rt.exec("CREATE VAULT items");
-            rt.vcs_set_versioned("items", true).expect("versioned");
+            rt.vcs_set_versioned("items", true).expect("");
             rt.exec("VAULT PUT items.token = 'synthetic-base'");
             base = commit(&rt);
             rt.vcs_branch_create(CreateBranchInput {
@@ -381,7 +370,7 @@ fn vault_rotations_keep_branch_history_and_sealed_merge_payloads() {
                 name: "agent".into(),
                 from: None,
             })
-            .expect("fork");
+            .expect("");
             checkout(&rt, "agent");
             rt.exec("VAULT ROTATE items.token = 'synthetic-agent'");
             source = commit(&rt);
@@ -414,7 +403,7 @@ fn vault_rotations_keep_branch_history_and_sealed_merge_payloads() {
                     collection: Some("items".into()),
                     summary_only: false,
                 })
-                .expect("sealed diff");
+                .expect("");
             let rendered = format!("{diff:?}");
             assert!(!rendered.contains("synthetic-base") && !rendered.contains("synthetic-agent"));
             assert_eq!(diff.modified, 1);
@@ -425,7 +414,7 @@ fn vault_rotations_keep_branch_history_and_sealed_merge_payloads() {
                     opts: MergeOpts::default(),
                     author: author()
                 })
-                .expect("merge")
+                .expect("")
                 .is_clean());
             assert_eq!(
                 value(&rt, "VAULT REVEAL items.token", "value"),
@@ -445,8 +434,8 @@ fn vault_rotations_keep_branch_history_and_sealed_merge_payloads() {
                 Value::text("synthetic-fourth")
             );
             let error = rt.exec_err("VAULT PURGE items.token");
-            assert!(error.to_string().contains("retained by VCS"), "{error}");
-            rt.checkpoint().expect("checkpoint");
+            assert!(error.to_string().contains("retained by VCS"));
+            rt.checkpoint().expect("");
         }
         let rt = open();
         checkout(&rt, "main");
@@ -469,7 +458,7 @@ fn vault_rotations_keep_branch_history_and_sealed_merge_payloads() {
 
 #[test]
 fn history_opt_in_refuses_pending_writers() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     set_current_connection_id(9101);
     rt.exec("CREATE TABLE items (value INT)");
     rt.exec("BEGIN");
@@ -480,11 +469,10 @@ fn history_opt_in_refuses_pending_writers() {
         .expect_err("active writer")
         .to_string()
         .contains("active transactions"));
-    assert!(!rt.vcs_is_versioned("items").expect("unchanged setting"));
+    assert!(!rt.vcs_is_versioned("items").expect(""));
     set_current_connection_id(9101);
     rt.exec("ROLLBACK");
-    rt.vcs_set_versioned("items", true)
-        .expect("enable after writer finishes");
+    rt.vcs_set_versioned("items", true).expect("");
     clear_current_connection_id();
 }
 
@@ -495,17 +483,17 @@ fn merge_reset_and_diff_enforce_tenant_policies() {
         set_current_tenant,
     };
     for divergent in [false, true] {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         set_current_connection_id(9101);
         rt.exec("CREATE TABLE items (value INT, tenant_id TEXT) TENANT BY (tenant_id)");
-        rt.vcs_set_versioned("items", true).expect("versioned");
+        rt.vcs_set_versioned("items", true).expect("");
         let base = commit(&rt);
         rt.vcs_branch_create(CreateBranchInput {
             connection_id: 9101,
             name: "agent".into(),
             from: None,
         })
-        .expect("fork");
+        .expect("");
         checkout(&rt, "agent");
         rt.exec("INSERT INTO items (value, tenant_id) VALUES (1, 'globex')");
         let source = commit(&rt);
@@ -526,7 +514,7 @@ fn merge_reset_and_diff_enforce_tenant_policies() {
                 author: author(),
             })
             .expect_err("foreign merge denied");
-        assert!(error.to_string().contains("row-level security"), "{error}");
+        assert!(error.to_string().contains("row-level security"));
         assert!(rt
             .vcs_reset(reddb::application::ResetInput {
                 connection_id: 9101,
@@ -544,14 +532,9 @@ fn merge_reset_and_diff_enforce_tenant_policies() {
             .is_err());
         clear_current_auth_identity();
         clear_current_tenant();
+        assert_eq!(rt.vcs_resolve_commitish("main").expect(""), head);
         assert_eq!(
-            rt.vcs_resolve_commitish("main").expect("unchanged head"),
-            head
-        );
-        assert_eq!(
-            rt.scan_collection("items", None, 10)
-                .expect("unchanged data")
-                .total,
+            rt.scan_collection("items", None, 10).expect("").total,
             usize::from(divergent)
         );
         clear_current_connection_id();

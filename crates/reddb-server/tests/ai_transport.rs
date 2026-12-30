@@ -28,7 +28,7 @@ async fn ai_transport_retries_429_and_5xx_then_returns_success() {
             .model("mock-embed"),
         )
         .await
-        .expect("request should succeed after retries");
+        .expect("");
 
     assert_eq!(response.status_code, 200);
     assert_eq!(response.body, r#"{"ok":true}"#);
@@ -40,15 +40,11 @@ async fn ai_transport_retries_429_and_5xx_then_returns_success() {
     assert!(
         body.contains("reddb_ai_provider_retries_total{provider=\"mock\",reason=\"http_5xx\"}")
             || body
-                .contains("reddb_ai_provider_retries_total{provider=\"mock\",reason=\"http_429\"}"),
-        "{body}"
+                .contains("reddb_ai_provider_retries_total{provider=\"mock\",reason=\"http_429\"}")
     );
-    assert!(
-        body.contains(
-            "reddb_ai_provider_requests_total{provider=\"mock\",model=\"mock-embed\",status=\"ok\"}"
-        ),
-        "{body}"
-    );
+    assert!(body.contains(
+        "reddb_ai_provider_requests_total{provider=\"mock\",model=\"mock-embed\",status=\"ok\"}"
+    ));
 }
 
 #[tokio::test]
@@ -80,9 +76,7 @@ async fn ai_transport_error_includes_context_after_retry_exhaustion() {
     assert!(
         body.contains(
             "reddb_ai_provider_requests_total{provider=\"openai\",model=\"mock-error-model\",status=\"http_5xx\"}"
-        ),
-        "{body}"
-    );
+        ));
 }
 
 #[tokio::test]
@@ -147,14 +141,14 @@ struct SequencedStub {
 
 impl SequencedStub {
     fn start(statuses: Vec<u16>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
-        let addr = listener.local_addr().expect("local addr");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("");
+        let addr = listener.local_addr().expect("");
         let shutdown = Arc::new(AtomicBool::new(false));
         let request_count = Arc::new(AtomicUsize::new(0));
         let server_shutdown = Arc::clone(&shutdown);
         let server_count = Arc::clone(&request_count);
         let handle = thread::spawn(move || loop {
-            let (mut stream, _) = listener.accept().expect("accept stub request");
+            let (mut stream, _) = listener.accept().expect("");
             if server_shutdown.load(Ordering::Acquire) {
                 break;
             }
@@ -202,7 +196,7 @@ fn read_http_request(mut input: impl BufRead) {
     let mut line = String::new();
     loop {
         line.clear();
-        assert_ne!(input.read_line(&mut line).unwrap(), 0, "incomplete headers");
+        assert_ne!(input.read_line(&mut line).unwrap(), 0);
         if line == "\r\n" {
             break;
         }
@@ -212,8 +206,8 @@ fn read_http_request(mut input: impl BufRead) {
             }
         }
     }
-    let mut body = vec![0; length.expect("JSON request length")];
-    input.read_exact(&mut body).expect("complete request body");
+    let mut body = vec![0; length.expect("")];
+    input.read_exact(&mut body).expect("");
 }
 
 #[test]
@@ -239,7 +233,5 @@ fn write_http_response(stream: &mut TcpStream, status: u16) {
         "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream
-        .write_all(response.as_bytes())
-        .expect("write stub response");
+    stream.write_all(response.as_bytes()).expect("");
 }

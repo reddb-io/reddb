@@ -186,7 +186,7 @@ fn assert_healthy_rows(runtime: &RedDBRuntime) {
 #[test]
 fn complete_dwb_repairs_misdirected_and_future_lsn_home_pages() {
     for fault in ["identity", "LSN"] {
-        let directory = tempfile::tempdir().expect("isolated recovery fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("protected.rdb");
         seed(&path);
         let (root, original) = collection_root(&path, "records");
@@ -195,13 +195,13 @@ fn complete_dwb_repairs_misdirected_and_future_lsn_home_pages() {
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .open(&path)
-                .expect("DWB fixture");
+                .expect("");
             file.seek(SeekFrom::Start(
                 reddb_engine::storage::pager_io::dwb_zone_offset(),
             ))
-            .expect("DWB offset");
-            file.write_all(&frame).expect("stage trusted current image");
-            file.sync_all().expect("durable DWB frame");
+            .expect("");
+            file.write_all(&frame).expect("");
+            file.sync_all().expect("");
         }
         authorize_current_dwb(&path, &frame);
         let bad = if fault == "identity" {
@@ -214,11 +214,9 @@ fn complete_dwb_repairs_misdirected_and_future_lsn_home_pages() {
         };
         replace_page(&path, root, &bad);
         for _ in 0..2 {
-            let runtime = open(&path).expect("recover only from complete DWB evidence");
+            let runtime = open(&path).expect("");
             assert_healthy_rows(&runtime);
-            runtime
-                .graceful_shutdown(false)
-                .expect("checkpoint healthy recovery");
+            runtime.graceful_shutdown(false).expect("");
         }
     }
 }
@@ -237,7 +235,7 @@ fn checksum_valid_misdirected_collection_page_is_rejected() {
 
 #[test]
 fn checksum_valid_future_page_lsn_is_rejected() {
-    let directory = tempfile::tempdir().expect("isolated database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("future-lsn.rdb");
     seed(&path);
     let (root, mut image) = collection_root(&path, "records");
@@ -300,22 +298,20 @@ fn checksum_valid_old_catalog_contents_are_rejected_by_the_superblock() {
 
 #[test]
 fn checksum_valid_catalog_continuation_change_is_rejected() {
-    let directory = tempfile::tempdir().expect("isolated large catalog");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("catalog-overflow.rdb");
     seed(&path);
     {
-        let runtime = open(&path).expect("healthy DDL writer");
+        let runtime = open(&path).expect("");
         for table in 0..48 {
             runtime
                 .execute_query(&format!(
                     "CREATE TABLE table_{table}_{} (id INT)",
                     "x".repeat(224)
                 ))
-                .expect("grow real catalog past one page");
+                .expect("");
         }
-        runtime
-            .graceful_shutdown(false)
-            .expect("checkpoint large catalog");
+        runtime.graceful_shutdown(false).expect("");
     }
     let mut continuation = {
         let pager = Pager::open(
@@ -327,14 +323,12 @@ fn checksum_valid_catalog_continuation_change_is_rejected() {
                 ..PagerConfig::default()
             },
         )
-        .expect("healthy overflow catalog");
-        let root = pager.read_manifest_page().expect("catalog root");
+        .expect("");
+        let root = pager.read_manifest_page().expect("");
         let header = reddb_file::decode_native_metadata_overflow_header(root.content())
-            .expect("catalog framing")
-            .expect("fixture must overflow");
-        pager
-            .read_page(header.next_overflow_page_id)
-            .expect("first continuation")
+            .expect("")
+            .expect("");
+        pager.read_page(header.next_overflow_page_id).expect("")
     };
     continuation.content_mut()[8 + 31] ^= 1;
     continuation.update_checksum();
@@ -353,7 +347,7 @@ fn checksum_valid_old_image_of_reused_collection_page_is_rejected() {
 
 #[test]
 fn complete_old_dwb_frame_is_rejected_before_changing_the_source() {
-    let directory = tempfile::tempdir().expect("isolated database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("stale-dwb.rdb");
     let (root, old_image) = reused_collection_page(&path);
     let frame = reddb_file::encode_paged_dwb_frame([(root, old_image.as_bytes())]);
@@ -361,16 +355,15 @@ fn complete_old_dwb_frame_is_rejected_before_changing_the_source() {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .open(&path)
-            .expect("DWB target");
+            .expect("");
         file.seek(SeekFrom::Start(
             reddb_engine::storage::pager_io::dwb_zone_offset(),
         ))
-        .expect("DWB offset");
-        file.write_all(&frame)
-            .expect("inject complete old DWB frame");
-        file.sync_all().expect("persist old recovery image");
+        .expect("");
+        file.write_all(&frame).expect("");
+        file.sync_all().expect("");
     }
-    let evidence = std::fs::read(&path).expect("stale DWB evidence");
+    let evidence = std::fs::read(&path).expect("");
     let error = match Pager::open(
         &path,
         PagerConfig {
@@ -381,13 +374,10 @@ fn complete_old_dwb_frame_is_rejected_before_changing_the_source() {
         },
     ) {
         Err(error) => error,
-        Ok(_) => panic!("read-only recovery accepted an old frame"),
+        Ok(_) => panic!(),
     };
-    assert!(
-        error.to_string().contains("DWB generation authority"),
-        "{error}"
-    );
-    assert!(std::fs::read(&path).expect("read-only source") == evidence);
+    assert!(error.to_string().contains("DWB generation authority"));
+    assert!(std::fs::read(&path).expect("") == evidence);
     assert_authoritative_read_rejected(&path, "generation");
 }
 

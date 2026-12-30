@@ -123,9 +123,6 @@ mod tests {
 
         let random_cost = base.correlated_io_cost(result_rows, heap_pages);
         let seq_cost = correlated.correlated_io_cost(result_rows, heap_pages);
-        assert!(
-            seq_cost < random_cost,
-            "correlated (seq) should be cheaper than uncorrelated (random): {seq_cost} vs {random_cost}"
-        );
+        assert!(seq_cost < random_cost);
     }
 }

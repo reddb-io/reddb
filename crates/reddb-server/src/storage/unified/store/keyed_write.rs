@@ -318,21 +318,21 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn strict_paged_keyed_writes_flush_pages_before_acknowledgement() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("paged.rdb");
         let store = UnifiedStore::open_with_config(
             &path,
             UnifiedStoreConfig::default().with_durability_mode(DurabilityMode::Strict),
         )
-        .expect("paged store");
+        .expect("");
         let previous = store
             .write_keyed_row("keys", row("original"), None, None)
-            .expect("insert");
-        assert_eq!(store.pager().expect("pager").dirty_page_count(), 0);
+            .expect("");
+        assert_eq!(store.pager().expect("").dirty_page_count(), 0);
         store
             .write_keyed_row("keys", row("replacement"), None, Some(previous))
-            .expect("replace");
-        assert_eq!(store.pager().expect("pager").dirty_page_count(), 0);
+            .expect("");
+        assert_eq!(store.pager().expect("").dirty_page_count(), 0);
     }
 
     #[test]
@@ -345,16 +345,16 @@ mod tests {
             )]));
             let previous = store
                 .write_keyed_row("keys", row("original"), Some(metadata.clone()), None)
-                .expect("seed");
-            let before = store.get("keys", previous).expect("previous");
-            let directory = tempfile::tempdir().expect("directory");
+                .expect("");
+            let before = store.get("keys", previous).expect("");
+            let directory = tempfile::tempdir().expect("");
             store.config.embedded_wal_path = Some(directory.path().to_path_buf());
             store.config.durability_mode = mode;
             assert!(store
                 .write_keyed_row("keys", row("replacement"), None, Some(previous))
                 .is_err());
             assert!(!UnifiedStore::deferred_store_wal_capture_active());
-            let restored = store.get("keys", previous).expect("restored previous");
+            let restored = store.get("keys", previous).expect("");
             assert_eq!(
                 restored.data.as_row().unwrap().get_field("value"),
                 before.data.as_row().unwrap().get_field("value")
@@ -369,38 +369,36 @@ mod tests {
                 .write_keyed_row("keys", row("retry"), None, Some(previous))
                 .is_err());
             let reloaded = UnifiedStore::load_from_bytes_with_config(
-                &store.to_binary_dump_bytes().expect("encode test snapshot"),
+                &store.to_binary_dump_bytes().expect(""),
                 UnifiedStoreConfig::default(),
             )
-            .expect("reload restored image");
+            .expect("");
             reloaded
                 .write_keyed_row("keys", row("retry"), None, Some(previous))
-                .expect("new session");
+                .expect("");
             assert_eq!(reloaded.get_collection("keys").unwrap().count(), 1);
         }
     }
 
     #[test]
     fn interrupted_keyed_staging_fences_writes_and_keeps_the_durable_original() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("interrupted.rdb");
-        crate::storage::EmbeddedRdbArtifact::create(&path).expect("artifact");
+        crate::storage::EmbeddedRdbArtifact::create(&path).expect("");
         let mut config = UnifiedStoreConfig::default();
         config.embedded_wal_path = Some(path.clone());
         config.durability_mode = DurabilityMode::Strict;
         let store = UnifiedStore::with_config(config);
         let previous = store
             .write_keyed_row("keys", row("original"), None, None)
-            .expect("seed");
+            .expect("");
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _publication = store.vault_publication_lock.lock();
-            let session = store.embedded_commit_session.get().expect("session");
+            let session = store.embedded_commit_session.get().expect("");
             let _capture = StoreWalCaptureGuard::begin(Some(session));
-            store
-                .insert_auto("keys", row("unpublished"))
-                .expect("stage new");
-            store.delete("keys", previous).expect("stage deletion");
-            panic!("injected interruption before WAL publication");
+            store.insert_auto("keys", row("unpublished")).expect("");
+            store.delete("keys", previous).expect("");
+            panic!();
         }));
         assert!(panic.is_err());
         assert!(!UnifiedStore::deferred_store_wal_capture_active());
@@ -409,15 +407,15 @@ mod tests {
             .is_err());
         assert!(crate::storage::EmbeddedRdbArtifact::write_snapshot(
             &path,
-            &store.to_binary_dump_bytes().expect("encode test snapshot")
+            &store.to_binary_dump_bytes().expect("")
         )
         .is_err());
-        let open = crate::storage::EmbeddedRdbArtifact::open(&path).expect("durable outcome");
+        let open = crate::storage::EmbeddedRdbArtifact::open(&path).expect("");
         let recovered = UnifiedStore::new();
-        for payload in crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&open).expect("wal") {
+        for payload in crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&open).expect("") {
             recovered
                 .apply_encoded_store_wal_action(&payload)
-                .expect("replay");
+                .expect("");
         }
         assert_eq!(recovered.get_collection("keys").unwrap().count(), 1);
         assert_eq!(
@@ -441,7 +439,7 @@ mod tests {
         )]));
         let previous = store
             .write_keyed_row("keys", row("original"), Some(metadata.clone()), None)
-            .expect("seed");
+            .expect("");
         {
             let _publication = store.vault_publication_lock.lock();
             let replacement_meta = Metadata::with_fields(HashMap::from([(
@@ -455,7 +453,7 @@ mod tests {
                     Some(replacement_meta),
                     Some(previous),
                 )
-                .expect("stage replacement");
+                .expect("");
             assert_ne!(staged.id, previous);
             assert!(staged.metadata_json.is_some());
             assert!(staged.rollback_before.is_some());
@@ -463,9 +461,9 @@ mod tests {
 
             store
                 .rollback_staged_keyed_row("keys", staged.id, staged.rollback_before.as_ref())
-                .expect("rollback staged keyed replacement");
+                .expect("");
         }
-        let restored = store.get("keys", previous).expect("previous restored");
+        let restored = store.get("keys", previous).expect("");
         assert_eq!(
             restored.data.as_row().unwrap().get_field("value"),
             Some(&Value::text("original"))

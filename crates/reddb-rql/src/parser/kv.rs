@@ -689,7 +689,7 @@ mod tests {
     use reddb_types::types::Value;
 
     fn parser(input: &str) -> Parser<'_> {
-        Parser::new(input).unwrap_or_else(|err| panic!("failed to lex {input:?}: {err:?}"))
+        Parser::new(input).unwrap_or_else(|err| panic!("{input:?} {err:?}"))
     }
 
     #[test]
@@ -738,7 +738,7 @@ mod tests {
             as_json,
         }) = p.parse_keyed_list(CollectionModel::KV).unwrap()
         else {
-            panic!("expected kv list");
+            panic!();
         };
         assert_eq!(model, CollectionModel::KV);
         assert_eq!(collection, "items");
@@ -751,7 +751,7 @@ mod tests {
         let QueryExpr::KvCommand(KvCommand::List { as_json, .. }) =
             p.parse_keyed_list(CollectionModel::KV).unwrap()
         else {
-            panic!("expected kv list");
+            panic!();
         };
         assert!(as_json);
 
@@ -764,7 +764,7 @@ mod tests {
             from_lsn,
         }) = p.parse_kv_watch(CollectionModel::VAULT).unwrap()
         else {
-            panic!("expected vault watch");
+            panic!();
         };
         assert_eq!(model, CollectionModel::VAULT);
         assert_eq!(collection, "secrets.env");
@@ -792,7 +792,7 @@ mod tests {
             ("", 1_000.0),
         ] {
             let mut p = parser(unit);
-            assert_eq!(p.parse_kv_duration_unit().unwrap(), expected, "{unit}");
+            assert_eq!(p.parse_kv_duration_unit().unwrap(), expected);
         }
     }
 
@@ -807,7 +807,7 @@ mod tests {
             "KV CAS key EXPECT NULL VALUE 1",
             "KV WATCH key FROM 7",
         ] {
-            assert!(parser(sql).parse_frontend_statement().is_err(), "{sql}");
+            assert!(parser(sql).parse_frontend_statement().is_err());
         }
         assert!(crate::sql::parse_frontend("VAULT UNSEAL secret.key FROM 7").is_err());
     }
@@ -826,7 +826,7 @@ mod tests {
             .unwrap()
             .into_query_expr()
         else {
-            panic!("expected kv cas");
+            panic!();
         };
         assert_eq!(model, CollectionModel::KV);
         assert_eq!(collection, "settings");
@@ -880,7 +880,7 @@ mod tests {
             "KV HISTORY secret.key",
             "KV PURGE secret.key",
         ] {
-            assert!(parser(sql).parse_frontend_statement().is_err(), "{sql}");
+            assert!(parser(sql).parse_frontend_statement().is_err());
         }
 
         assert!(matches!(

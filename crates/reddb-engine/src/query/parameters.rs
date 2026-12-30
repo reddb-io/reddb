@@ -1636,7 +1636,7 @@ mod tests {
     use reddb_rql::modes::parse_multi;
 
     fn parse(sql: &str) -> QueryExpr {
-        parse_multi(sql).expect("parse")
+        parse_multi(sql).expect("")
     }
 
     #[test]
@@ -1708,10 +1708,10 @@ mod tests {
         let q = parse("SELECT * FROM users WHERE id = $1");
         let bound = bind(&q, &[Value::Integer(42)]).unwrap();
         let QueryExpr::Table(t) = bound else {
-            panic!("expected Table");
+            panic!();
         };
         let Expr::BinaryOp { rhs, .. } = t.where_expr.unwrap() else {
-            panic!("expected BinaryOp");
+            panic!();
         };
         assert!(matches!(
             *rhs,
@@ -1728,17 +1728,17 @@ mod tests {
             "SELECT * FROM policy_rules WHERE policy_id IN (SELECT id FROM policies WHERE account_id = $2) AND id = $1",
         );
         let values = [Value::text("rule"), Value::text("account")];
-        let bound = bind(&query, &values).expect("bind outer and inner parameters");
+        let bound = bind(&query, &values).expect("");
         assert!(collect_indices(&bound).is_empty());
         let mut inspected_subquery = false;
         visit_query_expr(&bound, &mut |expr| {
             if let Expr::Subquery { query, .. } = expr {
                 inspected_subquery = true;
                 let QueryExpr::Table(table) = query.query.as_ref() else {
-                    panic!("expected a table subquery");
+                    panic!();
                 };
                 let Some(Expr::BinaryOp { rhs, .. }) = &table.where_expr else {
-                    panic!("expected an account predicate");
+                    panic!();
                 };
                 assert!(matches!(
                     rhs.as_ref(),
@@ -1762,7 +1762,7 @@ mod tests {
         let q = parse("SELECT * FROM users WHERE id = ?1 AND name = ?2");
         let bound = bind(&q, &[Value::Integer(42), Value::text("Alice")]).unwrap();
         let QueryExpr::Table(t) = bound else {
-            panic!("expected Table");
+            panic!();
         };
         let mut literals: Vec<Value> = Vec::new();
         visit_expr(&t.where_expr.unwrap(), &mut |e| {
@@ -1781,7 +1781,7 @@ mod tests {
         let q = parse("SELECT * FROM users WHERE name = $1 AND deleted = $2");
         let bound = bind(&q, &[Value::text("Alice"), Value::Null]).unwrap();
         let QueryExpr::Table(t) = bound else {
-            panic!("expected Table");
+            panic!();
         };
         let mut literals: Vec<Value> = Vec::new();
         visit_expr(&t.where_expr.unwrap(), &mut |e| {
@@ -1807,10 +1807,10 @@ mod tests {
             ..
         }) = bound
         else {
-            panic!("expected SearchCommand::Similar");
+            panic!();
         };
         assert_eq!(vector, vec![0.1f32, 0.2, 0.3]);
-        assert_eq!(vector_param, None, "vector_param must be cleared post-bind");
+        assert_eq!(vector_param, None);
         assert_eq!(collection, "embeddings");
         assert_eq!(limit, 5);
     }
@@ -1868,11 +1868,7 @@ mod tests {
         for (with_parameters, with_values, params) in cases {
             let bound = bind_search(with_parameters, &params).expect(with_parameters);
             let clean = |query: &QueryExpr| strip_spans(&format!("{query:?}"));
-            assert_eq!(
-                clean(&bound),
-                clean(&parse(with_values)),
-                "{with_parameters}"
-            );
+            assert_eq!(clean(&bound), clean(&parse(with_values)));
         }
     }
 
@@ -1888,7 +1884,7 @@ mod tests {
                     depth += i32::from(c == '{') - i32::from(c == '}');
                     (c == '}' && depth == 0).then_some(at + i + 1)
                 })
-                .expect("a span ends");
+                .expect("");
             rest = &rest[end..];
         }
         out + rest
@@ -1962,7 +1958,7 @@ mod tests {
             ),
         ] {
             let error = bind_search(sql, &params).expect_err(sql).to_string();
-            assert!(error.contains(message), "{sql}: {error}");
+            assert!(error.contains(message));
         }
         assert!(parse_multi("VECTOR SEARCH v SIMILAR TO $1 WHERE a = ?").is_err());
         let twice = parse("VECTOR SEARCH v SIMILAR TO [0.5] WHERE a = $1 WHERE b = 2");
@@ -1980,10 +1976,10 @@ mod tests {
             ..
         }) = bound
         else {
-            panic!("expected SearchCommand::Similar");
+            panic!();
         };
         assert_eq!(limit, 25);
-        assert_eq!(limit_param, None, "limit_param must be cleared post-bind");
+        assert_eq!(limit_param, None);
         assert_eq!(min_score_param, None);
     }
 
@@ -1992,7 +1988,7 @@ mod tests {
         let q = parse("SELECT * FROM t LIMIT $1 OFFSET $2");
         let QueryExpr::Table(bound) = bind(&q, &[Value::Float(5.0), Value::Float(2.0)]).unwrap()
         else {
-            panic!("expected a table query");
+            panic!();
         };
         assert_eq!((bound.limit, bound.offset), (Some(5), Some(2)));
         assert!(bind(&q, &[Value::Float(5.5), Value::Integer(0)]).is_err());
@@ -2013,7 +2009,7 @@ mod tests {
             ..
         }) = bound
         else {
-            panic!("expected SearchCommand::Similar");
+            panic!();
         };
         assert!((min_score - 0.42_f32).abs() < 1e-6);
         assert_eq!(min_score_param, None);
@@ -2041,7 +2037,7 @@ mod tests {
             ..
         }) = bound
         else {
-            panic!("expected SearchCommand::Similar");
+            panic!();
         };
         assert_eq!(vector, vec![0.1_f32, 0.2]);
         assert_eq!(limit, 7);
@@ -2056,7 +2052,7 @@ mod tests {
         let q = parse("ASK $1 USING openai LIMIT 1");
         let bound = bind(&q, &[Value::text("why did incident FDD-12313 fail?")]).unwrap();
         let QueryExpr::Ask(ask) = bound else {
-            panic!("expected Ask");
+            panic!();
         };
         assert_eq!(ask.question, "why did incident FDD-12313 fail?");
         assert_eq!(ask.question_param, None);
@@ -2080,16 +2076,13 @@ mod tests {
     fn bind_search_similar_limit_rejects_non_integer() {
         let q = parse("SEARCH SIMILAR [0.1] COLLECTION e LIMIT $1");
         let err = bind(&q, &[Value::text("five")]).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                UserParamError::TypeMismatch {
-                    slot: "SEARCH SIMILAR LIMIT parameter",
-                    got: "text"
-                }
-            ),
-            "got {err:?}"
-        );
+        assert!(matches!(
+            err,
+            UserParamError::TypeMismatch {
+                slot: "SEARCH SIMILAR LIMIT parameter",
+                got: "text"
+            }
+        ));
     }
 
     #[test]
@@ -2130,16 +2123,13 @@ mod tests {
     fn bind_search_similar_rejects_non_vector_param() {
         let q = parse("SEARCH SIMILAR $1 COLLECTION embeddings");
         let err = bind(&q, &[Value::Integer(42)]).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                UserParamError::TypeMismatch {
-                    slot: "SEARCH SIMILAR vector parameter",
-                    got: "integer"
-                }
-            ),
-            "got {err:?}"
-        );
+        assert!(matches!(
+            err,
+            UserParamError::TypeMismatch {
+                slot: "SEARCH SIMILAR vector parameter",
+                got: "integer"
+            }
+        ));
     }
 
     #[test]
@@ -2147,7 +2137,7 @@ mod tests {
         let q = parse("SEARCH SIMILAR $1 COLLECTION embeddings");
         let bound = bind(&q, &[Value::Vector(vec![])]).unwrap();
         let QueryExpr::SearchCommand(SearchCommand::Similar { vector, .. }) = bound else {
-            panic!("expected SearchCommand::Similar");
+            panic!();
         };
         assert!(vector.is_empty());
     }
@@ -2174,7 +2164,7 @@ mod tests {
         ];
         let bound = bind_parameters(&q, &params).unwrap();
         let QueryExpr::Insert(insert) = bound else {
-            panic!("expected Insert");
+            panic!();
         };
         assert_eq!(insert.values, vec![params]);
     }
@@ -2184,7 +2174,7 @@ mod tests {
         let q = parse("SELECT * FROM users WHERE id = $1 OR manager_id = $1");
         let bound = bind_parameters(&q, &[Value::Integer(7)]).unwrap();
         let QueryExpr::Table(table) = bound else {
-            panic!("expected Table");
+            panic!();
         };
         assert!(table.where_expr.is_some());
         assert_eq!(
@@ -2201,10 +2191,10 @@ mod tests {
             limit, limit_param, ..
         }) = bound
         else {
-            panic!("expected SearchCommand::Hybrid");
+            panic!();
         };
         assert_eq!(limit, 30);
-        assert_eq!(limit_param, None, "limit_param must be cleared post-bind");
+        assert_eq!(limit_param, None);
     }
 
     #[test]
@@ -2215,7 +2205,7 @@ mod tests {
             limit, limit_param, ..
         }) = bound
         else {
-            panic!("expected SearchCommand::Hybrid");
+            panic!();
         };
         assert_eq!(limit, 7);
         assert_eq!(limit_param, None);
@@ -2225,16 +2215,13 @@ mod tests {
     fn bind_search_hybrid_limit_rejects_non_integer() {
         let q = parse("SEARCH HYBRID TEXT 'q' COLLECTION svc LIMIT $1");
         let err = bind(&q, &[Value::text("five")]).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                UserParamError::TypeMismatch {
-                    slot: "SEARCH HYBRID LIMIT parameter",
-                    got: "text"
-                }
-            ),
-            "got {err:?}"
-        );
+        assert!(matches!(
+            err,
+            UserParamError::TypeMismatch {
+                slot: "SEARCH HYBRID LIMIT parameter",
+                got: "text"
+            }
+        ));
     }
 
     #[test]
@@ -2257,10 +2244,10 @@ mod tests {
         let bound = bind(&q, &[Value::Integer(7)]).unwrap();
         let QueryExpr::SearchCommand(SearchCommand::SpatialNearest { k, k_param, .. }) = bound
         else {
-            panic!("expected SpatialNearest");
+            panic!();
         };
         assert_eq!(k, 7);
-        assert_eq!(k_param, None, "k_param must be cleared post-bind");
+        assert_eq!(k_param, None);
     }
 
     #[test]
@@ -2294,7 +2281,7 @@ mod tests {
     #[test]
     fn bind_search_text_query_param() {
         let q = parse("SEARCH TEXT $1 COLLECTION docs LIMIT 50");
-        let bound = bind(&q, &[Value::text("reddb")]).expect("bind SEARCH TEXT $1");
+        let bound = bind(&q, &[Value::text("reddb")]).expect("");
         let QueryExpr::SearchCommand(SearchCommand::Text {
             query,
             collection,
@@ -2304,20 +2291,19 @@ mod tests {
             ..
         }) = bound
         else {
-            panic!("expected SearchCommand::Text");
+            panic!();
         };
         assert_eq!(query, "reddb");
         assert_eq!(collection.as_deref(), Some("docs"));
         assert_eq!(limit, 50);
-        assert_eq!(query_param, None, "query_param must be cleared post-bind");
+        assert_eq!(query_param, None);
         assert_eq!(limit_param, None);
     }
 
     #[test]
     fn bind_search_text_query_and_limit_params() {
         let q = parse("SEARCH TEXT $1 COLLECTION docs LIMIT $2");
-        let bound = bind(&q, &[Value::text("passport renewal"), Value::Integer(25)])
-            .expect("bind SEARCH TEXT $1 LIMIT $2");
+        let bound = bind(&q, &[Value::text("passport renewal"), Value::Integer(25)]).expect("");
         let QueryExpr::SearchCommand(SearchCommand::Text {
             query,
             limit,
@@ -2326,7 +2312,7 @@ mod tests {
             ..
         }) = bound
         else {
-            panic!("expected SearchCommand::Text");
+            panic!();
         };
         assert_eq!(query, "passport renewal");
         assert_eq!(limit, 25);
@@ -2355,10 +2341,10 @@ mod tests {
             limit, limit_param, ..
         }) = bound
         else {
-            panic!("expected SearchCommand::Text");
+            panic!();
         };
         assert_eq!(limit, 15);
-        assert_eq!(limit_param, None, "limit_param must be cleared post-bind");
+        assert_eq!(limit_param, None);
     }
 
     #[test]
@@ -2395,10 +2381,10 @@ mod tests {
             limit, limit_param, ..
         }) = bound
         else {
-            panic!("expected SearchCommand::Multimodal");
+            panic!();
         };
         assert_eq!(limit, 40);
-        assert_eq!(limit_param, None, "limit_param must be cleared post-bind");
+        assert_eq!(limit_param, None);
     }
 
     #[test]
@@ -2435,10 +2421,10 @@ mod tests {
             limit, limit_param, ..
         }) = bound
         else {
-            panic!("expected SearchCommand::Index");
+            panic!();
         };
         assert_eq!(limit, 50);
-        assert_eq!(limit_param, None, "limit_param must be cleared post-bind");
+        assert_eq!(limit_param, None);
     }
 
     #[test]
@@ -2475,10 +2461,10 @@ mod tests {
             limit, limit_param, ..
         }) = bound
         else {
-            panic!("expected SearchCommand::Context");
+            panic!();
         };
         assert_eq!(limit, 60);
-        assert_eq!(limit_param, None, "limit_param must be cleared post-bind");
+        assert_eq!(limit_param, None);
     }
 
     #[test]
@@ -2517,10 +2503,10 @@ mod tests {
             limit, limit_param, ..
         }) = bound
         else {
-            panic!("expected SearchCommand::SpatialRadius");
+            panic!();
         };
         assert_eq!(limit, 50);
-        assert_eq!(limit_param, None, "limit_param must be cleared post-bind");
+        assert_eq!(limit_param, None);
     }
 
     #[test]
@@ -2562,10 +2548,10 @@ mod tests {
             limit, limit_param, ..
         }) = bound
         else {
-            panic!("expected SearchCommand::SpatialBbox");
+            panic!();
         };
         assert_eq!(limit, 50);
-        assert_eq!(limit_param, None, "limit_param must be cleared post-bind");
+        assert_eq!(limit_param, None);
     }
 
     #[test]
@@ -2610,11 +2596,11 @@ mod tests {
             ..
         }) = bound
         else {
-            panic!("expected SearchCommand::Similar");
+            panic!();
         };
         assert!(vector.is_empty());
         assert_eq!(text.as_deref(), Some("find vulnerabilities"));
-        assert_eq!(text_param, None, "text_param must be cleared post-bind");
+        assert_eq!(text_param, None);
         assert_eq!(collection, "docs");
         assert_eq!(limit, 5);
         assert_eq!(provider.as_deref(), Some("openai"));
@@ -2624,16 +2610,13 @@ mod tests {
     fn bind_search_similar_text_rejects_non_text() {
         let q = parse("SEARCH SIMILAR TEXT $1 COLLECTION docs");
         let err = bind(&q, &[Value::Integer(42)]).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                UserParamError::TypeMismatch {
-                    slot: "SEARCH SIMILAR TEXT parameter",
-                    got: "integer"
-                }
-            ),
-            "got {err:?}"
-        );
+        assert!(matches!(
+            err,
+            UserParamError::TypeMismatch {
+                slot: "SEARCH SIMILAR TEXT parameter",
+                got: "integer"
+            }
+        ));
     }
 
     #[test]
@@ -2648,7 +2631,7 @@ mod tests {
             ..
         }) = bound
         else {
-            panic!("expected SearchCommand::Similar");
+            panic!();
         };
         assert_eq!(text.as_deref(), Some("hello"));
         assert_eq!(text_param, None);
@@ -2662,7 +2645,7 @@ mod tests {
         let vec = Value::Vector(vec![0.1, 0.2, 0.3]);
         let bound = bind(&q, &[vec.clone(), Value::text("doc text")]).unwrap();
         let QueryExpr::Insert(insert) = bound else {
-            panic!("expected Insert");
+            panic!();
         };
         assert_eq!(insert.values.len(), 1);
         assert_eq!(insert.values[0].len(), 2);
@@ -2694,16 +2677,16 @@ mod tests {
                 Value::text("Grace"),
             ],
         )
-        .expect("all INSERT conflict parameters should bind");
+        .expect("");
         let QueryExpr::Insert(insert) = bound else {
-            panic!("expected insert");
+            panic!();
         };
         let Some(reddb_rql::ast::OnConflictClause {
             action: reddb_rql::ast::OnConflictAction::DoUpdate { assignments, .. },
             ..
         }) = insert.on_conflict
         else {
-            panic!("expected conflict update");
+            panic!();
         };
 
         assert!(matches!(
@@ -2739,7 +2722,7 @@ mod tests {
         )
         .unwrap();
         let QueryExpr::Update(update) = bound else {
-            panic!("expected Update");
+            panic!();
         };
         assert_eq!(update.assignments.len(), 2);
         assert!(matches!(update.assignments[0].1, Value::Integer(31)));
@@ -2753,7 +2736,7 @@ mod tests {
         let q = parse("DELETE FROM users WHERE active = $1");
         let bound = bind(&q, &[Value::Boolean(false)]).unwrap();
         let QueryExpr::Delete(delete) = bound else {
-            panic!("expected Delete");
+            panic!();
         };
         assert!(delete.where_expr.is_some());
         assert!(delete.filter.is_some());
@@ -2764,10 +2747,10 @@ mod tests {
         let q = parse("SELECT * FROM users LIMIT $1");
         let bound = bind(&q, &[Value::Integer(7)]).unwrap();
         let QueryExpr::Table(t) = bound else {
-            panic!("expected Table");
+            panic!();
         };
         assert_eq!(t.limit, Some(7));
-        assert_eq!(t.limit_param, None, "limit_param must be cleared post-bind");
+        assert_eq!(t.limit_param, None);
         assert_eq!(t.offset, None);
         assert_eq!(t.offset_param, None);
     }
@@ -2777,7 +2760,7 @@ mod tests {
         let q = parse("SELECT * FROM users LIMIT 10 OFFSET $1");
         let bound = bind(&q, &[Value::Integer(20)]).unwrap();
         let QueryExpr::Table(t) = bound else {
-            panic!("expected Table");
+            panic!();
         };
         assert_eq!(t.limit, Some(10));
         assert_eq!(t.offset, Some(20));
@@ -2793,7 +2776,7 @@ mod tests {
         )
         .unwrap();
         let QueryExpr::Table(t) = bound else {
-            panic!("expected Table");
+            panic!();
         };
         assert_eq!(t.limit, Some(10));
         assert_eq!(t.offset, Some(20));
@@ -2807,7 +2790,7 @@ mod tests {
         let q = parse("SELECT * FROM users LIMIT 10 OFFSET $1");
         let bound = bind(&q, &[Value::Integer(0)]).unwrap();
         let QueryExpr::Table(t) = bound else {
-            panic!("expected Table");
+            panic!();
         };
         assert_eq!(t.offset, Some(0));
     }
@@ -2816,52 +2799,43 @@ mod tests {
     fn bind_select_limit_accepts_zero_and_rejects_negative() {
         let q = parse("SELECT * FROM users LIMIT $1");
         let QueryExpr::Table(bound) = bind(&q, &[Value::Integer(0)]).unwrap() else {
-            panic!("expected a table query");
+            panic!();
         };
         assert_eq!(bound.limit, Some(0));
         let err = bind(&q, &[Value::Integer(-1)]).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                UserParamError::TypeMismatch {
-                    slot: "SELECT LIMIT parameter (must be >= 0)",
-                    ..
-                }
-            ),
-            "got {err:?}"
-        );
+        assert!(matches!(
+            err,
+            UserParamError::TypeMismatch {
+                slot: "SELECT LIMIT parameter (must be >= 0)",
+                ..
+            }
+        ));
     }
 
     #[test]
     fn bind_select_limit_rejects_non_integer() {
         let q = parse("SELECT * FROM users LIMIT $1");
         let err = bind(&q, &[Value::text("ten")]).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                UserParamError::TypeMismatch {
-                    slot: "SELECT LIMIT parameter",
-                    got: "text"
-                }
-            ),
-            "got {err:?}"
-        );
+        assert!(matches!(
+            err,
+            UserParamError::TypeMismatch {
+                slot: "SELECT LIMIT parameter",
+                got: "text"
+            }
+        ));
     }
 
     #[test]
     fn bind_select_offset_rejects_negative() {
         let q = parse("SELECT * FROM users LIMIT 10 OFFSET $1");
         let err = bind(&q, &[Value::Integer(-1)]).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                UserParamError::TypeMismatch {
-                    slot: "SELECT OFFSET parameter (must be >= 0)",
-                    ..
-                }
-            ),
-            "got {err:?}"
-        );
+        assert!(matches!(
+            err,
+            UserParamError::TypeMismatch {
+                slot: "SELECT OFFSET parameter (must be >= 0)",
+                ..
+            }
+        ));
     }
 
     #[test]

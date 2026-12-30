@@ -472,11 +472,7 @@ mod tests {
             reg.append(t("acme"), "orders", None, "x", i).unwrap();
         }
         assert_eq!(reg.save_offset(&t("acme"), "orders", "c1", 3).unwrap(), 3);
-        assert_eq!(
-            reg.save_offset(&t("acme"), "orders", "c1", 1).unwrap(),
-            3,
-            "stale save must not rewind",
-        );
+        assert_eq!(reg.save_offset(&t("acme"), "orders", "c1", 1).unwrap(), 3);
         assert_eq!(reg.save_offset(&t("acme"), "orders", "c1", 3).unwrap(), 3,);
         assert_eq!(reg.save_offset(&t("acme"), "orders", "c1", 5).unwrap(), 5,);
         assert_eq!(reg.get_offset(&t("acme"), "orders", "c1").unwrap(), 5);
@@ -511,10 +507,7 @@ mod tests {
         reg.append(t("acme"), "orders", None, "acme-only", 0)
             .unwrap();
         let globex_events = reg.read_since(&t("globex"), "orders", 0, 100).unwrap();
-        assert!(
-            globex_events.is_empty(),
-            "globex must not see acme's events"
-        );
+        assert!(globex_events.is_empty());
         assert_eq!(reg.list_streams(&t("acme")).len(), 1);
         assert_eq!(reg.list_streams(&t("globex")).len(), 1);
     }
@@ -565,7 +558,7 @@ mod tests {
         let events = reg.read_since(&t("acme"), "orders", 0, 100).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].payload, "fresh");
-        assert_eq!(events[0].offset, 3, "retention must not rewrite offsets");
+        assert_eq!(events[0].offset, 3);
     }
 
     #[test]
@@ -597,11 +590,11 @@ mod tests {
             .unwrap();
         let offset = reg
             .append_authorized(Some("acme"), t("acme"), "orders", None, "x", false, 0)
-            .expect("same-tenant append must succeed without cross-tenant cap");
+            .expect("");
         assert_eq!(offset, 1);
 
         reg.read_since_authorized(Some("acme"), t("acme"), "orders", 0, 100, false)
-            .expect("same-tenant read must succeed without cross-tenant cap");
+            .expect("");
     }
 
     #[test]
@@ -622,7 +615,7 @@ mod tests {
                 assert_eq!(target, t("globex"));
                 assert_eq!(stream, "orders");
             }
-            other => panic!("unexpected error: {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -652,7 +645,7 @@ mod tests {
                 true,
                 0,
             )
-            .expect("append with cross-tenant cap must succeed");
+            .expect("");
         assert_eq!(offset, 1);
     }
 
@@ -675,7 +668,7 @@ mod tests {
         assert!(matches!(err, StreamError::CrossTenantDenied { .. }));
         let offset = reg
             .append_authorized(None, StreamScope::Global, "platform", None, "ok", false, 0)
-            .expect("platform principal targeting global is same-scope");
+            .expect("");
         assert_eq!(offset, 1);
     }
 

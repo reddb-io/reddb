@@ -560,7 +560,7 @@ pub(crate) mod tests {
         let clock = ManualClock::new();
         let limiter = LoginRateLimiter::with_clock(config((3, 0.5), (0, 0.0)), clock.clone());
         for _ in 0..3 {
-            limiter.check("svc", ip(1)).expect("within burst");
+            limiter.check("svc", ip(1)).expect("");
         }
         let refused = limiter.check("svc", ip(1)).expect_err("burst exhausted");
         assert_eq!(refused.scope, LoginRateScope::Principal);
@@ -582,7 +582,7 @@ pub(crate) mod tests {
             assert!(limiter.check("svc", None).is_err());
         }
         clock.advance(Duration::from_secs(1));
-        limiter.check("svc", None).expect("one token refilled");
+        limiter.check("svc", None).expect("");
         assert!(limiter.check("svc", None).is_err());
         clock.advance(Duration::from_secs(60));
         limiter.check("svc", None).unwrap();
@@ -599,12 +599,8 @@ pub(crate) mod tests {
         let refused = limiter.check("c", ip(1)).expect_err("source 1 exhausted");
         assert_eq!(refused.scope, LoginRateScope::Source);
         assert_eq!(refused.retry_after_secs, 1);
-        limiter
-            .check("c", ip(2))
-            .expect("source 2 has its own bucket");
-        limiter
-            .check("a", ip(2))
-            .expect("source 2 has its own bucket");
+        limiter.check("c", ip(2)).expect("");
+        limiter.check("a", ip(2)).expect("");
         assert_eq!(limiter.rejected_total(LoginRateScope::Source), 1);
         assert_eq!(limiter.rejected_total(LoginRateScope::Principal), 0);
     }
@@ -618,9 +614,7 @@ pub(crate) mod tests {
             limiter.check("bob", ip(1)).unwrap_err().scope,
             LoginRateScope::Source
         );
-        limiter
-            .check("bob", ip(2))
-            .expect("bob's principal token unspent");
+        limiter.check("bob", ip(2)).expect("");
         assert_eq!(
             limiter.check("alice", ip(3)).unwrap_err().scope,
             LoginRateScope::Principal
@@ -665,7 +659,7 @@ pub(crate) mod tests {
         limiter.reconfigure(config((100, 0.5), (0, 0.0)));
         assert!(limiter.check("svc", None).is_err());
         clock.advance(Duration::from_secs(2));
-        limiter.check("svc", None).expect("refilled at 0.5/s");
+        limiter.check("svc", None).expect("");
         limiter.reconfigure(config((1, 0.5), (0, 0.0)));
         clock.advance(Duration::from_secs(600));
         limiter.check("svc", None).unwrap();
@@ -709,10 +703,7 @@ pub(crate) mod tests {
                 admitted += 1;
             }
         }
-        assert_eq!(
-            admitted, 1,
-            "only the first attempt passes the source bucket"
-        );
+        assert_eq!(admitted, 1);
         assert_eq!(limiter.tracked_keys(LoginRateScope::Principal), 1);
         assert_eq!(std::mem::size_of::<PrincipalKey>(), 16);
     }
@@ -755,7 +746,7 @@ pub(crate) mod tests {
         );
         limiter
             .check("x", Some(IpAddr::V6(Ipv6Addr::from(base + (1u128 << 64)))))
-            .expect("the next /64 has its own bucket");
+            .expect("");
 
         limiter.check("x", ip(9)).unwrap();
         let mapped = Ipv4Addr::new(10, 0, 0, 9).to_ipv6_mapped();

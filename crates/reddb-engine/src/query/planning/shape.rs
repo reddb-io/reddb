@@ -1871,14 +1871,14 @@ mod tests {
         .unwrap();
 
         let QueryExpr::Table(bound_table) = rebound else {
-            panic!("expected table query");
+            panic!();
         };
         match bound_table.where_expr.unwrap() {
             Expr::BinaryOp { rhs, .. } => match *rhs {
                 Expr::Literal { value, .. } => assert_eq!(value, Value::Integer(42)),
-                other => panic!("expected rebound literal, got {other:?}"),
+                other => panic!("{other:?}"),
             },
-            other => panic!("expected binary op, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -1887,7 +1887,7 @@ mod tests {
         let query = parse_multi("SELECT $1").unwrap();
         let rebound = bind_user_param_query(&query, &[Value::Integer(42)]).unwrap();
         let QueryExpr::Table(bound_table) = rebound else {
-            panic!("expected table query");
+            panic!();
         };
         assert_eq!(
             bound_table.columns,
@@ -1898,16 +1898,16 @@ mod tests {
     #[test]
     fn folded_negative_literals_preserve_sign_on_rebind() {
         let update = parse_multi("UPDATE ledger SET delta = -5 WHERE amount = -10").unwrap();
-        let prepared = parameterize_query_expr(&update).expect("parameterize update");
+        let prepared = parameterize_query_expr(&update).expect("");
         assert_eq!(prepared.parameter_count, 2);
         let rebound = bind_parameterized_query(
             &prepared.shape,
             &[Value::Integer(9), Value::Integer(25)],
             prepared.parameter_count,
         )
-        .expect("rebind update");
+        .expect("");
         let QueryExpr::Update(bound) = rebound else {
-            panic!("expected update query");
+            panic!();
         };
         assert_eq!(
             bound.assignments,

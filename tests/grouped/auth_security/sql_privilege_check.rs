@@ -90,10 +90,7 @@ fn ungranted_user_gets_permission_denied() {
     )
     .unwrap_err();
     let s = format!("{err}");
-    assert!(
-        s.contains("permission denied"),
-        "expected permission denied, got {s}"
-    );
+    assert!(s.contains("permission denied"));
 }
 
 #[test]
@@ -169,7 +166,7 @@ fn revoke_invalidates_cache() {
         .check_grant(&ctx_alice, Action::Select, &r)
         .unwrap_err();
     let s = format!("{err}");
-    assert!(s.contains("permission denied"), "expected denial, got {s}");
+    assert!(s.contains("permission denied"));
 }
 
 #[test]

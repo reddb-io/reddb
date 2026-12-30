@@ -9,39 +9,30 @@ use reddb_mcu::{
 };
 
 fn assert_required_capabilities(path: &std::path::Path) {
-    let bytes = std::fs::read(path).expect("read MCU database");
+    let bytes = std::fs::read(path).expect("");
     for copy_index in 0..PAGED_SUPERBLOCK_SLOT_COUNT {
         let start = copy_index * PAGED_SUPERBLOCK_SLOT_SIZE;
         let slot = &bytes[start..start + PAGED_SUPERBLOCK_SLOT_SIZE];
-        assert!(
-            paged_superblock_slot_generation(slot, copy_index).is_some(),
-            "superblock copy {copy_index} must be valid"
-        );
-        let header = decode_published_database_header(slot).expect("decode MCU superblock");
+        assert!(paged_superblock_slot_generation(slot, copy_index).is_some());
+        let header = decode_published_database_header(slot).expect("");
         let expected = FILE_CAPABILITY_COMPACT_VALUES | FILE_CAPABILITY_TEMPERATURE;
-        assert_eq!(
-            header.required_capabilities & expected,
-            expected,
-            "superblock copy {copy_index} must require both the dictionary and temperature codecs"
-        );
+        assert_eq!(header.required_capabilities & expected, expected);
     }
 }
 
 #[test]
 fn package_uses_canonical_sql_and_rdb() {
-    let directory = tempfile::tempdir().expect("temporary package database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("mcu.rdb");
-    let file = StdVfs
-        .open(&path, OpenMode::create_keep())
-        .expect("create file");
-    let mut database = Database::create(file).expect("create paged database");
+    let file = StdVfs.open(&path, OpenMode::create_keep()).expect("");
+    let mut database = Database::create(file).expect("");
     assert_eq!(database.cache_pages(), PICO_2.cache_pages);
     database
         .query(
             "CREATE TABLE samples (observed BIGINT NOT NULL, value TEMPERATURE NOT NULL)",
             1_000,
         )
-        .expect("canonical DDL");
+        .expect("");
     assert_required_capabilities(&path);
     database
         .query(
@@ -51,42 +42,34 @@ fn package_uses_canonical_sql_and_rdb() {
              (3, CAST('293.15 K' AS TEMPERATURE))",
             2_000,
         )
-        .expect("canonical INSERT");
+        .expect("");
     drop(database.into_inner());
     assert_required_capabilities(&path);
 
-    let file = StdVfs
-        .open(&path, OpenMode::create_keep())
-        .expect("reopen file");
-    let database = Database::open(file).expect("recover canonical .rdb");
+    let file = StdVfs.open(&path, OpenMode::create_keep()).expect("");
+    let database = Database::open(file).expect("");
     let mut rows = Vec::new();
     let summary = database
         .query_stream("SELECT observed, value FROM samples", &[], &mut |row| {
             rows.push(row.to_vec());
             Ok(true)
         })
-        .expect("canonical streaming SELECT");
+        .expect("");
     assert_eq!(summary.rows, 3);
     assert_eq!(
         rows,
         [
             vec![
                 Value::BigInt(1),
-                Value::Temperature(
-                    Temperature::new(20, 0, TemperatureUnit::Celsius).expect("celsius")
-                )
+                Value::Temperature(Temperature::new(20, 0, TemperatureUnit::Celsius).expect(""))
             ],
             vec![
                 Value::BigInt(2),
-                Value::Temperature(
-                    Temperature::new(68, 0, TemperatureUnit::Fahrenheit).expect("fahrenheit")
-                )
+                Value::Temperature(Temperature::new(68, 0, TemperatureUnit::Fahrenheit).expect(""))
             ],
             vec![
                 Value::BigInt(3),
-                Value::Temperature(
-                    Temperature::new(29_315, 2, TemperatureUnit::Kelvin).expect("kelvin")
-                )
+                Value::Temperature(Temperature::new(29_315, 2, TemperatureUnit::Kelvin).expect(""))
             ],
         ]
     );

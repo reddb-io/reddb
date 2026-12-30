@@ -36,7 +36,7 @@ fn find_row<'a>(result: &'a RuntimeQueryResult, name: &str) -> Option<&'a Unifie
 fn text(row: &UnifiedRecord, column: &str) -> String {
     match row.get(column) {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text column `{column}`, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -44,7 +44,7 @@ fn uint(row: &UnifiedRecord, column: &str) -> u64 {
     match row.get(column) {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected unsigned column `{column}`, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -52,7 +52,7 @@ fn message_id_of(result: &RuntimeQueryResult) -> String {
     match result.result.records[0].get("message_id") {
         Some(Value::Text(value)) => value.to_string(),
         Some(Value::UnsignedInteger(value)) => value.to_string(),
-        other => panic!("unexpected message_id: {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -87,16 +87,13 @@ fn red_queues_exposes_queue_shaped_columns() {
     .collect();
     let actual: std::collections::HashSet<&str> =
         result.result.columns.iter().map(String::as_str).collect();
-    assert_eq!(
-        actual, expected,
-        "red.queues column set must match the slice 8 contract"
-    );
-    let jobs = find_row(&result, &jobs_name).expect("jobs row should be present");
+    assert_eq!(actual, expected);
+    let jobs = find_row(&result, &jobs_name).expect("");
     assert_eq!(text(jobs, "mode"), "WORK");
     assert!(matches!(jobs.get("dlq_target"), Some(Value::Null)));
-    let broadcasts = find_row(&result, &broadcasts_name).expect("broadcasts row");
+    let broadcasts = find_row(&result, &broadcasts_name).expect("");
     assert_eq!(text(broadcasts, "mode"), "FANOUT");
-    let tasks = find_row(&result, &tasks_name).expect("tasks row");
+    let tasks = find_row(&result, &tasks_name).expect("");
     assert_eq!(text(tasks, "dlq_target"), failed_tasks_name);
 }
 
@@ -114,22 +111,19 @@ fn show_queues_desugar_repointed_and_hides_internal_dlq() {
     let visible = exec(&rt, "SHOW QUEUES");
     assert!(
         find_row(&visible, &tasks_name).is_some(),
-        "user-declared queue must be visible: {:?}",
+        "{:?}",
         rows(&visible)
     );
     assert!(
         find_row(&visible, &failed_tasks_name).is_none(),
-        "DLQ-target queue must be hidden by default: {:?}",
+        "{:?}",
         rows(&visible)
     );
     let with_internal = exec(&rt, "SHOW QUEUES INCLUDING INTERNAL");
-    assert!(
-        find_row(&with_internal, &tasks_name).is_some(),
-        "user queue must still be present"
-    );
+    assert!(find_row(&with_internal, &tasks_name).is_some());
     assert!(
         find_row(&with_internal, &failed_tasks_name).is_some(),
-        "INCLUDING INTERNAL must surface the DLQ target: {:?}",
+        "{:?}",
         rows(&with_internal)
     );
 }
@@ -151,7 +145,7 @@ fn total_pending_and_oldest_age_reflect_live_meta_state() {
         &rt,
         &format!("SELECT * FROM red.queues WHERE name = '{jobs_name}'"),
     );
-    let row = find_row(&initial, &jobs_name).expect("jobs row");
+    let row = find_row(&initial, &jobs_name).expect("");
     assert_eq!(uint(row, "total_pending"), 0);
     assert!(matches!(row.get("oldest_pending_age"), Some(Value::Null)));
     exec(&rt, &format!("QUEUE PUSH {jobs_name} 'first-job'"));
@@ -159,30 +153,18 @@ fn total_pending_and_oldest_age_reflect_live_meta_state() {
         &rt,
         &format!("QUEUE READ {jobs_name} GROUP {workers_name} CONSUMER {worker_name} COUNT 1"),
     );
-    assert_eq!(
-        read.result.records.len(),
-        1,
-        "read should deliver one message"
-    );
+    assert_eq!(read.result.records.len(), 1);
 
     let after = exec(
         &rt,
         &format!("SELECT * FROM red.queues WHERE name = '{jobs_name}'"),
     );
-    let row = find_row(&after, &jobs_name).expect("jobs row after read");
-    assert_eq!(
-        uint(row, "total_pending"),
-        1,
-        "one delivery should be pending after READ"
-    );
-    assert!(
-        matches!(
-            row.get("oldest_pending_age"),
-            Some(Value::UnsignedInteger(_))
-        ),
-        "oldest_pending_age must be populated when pending > 0, got {:?}",
-        row.get("oldest_pending_age")
-    );
+    let row = find_row(&after, &jobs_name).expect("");
+    assert_eq!(uint(row, "total_pending"), 1);
+    assert!(matches!(
+        row.get("oldest_pending_age"),
+        Some(Value::UnsignedInteger(_))
+    ));
 }
 
 #[test]
@@ -195,18 +177,12 @@ fn show_queues_response_uses_red_queues_column_set() {
     let result = exec(&rt, "SHOW QUEUES");
     let cols: std::collections::HashSet<&str> =
         result.result.columns.iter().map(String::as_str).collect();
-    assert!(cols.contains("mode"), "must include `mode`");
-    assert!(cols.contains("depth"), "must include `depth`");
-    assert!(cols.contains("dlq_target"), "must include `dlq_target`");
-    assert!(
-        !cols.contains("schema_mode"),
-        "`schema_mode` is a red.collections column and must not leak"
-    );
-    assert!(
-        !cols.contains("vector_dimension"),
-        "`vector_dimension` is a red.collections column and must not leak"
-    );
-    let jobs = find_row(&result, &jobs_name).expect("jobs row in SHOW QUEUES");
+    assert!(cols.contains("mode"));
+    assert!(cols.contains("depth"));
+    assert!(cols.contains("dlq_target"));
+    assert!(!cols.contains("schema_mode"));
+    assert!(!cols.contains("vector_dimension"));
+    let jobs = find_row(&result, &jobs_name).expect("");
     assert_eq!(text(jobs, "mode"), "WORK");
     let _ = message_id_of;
 }

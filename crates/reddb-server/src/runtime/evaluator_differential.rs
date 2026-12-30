@@ -72,16 +72,11 @@ impl Case {
 fn evaluator_divergence_matrix_matches_v1_report() {
     let produced = render_matrix();
     if std::env::var_os("REDDB_UPDATE_EVALUATOR_MATRIX").is_some() {
-        std::fs::write(MATRIX_PATH, produced).expect("write evaluator divergence matrix");
+        std::fs::write(MATRIX_PATH, produced).expect("");
         return;
     }
     let committed = COMMITTED_MATRIX.replace("\r\n", "\n");
-    assert_eq!(
-        produced, committed,
-        "evaluator divergence matrix drifted; inspect the semantic change, then regenerate with \
-         REDDB_UPDATE_EVALUATOR_MATRIX=1 cargo test -p reddb-io-server --lib \
-         evaluator_divergence_matrix_matches_v1_report"
-    );
+    assert_eq!(produced, committed);
 }
 
 fn cases() -> Vec<Case> {

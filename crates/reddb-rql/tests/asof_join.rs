@@ -14,12 +14,12 @@ fn asof_can_still_be_an_implicit_alias_before_an_ordinary_join() {
         ),
     ] {
         let QueryExpr::Join(join) = parse(sql).unwrap().query else {
-            panic!("expected an ordinary join");
+            panic!();
         };
         assert_eq!(join.join_type, kind);
         assert!(!join.lateral);
         let QueryExpr::Table(left) = *join.left else {
-            panic!("expected left table")
+            panic!()
         };
         assert_eq!(left.alias.as_deref(), Some("asof"));
     }
@@ -31,7 +31,7 @@ fn asof_keeps_the_lookup_separate_from_snapshot_and_output_clauses() {
         .unwrap()
         .query;
     let QueryExpr::Table(table) = snapshot else {
-        panic!("expected table")
+        panic!()
     };
     assert!(matches!(table.as_of, Some(AsOfClause::Snapshot(42))));
     assert!(parse("SELECT asof.value FROM ticks AS asof").is_ok());
@@ -45,19 +45,19 @@ fn asof_keeps_the_lookup_separate_from_snapshot_and_output_clauses() {
     .unwrap()
     .query;
     let QueryExpr::Join(join) = parsed else {
-        panic!("expected join")
+        panic!()
     };
     assert_eq!(join.join_type, JoinType::LeftOuter);
     assert!(join.lateral && join.filter.is_some());
     assert_eq!((join.limit, join.offset), (Some(3), Some(2)));
     let QueryExpr::Table(right) = *join.right else {
-        panic!("expected right input")
+        panic!()
     };
     let Some(TableSource::Subquery(lookup)) = right.source else {
-        panic!("expected lookup")
+        panic!()
     };
     let QueryExpr::Table(lookup) = *lookup else {
-        panic!("expected table lookup")
+        panic!()
     };
     assert_eq!(lookup.table, "quotes");
     assert!(lookup.where_expr.is_some() && lookup.as_of.is_none());
@@ -74,7 +74,7 @@ fn asof_keeps_the_lookup_separate_from_snapshot_and_output_clauses() {
                     },
                 ..
             } if table == "q" => column.as_str(),
-            other => panic!("expected qualified lookup column, got {other:?}"),
+            other => panic!("{other:?}"),
         })
         .collect();
     assert_eq!(
@@ -105,6 +105,6 @@ fn asof_requires_a_backward_time_comparison_across_two_inputs() {
         "t.timestamp >= q.timestamp AND t.tags.host = q.tags.host",
     ] {
         let sql = format!("SELECT * FROM ticks t ASOF JOIN quotes q ON {predicate}");
-        assert!(parse(&sql).is_err(), "{sql}");
+        assert!(parse(&sql).is_err());
     }
 }

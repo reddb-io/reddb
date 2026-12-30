@@ -17,20 +17,15 @@ const TEST_CERTIFICATE: &str = "000102030405060708090a0b0c0d0e0f1011121314151617
 fn pager_backed_options(path: &Path) -> RedDBOptions {
     RedDBOptions::persistent(path)
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
-        .expect("serverless storage profile should expose pager")
+        .expect("")
 }
 
 fn open_runtime_with_vault(path: &Path) -> (RedDBRuntime, Arc<AuthStore>) {
-    let rt = RedDBRuntime::with_options(pager_backed_options(path)).expect("runtime should open");
-    let pager = Arc::clone(
-        rt.db()
-            .store()
-            .pager()
-            .expect("persistent runtime should expose pager"),
-    );
+    let rt = RedDBRuntime::with_options(pager_backed_options(path)).expect("");
+    let pager = Arc::clone(rt.db().store().pager().expect(""));
     let auth = Arc::new(
         AuthStore::with_vault_certificate(AuthConfig::default(), pager, TEST_CERTIFICATE)
-            .expect("vault should open"),
+            .expect(""),
     );
     rt.set_auth_store(Arc::clone(&auth));
     (rt, auth)
@@ -85,28 +80,27 @@ fn attach_alice_policy(auth: &AuthStore, id: &str, statements: &str) {
 }
 
 fn field<'a>(row: &'a reddb::storage::query::unified::UnifiedRecord, name: &str) -> &'a Value {
-    row.get(name)
-        .unwrap_or_else(|| panic!("missing field {name}: {row:?}"))
+    row.get(name).unwrap_or_else(|| panic!("{name} {row:?}"))
 }
 
 fn text(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) -> String {
     match field(row, name) {
         Value::Text(value) => value.to_string(),
-        other => panic!("expected text field {name}, got {other:?}"),
+        other => panic!("{name} {other:?}"),
     }
 }
 
 fn integer(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) -> i64 {
     match field(row, name) {
         Value::Integer(value) => *value,
-        other => panic!("expected integer field {name}, got {other:?}"),
+        other => panic!("{name} {other:?}"),
     }
 }
 
 fn boolean(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) -> bool {
     match field(row, name) {
         Value::Boolean(value) => *value,
-        other => panic!("expected boolean field {name}, got {other:?}"),
+        other => panic!("{name} {other:?}"),
     }
 }
 
@@ -114,7 +108,7 @@ fn control_event_rows(rt: &RedDBRuntime) -> Vec<std::collections::HashMap<String
     rt.db()
         .store()
         .get_collection(CONTROL_EVENTS_COLLECTION)
-        .expect("control events collection should exist")
+        .expect("")
         .query_all(|_| true)
         .into_iter()
         .filter_map(|entity| match entity.data {
@@ -141,41 +135,32 @@ fn vault_put_seals_payload_before_persistence() {
     {
         let (rt, auth) = open_runtime_with_vault(path);
         rt.execute_query("CREATE VAULT secrets WITH OWN MASTER KEY")
-            .expect("create vault");
-        assert!(
-            auth.vault_kv_get("red.vault.secrets.master_key").is_some(),
-            "per-vault key material should be stored in the encrypted auth vault"
-        );
+            .expect("");
+        assert!(auth.vault_kv_get("red.vault.secrets.master_key").is_some());
         rt.execute_query(&format!("VAULT PUT secrets.api_key = '{secret}'"))
-            .expect("vault put");
+            .expect("");
 
-        let manager = rt
-            .db()
-            .store()
-            .get_collection("secrets")
-            .expect("vault collection should exist");
+        let manager = rt.db().store().get_collection("secrets").expect("");
         let rows = manager.query_all(|_| true);
         assert_eq!(rows.len(), 1);
         let EntityData::Row(row) = &rows[0].data else {
-            panic!("vault entry should be stored as a row");
+            panic!();
         };
         let value = row
             .named
             .as_ref()
             .and_then(|named| named.get("value"))
-            .expect("vault row should have value");
+            .expect("");
         match value {
             Value::Secret(payload) => {
                 assert!(!payload
                     .windows(secret.len())
                     .any(|w| w == secret.as_bytes()));
             }
-            other => panic!("vault value must be sealed before storage, got {other:?}"),
+            other => panic!("{other:?}"),
         }
 
-        let get = rt
-            .execute_query("VAULT GET secrets.api_key")
-            .expect("vault get");
+        let get = rt.execute_query("VAULT GET secrets.api_key").expect("");
         let record = &get.result.records[0];
         assert_eq!(record.get("value"), Some(&Value::text("***")));
         assert_eq!(record.get("status"), Some(&Value::text("sealed")));
@@ -191,24 +176,17 @@ fn vault_put_seals_payload_before_persistence() {
             record.get("updated_at"),
             Some(Value::TimestampMs(_))
         ));
-        rt.checkpoint()
-            .expect("checkpoint should flush sealed payload");
+        rt.checkpoint().expect("");
     }
 
     let persisted = read_related_bytes(path);
-    assert!(
-        !persisted
-            .windows(secret.len())
-            .any(|w| w == secret.as_bytes()),
-        "persistent database artifacts must not contain vault plaintext"
-    );
+    assert!(!persisted
+        .windows(secret.len())
+        .any(|w| w == secret.as_bytes()));
 
     {
-        let rt = RedDBRuntime::with_options(pager_backed_options(path))
-            .expect("runtime should reopen without key provider");
-        let get = rt
-            .execute_query("VAULT GET secrets.api_key")
-            .expect("metadata read should not require key material");
+        let rt = RedDBRuntime::with_options(pager_backed_options(path)).expect("");
+        let get = rt.execute_query("VAULT GET secrets.api_key").expect("");
         let record = &get.result.records[0];
         assert_eq!(record.get("value"), Some(&Value::text("***")));
         assert_eq!(
@@ -230,9 +208,9 @@ fn vault_metadata_and_unseal_control_events_minimize_evidence() {
     let (rt, auth) = open_runtime_with_vault(path);
     auth.create_user("alice", "p", Role::Write).unwrap();
     rt.execute_query("CREATE VAULT secrets WITH OWN MASTER KEY")
-        .expect("create vault");
+        .expect("");
     rt.execute_query(&format!("VAULT PUT secrets.api_key = '{secret}'"))
-        .expect("vault put");
+        .expect("");
 
     attach_alice_policy(
         &auth,
@@ -257,7 +235,7 @@ fn vault_metadata_and_unseal_control_events_minimize_evidence() {
     as_user("alice", Role::Write, || {
         rt.execute_query("VAULT GET secrets.api_key")
     })
-    .expect("metadata read should be allowed");
+    .expect("");
 
     let denied_unseal = as_user("alice", Role::Write, || {
         rt.execute_query("UNSEAL VAULT secrets.api_key")
@@ -275,7 +253,7 @@ fn vault_metadata_and_unseal_control_events_minimize_evidence() {
     as_user("alice", Role::Write, || {
         rt.execute_query("UNSEAL VAULT secrets.api_key")
     })
-    .expect("unseal should be allowed");
+    .expect("");
 
     let sealed_auth = Arc::new(AuthStore::new(AuthConfig::default()));
     sealed_auth.create_user("alice", "p", Role::Write).unwrap();
@@ -297,41 +275,27 @@ fn vault_metadata_and_unseal_control_events_minimize_evidence() {
 
     let rows = control_event_rows(&rt);
     let ledger_body = format!("{rows:?}");
-    assert!(ledger_body.contains("vault.metadata_read"), "{ledger_body}");
-    assert!(ledger_body.contains("vault.reveal"), "{ledger_body}");
-    assert!(
-        ledger_body.contains("\"outcome\": Text(\"denied\")"),
-        "{ledger_body}"
-    );
-    assert!(
-        ledger_body.contains("\"outcome\": Text(\"allowed\")"),
-        "{ledger_body}"
-    );
-    assert!(
-        ledger_body.contains("\"outcome\": Text(\"error\")"),
-        "{ledger_body}"
-    );
-    assert!(ledger_body.contains("secrets.api_key"), "{ledger_body}");
-    assert!(ledger_body.contains("fingerprint"), "{ledger_body}");
-    assert!(ledger_body.contains("version"), "{ledger_body}");
+    assert!(ledger_body.contains("vault.metadata_read"));
+    assert!(ledger_body.contains("vault.reveal"));
+    assert!(ledger_body.contains("\"outcome\": Text(\"denied\")"));
+    assert!(ledger_body.contains("\"outcome\": Text(\"allowed\")"));
+    assert!(ledger_body.contains("\"outcome\": Text(\"error\")"));
+    assert!(ledger_body.contains("secrets.api_key"));
+    assert!(ledger_body.contains("fingerprint"));
+    assert!(ledger_body.contains("version"));
     assert!(rows
         .iter()
         .any(|row| text_field_eq(row, "actor_user_id", "alice")));
-    assert!(
-        rows.iter()
-            .all(|row| row.contains_key("scope") && row.contains_key("resource")),
-        "{ledger_body}"
-    );
+    assert!(rows
+        .iter()
+        .all(|row| row.contains_key("scope") && row.contains_key("resource")));
     for forbidden in [
         secret,
         "tok_live_653_probe",
         "BEGIN_PRIVATE_KEY_653",
         "BEGIN_CERTIFICATE_653",
     ] {
-        assert!(
-            !ledger_body.contains(forbidden),
-            "control events must not store raw secret evidence `{forbidden}`: {ledger_body}"
-        );
+        assert!(!ledger_body.contains(forbidden));
     }
 
     drop(guard);
@@ -348,7 +312,7 @@ fn vault_rotation_and_purge_control_events_minimize_evidence() {
     auth.create_user("alice", "p", Role::Write).unwrap();
 
     rt.execute_query("CREATE VAULT secrets WITH OWN MASTER KEY")
-        .expect("create vault");
+        .expect("");
     attach_alice_policy(
         &auth,
         "vault-controls-write",
@@ -357,11 +321,11 @@ fn vault_rotation_and_purge_control_events_minimize_evidence() {
     as_user("alice", Role::Write, || {
         rt.execute_query(&format!("VAULT PUT secrets.api_key = '{secret_v1}'"))
     })
-    .expect("vault put");
+    .expect("");
     as_user("alice", Role::Write, || {
         rt.execute_query(&format!("ROTATE VAULT secrets.api_key = '{secret_v2}'"))
     })
-    .expect("vault rotate");
+    .expect("");
 
     attach_alice_policy(
         &auth,
@@ -386,24 +350,18 @@ fn vault_rotation_and_purge_control_events_minimize_evidence() {
     as_user("alice", Role::Write, || {
         rt.execute_query("PURGE VAULT secrets.api_key")
     })
-    .expect("vault purge");
+    .expect("");
 
     let rows = control_event_rows(&rt);
     let ledger_body = format!("{rows:?}");
-    assert!(ledger_body.contains("vault.rotate"), "{ledger_body}");
-    assert!(ledger_body.contains("vault.purge"), "{ledger_body}");
-    assert!(
-        ledger_body.contains("\"outcome\": Text(\"denied\")"),
-        "{ledger_body}"
-    );
-    assert!(
-        ledger_body.contains("\"outcome\": Text(\"allowed\")"),
-        "{ledger_body}"
-    );
-    assert!(ledger_body.contains("secrets.api_key"), "{ledger_body}");
-    assert!(ledger_body.contains("fingerprint"), "{ledger_body}");
-    assert!(ledger_body.contains("version"), "{ledger_body}");
-    assert!(ledger_body.contains("purged"), "{ledger_body}");
+    assert!(ledger_body.contains("vault.rotate"));
+    assert!(ledger_body.contains("vault.purge"));
+    assert!(ledger_body.contains("\"outcome\": Text(\"denied\")"));
+    assert!(ledger_body.contains("\"outcome\": Text(\"allowed\")"));
+    assert!(ledger_body.contains("secrets.api_key"));
+    assert!(ledger_body.contains("fingerprint"));
+    assert!(ledger_body.contains("version"));
+    assert!(ledger_body.contains("purged"));
     for forbidden in [
         secret_v1,
         secret_v2,
@@ -412,10 +370,7 @@ fn vault_rotation_and_purge_control_events_minimize_evidence() {
         "purge_certificate_probe_653",
         "BEGIN_CERTIFICATE_PURGE_653",
     ] {
-        assert!(
-            !ledger_body.contains(forbidden),
-            "control events must not store raw lifecycle evidence `{forbidden}`: {ledger_body}"
-        );
+        assert!(!ledger_body.contains(forbidden));
     }
 
     drop(guard);
@@ -437,27 +392,23 @@ fn vault_get_is_metadata_only_and_unseal_is_capability_gated_and_audited() {
     }
     auth.create_user("alice", "p", Role::Write).unwrap();
     rt.execute_query("CREATE VAULT secrets WITH OWN MASTER KEY")
-        .expect("create vault");
+        .expect("");
     rt.execute_query(&format!("VAULT PUT secrets.api_key = '{secret}'"))
-        .expect("vault put");
+        .expect("");
 
     {
-        let manager = rt
-            .db()
-            .store()
-            .get_collection("secrets")
-            .expect("vault collection should exist");
+        let manager = rt.db().store().get_collection("secrets").expect("");
         let rows = manager.query_all(|_| true);
         let EntityData::Row(row) = &rows[0].data else {
-            panic!("vault entry should be stored as a row");
+            panic!();
         };
         let Value::Secret(payload) = row
             .named
             .as_ref()
             .and_then(|named| named.get("value"))
-            .expect("vault row should have sealed value")
+            .expect("")
         else {
-            panic!("vault value must be stored as Value::Secret");
+            panic!();
         };
         ciphertext_hex = reddb::utils::to_hex(payload);
     }
@@ -473,24 +424,15 @@ fn vault_get_is_metadata_only_and_unseal_is_capability_gated_and_audited() {
     let get = as_user("alice", Role::Write, || {
         rt.execute_query("VAULT GET secrets.api_key")
     })
-    .expect("metadata read should be allowed");
+    .expect("");
     let get_debug = format!("{:?}", get.result.records);
     assert!(get.result.columns.contains(&"fingerprint".to_string()));
     assert!(get.result.columns.contains(&"tags".to_string()));
     assert!(get.result.columns.contains(&"created_at".to_string()));
     assert!(get.result.columns.contains(&"updated_at".to_string()));
-    assert!(
-        !get_debug.contains(secret),
-        "metadata result must not include plaintext: {get_debug}"
-    );
-    assert!(
-        !get_debug.contains(&ciphertext_hex),
-        "metadata result must not include ciphertext: {get_debug}"
-    );
-    assert!(
-        !get_debug.contains("Secret("),
-        "metadata result must not expose Value::Secret: {get_debug}"
-    );
+    assert!(!get_debug.contains(secret));
+    assert!(!get_debug.contains(&ciphertext_hex));
+    assert!(!get_debug.contains("Secret("));
 
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("UNSEAL VAULT secrets.api_key")
@@ -508,7 +450,7 @@ fn vault_get_is_metadata_only_and_unseal_is_capability_gated_and_audited() {
     let unsealed = as_user("alice", Role::Write, || {
         rt.execute_query("UNSEAL VAULT secrets.api_key")
     })
-    .expect("unseal should pass with vault:reveal");
+    .expect("");
     assert_eq!(
         unsealed.result.records[0].get("value"),
         Some(&Value::text(secret))
@@ -523,14 +465,8 @@ fn vault_get_is_metadata_only_and_unseal_is_capability_gated_and_audited() {
     assert!(audit_body.contains("secrets.api_key"));
     assert!(audit_body.contains("request_id"));
     assert!(audit_body.contains("sequence_id"));
-    assert!(
-        !audit_body.contains(secret),
-        "audit must not include plaintext: {audit_body}"
-    );
-    assert!(
-        !audit_body.contains(&ciphertext_hex),
-        "audit must not include ciphertext: {audit_body}"
-    );
+    assert!(!audit_body.contains(secret));
+    assert!(!audit_body.contains(&ciphertext_hex));
 
     drop(guard);
 }
@@ -546,7 +482,7 @@ fn vault_lifecycle_versions_history_purge_and_historical_unseal_are_audited() {
     auth.create_user("alice", "p", Role::Write).unwrap();
 
     rt.execute_query("CREATE VAULT secrets WITH OWN MASTER KEY")
-        .expect("create vault");
+        .expect("");
     attach_alice_policy(
         &auth,
         "vault-lifecycle-write",
@@ -555,11 +491,11 @@ fn vault_lifecycle_versions_history_purge_and_historical_unseal_are_audited() {
     as_user("alice", Role::Write, || {
         rt.execute_query(&format!("VAULT PUT secrets.api_key = '{secret_v1}'"))
     })
-    .expect("vault put");
+    .expect("");
     as_user("alice", Role::Write, || {
         rt.execute_query(&format!("ROTATE VAULT secrets.api_key = '{secret_v2}'"))
     })
-    .expect("vault rotate");
+    .expect("");
 
     attach_alice_policy(
         &auth,
@@ -573,7 +509,7 @@ fn vault_lifecycle_versions_history_purge_and_historical_unseal_are_audited() {
     let current = as_user("alice", Role::Write, || {
         rt.execute_query("VAULT GET secrets.api_key")
     })
-    .expect("vault metadata");
+    .expect("");
     let row = &current.result.records[0];
     assert_eq!(integer(row, "version"), 2);
     assert_eq!(text(row, "status"), "sealed");
@@ -583,7 +519,7 @@ fn vault_lifecycle_versions_history_purge_and_historical_unseal_are_audited() {
     let unsealed_current = as_user("alice", Role::Write, || {
         rt.execute_query("UNSEAL VAULT secrets.api_key")
     })
-    .expect("current unseal");
+    .expect("");
     assert_eq!(
         unsealed_current.result.records[0].get("value"),
         Some(&Value::text(secret_v2))
@@ -592,7 +528,7 @@ fn vault_lifecycle_versions_history_purge_and_historical_unseal_are_audited() {
     let history = as_user("alice", Role::Write, || {
         rt.execute_query("HISTORY VAULT secrets.api_key")
     })
-    .expect("vault history");
+    .expect("");
     assert_eq!(history.result.records.len(), 2);
     assert!(!history.result.columns.contains(&"value".to_string()));
     assert_eq!(integer(&history.result.records[0], "version"), 1);
@@ -620,7 +556,7 @@ fn vault_lifecycle_versions_history_purge_and_historical_unseal_are_audited() {
     let old = as_user("alice", Role::Write, || {
         rt.execute_query("UNSEAL VAULT secrets.api_key VERSION 1")
     })
-    .expect("historical unseal");
+    .expect("");
     assert_eq!(
         old.result.records[0].get("value"),
         Some(&Value::text(secret_v1))
@@ -629,11 +565,11 @@ fn vault_lifecycle_versions_history_purge_and_historical_unseal_are_audited() {
     as_user("alice", Role::Write, || {
         rt.execute_query("DELETE VAULT secrets.api_key")
     })
-    .expect("vault tombstone delete");
+    .expect("");
     let deleted = as_user("alice", Role::Write, || {
         rt.execute_query("VAULT GET secrets.api_key")
     })
-    .expect("deleted metadata");
+    .expect("");
     let row = &deleted.result.records[0];
     assert_eq!(integer(row, "version"), 3);
     assert_eq!(text(row, "status"), "deleted");
@@ -645,7 +581,7 @@ fn vault_lifecycle_versions_history_purge_and_historical_unseal_are_audited() {
     })
     .expect_err("purge needs stronger capability");
     let denied_purge = denied_purge.to_string();
-    assert!(denied_purge.contains("vault:purge"), "{denied_purge}");
+    assert!(denied_purge.contains("vault:purge"));
 
     attach_alice_policy(
         &auth,
@@ -657,13 +593,13 @@ fn vault_lifecycle_versions_history_purge_and_historical_unseal_are_audited() {
     let purged = as_user("alice", Role::Write, || {
         rt.execute_query("PURGE VAULT secrets.api_key")
     })
-    .expect("vault purge");
+    .expect("");
     assert_eq!(integer(&purged.result.records[0], "purged"), 3);
 
     let history_after_purge = as_user("alice", Role::Write, || {
         rt.execute_query("HISTORY VAULT secrets.api_key")
     })
-    .expect("history after purge");
+    .expect("");
     assert!(history_after_purge.result.records.is_empty());
 
     assert!(rt.audit_log().wait_idle(std::time::Duration::from_secs(2)));
@@ -682,8 +618,7 @@ fn vault_lifecycle_versions_history_purge_and_historical_unseal_are_audited() {
 #[test]
 fn create_vault_requires_unsealed_key_provider() {
     let guard = support::temp_db_file("vault-create-requires-key");
-    let rt = RedDBRuntime::with_options(pager_backed_options(guard.path()))
-        .expect("runtime should open");
+    let rt = RedDBRuntime::with_options(pager_backed_options(guard.path())).expect("");
 
     let err = rt
         .execute_query("CREATE VAULT secrets")

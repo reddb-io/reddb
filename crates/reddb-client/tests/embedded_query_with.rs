@@ -4,12 +4,12 @@ use reddb_client::embedded::EmbeddedClient;
 use reddb_client::{JsonValue, Value};
 
 fn open() -> EmbeddedClient {
-    EmbeddedClient::in_memory().expect("memory db")
+    EmbeddedClient::in_memory().expect("")
 }
 
 fn make_users(c: &EmbeddedClient) {
     c.query("CREATE TABLE users (id INTEGER, name TEXT, age INTEGER, score FLOAT)")
-        .expect("create users");
+        .expect("");
     c.insert(
         "users",
         &JsonValue::object([
@@ -19,7 +19,7 @@ fn make_users(c: &EmbeddedClient) {
             ("score", JsonValue::number(9.5)),
         ]),
     )
-    .expect("insert alice");
+    .expect("");
     c.insert(
         "users",
         &JsonValue::object([
@@ -29,7 +29,7 @@ fn make_users(c: &EmbeddedClient) {
             ("score", JsonValue::number(7.1)),
         ]),
     )
-    .expect("insert bob");
+    .expect("");
 }
 
 #[tokio::test]
@@ -38,7 +38,7 @@ async fn query_with_int_param_matches_one_row() {
     make_users(&c);
     let r = c
         .query_with("SELECT * FROM users WHERE id = $1", &[Value::Int(2)])
-        .expect("query_with int");
+        .expect("");
     assert_eq!(r.rows.len(), 1);
     let name = r.rows[0]
         .iter()
@@ -57,7 +57,7 @@ async fn query_with_text_and_null_params() {
             "SELECT * FROM users WHERE name = $1 AND $2 IS NULL",
             &[Value::Text("Alice".into()), Value::Null],
         )
-        .expect("query_with text+null");
+        .expect("");
     assert_eq!(r.rows.len(), 1);
 }
 
@@ -67,7 +67,7 @@ async fn query_with_limit_param_bounds_results() {
     make_users(&c);
     let r = c
         .query_with("SELECT * FROM users LIMIT $1", &[Value::Int(1)])
-        .expect("query_with limit");
+        .expect("");
     assert_eq!(r.rows.len(), 1);
 }
 
@@ -79,7 +79,7 @@ async fn query_with_vector_param_serializes_to_engine_value() {
         reddb_types::Value::Vector(v) => {
             assert_eq!(v, vec![0.1f32, 0.2, 0.3]);
         }
-        other => panic!("expected SV::Vector, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -89,7 +89,7 @@ async fn query_with_empty_params_routes_to_legacy_path() {
     make_users(&c);
     let r = c
         .query_with("SELECT * FROM users", &[] as &[Value])
-        .expect("query_with empty");
+        .expect("");
     assert_eq!(r.rows.len(), 2);
 }
 
@@ -104,10 +104,7 @@ async fn query_with_arity_mismatch_surfaces_error() {
         )
         .expect_err("arity mismatch should error");
     let msg = err.to_string();
-    assert!(
-        msg.contains("parameters") || msg.contains("expects"),
-        "got {msg}"
-    );
+    assert!(msg.contains("parameters") || msg.contains("expects"));
 }
 
 #[tokio::test]
@@ -118,7 +115,7 @@ async fn query_with_intovalue_ergonomic_form() {
     let params: Vec<Value> = vec![1i64.into_value(), "Alice".into_value()];
     let r = c
         .query_with("SELECT * FROM users WHERE id = $1 AND name = $2", &params)
-        .expect("query_with intovalue");
+        .expect("");
     assert_eq!(r.rows.len(), 1);
 }
 
@@ -126,18 +123,18 @@ async fn query_with_intovalue_ergonomic_form() {
 async fn execute_with_inserts_then_query_with_tuple_selects() {
     let c = open();
     c.execute_with("CREATE TABLE exec_params (id INTEGER, name TEXT)", ())
-        .expect("create table");
+        .expect("");
     let inserted = c
         .execute_with(
             "INSERT INTO exec_params (id, name) VALUES ($1, $2)",
             (3i64, "Cara"),
         )
-        .expect("insert with tuple params");
+        .expect("");
     assert_eq!(inserted.affected, 1);
 
     let selected = c
         .query_with("SELECT * FROM exec_params WHERE id = $1", (3i64,))
-        .expect("select with tuple params");
+        .expect("");
     assert_eq!(selected.rows.len(), 1);
 }
 

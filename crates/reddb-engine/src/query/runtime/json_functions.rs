@@ -407,7 +407,7 @@ mod tests {
         assert_eq!(grow_json_array(&mut first, u64::MAX, &mut remaining), None);
         assert_eq!(first.len(), 2);
         assert_eq!(grow_json_array(&mut first, 0, &mut remaining), Some(0));
-        assert_eq!(remaining, 1, "an existing slot consumes no growth budget");
+        assert_eq!(remaining, 1);
     }
 
     #[test]

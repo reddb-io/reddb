@@ -14,35 +14,32 @@ fn params_manifest_is_complete_and_well_formed() {
     let manifest: Value = serde_json::from_str(include_str!(
         "../../../testdata/conformance/redwire/params/manifest.json"
     ))
-    .expect("manifest json");
+    .expect("");
 
     assert_eq!(manifest["version"], 1);
     assert_eq!(manifest["layout"], "redwire-query-with-params-v1");
 
-    let values = manifest["values"].as_array().expect("values array");
+    let values = manifest["values"].as_array().expect("");
     let mut by_name = BTreeMap::new();
     let mut kinds = BTreeSet::new();
 
     for value in values {
-        let name = value["name"].as_str().expect("value name");
-        let kind = value["kind"].as_str().expect("value kind");
-        let hex = value["redwire_hex"].as_str().expect("value redwire_hex");
-        let grpc_hex = value["grpc_hex"].as_str().expect("value grpc_hex");
+        let name = value["name"].as_str().expect("");
+        let kind = value["kind"].as_str().expect("");
+        let hex = value["redwire_hex"].as_str().expect("");
+        let grpc_hex = value["grpc_hex"].as_str().expect("");
 
-        assert!(
-            by_name.insert(name, kind).is_none(),
-            "duplicate fixture name {name}"
-        );
+        assert!(by_name.insert(name, kind).is_none());
         kinds.insert(kind);
         assert_valid_hex(hex, name);
         assert_valid_hex(grpc_hex, name);
         let mut encoded = Vec::new();
-        encode_redwire_value(&redwire_value(name), &mut encoded).expect("redwire value");
-        assert_eq!(hex, to_hex(&encoded), "{name}: redwire_hex");
+        encode_redwire_value(&redwire_value(name), &mut encoded).expect("");
+        assert_eq!(hex, to_hex(&encoded));
         let mut pos = 0;
-        let decoded = decode_redwire_value(&from_hex(hex), &mut pos).expect("decode value");
+        let decoded = decode_redwire_value(&from_hex(hex), &mut pos).expect("");
         assert_redwire_value_eq(&redwire_value(name), &decoded, name);
-        assert_eq!(grpc_hex, encode_grpc_value_hex(name), "{name}: grpc_hex");
+        assert_eq!(grpc_hex, encode_grpc_value_hex(name));
     }
 
     for required in [
@@ -57,7 +54,7 @@ fn params_manifest_is_complete_and_well_formed() {
         "uuid",
         "vector",
     ] {
-        assert!(kinds.contains(required), "missing kind {required}");
+        assert!(kinds.contains(required));
     }
 
     for required in [
@@ -77,67 +74,50 @@ fn params_manifest_is_complete_and_well_formed() {
         "vector_three",
         "vector_128",
     ] {
-        assert!(by_name.contains_key(required), "missing fixture {required}");
+        assert!(by_name.contains_key(required));
     }
 
-    let queries = manifest["queries"].as_array().expect("queries array");
-    assert!(!queries.is_empty(), "query fixtures must not be empty");
+    let queries = manifest["queries"].as_array().expect("");
+    assert!(!queries.is_empty());
     for query in queries {
-        let name = query["name"].as_str().expect("query name");
-        assert!(query["sql"].as_str().is_some(), "{name}: missing sql");
-        assert_valid_hex(
-            query["redwire_hex"].as_str().expect("query redwire_hex"),
-            name,
-        );
-        assert_valid_hex(
-            query["grpc_request_hex"]
-                .as_str()
-                .expect("query grpc_request_hex"),
-            name,
-        );
-        for param in query["params"].as_array().expect("query params") {
-            let param = param.as_str().expect("query param name");
-            assert!(
-                by_name.contains_key(param),
-                "{name}: unknown param fixture {param}"
-            );
+        let name = query["name"].as_str().expect("");
+        assert!(query["sql"].as_str().is_some());
+        assert_valid_hex(query["redwire_hex"].as_str().expect(""), name);
+        assert_valid_hex(query["grpc_request_hex"].as_str().expect(""), name);
+        for param in query["params"].as_array().expect("") {
+            let param = param.as_str().expect("");
+            assert!(by_name.contains_key(param));
         }
         assert_eq!(
             query["grpc_request_hex"].as_str().unwrap(),
-            encode_grpc_query_hex(query),
-            "{name}: grpc_request_hex"
+            encode_grpc_query_hex(query)
         );
         assert_eq!(
             query["redwire_hex"].as_str().unwrap(),
-            encode_redwire_query_hex(query),
-            "{name}: redwire_hex"
+            encode_redwire_query_hex(query)
         );
-        let (decoded_sql, decoded_params) = decode_query_with_params(&from_hex(
-            query["redwire_hex"].as_str().expect("query redwire_hex"),
-        ))
-        .expect("decode redwire query");
-        assert_eq!(query["sql"].as_str().expect("query sql"), decoded_sql);
+        let (decoded_sql, decoded_params) =
+            decode_query_with_params(&from_hex(query["redwire_hex"].as_str().expect("")))
+                .expect("");
+        assert_eq!(query["sql"].as_str().expect(""), decoded_sql);
         let expected_params = query["params"]
             .as_array()
-            .expect("query params")
+            .expect("")
             .iter()
-            .map(|param| redwire_value(param.as_str().expect("query param name")))
+            .map(|param| redwire_value(param.as_str().expect("")))
             .collect::<Vec<_>>();
-        assert_eq!(expected_params, decoded_params, "{name}: redwire decode");
+        assert_eq!(expected_params, decoded_params);
     }
 }
 
 fn encode_redwire_query_hex(query: &Value) -> String {
     let params = query["params"]
         .as_array()
-        .expect("query params")
+        .expect("")
         .iter()
-        .map(|param| redwire_value(param.as_str().expect("query param name")))
+        .map(|param| redwire_value(param.as_str().expect("")))
         .collect::<Vec<_>>();
-    to_hex(
-        &encode_query_with_params(query["sql"].as_str().expect("query sql"), &params)
-            .expect("redwire query"),
-    )
+    to_hex(&encode_query_with_params(query["sql"].as_str().expect(""), &params).expect(""))
 }
 
 fn encode_grpc_value_hex(name: &str) -> String {
@@ -147,12 +127,12 @@ fn encode_grpc_value_hex(name: &str) -> String {
 fn encode_grpc_query_hex(query: &Value) -> String {
     let params = query["params"]
         .as_array()
-        .expect("query params")
+        .expect("")
         .iter()
-        .map(|param| grpc_value(param.as_str().expect("query param name")))
+        .map(|param| grpc_value(param.as_str().expect("")))
         .collect();
     let request = QueryRequest {
-        query: query["sql"].as_str().expect("query sql").to_string(),
+        query: query["sql"].as_str().expect("").to_string(),
         entity_types: Vec::new(),
         capabilities: Vec::new(),
         params,
@@ -191,7 +171,7 @@ fn grpc_value(name: &str) -> QueryValue {
         "vector_128" => Kind::VectorValue(QueryVector {
             values: (0..128).map(|value| value as f32).collect(),
         }),
-        other => panic!("unknown fixture {other}"),
+        other => panic!("{other}"),
     };
     QueryValue { kind: Some(kind) }
 }
@@ -225,7 +205,7 @@ fn redwire_value(name: &str) -> RedWireParamValue {
         "vector_empty" => RedWireParamValue::Vector(Vec::new()),
         "vector_three" => RedWireParamValue::Vector(vec![1.0, 2.0, -0.5]),
         "vector_128" => RedWireParamValue::Vector((0..128).map(|value| value as f32).collect()),
-        other => panic!("unknown fixture {other}"),
+        other => panic!("{other}"),
     }
 }
 
@@ -234,25 +214,22 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 fn from_hex(hex: &str) -> Vec<u8> {
-    assert_eq!(hex.len() % 2, 0, "odd hex length");
+    assert_eq!(hex.len() % 2, 0);
     (0..hex.len())
         .step_by(2)
-        .map(|idx| u8::from_str_radix(&hex[idx..idx + 2], 16).expect("hex byte"))
+        .map(|idx| u8::from_str_radix(&hex[idx..idx + 2], 16).expect(""))
         .collect()
 }
 
 fn assert_redwire_value_eq(expected: &RedWireParamValue, actual: &RedWireParamValue, name: &str) {
     match (expected, actual) {
         (RedWireParamValue::Float(a), RedWireParamValue::Float(b)) if a.is_nan() && b.is_nan() => {}
-        _ => assert_eq!(expected, actual, "{name}: redwire decode"),
+        _ => assert_eq!(expected, actual),
     }
 }
 
 fn assert_valid_hex(hex: &str, label: &str) {
-    assert!(!hex.is_empty(), "{label}: empty hex");
-    assert_eq!(hex.len() % 2, 0, "{label}: odd hex length");
-    assert!(
-        hex.bytes().all(|b| b.is_ascii_hexdigit()),
-        "{label}: non-hex byte in {hex}"
-    );
+    assert!(!hex.is_empty());
+    assert_eq!(hex.len() % 2, 0);
+    assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
 }

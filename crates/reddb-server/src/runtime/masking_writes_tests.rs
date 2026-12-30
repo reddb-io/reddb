@@ -23,8 +23,8 @@ fn ok(runtime: &RedDBRuntime, user: User, statement: &str) -> String {
 
 fn refused(runtime: &RedDBRuntime, user: User, statement: &str, reason: &str) {
     match run(runtime, user, statement) {
-        Ok(rows) => panic!("{} {statement} is not refused: {rows}", user.0),
-        Err(error) => assert!(error.contains(reason), "{} {statement}: {error}", user.0),
+        Ok(rows) => panic!("{} {statement} {rows}", user.0),
+        Err(error) => assert!(error.contains(reason)),
     }
 }
 
@@ -48,7 +48,7 @@ fn stored(runtime: &RedDBRuntime, tables: &[&str]) -> Vec<String> {
         let all = as_user("admin", Role::Admin, || {
             runtime.execute_query(&format!("SELECT * FROM {table}"))
         })
-        .expect("stored");
+        .expect("");
         for record in &all.result.records {
             let mut row: Vec<String> = record
                 .iter_fields()
@@ -109,7 +109,7 @@ fn a_write_does_not_copy_a_masked_column() {
     let before = stored(&runtime, &tables);
     for statement in COPIES {
         refused(&runtime, WRITER, statement, "masked for you");
-        assert_eq!(stored(&runtime, &tables), before, "{statement}");
+        assert_eq!(stored(&runtime, &tables), before);
     }
     for statement in [
         "UPDATE people SET note = (SELECT email FROM people WHERE n = 2) WHERE n = 1",
@@ -120,33 +120,27 @@ fn a_write_does_not_copy_a_masked_column() {
         let _ = run(&runtime, WRITER, statement);
         for row in stored(&runtime, &tables) {
             let note = row.split("note=").nth(1).unwrap_or_default();
-            assert!(!note.contains(RAW), "{statement}: {row}");
+            assert!(!note.contains(RAW));
         }
     }
     for returning in ["*", "email"] {
         let statement = format!("INSERT INTO people (n, email, note) VALUES (1, 'z', 'z') ON CONFLICT (n) DO SELECT RETURNING {returning}");
         let row = ok(&runtime, WRITER, &statement);
-        assert!(
-            !row.contains(RAW) && row.contains(MASKED),
-            "{statement}: {row}"
-        );
+        assert!(!row.contains(RAW) && row.contains(MASKED));
     }
     for statement in PLAIN_WRITES {
         ok(&runtime, WRITER, statement);
     }
     let people = stored(&runtime, &["people"]).join("\n");
-    assert!(
-        people.contains(RAW) && people.contains("other@example.com"),
-        "{people}"
-    );
-    assert!(!people.contains("***"), "{people}");
+    assert!(people.contains(RAW) && people.contains("other@example.com"));
+    assert!(!people.contains("***"));
     ok(
         &runtime,
         WRITER,
         "INSERT INTO copies (n, note) SELECT 7, email FROM people WHERE n = 1",
     );
     let copies = stored(&runtime, &["copies"]).join("\n");
-    assert!(copies.contains(MASKED) && !copies.contains(RAW), "{copies}");
+    assert!(copies.contains(MASKED) && !copies.contains(RAW));
     ok(
         &runtime,
         ADMIN,
@@ -221,7 +215,7 @@ fn a_write_does_not_choose_rows_by_a_masked_column() {
             statement,
             "which is masked for you; it needs UNMASK",
         );
-        assert_eq!(stored(&runtime, &tables), before, "{statement}");
+        assert_eq!(stored(&runtime, &tables), before);
     }
     for condition in [
         "people.email = 'alice@example.com'",
@@ -233,7 +227,7 @@ fn a_write_does_not_choose_rows_by_a_masked_column() {
                 "DELETE FROM people WHERE {exists} (SELECT 1 FROM copies WHERE copies.n = 1 AND {condition})"
             );
             refused(&runtime, WRITER, &statement, "masked for you");
-            assert_eq!(stored(&runtime, &tables), before, "{statement}");
+            assert_eq!(stored(&runtime, &tables), before);
         }
     }
     let affected = |user: User, statement: &str| {
@@ -269,7 +263,7 @@ fn a_write_does_not_choose_rows_by_a_masked_column() {
     );
     let by_mail = "UPDATE people SET note = 'x' WHERE email = 'alice@example.com'";
     for user in [WRITER, ADMIN] {
-        assert_eq!(affected(user, by_mail), 2, "{}", user.0);
+        assert_eq!(affected(user, by_mail), 2);
     }
     refused(
         &runtime,
@@ -288,13 +282,13 @@ fn a_row_with_a_masked_first_column_can_be_locked() {
     ] {
         ok(&runtime, ADMIN, statement);
     }
-    let query = reddb_rql::modes::parse_multi("SELECT * FROM keyed WHERE n = 1").expect("query");
+    let query = reddb_rql::modes::parse_multi("SELECT * FROM keyed WHERE n = 1").expect("");
     let rows = as_user(WRITER.0, WRITER.1, || {
         runtime.select_for_update(&query, None, false)
     })
-    .expect("a writer may lock the row");
+    .expect("");
     let rows = seen(&rows);
-    assert!(rows.contains(MASKED) && !rows.contains(RAW), "{rows}");
+    assert!(rows.contains(MASKED) && !rows.contains(RAW));
     as_user("analyst", Role::Read, || {
         runtime.select_for_update(&query, None, false)
     })
@@ -336,7 +330,7 @@ fn a_write_does_not_choose_rows_by_a_masked_field_of_a_document() {
             ok(&runtime, WRITER, statement);
         }
         let left = ok(&runtime, ADMIN, "SELECT body FROM docs");
-        assert!(left.contains("4222") && !left.contains("4111"), "{left}");
+        assert!(left.contains("4222") && !left.contains("4111"));
     }
 }
 
@@ -363,10 +357,7 @@ fn a_write_does_not_copy_a_masked_field_of_a_document() {
             "UPDATE docs SET note = 'mine' WHERE n = 1",
         );
         let bodies = ok(&runtime, ADMIN, "SELECT body FROM docs");
-        assert!(
-            bodies.contains(RAW) && !bodies.contains("***"),
-            "{binary}: {bodies}"
-        );
+        assert!(bodies.contains(RAW) && !bodies.contains("***"));
     }
 }
 
@@ -423,11 +414,8 @@ fn events_do_not_carry_a_masked_column() {
     ] {
         ok(&runtime, WRITER, statement);
         let events = write(table);
-        assert!(events.contains("REDACTED"), "{statement}: {events}");
-        assert!(
-            !events.contains(RAW) && !events.contains("4111"),
-            "{statement}: {events}"
-        );
+        assert!(events.contains("REDACTED"));
+        assert!(!events.contains(RAW) && !events.contains("4111"));
     }
     ok(
         &runtime,
@@ -481,7 +469,7 @@ fn redact_removes_the_value() {
     ];
     for (insert, redact, shown) in cases {
         for binary in [true, false] {
-            let runtime = RedDBRuntime::in_memory().expect("runtime");
+            let runtime = RedDBRuntime::in_memory().expect("");
             let run = |statement: &str| {
                 let result = runtime.execute_query(statement);
                 seen(&result.unwrap_or_else(|error| panic!("{statement}: {error}")))
@@ -504,11 +492,8 @@ fn redact_removes_the_value() {
             run(&format!("UPDATE t SET note = 'y' WHERE {row}"));
             run(&format!("DELETE FROM t WHERE {row}"));
             let events = run("SELECT * FROM q");
-            assert!(
-                events.contains("REDACTED") && events.contains("delete"),
-                "{insert} {redact}: {events}"
-            );
-            assert_eq!(events.contains(RAW), *shown, "{insert} {redact}: {events}");
+            assert!(events.contains("REDACTED") && events.contains("delete"));
+            assert_eq!(events.contains(RAW), *shown);
         }
     }
 }
@@ -527,19 +512,16 @@ fn only_unmask_lifts_a_mask() {
                 let all = Policy::from_json_str(
                     r#"{"id":"all","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
                 )
-                .expect("policy");
-                auth.put_policy(all).expect("put");
+                .expect("");
+                auth.put_policy(all).expect("");
                 auth.attach_policy(PrincipalRef::User(UserId::platform(user)), policy)
-                    .expect("attach");
+                    .expect("");
             }
         }
         let masked = || {
             for table in ["people", "docs"] {
                 let rows = ok(&runtime, WRITER, &format!("SELECT * FROM {table}"));
-                assert!(
-                    !rows.contains(RAW) && rows.contains(MASKED),
-                    "{table}: {rows}"
-                );
+                assert!(!rows.contains(RAW) && rows.contains(MASKED));
             }
         };
         for table in ["people", "docs"] {
@@ -662,17 +644,17 @@ fn a_view_does_not_show_a_masked_column() {
     for (name, _) in &holding {
         let all = format!("SELECT * FROM v_{name}");
         let rows = ok(&runtime, ADMIN, &all).to_ascii_lowercase();
-        assert!(rows.contains(RAW), "{name}: {rows}");
+        assert!(rows.contains(RAW));
         for user in [READER, WRITER] {
             refused(&runtime, user, &all, "needs UNMASK");
-            assert!(gate(user, &format!("v_{name}")).is_err(), "{name}");
+            assert!(gate(user, &format!("v_{name}")).is_err());
         }
-        gate(ADMIN, &format!("v_{name}")).expect("an administrator reads it");
+        gate(ADMIN, &format!("v_{name}")).expect("");
     }
     for (name, _) in &free {
         for user in [READER, WRITER] {
             let rows = ok(&runtime, user, &format!("SELECT * FROM v_{name}"));
-            assert!(!rows.is_empty() && !rows.contains(RAW), "{name}: {rows}");
+            assert!(!rows.is_empty() && !rows.contains(RAW));
             gate(user, &format!("v_{name}")).unwrap_or_else(|error| panic!("{name}: {error}"));
         }
     }
@@ -688,26 +670,23 @@ fn a_view_does_not_show_a_masked_column() {
         "CREATE MATERIALIZED VIEW v_mine AS SELECT * FROM v_star",
     ] {
         match run(&runtime, WRITER, statement) {
-            Ok(rows) => assert!(
-                !statement.contains("v_star") && rows.is_empty(),
-                "{statement}: {rows}"
-            ),
-            Err(error) => assert!(!error.contains(RAW), "{statement}: {error}"),
+            Ok(rows) => assert!(!statement.contains("v_star") && rows.is_empty()),
+            Err(error) => assert!(!error.contains(RAW)),
         }
     }
     for user in [READER, WRITER] {
         let rows = ok(&runtime, user, "SELECT * FROM any");
-        assert!(!rows.to_ascii_lowercase().contains(RAW), "{rows}");
+        assert!(!rows.to_ascii_lowercase().contains(RAW));
     }
     let finds_view = |(user, role): User| {
         let found = as_user(user, role, || {
             runtime.search_text("one".to_string(), None, None, None, None, Some(100), false)
         })
-        .expect("search");
+        .expect("");
         let mut found = found.matches.iter();
         found.any(|found| found.entity.kind.collection() == "v_star")
     };
-    assert!(finds_view(ADMIN), "the view holds the word");
+    assert!(finds_view(ADMIN));
     assert!(!finds_view(READER) && !finds_view(WRITER));
     ok(
         &runtime,
@@ -744,7 +723,7 @@ fn a_view_does_not_show_a_masked_column() {
         "GRANT UNMASK (email) ON TABLE people TO writer",
     );
     let rows = ok(&runtime, WRITER, "SELECT * FROM v_star");
-    assert!(rows.contains(RAW), "{rows}");
+    assert!(rows.contains(RAW));
     ok(&runtime, ADMIN, "GRANT SELECT ON TABLE v_star TO analyst");
     refused(&runtime, READER, "SELECT * FROM v_star", "needs UNMASK");
     for (name, _) in holding.iter().chain(&free) {
@@ -777,10 +756,7 @@ fn a_generated_column_does_not_show_a_masked_column() {
         "SELECT * FROM v_size",
     ] {
         let rows = ok(&runtime, WRITER, statement);
-        assert!(
-            !rows.to_ascii_lowercase().contains(RAW) && rows.contains("size=2"),
-            "{statement}: {rows}"
-        );
+        assert!(!rows.to_ascii_lowercase().contains(RAW) && rows.contains("size=2"));
     }
     for statement in [
         "UPDATE made SET note = low",
@@ -796,17 +772,14 @@ fn a_generated_column_does_not_show_a_masked_column() {
         "GRANT UNMASK (low) ON TABLE made TO writer",
     );
     let rows = ok(&runtime, WRITER, "SELECT low, email FROM made");
-    assert!(
-        rows.contains(&format!("low=\"{RAW}\"")) && rows.contains(MASKED),
-        "{rows}"
-    );
+    assert!(rows.contains(&format!("low=\"{RAW}\"")) && rows.contains(MASKED));
     ok(
         &runtime,
         ADMIN,
         "GRANT UNMASK (email) ON TABLE made TO writer",
     );
     let rows = ok(&runtime, WRITER, "SELECT twice FROM made");
-    assert!(rows.contains(RAW), "{rows}");
+    assert!(rows.contains(RAW));
 }
 
 fn run_beside(
@@ -832,14 +805,8 @@ fn run_beside(
     })
     .map(|result| seen(&result))
     .map_err(|error| error.to_string());
-    assert!(
-        BEFORE_THE_LOCK.take().is_none(),
-        "{statement} did not come to its lock: {result:?}"
-    );
-    assert!(
-        !crate::runtime::masking::any_active_masking(),
-        "{statement} left its masks behind"
-    );
+    assert!(BEFORE_THE_LOCK.take().is_none());
+    assert!(!crate::runtime::masking::any_active_masking());
     result
 }
 
@@ -875,10 +842,7 @@ fn a_read_that_waited_for_a_mask_keeps_it() {
     ] {
         let runtime = setup_plain_table();
         let rows = run_beside(&runtime, statement, values, SET_MASK).expect(statement);
-        assert!(
-            rows.contains(MASKED) && !rows.contains(RAW),
-            "{statement}: {rows}"
-        );
+        assert!(rows.contains(MASKED) && !rows.contains(RAW));
     }
 }
 
@@ -892,9 +856,9 @@ fn a_mask_that_goes_while_a_statement_waits_still_counts_for_it() {
         let runtime = setup_plain_table();
         ok(&runtime, ADMIN, SET_MASK);
         let rows = run_beside(&runtime, read, &[], change).expect(read);
-        assert!(rows.contains(MASKED) && !rows.contains(RAW), "{rows}");
+        assert!(rows.contains(MASKED) && !rows.contains(RAW));
         let rows = ok(&runtime, WRITER, read);
-        assert!(rows.contains(RAW), "{change}: {rows}");
+        assert!(rows.contains(RAW));
     }
 }
 
@@ -909,12 +873,8 @@ fn a_write_that_waited_for_a_mask_does_not_copy_the_column() {
         let runtime = setup_plain_table();
         let before = stored(&runtime, &["plain", "copies"]);
         let error = run_beside(&runtime, statement, &[], SET_MASK).expect_err(statement);
-        assert!(error.contains("masked for you"), "{statement}: {error}");
-        assert_eq!(
-            stored(&runtime, &["plain", "copies"]),
-            before,
-            "{statement}"
-        );
+        assert!(error.contains("masked for you"));
+        assert_eq!(stored(&runtime, &["plain", "copies"]), before);
     }
 }
 
@@ -946,19 +906,13 @@ fn rows_are_chosen_by_the_policies_behind_the_lock() {
     ] {
         let runtime = setup_plain_table();
         let rows = run_beside(&runtime, statement, &[], SET_POLICIES).expect(statement);
-        assert!(
-            rows.contains(shown) && !rows.contains(hidden),
-            "{statement}: {rows}"
-        );
+        assert!(rows.contains(shown) && !rows.contains(hidden));
     }
     for statement in ["UPDATE plain SET note = 'x'", "DELETE FROM plain"] {
         let runtime = setup_plain_table();
         run_beside(&runtime, statement, &[], SET_POLICIES).expect(statement);
         let rows = stored_without_policies(&runtime).join(" ");
-        assert!(
-            rows.contains("\"one\"") && !rows.contains("\"two\""),
-            "{statement}: {rows}"
-        );
+        assert!(rows.contains("\"one\"") && !rows.contains("\"two\""));
     }
 }
 
@@ -972,8 +926,8 @@ fn a_change_of_a_table_that_waited_for_row_policies_is_refused() {
         let runtime = setup_plain_table();
         let before = stored(&runtime, &["plain"]);
         let error = run_beside(&runtime, statement, &[], SET_POLICIES).expect_err(statement);
-        assert!(error.contains("has row policies"), "{statement}: {error}");
-        assert_eq!(stored_without_policies(&runtime), before, "{statement}");
+        assert!(error.contains("has row policies"));
+        assert_eq!(stored_without_policies(&runtime), before);
     }
 }
 
@@ -995,9 +949,7 @@ fn a_join_hides_a_virtual_column_of_a_masked_one() {
     ] {
         let rows = ok(&runtime, WRITER, statement);
         assert!(
-            rows.contains("size=2") && !rows.contains("8642") && !rows.contains("4321"),
-            "{statement}: {rows}"
-        );
+            rows.contains("size=2") && !rows.contains("8642") && !rows.contains("4321"));
     }
     let found = "SELECT names.name FROM names JOIN pay ON pay.twice = names.k1 + 8641";
     assert!(!ok(&runtime, WRITER, found).contains("one"));
@@ -1041,10 +993,7 @@ fn a_mask_on_a_virtual_column_holds() {
         "INSERT INTO cards (n) VALUES (1) ON CONFLICT (n) DO UPDATE SET note = 'c' RETURNING *",
     ] {
         let rows = ok(&runtime, WRITER, statement);
-        assert!(
-            rows.contains("size=2") && hidden(&rows),
-            "{statement}: {rows}"
-        );
+        assert!(rows.contains("size=2") && hidden(&rows));
     }
     let rows = ok(
         &runtime,
@@ -1058,7 +1007,7 @@ fn a_mask_on_a_virtual_column_holds() {
         "gone=null",
         "twice=null",
     ] {
-        assert!(rows.contains(shown), "{shown}: {rows}");
+        assert!(rows.contains(shown));
     }
     for condition in [
         "low = 'id-alice@example.com'",
@@ -1072,9 +1021,9 @@ fn a_mask_on_a_virtual_column_holds() {
     ] {
         let statement = format!("SELECT size FROM cards WHERE {condition}");
         let rows = ok(&runtime, ADMIN, &statement);
-        assert!(rows.contains("size=2"), "{statement}: {rows}");
+        assert!(rows.contains("size=2"));
         let rows = ok(&runtime, WRITER, &statement);
-        assert!(!rows.contains("size=2"), "{statement}: {rows}");
+        assert!(!rows.contains("size=2"));
     }
     let having =
         "SELECT size, MAX(low) AS top FROM cards GROUP BY size HAVING MAX(low) LIKE 'id-a%'";
@@ -1098,7 +1047,7 @@ fn a_mask_on_a_virtual_column_holds() {
         let statement = format!("SELECT * FROM m_{name}");
         if name == "size" {
             let rows = ok(&runtime, WRITER, &statement);
-            assert!(rows.contains("size=2"), "{rows}");
+            assert!(rows.contains("size=2"));
         } else {
             refused(&runtime, WRITER, &statement, "needs UNMASK");
         }
@@ -1125,7 +1074,7 @@ fn a_mask_on_a_virtual_column_holds() {
         ok(&runtime, ADMIN, statement);
     }
     let rows = ok(&runtime, WRITER, "SELECT low FROM copies");
-    assert!(rows.contains("kept") && !rows.contains("no card"), "{rows}");
+    assert!(rows.contains("kept") && !rows.contains("no card"));
     for statement in [
         "CREATE POLICY no_alice ON cards USING (low <> 'id-alice@example.com')",
         "ALTER TABLE cards ENABLE ROW LEVEL SECURITY",
@@ -1134,20 +1083,14 @@ fn a_mask_on_a_virtual_column_holds() {
         ok(&runtime, ADMIN, statement);
     }
     let rows = ok(&runtime, WRITER, "SELECT size, low FROM cards");
-    assert!(
-        rows.contains("size=3") && !rows.contains("size=2") && !rows.contains("id-bob"),
-        "{rows}"
-    );
+    assert!(rows.contains("size=3") && !rows.contains("size=2") && !rows.contains("id-bob"));
     ok(
         &runtime,
         ADMIN,
         "GRANT UNMASK (low) ON TABLE cards TO writer",
     );
     let rows = ok(&runtime, WRITER, "SELECT size, low, plus FROM cards");
-    assert!(
-        rows.contains("id-bob@example.com") && rows.contains("plus=0"),
-        "{rows}"
-    );
+    assert!(rows.contains("id-bob@example.com") && rows.contains("plus=0"));
 }
 
 #[test]
@@ -1168,13 +1111,13 @@ fn a_virtual_column_that_fails_is_null_where_the_caller_sees_masks() {
             let statement = format!("{statement} {returning}");
             refused(&runtime, ADMIN, &statement, "cast Text -> Boolean failed");
             let rows = ok(&runtime, WRITER, &statement);
-            assert!(!rows.contains("zebra"), "{statement}: {rows}");
+            assert!(!rows.contains("zebra"));
         }
         let left = ok(&runtime, ADMIN, "SELECT n FROM marks");
-        assert!(left.contains("n=1") && !left.contains("n=2"), "{left}");
+        assert!(left.contains("n=1") && !left.contains("n=2"));
         let statement = format!("DELETE FROM marks WHERE n = 3 RETURNING {returning}");
         let rows = ok(&runtime, ADMIN, &statement);
-        assert!(rows.contains("flag=true"), "{rows}");
+        assert!(rows.contains("flag=true"));
     }
 }
 
@@ -1209,12 +1152,8 @@ fn an_expression_that_fails_does_not_show_the_value() {
         ] {
             for user in [WRITER, ADMIN] {
                 let error = run(&runtime, user, &statement).expect_err(&statement);
-                assert!(error.contains("flag"), "{} {statement}: {error}", user.0);
-                assert!(
-                    !error.contains("zebra") && !error.contains("'z"),
-                    "{} {statement}: {error}",
-                    user.0
-                );
+                assert!(error.contains("flag"));
+                assert!(!error.contains("zebra") && !error.contains("'z"));
             }
         }
     }

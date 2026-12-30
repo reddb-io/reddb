@@ -82,8 +82,7 @@ mod tests {
 
     #[test]
     fn migration_plan_rejects_collisions_and_is_idempotent() {
-        let plan = migration_plan(["users", "red_stats", "red_queue_meta"])
-            .expect("distinct destinations");
+        let plan = migration_plan(["users", "red_stats", "red_queue_meta"]).expect("");
         assert_eq!(
             plan,
             vec![

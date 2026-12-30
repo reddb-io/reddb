@@ -922,7 +922,7 @@ mod tests {
                 .with_shard_count(1),
             store,
         )
-        .expect("single-file L2")
+        .expect("")
     }
 
     fn l2_only(bytes: &[u8]) -> BlobCachePut {
@@ -1012,7 +1012,7 @@ mod tests {
         assert!(cache.try_invalidate_namespace("tenant").unwrap());
         assert_eq!(
             cache.stats().l2_bytes_in_use(),
-            u64::try_from(b"other".len()).expect("payload length")
+            u64::try_from(b"other".len()).expect("")
         );
         drop(cache);
 
@@ -1072,7 +1072,7 @@ mod tests {
                 ),
             )
             .unwrap();
-        let manager = store.get_collection(COLLECTION).expect("L2 collection");
+        let manager = store.get_collection(COLLECTION).expect("");
         assert_eq!(manager.scheduled_metadata_expiry_count(), 2);
 
         let report = BlobCacheSweeper::sweep_expired(&cache, SweepLimit::Entries(1));
@@ -1082,7 +1082,7 @@ mod tests {
         assert_eq!(manager.scheduled_metadata_expiry_count(), 1);
         assert_eq!(
             cache.stats().l2_bytes_in_use(),
-            u64::try_from(b"future".len()).expect("payload length")
+            u64::try_from(b"future".len()).expect("")
         );
         assert_eq!(
             cache.get("tenant", "future").unwrap().bytes().as_ref(),

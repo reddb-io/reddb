@@ -13,7 +13,7 @@ use std::sync::Arc;
 const SECRETS: [&str; 6] = ["s3cret", "9000", "theirs", "globex", "bob@", "cfg-value"];
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE open (id INT, txt TEXT)",
         "INSERT INTO open (id, txt) VALUES (1, 'free')",
@@ -52,22 +52,20 @@ fn runtime() -> RedDBRuntime {
         ),
         ("stranger", r#""table:open""#, r#""table:nothing""#),
     ] {
-        store.create_user(user, "p", Role::Write).expect("user");
+        store.create_user(user, "p", Role::Write).expect("");
         let policy = format!(
             r#"{{"id":"{user}","version":1,"statements":[
                 {{"effect":"allow","actions":["select"],"resources":["database:*",{tables}]}},
                 {{"effect":"deny","actions":["select"],"resources":[{denied}]}}]}}"#
         );
         store
-            .put_policy(Policy::from_json_str(&policy).expect("policy"))
-            .expect("store policy");
+            .put_policy(Policy::from_json_str(&policy).expect(""))
+            .expect("");
         store
             .create_user_in_tenant(Some("acme"), user, "p", Role::Write)
-            .expect("user of acme");
+            .expect("");
         for id in [UserId::platform(user), UserId::scoped("acme", user)] {
-            store
-                .attach_policy(PrincipalRef::User(id), user)
-                .expect("attach policy");
+            store.attach_policy(PrincipalRef::User(id), user).expect("");
         }
     }
     store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
@@ -129,7 +127,7 @@ fn assert_no_secret(runtime: &RedDBRuntime, user: &str, statements: &[String]) {
             _ => None,
         })
         .collect();
-    assert!(shown.is_empty(), "exposed:\n{}", shown.join("\n"));
+    assert!(shown.is_empty());
 }
 
 #[test]
@@ -138,7 +136,7 @@ fn a_user_without_the_right_to_the_table_is_refused() {
     for table in ["hidden", "pay", "notes", "orders"] {
         for sql in forms(table, row_id(&runtime, table, 1)) {
             let error = read(&runtime, "stranger", &sql).expect_err(&sql);
-            assert!(error.contains("denied"), "{sql}: {error}");
+            assert!(error.contains("denied"));
         }
     }
     let hidden = row_id(&runtime, "hidden", 1);
@@ -160,8 +158,8 @@ fn an_allowed_user_gets_the_row() {
             format!("SELECT txt FROM open WHERE _entity_id = {open}"),
         ] {
             let (rows, content) = read(&runtime, user, &sql).expect(&sql);
-            assert_eq!(rows, 1, "{user}: {sql}");
-            assert!(content.contains("free"), "{user}: {sql}: {content}");
+            assert_eq!(rows, 1);
+            assert!(content.contains("free"));
         }
         let missing = format!("SELECT * FROM open WHERE _entity_id = {}", open + 100_000);
         assert_eq!(read(&runtime, user, &missing).expect(&missing).0, 0);
@@ -170,7 +168,7 @@ fn an_allowed_user_gets_the_row() {
 
 #[test]
 fn the_lookup_returns_the_selected_columns() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let run = |sql: &str| {
         runtime
             .execute_query(sql)
@@ -184,12 +182,12 @@ fn the_lookup_returns_the_selected_columns() {
         let record = |select: &str| {
             let sql = format!("SELECT {select} FROM plain WHERE {condition} = {rid}");
             let mut records = run(&sql).records;
-            assert_eq!(records.len(), 1, "{sql}");
+            assert_eq!(records.len(), 1);
             records.remove(0)
         };
         let named = record("note AS x");
-        assert_eq!(named.get("x"), Some(&Value::text("b")), "{condition}");
-        assert_eq!(named.get("id"), None, "{condition}");
+        assert_eq!(named.get("x"), Some(&Value::text("b")));
+        assert_eq!(named.get("id"), None);
         assert_eq!(record("id + 1 AS x").get("x"), Some(&Value::Integer(3)));
         assert_eq!(record("*").get("note"), Some(&Value::text("b")));
         assert_eq!(record("COUNT(*) AS c").get("note"), None);
@@ -203,10 +201,7 @@ fn a_denied_column_is_not_shown() {
     assert_no_secret(&runtime, "clerk", &forms("pay", pay));
     let sql = format!("SELECT * FROM pay WHERE _entity_id = {pay}");
     let error = read(&runtime, "clerk", &sql).expect_err(&sql);
-    assert!(
-        error.contains("a column of `pay`") && !error.contains("salary"),
-        "{error}"
-    );
+    assert!(error.contains("a column of `pay`") && !error.contains("salary"));
     let sql = format!("SELECT note FROM pay WHERE _entity_id = {pay}");
     assert_eq!(read(&runtime, "clerk", &sql).expect(&sql).0, 1);
 }
@@ -250,7 +245,7 @@ fn only_the_named_columns_leave_the_server() {
             }
         }
     }
-    assert!(wrong.is_empty(), "wrong:\n{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }
 
 #[test]
@@ -274,8 +269,8 @@ fn every_row_has_the_same_fields() {
         ] {
             let sql = format!("SELECT note FROM {table} {rest}");
             let (count, content) = read(&runtime, "clerk", &sql).expect(&sql);
-            assert_eq!(count, 20, "{sql}");
-            assert!(!content.contains("9000"), "{sql}: {content}");
+            assert_eq!(count, 20);
+            assert!(!content.contains("9000"));
             set_current_auth_identity("clerk".to_string(), Role::Write);
             let result = runtime.execute_query(&sql);
             clear_current_auth_identity();
@@ -286,11 +281,11 @@ fn every_row_has_the_same_fields() {
                 names
             };
             for row in 1..rows.len() {
-                assert_eq!(fields(row), fields(0), "{sql}, row {row}");
+                assert_eq!(fields(row), fields(0));
             }
             if table == "series" && rest.contains("CASE") {
                 let collection = rows[0].get("collection");
-                assert_eq!(collection, Some(&Value::text("series")), "{sql}");
+                assert_eq!(collection, Some(&Value::text("series")));
             }
         }
     }
@@ -306,13 +301,13 @@ fn the_tenant_of_a_row_needs_the_right_to_its_field() {
             format!("SELECT id FROM {table} ORDER BY {name}"),
         ] {
             let error = read(&runtime, "clerk", &sql).expect_err(&sql);
-            assert!(error.contains("denied"), "{sql}: {error}");
+            assert!(error.contains("denied"));
         }
     }
     let sql = "SELECT id, rtenant FROM pay";
     let own = runtime.execute_query(sql).expect(sql).result;
     let tenant = own.records[0].get("rtenant");
-    assert_eq!(tenant, Some(&Value::text("9000")), "without a login");
+    assert_eq!(tenant, Some(&Value::text("9000")));
 }
 
 #[test]
@@ -322,9 +317,9 @@ fn a_renamed_column_has_its_value() {
         let rid = row_id(&runtime, table, 1);
         let sql = format!("SELECT note AS x FROM {table} WHERE rid = {rid}");
         let result = runtime.execute_query(&sql).expect(&sql).result;
-        assert_eq!(result.columns, ["x"], "{sql}");
+        assert_eq!(result.columns, ["x"]);
         let value = result.records[0].get("x");
-        assert_eq!(value, Some(&Value::text("a")), "{sql}");
+        assert_eq!(value, Some(&Value::text("a")));
     }
 }
 
@@ -377,7 +372,7 @@ fn system_collections_stay_closed() {
 
 #[test]
 fn the_shortcut_serves_only_a_server_without_login_and_policies() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE plain (id INT)",
         "INSERT INTO plain (id) VALUES (1)",

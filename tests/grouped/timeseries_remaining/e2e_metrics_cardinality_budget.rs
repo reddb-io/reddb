@@ -33,8 +33,8 @@ fn write_request(instances: &[(&str, f64)]) -> WriteRequest {
 fn prom_query(rt: &RedDBRuntime, promql: &str) -> JsonValue {
     let path = format!("/api/v1/query?query={}", encode_query_value(promql));
     let (status, body) = get(rt.clone(), &path);
-    assert_eq!(status, 200, "response={body}");
-    serde_json::from_str(&body).expect("json")
+    assert_eq!(status, 200);
+    serde_json::from_str(&body).expect("")
 }
 
 #[test]
@@ -49,14 +49,11 @@ fn check_series_registry() {
 
     let request = write_request(&[("i1", 1.0), ("i2", 2.0), ("i3", 3.0)]);
     let (status, body) = post_remote_write(rt.clone(), "sre", &request);
-    assert_eq!(
-        status, 204,
-        "partial budget rejection should still accept valid series: {body}"
-    );
+    assert_eq!(status, 204);
 
     let response = prom_query(&rt, "http_requests_total");
-    let results = response["data"]["result"].as_array().expect("vector");
-    assert_eq!(results.len(), 2, "only two series should be admitted");
+    let results = response["data"]["result"].as_array().expect("");
+    assert_eq!(results.len(), 2);
     let instances = results
         .iter()
         .map(|item| item["metric"]["instance"].as_str().unwrap())
@@ -66,29 +63,17 @@ fn check_series_registry() {
     assert!(!instances.contains(&"i3"));
 
     let (status, metrics) = get(rt.clone(), "/metrics");
-    assert_eq!(status, 200, "metrics={metrics}");
-    assert!(
-        metrics.contains("reddb_metrics_remote_write_series_rejected_total 1"),
-        "total rejection counter should include over-budget series:\n{metrics}"
-    );
+    assert_eq!(status, 200);
+    assert!(metrics.contains("reddb_metrics_remote_write_series_rejected_total 1"));
     assert!(
         metrics.contains(
             "reddb_metrics_remote_write_series_rejected_by_reason_total{reason=\"cardinality_budget\"} 1"
-        ),
-        "reason-labelled rejection counter should be observable:\n{metrics}"
-    );
+        ));
 
     let reopened = checkpoint_and_reopen(&path, rt);
     let request = write_request(&[("i4", 4.0)]);
     let (status, body) = post_remote_write(reopened.clone(), "sre", &request);
-    assert_eq!(
-        status, 204,
-        "over-budget reopen request should be rejected without failing batch: {body}"
-    );
+    assert_eq!(status, 204);
     let response = prom_query(&reopened, "http_requests_total");
-    assert_eq!(
-        response["data"]["result"].as_array().expect("vector").len(),
-        2,
-        "reopened runtime must count existing series against budget"
-    );
+    assert_eq!(response["data"]["result"].as_array().expect("").len(), 2);
 }

@@ -426,7 +426,7 @@ mod tests {
         })
         .unwrap_err();
 
-        assert!(err.contains("not valid for topology"), "{err}");
+        assert!(err.contains("not valid for topology"));
     }
 
     #[test]
@@ -460,7 +460,7 @@ mod tests {
                 Some("server"),
             )));
             let result = parser.parse(&token::tokenize(&args));
-            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert!(result.errors.is_empty());
             let plan = resolve_operational_bootstrap(OperationalBootstrapInput {
                 role_flag: result.flags.get("role").map(FlagValue::as_str_value),
                 node_role: result
@@ -472,7 +472,7 @@ mod tests {
             })
             .unwrap();
             assert_eq!(plan.topology, OperationalTopology::Cluster);
-            assert_eq!(plan.process_role, "router", "{flag:?}");
+            assert_eq!(plan.process_role, "router");
         }
     }
 
@@ -489,11 +489,11 @@ mod tests {
         let roles = ["standalone", "primary", "replica", "witness", "router"];
         for node_role in roles {
             let plan = resolve(None, None, Some(node_role)).unwrap();
-            assert_eq!(plan.process_role, node_role, "node role only");
+            assert_eq!(plan.process_role, node_role);
             for role in roles {
                 let plan = resolve(None, Some(role), Some(node_role)).unwrap();
-                assert_eq!(plan.process_role, role, "--role over {node_role}");
-                assert_eq!(plan.node_role.as_str(), role, "--role over {node_role}");
+                assert_eq!(plan.process_role, role);
+                assert_eq!(plan.node_role.as_str(), role);
             }
         }
         assert_eq!(
@@ -508,7 +508,7 @@ mod tests {
             }
         }
         let err = resolve(Some("cluster"), Some("primary"), Some("cluster-member")).unwrap_err();
-        assert!(err.contains("not valid for topology"), "{err}");
+        assert!(err.contains("not valid for topology"));
     }
 
     #[test]
@@ -538,7 +538,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap_err();
-            assert!(err.contains("not valid for topology"), "{err}");
+            assert!(err.contains("not valid for topology"));
         }
     }
 }

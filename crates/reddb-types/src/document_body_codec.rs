@@ -704,8 +704,8 @@ mod tests {
     fn round_trip(fields: &[(&str, Value)]) -> Vec<(String, Value)> {
         let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
         let mut buf = Vec::new();
-        encode(&refs, &mut buf).expect("encode");
-        decode(&buf).expect("decode")
+        encode(&refs, &mut buf).expect("");
+        decode(&buf).expect("")
     }
 
     #[test]
@@ -823,8 +823,8 @@ mod tests {
         let got = round_trip(&fields);
         assert_eq!(got.len(), fields.len());
         for (i, (k, v)) in fields.iter().enumerate() {
-            assert_eq!(got[i].0, *k, "key mismatch at {i}");
-            assert_eq!(got[i].1, *v, "value mismatch for field {k}");
+            assert_eq!(got[i].0, *k);
+            assert_eq!(got[i].1, *v);
         }
     }
 
@@ -837,14 +837,12 @@ mod tests {
         ];
         let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
         let mut buf = Vec::new();
-        encode(&refs, &mut buf).expect("encode");
+        encode(&refs, &mut buf).expect("");
 
-        let v = read_field_by_name(&buf, "b")
-            .expect("lookup")
-            .expect("found");
+        let v = read_field_by_name(&buf, "b").expect("").expect("");
         assert_eq!(v, Value::text("hello"));
 
-        let missing = read_field_by_name(&buf, "z").expect("lookup");
+        let missing = read_field_by_name(&buf, "z").expect("");
         assert!(missing.is_none());
     }
 
@@ -858,7 +856,7 @@ mod tests {
         ];
         let refs: Vec<_> = fields.iter().map(|(name, value)| (*name, value)).collect();
         let mut bytes = Vec::new();
-        encode(&refs, &mut bytes).expect("encode fixture");
+        encode(&refs, &mut bytes).expect("");
 
         let mut selected = Vec::new();
         visit_selected_fields(
@@ -866,9 +864,9 @@ mod tests {
             |name| matches!(name, "owner" | "seq"),
             |name, value| selected.push((name.to_owned(), value)),
         )
-        .expect("project fields");
+        .expect("");
         let expected: Vec<_> = decode(&bytes)
-            .expect("full decode")
+            .expect("")
             .into_iter()
             .filter(|(name, _)| name != "payload")
             .collect();
@@ -885,12 +883,12 @@ mod tests {
         ];
         let references: Vec<_> = fields.iter().map(|(key, value)| (*key, value)).collect();
         let mut bytes = Vec::new();
-        encode(&references, &mut bytes).expect("encode fixture");
-        let (_, offsets) = parse_header(&bytes).expect("owned header");
+        encode(&references, &mut bytes).expect("");
+        let (_, offsets) = parse_header(&bytes).expect("");
         for (index, (name, _)) in fields[..3].iter().enumerate() {
             assert_eq!(
-                read_field_by_name(&bytes, name).expect("borrowed lookup"),
-                Some(decode_value_at_offset(&bytes, offsets[index].1).expect("owned offset"))
+                read_field_by_name(&bytes, name).expect(""),
+                Some(decode_value_at_offset(&bytes, offsets[index].1).expect(""))
             );
         }
         assert_eq!(read_field_by_name(&bytes, "absent"), Ok(None));
@@ -905,7 +903,7 @@ mod tests {
     #[test]
     fn borrowed_field_reads_reject_truncated_headers_and_out_of_bounds_fields() {
         let mut bytes = Vec::new();
-        encode(&[("x", &Value::Integer(1))], &mut bytes).expect("encode fixture");
+        encode(&[("x", &Value::Integer(1))], &mut bytes).expect("");
         for length in 0..7 + ENTRY_SIZE {
             assert_eq!(
                 read_field_by_name(&bytes[..length], "x"),
@@ -934,9 +932,9 @@ mod tests {
         ];
         let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
         let mut buf = Vec::new();
-        encode(&refs, &mut buf).expect("encode");
+        encode(&refs, &mut buf).expect("");
 
-        let names = field_names(&buf).expect("field_names");
+        let names = field_names(&buf).expect("");
         assert_eq!(names, vec!["name", "score", "active"]);
 
         assert!(field_names(&[]).is_err());
@@ -947,15 +945,15 @@ mod tests {
         let fields = [("x", Value::Integer(100)), ("y", Value::Float(1.5))];
         let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
         let mut buf = Vec::new();
-        encode(&refs, &mut buf).expect("encode");
+        encode(&refs, &mut buf).expect("");
 
-        let (n, table) = parse_header(&buf).expect("parse_header");
+        let (n, table) = parse_header(&buf).expect("");
         assert_eq!(n, 2);
 
         for (i, (k, v)) in fields.iter().enumerate() {
             let (_key_len, val_offset) = table[i];
-            let got = decode_value_at_offset(&buf, val_offset).expect("decode_at_offset");
-            assert_eq!(got, *v, "field {k} mismatch");
+            let got = decode_value_at_offset(&buf, val_offset).expect("");
+            assert_eq!(got, *v);
         }
     }
 
@@ -973,7 +971,7 @@ mod tests {
         let fields = [("id", Value::Integer(1))];
         let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
         let mut buf = Vec::new();
-        encode(&refs, &mut buf).expect("encode");
+        encode(&refs, &mut buf).expect("");
         assert_eq!(buf[4], VERSION);
 
         buf[4] = SUPERSEDED_VERSION;
@@ -981,9 +979,9 @@ mod tests {
         assert_eq!(err, DocBodyError::SupersededVersion(SUPERSEDED_VERSION));
 
         let msg = err.to_string();
-        assert!(msg.contains("superseded"), "{msg}");
-        assert!(msg.contains("#1768"), "{msg}");
-        assert!(msg.contains("re-insert"), "{msg}");
+        assert!(msg.contains("superseded"));
+        assert!(msg.contains("#1768"));
+        assert!(msg.contains("re-insert"));
     }
 
     #[test]
@@ -992,7 +990,7 @@ mod tests {
         let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
         let mut dict = KeyDictionary::new();
         let mut buf = Vec::new();
-        encode_with_dictionary(&refs, &mut dict, |_| true, &mut buf).expect("encode");
+        encode_with_dictionary(&refs, &mut dict, |_| true, &mut buf).expect("");
         assert_eq!(buf[4], VERSION_DICT);
 
         buf[4] = SUPERSEDED_VERSION_DICT;
@@ -1038,12 +1036,12 @@ mod tests {
         let fields = [("k", Value::Boolean(true))];
         let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
         let mut buf = Vec::new();
-        encode(&refs, &mut buf).expect("encode");
+        encode(&refs, &mut buf).expect("");
 
-        let (n, table) = parse_header(&buf).expect("header");
+        let (n, table) = parse_header(&buf).expect("");
         assert_eq!(n, 1);
         let (_klen, val_offset) = table[0];
-        let (v, _) = value_codec::decode(&buf[val_offset as usize..]).expect("decode at offset");
+        let (v, _) = value_codec::decode(&buf[val_offset as usize..]).expect("");
         assert_eq!(v, Value::Boolean(true));
     }
 
@@ -1061,12 +1059,12 @@ mod tests {
         let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
         let mut dict = KeyDictionary::new();
         let mut buf = Vec::new();
-        encode_with_dictionary(&refs, &mut dict, all_common, &mut buf).expect("encode");
+        encode_with_dictionary(&refs, &mut dict, all_common, &mut buf).expect("");
         assert_eq!(dict.len(), 3);
         assert_eq!(dict.id_of("id"), Some(0));
         assert_eq!(dict.id_of("name"), Some(1));
         assert_eq!(dict.id_of("active"), Some(2));
-        let (n, table) = parse_dict_header(&buf).expect("header");
+        let (n, table) = parse_dict_header(&buf).expect("");
         assert_eq!(n, 3);
         for (kind, _key_ref, _off) in &table {
             assert_eq!(*kind, KEY_KIND_DICT);
@@ -1081,7 +1079,7 @@ mod tests {
         let doc1 = [("id", Value::Integer(1)), ("name", Value::text("Alice"))];
         let r1: Vec<(&str, &Value)> = doc1.iter().map(|(k, v)| (*k, v)).collect();
         let mut b1 = Vec::new();
-        encode_with_dictionary(&r1, &mut dict, all_common, &mut b1).expect("encode 1");
+        encode_with_dictionary(&r1, &mut dict, all_common, &mut b1).expect("");
         assert_eq!(dict.len(), 2);
         let doc2 = [
             ("id", Value::Integer(2)),
@@ -1090,14 +1088,14 @@ mod tests {
         ];
         let r2: Vec<(&str, &Value)> = doc2.iter().map(|(k, v)| (*k, v)).collect();
         let mut b2 = Vec::new();
-        encode_with_dictionary(&r2, &mut dict, all_common, &mut b2).expect("encode 2");
+        encode_with_dictionary(&r2, &mut dict, all_common, &mut b2).expect("");
         assert_eq!(dict.len(), 3);
         assert_eq!(dict.id_of("id"), Some(0));
         assert_eq!(dict.id_of("name"), Some(1));
         assert_eq!(dict.id_of("email"), Some(2));
-        let g1 = decode_with_dictionary(&b1, &dict).expect("decode 1");
+        let g1 = decode_with_dictionary(&b1, &dict).expect("");
         assert_eq!(g1[1], ("name".to_string(), Value::text("Alice")));
-        let g2 = decode_with_dictionary(&b2, &dict).expect("decode 2");
+        let g2 = decode_with_dictionary(&b2, &dict).expect("");
         assert_eq!(
             g2[2],
             (
@@ -1118,17 +1116,17 @@ mod tests {
         let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
         let mut dict = KeyDictionary::new();
         let mut buf = Vec::new();
-        encode_with_dictionary(&refs, &mut dict, common, &mut buf).expect("encode");
+        encode_with_dictionary(&refs, &mut dict, common, &mut buf).expect("");
         assert_eq!(dict.len(), 2);
         assert_eq!(dict.id_of("x9f3_one_off_attr"), None);
-        let (_n, table) = parse_dict_header(&buf).expect("header");
+        let (_n, table) = parse_dict_header(&buf).expect("");
         assert_eq!(table[0].0, KEY_KIND_DICT);
         assert_eq!(table[1].0, KEY_KIND_DICT);
         assert_eq!(table[2].0, KEY_KIND_INLINE);
         assert!(buf
             .windows("x9f3_one_off_attr".len())
             .any(|w| w == b"x9f3_one_off_attr"));
-        let got = decode_with_dictionary(&buf, &dict).expect("decode");
+        let got = decode_with_dictionary(&buf, &dict).expect("");
         assert_eq!(
             got[2],
             ("x9f3_one_off_attr".to_string(), Value::text("rare-value"))
@@ -1148,16 +1146,16 @@ mod tests {
         let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
         let mut dict = KeyDictionary::new();
         let mut buf = Vec::new();
-        encode_with_dictionary(&refs, &mut dict, common, &mut buf).expect("encode");
+        encode_with_dictionary(&refs, &mut dict, common, &mut buf).expect("");
         let mut dict_bytes = Vec::new();
         dict.encode(&mut dict_bytes);
-        let reloaded = KeyDictionary::decode(&dict_bytes).expect("reload dict");
+        let reloaded = KeyDictionary::decode(&dict_bytes).expect("");
 
-        let got = decode_with_dictionary(&buf, &reloaded).expect("decode");
+        let got = decode_with_dictionary(&buf, &reloaded).expect("");
         assert_eq!(got.len(), fields.len());
         for (i, (k, v)) in fields.iter().enumerate() {
-            assert_eq!(got[i].0, *k, "key mismatch at {i}");
-            assert_eq!(got[i].1, *v, "value mismatch for field {k}");
+            assert_eq!(got[i].0, *k);
+            assert_eq!(got[i].1, *v);
         }
     }
 
@@ -1165,8 +1163,8 @@ mod tests {
     fn empty_dictionary_document_round_trips() {
         let mut dict = KeyDictionary::new();
         let mut buf = Vec::new();
-        encode_with_dictionary(&[], &mut dict, all_common, &mut buf).expect("encode");
-        let got = decode_with_dictionary(&buf, &dict).expect("decode");
+        encode_with_dictionary(&[], &mut dict, all_common, &mut buf).expect("");
+        let got = decode_with_dictionary(&buf, &dict).expect("");
         assert!(got.is_empty());
         assert!(dict.is_empty());
     }
@@ -1177,7 +1175,7 @@ mod tests {
         let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
         let mut dict = KeyDictionary::new();
         let mut buf = Vec::new();
-        encode_with_dictionary(&refs, &mut dict, all_common, &mut buf).expect("encode");
+        encode_with_dictionary(&refs, &mut dict, all_common, &mut buf).expect("");
 
         let empty = KeyDictionary::new();
         assert_eq!(
@@ -1192,12 +1190,12 @@ mod tests {
         let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
 
         let mut v1 = Vec::new();
-        encode(&refs, &mut v1).expect("v1");
+        encode(&refs, &mut v1).expect("");
         assert_eq!(v1[4], VERSION);
 
         let mut dict = KeyDictionary::new();
         let mut v2 = Vec::new();
-        encode_with_dictionary(&refs, &mut dict, all_common, &mut v2).expect("v2");
+        encode_with_dictionary(&refs, &mut dict, all_common, &mut v2).expect("");
         assert_eq!(v2[4], VERSION_DICT);
         assert_eq!(
             decode(&v2),
@@ -1221,7 +1219,7 @@ mod tests {
         ];
         let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
         let mut buf = Vec::new();
-        encode(&refs, &mut buf).expect("encode");
+        encode(&refs, &mut buf).expect("");
         assert_eq!(
             read_field_by_name(&buf, "score"),
             Ok(Some(Value::Integer(10)))
@@ -1233,7 +1231,7 @@ mod tests {
 
         let requested = ["score", "tenant", "balance", "missing"];
         let mut offsets = [None; 4];
-        resolve_field_offsets_last_wins(&buf, None, &requested, &mut offsets).expect("resolve");
+        resolve_field_offsets_last_wins(&buf, None, &requested, &mut offsets).expect("");
         assert!(offsets[3].is_none());
 
         assert_eq!(
@@ -1256,7 +1254,7 @@ mod tests {
                 expected.insert(k.to_string(), v);
             },
         )
-        .expect("visit");
+        .expect("");
         assert_eq!(expected.get("score"), Some(&Value::Integer(90)));
         assert_eq!(expected.get("tenant"), Some(&Value::text("beta")));
         assert_eq!(expected.get("balance"), Some(&Value::UnsignedInteger(750)));
@@ -1279,7 +1277,7 @@ mod tests {
         let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
         let mut dict = KeyDictionary::new();
         let mut buf = Vec::new();
-        encode_with_dictionary(&refs, &mut dict, common, &mut buf).expect("encode dict");
+        encode_with_dictionary(&refs, &mut dict, common, &mut buf).expect("");
         let mut offsets = [None; 6];
         let req = [
             "score",
@@ -1293,7 +1291,7 @@ mod tests {
             resolve_field_offsets_last_wins(&buf, None, &req, &mut offsets),
             Err(DocBodyError::UnsupportedVersion(VERSION_DICT))
         );
-        resolve_field_offsets_last_wins(&buf, Some(&dict), &req, &mut offsets).expect("resolve");
+        resolve_field_offsets_last_wins(&buf, Some(&dict), &req, &mut offsets).expect("");
         assert_eq!(
             decode_borrowed_value_at_offset(&buf, offsets[0].unwrap()),
             Ok(BorrowedDocValue::Integer(90))
@@ -1310,7 +1308,7 @@ mod tests {
             decode_borrowed_value_at_offset(&buf, offsets[3].unwrap()),
             Ok(BorrowedDocValue::Json(nested_json.as_slice()))
         );
-        let amt = decode_borrowed_value_at_offset(&buf, offsets[4].unwrap()).expect("amount");
+        let amt = decode_borrowed_value_at_offset(&buf, offsets[4].unwrap()).expect("");
         assert!(matches!(amt, BorrowedDocValue::Other { .. }));
         assert_eq!(amt.to_aggregate_f64(&buf), Ok(Some(12.5)));
         assert_eq!(
@@ -1342,15 +1340,14 @@ mod tests {
         ];
         let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
         let mut buf = Vec::new();
-        encode(&refs, &mut buf).expect("encode");
+        encode(&refs, &mut buf).expect("");
 
         let req = ["n", "b", "i", "bi", "u", "f", "s", "big_s", "arr"];
         let mut offsets = [None; 9];
-        resolve_field_offsets_last_wins(&buf, None, &req, &mut offsets).expect("resolve");
+        resolve_field_offsets_last_wins(&buf, None, &req, &mut offsets).expect("");
         for (idx, (_, expected)) in fields.iter().enumerate() {
-            let borrowed =
-                decode_borrowed_value_at_offset(&buf, offsets[idx].unwrap()).expect("borrowed");
-            assert_eq!(borrowed.to_owned_value(&buf).expect("owned"), *expected);
+            let borrowed = decode_borrowed_value_at_offset(&buf, offsets[idx].unwrap()).expect("");
+            assert_eq!(borrowed.to_owned_value(&buf).expect(""), *expected);
         }
         let int_off = offsets[2].unwrap() as usize;
         assert!(decode_borrowed_value_at_offset(&buf[..int_off + 4], int_off as u32).is_err());

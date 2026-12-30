@@ -62,7 +62,7 @@ mod tests {
         let handle = std::thread::spawn(move || {
             remote.cancel();
         });
-        handle.join().expect("canceller thread joins");
+        handle.join().expect("");
         assert!(token.is_cancelled());
     }
 }

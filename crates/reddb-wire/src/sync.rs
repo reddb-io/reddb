@@ -90,7 +90,7 @@ mod tests {
             from_str::<Value>(&format!(
                 r#"{{"drafts":"drafts","id":"a","draft":null,"server":{server}}}"#
             ))
-            .expect("valid test JSON")
+            .expect("")
         };
         for invalid in [
             "null",
@@ -121,7 +121,7 @@ mod tests {
                 "server":{{"id":"a","revision":"{revision}","body":"{text}"}}
             }}"#
             ))
-            .expect("valid test JSON")
+            .expect("")
         };
         assert_eq!(reconcile_row(&request("r1", "base")), Ok(RowStep::Upload));
         assert_eq!(

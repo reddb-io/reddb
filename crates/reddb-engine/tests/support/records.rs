@@ -18,7 +18,7 @@ fn fields(record: &UnifiedRecord) -> json::Value {
             .map(|(key, value)| (key.to_string(), value.to_json()))
             .collect(),
     );
-    json::from_slice(&json::to_vec(&object).expect("record JSON")).expect("record JSON parsed")
+    json::from_slice(&json::to_vec(&object).expect("")).expect("")
 }
 
 fn modes(entity: &UnifiedEntity) -> [(&'static str, Option<UnifiedRecord>); 8] {
@@ -54,9 +54,9 @@ fn modes(entity: &UnifiedEntity) -> [(&'static str, Option<UnifiedRecord>); 8] {
 }
 
 fn native_goldens() {
-    let golden: json::Value = json::from_str(include_str!("../fixtures/native-records.json"))
-        .expect("original native records");
-    let golden = golden.as_array().expect("record corpus array");
+    let golden: json::Value =
+        json::from_str(include_str!("../fixtures/native-records.json")).expect("");
+    let golden = golden.as_array().expect("");
     let entities = record_corpus::entities();
     assert_eq!(golden.len(), entities.len() * 8);
     for (index, entity) in entities.iter().enumerate() {
@@ -68,8 +68,7 @@ fn native_goldens() {
             assert_eq!(expected["entity"].as_u64(), Some(index as u64));
             assert_eq!(
                 record.as_ref().map(fields).unwrap_or(json::Value::Null),
-                expected["fields"],
-                "entity {index}, mode {mode}"
+                expected["fields"]
             );
         }
     }
@@ -87,11 +86,7 @@ fn representation() {
     assert!(record.columnar_schema().is_some());
     let secret = Value::Secret(vec![1, 2, 3]);
     record.set("secret", secret.clone());
-    assert_eq!(
-        record.get("secret"),
-        Some(&secret),
-        "materialization supplies representation, not secret policy"
-    );
+    assert_eq!(record.get("secret"), Some(&secret));
     let node = MatchedNode {
         id: "node:a".into(),
         label: "Alice".into(),
@@ -99,10 +94,7 @@ fn representation() {
         properties: Default::default(),
     };
     record.set_node("n", node);
-    assert_eq!(
-        record.get_node("n").expect("matched node").node_label,
-        "person"
-    );
+    assert_eq!(record.get_node("n").expect("").node_label, "person");
     let edge = MatchedEdge::from_tuple("a", "knows", "b", 0.5);
     record.set_edge("e", edge.clone());
     let path = GraphPath::start("a").extend(edge, "b");
@@ -118,14 +110,7 @@ fn representation() {
         output_rows: 1,
         inclusive_time_us: 7,
     });
-    assert_eq!(
-        stats
-            .operators_json()
-            .as_array()
-            .expect("vector stats")
-            .len(),
-        1
-    );
+    assert_eq!(stats.operators_json().as_array().expect("").len(), 1);
     let first = QueryStats {
         rows_scanned: 2,
         exec_time_us: 3,
@@ -148,13 +133,9 @@ fn representation() {
 fn projection() {
     let entities = record_corpus::entities();
     let document = &entities[10];
-    let projected = runtime_table_record_from_entity_ref_projected(document, &["answer".into()])
-        .expect("projected document");
-    assert_eq!(
-        projected.get("answer"),
-        Some(&Value::Integer(42)),
-        "binary body overrides shadow field"
-    );
+    let projected =
+        runtime_table_record_from_entity_ref_projected(document, &["answer".into()]).expect("");
+    assert_eq!(projected.get("answer"), Some(&Value::Integer(42)));
     assert!(!projected.contains_column("nested"));
     let schema = Arc::new(vec![
         "answer".into(),
@@ -163,8 +144,7 @@ fn projection() {
         "tenant_id".into(),
     ]);
     let schema_row = &entities[9];
-    let full =
-        runtime_table_record_from_entity_ref_with_schema(schema_row, None).expect("schema row");
+    let full = runtime_table_record_from_entity_ref_with_schema(schema_row, None).expect("");
     assert_eq!(
         full.get("created_at"),
         Some(&Value::UnsignedInteger(1700000000123))
@@ -175,7 +155,7 @@ fn projection() {
         row.columns[1] = Value::TimestampMs(1700000000123);
         row.columns[2] = Value::Null;
     }
-    let lean = runtime_table_record_lean_ref(&typed_timestamps).expect("borrowed columnar row");
+    let lean = runtime_table_record_lean_ref(&typed_timestamps).expect("");
     assert_eq!(
         lean.get("created_at"),
         Some(&Value::TimestampMs(1700000000123))
@@ -191,11 +171,11 @@ fn projection() {
         );
     }
     if let EntityData::Row(row) = &mut typed_timestamps.data {
-        let fields = Arc::make_mut(row.schema.as_mut().expect("columnar schema"));
+        let fields = Arc::make_mut(row.schema.as_mut().expect(""));
         fields.remove(2);
         row.columns.remove(2);
     }
-    let lean = runtime_table_record_lean_ref(&typed_timestamps).expect("single declared timestamp");
+    let lean = runtime_table_record_lean_ref(&typed_timestamps).expect("");
     assert_eq!(
         lean.get("created_at"),
         Some(&Value::TimestampMs(1700000000123))
@@ -208,24 +188,24 @@ fn projection() {
     if let EntityData::Row(row) = &mut unhydrated.data {
         row.schema = None;
     }
-    let fallback = runtime_table_record_from_entity_ref_with_schema(&unhydrated, Some(&schema))
-        .expect("catalog schema fallback");
+    let fallback =
+        runtime_table_record_from_entity_ref_with_schema(&unhydrated, Some(&schema)).expect("");
     assert_eq!(fallback.get("answer"), Some(&Value::Integer(42)));
     let columns = vec!["answer".into()];
-    let indexed = runtime_table_record_with_col_indices(&unhydrated, &columns, &[(0, 0)])
-        .expect("persisted positional row");
+    let indexed =
+        runtime_table_record_with_col_indices(&unhydrated, &columns, &[(0, 0)]).expect("");
     assert_eq!(indexed.get("answer"), Some(&Value::Integer(42)));
     assert!(runtime_table_record_with_col_indices(&unhydrated, &columns, &[]).is_none());
     let mut widened = schema_row.clone();
     if let EntityData::Row(row) = &mut widened.data {
-        Arc::make_mut(row.schema.as_mut().expect("columnar schema")).push("added".into());
+        Arc::make_mut(row.schema.as_mut().expect("")).push("added".into());
         row.columns.push(Value::Integer(7));
     }
     let columns = vec!["answer".into(), "added".into()];
     assert!(runtime_table_record_with_col_indices(&widened, &columns, &[(0, 0)]).is_none());
     let columns = vec!["answer".into(), "rid".into()];
     assert!(runtime_table_record_with_col_indices(&widened, &columns, &[(0, 0)]).is_some());
-    let numeric_edge = runtime_any_record_from_entity_ref(&entities[13]).expect("edge");
+    let numeric_edge = runtime_any_record_from_entity_ref(&entities[13]).expect("");
     assert_eq!(
         numeric_edge.get("from_rid"),
         Some(&Value::UnsignedInteger(9007199254740993))
@@ -242,11 +222,11 @@ fn tags_and_identity() {
         json::Value::String("broken".into())
     );
     let entities = record_corpus::entities();
-    let series = runtime_any_record_from_entity_ref(&entities[5]).expect("timeseries");
-    let Value::Json(tags) = series.get("tags").expect("typed tags") else {
-        panic!("tags are JSON")
+    let series = runtime_any_record_from_entity_ref(&entities[5]).expect("");
+    let Value::Json(tags) = series.get("tags").expect("") else {
+        panic!()
     };
-    let tags: json::Value = json::from_slice(tags).expect("tags JSON");
+    let tags: json::Value = json::from_slice(tags).expect("");
     assert!(tags["typed"].as_array().is_some());
     assert_eq!(tags["plain"].as_str(), Some("123"));
     assert_eq!(series.get("max"), Some(&Value::Integer(9)));
@@ -254,16 +234,16 @@ fn tags_and_identity() {
         series.get("rid"),
         Some(&Value::UnsignedInteger(9007199254740998))
     );
-    let vector = runtime_any_record_from_entity_ref(&entities[4]).expect("vector");
+    let vector = runtime_any_record_from_entity_ref(&entities[4]).expect("");
     assert_eq!(
         vector.get("_source_node"),
         Some(&Value::NodeRef("target:e77".into()))
     );
-    let queue = runtime_any_record_from_entity_ref(&entities[7]).expect("queue");
+    let queue = runtime_any_record_from_entity_ref(&entities[7]).expect("");
     assert_eq!(queue.get("acked"), Some(&Value::Boolean(true)));
     assert_eq!(queue.get("priority"), Some(&Value::Integer(-3)));
     assert_eq!(
-        runtime_row_entity_type(entities[8].data.as_row().expect("KV row")),
+        runtime_row_entity_type(entities[8].data.as_row().expect("")),
         "kv"
     );
 }

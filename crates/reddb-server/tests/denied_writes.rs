@@ -31,11 +31,11 @@ const USERS: [(&str, &str); 3] = [
 ];
 
 fn json(text: &str) -> JsonValue {
-    reddb_server::json::from_str(text).expect("json")
+    reddb_server::json::from_str(text).expect("")
 }
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let fields = r#"{"id":1,"note":"a","salary":10,"home":{"city":"Rio","zip":1}}"#;
     for sql in [
         "CREATE DOCUMENT docs",
@@ -48,18 +48,18 @@ fn runtime() -> RedDBRuntime {
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     let free = ("free", r#""column:other.salary""#);
     for (user, denied) in USERS.into_iter().chain([free]) {
-        store.create_user(user, "p", Role::Write).expect("user");
+        store.create_user(user, "p", Role::Write).expect("");
         let policy = format!(
             r#"{{"id":"{user}","version":1,"statements":[
                 {{"effect":"allow","actions":["*"],"resources":["*"]}},
                 {{"effect":"deny","actions":["insert","update"],"resources":[{denied}]}}]}}"#
         );
         store
-            .put_policy(Policy::from_json_str(&policy).expect("policy"))
-            .expect("store policy");
+            .put_policy(Policy::from_json_str(&policy).expect(""))
+            .expect("");
         store
             .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
-            .expect("attach policy");
+            .expect("");
     }
     store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     runtime.set_auth_store(store);
@@ -110,9 +110,9 @@ fn stored(runtime: &RedDBRuntime, collection: &str) -> Vec<String> {
 
 fn id(runtime: &RedDBRuntime, collection: &str) -> EntityId {
     let store = runtime.db().store();
-    let manager = store.get_collection(collection).expect("collection");
+    let manager = store.get_collection(collection).expect("");
     let rows = manager.query_all(|row| row.xmax == 0);
-    assert_eq!(rows.len(), 1, "{collection}");
+    assert_eq!(rows.len(), 1);
     rows[0].logical_id()
 }
 
@@ -175,10 +175,7 @@ fn sql_writes_no_denied_field_without_its_name() {
     let runtime = runtime();
     let before = [stored(&runtime, "docs"), stored(&runtime, "pay")];
     for rows in &before {
-        assert!(
-            rows.concat().contains("Rio"),
-            "the test sees no value: {rows:?}"
-        );
+        assert!(rows.concat().contains("Rio"));
     }
     let mut wrong = Vec::new();
     for (user, _) in USERS {
@@ -195,12 +192,8 @@ fn sql_writes_no_denied_field_without_its_name() {
             }
         }
     }
-    assert!(wrong.is_empty(), "not refused:\n{}", wrong.join("\n"));
-    assert_eq!(
-        [stored(&runtime, "docs"), stored(&runtime, "pay")],
-        before,
-        "a refused statement changes nothing"
-    );
+    assert!(wrong.is_empty());
+    assert_eq!([stored(&runtime, "docs"), stored(&runtime, "pay")], before);
 }
 
 #[test]
@@ -217,8 +210,8 @@ fn a_pattern_also_looks_into_calculated_values() {
             let before = stored(&runtime, collection);
             let sql = format!("UPDATE {collection} SET extra = {value} WHERE id = 1");
             let error = run(&runtime, "pattern", &sql).expect_err(&sql);
-            assert!(error.contains(REFUSED), "{sql}: {error}");
-            assert_eq!(before, stored(&runtime, collection), "{sql}");
+            assert!(error.contains(REFUSED));
+            assert_eq!(before, stored(&runtime, collection));
             let free = sql.replace("city", "size");
             run(&runtime, "pattern", &free).unwrap_or_else(|error| panic!("{free}: {error}"));
         }
@@ -228,8 +221,8 @@ fn a_pattern_also_looks_into_calculated_values() {
         r#"INSERT INTO pay (id, note) VALUES (2, '{"city":"Lima"}')"#,
     ] {
         let error = run(&runtime, "pattern", sql).expect_err(sql);
-        assert!(error.contains(REFUSED), "{sql}: {error}");
-        run(&runtime, "pattern", &sql.replace("city", "size")).expect("another field");
+        assert!(error.contains(REFUSED));
+        run(&runtime, "pattern", &sql.replace("city", "size")).expect("");
     }
 }
 
@@ -253,8 +246,8 @@ fn the_other_fields_stay_free() {
         }
         for collection in ["docs", "pay"] {
             let rows = stored(&runtime, collection).join("\n");
-            assert!(rows.contains("Rio"), "{user}: {collection}: {rows}");
-            assert!(!rows.contains("Lima"), "{user}: {collection}: {rows}");
+            assert!(rows.contains("Rio"));
+            assert!(!rows.contains("Lima"));
         }
     }
     let runtime = runtime();
@@ -287,7 +280,7 @@ fn a_change_by_row_id_writes_no_denied_field_either() {
         ] {
             let what = format!("{user}: {collection} {payload} {path}");
             let error = patch(&runtime, user, collection, payload, path).expect_err(&what);
-            assert!(error.contains(REFUSED), "{what}: {error}");
+            assert!(error.contains(REFUSED));
         }
     }
     assert_eq!([stored(&runtime, "docs"), stored(&runtime, "pay")], before);
@@ -310,7 +303,7 @@ fn a_change_by_row_id_writes_no_denied_field_either() {
         }
     }
     let rows = stored(&runtime, "docs").join("\n");
-    assert!(rows.contains("Rio"), "{rows}");
+    assert!(rows.contains("Rio"));
 }
 
 #[test]
@@ -338,14 +331,14 @@ fn new_rows_without_sql_hold_no_denied_field() {
         ];
         for answer in errors {
             let error = answer.map(|made| made.id).expect_err(user).to_string();
-            assert!(error.contains(REFUSED), "{user}: {error}");
+            assert!(error.contains(REFUSED));
         }
     }
-    as_user("named", || runtime.create_row(row(r#"{"zip":1}"#))).expect("a free row");
+    as_user("named", || runtime.create_row(row(r#"{"zip":1}"#))).expect("");
     as_user("named", || {
         runtime.create_document(document(r#"{"id":5,"note":"b"}"#))
     })
-    .expect("a free document");
+    .expect("");
 }
 
 #[test]
@@ -366,12 +359,12 @@ fn only_the_server_sets_the_moderation_mark() {
             run(&runtime, "free", sql).expect_err(sql),
             runtime.execute_query(sql).expect_err(sql).to_string(),
         ] {
-            assert!(error.contains(mark), "{sql}: {error}");
+            assert!(error.contains(mark));
         }
     }
     let payload = r#"{"fields":{"__moderation_status":"rejected"}}"#;
     let error = patch(&runtime, "free", "posts", payload, "").expect_err("by id");
-    assert!(error.contains(mark), "{error}");
+    assert!(error.contains(mark));
     let error = patch(
         &runtime,
         "free",
@@ -380,13 +373,13 @@ fn only_the_server_sets_the_moderation_mark() {
         "fields/__moderation_status",
     )
     .expect_err("by id");
-    assert!(error.contains(mark), "{error}");
+    assert!(error.contains(mark));
     let rows = runtime.exec("SELECT id FROM posts").result.records;
-    assert_eq!(rows.len(), 1, "the row is still there");
+    assert_eq!(rows.len(), 1);
     run(
         &runtime,
         "free",
         "INSERT INTO posts (id, words, __moderation_status) VALUES (4, 'd', '')",
     )
-    .expect("an empty mark");
+    .expect("");
 }

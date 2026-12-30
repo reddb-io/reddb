@@ -233,24 +233,14 @@ mod tests {
         let mut total = 0u64;
         let mut chunks = 0u64;
         while let Some(chunk) = stream.next_chunk() {
-            assert!(chunk.records.len() <= HWM, "chunk exceeded high-water mark");
-            assert!(
-                !chunk.records.is_empty(),
-                "next_chunk yields only non-empty chunks"
-            );
+            assert!(chunk.records.len() <= HWM);
+            assert!(!chunk.records.is_empty());
             total += chunk.records.len() as u64;
             chunks += 1;
         }
         assert_eq!(total, N);
-        assert!(
-            chunks >= N / HWM as u64,
-            "source must be split into many chunks"
-        );
-        assert_eq!(
-            stream.peak_buffered(),
-            HWM,
-            "peak resident set is exactly one chunk"
-        );
+        assert!(chunks >= N / HWM as u64);
+        assert_eq!(stream.peak_buffered(), HWM);
         assert_eq!(
             stream.terminal(),
             Some(&StreamTerminal::End { row_count: N })
@@ -275,16 +265,13 @@ mod tests {
         while let Some(chunk) = stream.next_chunk() {
             delivered += chunk.records.len() as u64;
         }
-        assert_eq!(
-            delivered, 3,
-            "rows before the error are delivered, not dropped"
-        );
+        assert_eq!(delivered, 3);
         match stream.terminal() {
             Some(StreamTerminal::Error { code, message }) => {
                 assert_eq!(code, "query_error");
                 assert_eq!(message, "query error: boom");
             }
-            other => panic!("expected error terminal, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -297,7 +284,7 @@ mod tests {
             pre_serialized_json: Some("{\"fast\":true}".into()),
         };
         let stream = RowStream::from_unified(original.clone(), 2);
-        let collected = stream.collect_unified().expect("clean stream collects ok");
+        let collected = stream.collect_unified().expect("");
         assert_eq!(collected.columns, original.columns);
         assert_eq!(collected.records.len(), original.records.len());
         assert_eq!(collected.pre_serialized_json, original.pre_serialized_json);
@@ -336,18 +323,15 @@ mod tests {
     fn arena_lease_never_bleeds_prior_rows() {
         let mut arena = RowBufferArena::new();
         let mut buf = arena.lease();
-        assert!(buf.is_empty(), "fresh lease is empty");
+        assert!(buf.is_empty());
         buf.push(row(1));
         buf.push(row(2));
         arena.recycle(buf);
-        assert_eq!(arena.pooled(), 1, "recycled buffer is retained for reuse");
+        assert_eq!(arena.pooled(), 1);
 
         let reused = arena.lease();
-        assert!(
-            reused.is_empty(),
-            "a reused buffer carries no rows from the prior chunk"
-        );
-        assert_eq!(arena.pooled(), 0, "leasing drains the free-list slot");
+        assert!(reused.is_empty());
+        assert_eq!(arena.pooled(), 0);
     }
 
     #[test]
@@ -359,7 +343,7 @@ mod tests {
         arena.recycle(buf2);
         assert!(arena.pooled() >= 1);
         arena.reset();
-        assert_eq!(arena.pooled(), 0, "reset clears the free-list");
+        assert_eq!(arena.pooled(), 0);
     }
 
     #[test]
@@ -374,7 +358,7 @@ mod tests {
             Box::new((0..N).map(|i| Ok(row(i)))),
         )
         .collect_records()
-        .expect("baseline collects");
+        .expect("");
 
         let arena = Rc::new(RefCell::new(RowBufferArena::new()));
         let arena_backed = RowStream::from_lazy(
@@ -385,25 +369,13 @@ mod tests {
         )
         .with_arena(Rc::clone(&arena))
         .collect_records()
-        .expect("arena-backed collects");
+        .expect("");
 
-        assert_eq!(
-            arena_backed.len(),
-            baseline.len(),
-            "row count identical to the per-request-allocation baseline"
-        );
+        assert_eq!(arena_backed.len(), baseline.len());
         for (a, b) in arena_backed.iter().zip(baseline.iter()) {
-            assert_eq!(
-                a.get("n"),
-                b.get("n"),
-                "each row is byte-identical to the baseline"
-            );
+            assert_eq!(a.get("n"), b.get("n"));
         }
-        assert_eq!(
-            arena.borrow().pooled(),
-            1,
-            "one chunk buffer is recycled and reused across all chunk-fetches"
-        );
+        assert_eq!(arena.borrow().pooled(), 1);
     }
 
     #[test]
@@ -418,7 +390,7 @@ mod tests {
         let collected = RowStream::from_unified(original.clone(), 2)
             .with_arena(arena)
             .collect_unified()
-            .expect("arena-backed stream collects ok");
+            .expect("");
         assert_eq!(collected.columns, original.columns);
         assert_eq!(collected.records.len(), original.records.len());
         assert_eq!(collected.pre_serialized_json, original.pre_serialized_json);
@@ -429,8 +401,7 @@ mod tests {
         const N: usize = 500;
         const HWM: usize = 64;
 
-        let rt = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-            .expect("runtime boots");
+        let rt = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         rt.exec("CREATE TABLE t (id INT, name TEXT)");
         let values = (0..N)
             .map(|i| format!("({i}, 'row{i}')"))
@@ -441,18 +412,15 @@ mod tests {
         let db = rt.db();
         let mut stream =
             crate::runtime::record_search::stream_runtime_table_source_scan(db.as_ref(), "t", HWM)
-                .expect("stream scan builds");
+                .expect("");
 
         let mut total = 0usize;
         while let Some(chunk) = stream.next_chunk() {
-            assert!(chunk.records.len() <= HWM, "chunk exceeded high-water mark");
+            assert!(chunk.records.len() <= HWM);
             total += chunk.records.len();
         }
-        assert_eq!(total, N, "every visible row is streamed");
-        assert!(
-            stream.peak_buffered() <= HWM,
-            "resident record set stayed bounded by the chunk size, not N"
-        );
+        assert_eq!(total, N);
+        assert!(stream.peak_buffered() <= HWM);
         assert_eq!(
             stream.terminal(),
             Some(&StreamTerminal::End {

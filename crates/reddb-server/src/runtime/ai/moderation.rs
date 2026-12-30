@@ -106,7 +106,7 @@ mod tests {
         install_local_moderation_backend(Arc::new(AllowAll));
         let outcome = moderate_local("m", "hello".to_string());
         clear_local_moderation_backend_for_tests();
-        assert_eq!(outcome.expect("allowed"), ModerationOutcome::Allow);
+        assert_eq!(outcome.expect(""), ModerationOutcome::Allow);
         assert!(matches!(
             moderate_local("m", "hello".to_string()),
             Err(RedDBError::FeatureNotEnabled(_))

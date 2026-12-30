@@ -192,7 +192,7 @@ mod tests {
     fn session_id(r: &UnifiedRecord) -> String {
         match r.get(SESSION_ID_COLUMN) {
             Some(Value::Text(s)) => s.to_string(),
-            other => panic!("expected text session_id, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -270,7 +270,7 @@ mod tests {
         let clause = SessionizeClause::default();
         let err = apply(&mut rows, None, &clause).unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("MissingSessionKey"), "got {msg}");
+        assert!(msg.contains("MissingSessionKey"));
     }
 
     #[test]

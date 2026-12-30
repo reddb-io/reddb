@@ -1,5 +1,4 @@
-use crate::runtime_ext::commit;
-use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{commit, RuntimeTestExt};
 use std::sync::Arc;
 
 use reddb::application::{AsOfSpec, CheckoutInput, CheckoutTarget, CreateBranchInput, VcsUseCases};
@@ -7,7 +6,7 @@ use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn rt() -> Arc<RedDBRuntime> {
-    Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"))
+    Arc::new(RedDBRuntime::in_memory().expect(""))
 }
 
 fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
@@ -16,10 +15,10 @@ fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
 
 fn single_text(rt: &RedDBRuntime, sql: &str, column: &str) -> String {
     let result = rt.exec(sql);
-    assert_eq!(result.result.records.len(), 1, "{sql}");
+    assert_eq!(result.result.records.len(), 1);
     match result.result.records[0].get(column) {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -31,11 +30,11 @@ fn as_of_commit_resolves_to_commit_root_xid() {
 
     let x1 = vcs(&rt)
         .resolve_as_of(AsOfSpec::Commit(c1.clone()))
-        .expect("resolve c1");
+        .expect("");
     let x2 = vcs(&rt)
         .resolve_as_of(AsOfSpec::Commit(c2.clone()))
-        .expect("resolve c2");
-    assert!(x1 <= x2, "commit ordering preserved in xid ordering");
+        .expect("");
+    assert!(x1 <= x2);
 }
 
 #[test]
@@ -43,10 +42,7 @@ fn as_of_branch_sql_parses_and_executes() {
     let rt = rt();
     let _c1 = commit(&rt, 1, "c1");
     let result = rt.exec("SELECT * FROM red.vcs.commits AS OF BRANCH 'main'");
-    assert!(
-        !result.result.records.is_empty(),
-        "red.vcs.commits has rows"
-    );
+    assert!(!result.result.records.is_empty());
 }
 
 #[test]
@@ -67,7 +63,7 @@ fn as_of_unknown_commit_errors() {
              '0000000000000000000000000000000000000000000000000000000000000000'",
     );
     let msg = format!("{err}");
-    assert!(msg.contains("not found"), "got `{msg}`");
+    assert!(msg.contains("not found"));
 }
 
 #[test]

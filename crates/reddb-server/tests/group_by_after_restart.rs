@@ -10,8 +10,7 @@ use reddb_types::Value;
 const ROWS: i64 = 3000;
 
 fn open(path: &Path) -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::persistent(path).with_auto_checkpoint(0))
-        .expect("runtime")
+    RedDBRuntime::with_options(RedDBOptions::persistent(path).with_auto_checkpoint(0)).expect("")
 }
 
 fn exec(runtime: &RedDBRuntime, sql: &str) {
@@ -46,7 +45,7 @@ fn compare(runtime: &RedDBRuntime, what: &str) {
                 let value = if sum { "SUM(amount)" } else { "COUNT(*)" };
                 let sql = format!("SELECT {key}, {value} AS {name} FROM t GROUP BY {key}");
                 let groups: BTreeMap<_, _> = pairs(runtime, &sql, key, &name).into_iter().collect();
-                assert_eq!(groups, expected, "{what}, {value}, round {round}, {key}");
+                assert_eq!(groups, expected);
             }
         }
     }
@@ -78,25 +77,25 @@ fn filled(path: &Path) -> RedDBRuntime {
             ),
         );
     }
-    runtime.checkpoint().expect("checkpoint");
+    runtime.checkpoint().expect("");
     runtime
 }
 
 fn stopped_and_opened(runtime: RedDBRuntime, directory: &Path) -> RedDBRuntime {
     std::mem::forget(runtime);
     let copy = directory.join("after");
-    std::fs::create_dir(&copy).expect("directory");
-    for file in std::fs::read_dir(directory).expect("files") {
-        let file = file.expect("file");
-        if file.file_type().expect("type").is_file() {
-            std::fs::copy(file.path(), copy.join(file.file_name())).expect("copy");
+    std::fs::create_dir(&copy).expect("");
+    for file in std::fs::read_dir(directory).expect("") {
+        let file = file.expect("");
+        if file.file_type().expect("").is_file() {
+            std::fs::copy(file.path(), copy.join(file.file_name())).expect("");
         }
     }
     open(&copy.join("t.rdb"))
 }
 
 fn check(changes: &[String]) {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = filled(&directory.path().join("t.rdb"));
     for sql in changes {
         exec(&runtime, sql);
@@ -104,7 +103,7 @@ fn check(changes: &[String]) {
     compare(&runtime, "before the stop");
     let runtime = stopped_and_opened(runtime, directory.path());
     compare(&runtime, "after the start");
-    runtime.checkpoint().expect("checkpoint");
+    runtime.checkpoint().expect("");
     compare(&runtime, "after a checkpoint");
 }
 
@@ -150,7 +149,7 @@ fn group_by_reads_the_named_column_of_rows_without_some_columns() {
 
 #[test]
 fn an_insert_from_groups_stores_the_groups_of_the_named_column() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = filled(&directory.path().join("t.rdb"));
     exec(&runtime, "CREATE TABLE o (what TEXT, many BIGINT)");
     exec(&runtime, "ALTER TABLE t ADD COLUMN later TEXT");
@@ -182,7 +181,7 @@ fn an_insert_from_groups_stores_the_groups_of_the_named_column() {
 
 #[test]
 fn a_delete_by_groups_keeps_the_rows_of_these_groups() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = filled(&directory.path().join("t.rdb"));
     exec(&runtime, "ALTER TABLE t ADD COLUMN later TEXT");
     exec(&runtime, "UPDATE t SET word = 'zz' WHERE small = 1");
@@ -199,7 +198,7 @@ fn a_delete_by_groups_keeps_the_rows_of_these_groups() {
     );
     let left = runtime
         .execute_query("SELECT n FROM t WHERE n >= 0")
-        .expect("rows")
+        .expect("")
         .result
         .records
         .len();

@@ -8,54 +8,44 @@ use std::time::Duration;
 
 #[test]
 fn embedded_options_on_a_paged_store_keep_stats_available() {
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     {
-        let store = UnifiedStore::open_with_config(&path, UnifiedStoreConfig::default())
-            .expect("native paged store");
-        store.create_collection("stats_probe").expect("collection");
-        store.persist().expect("initial checkpoint");
+        let store = UnifiedStore::open_with_config(&path, UnifiedStoreConfig::default()).expect("");
+        store.create_collection("stats_probe").expect("");
+        store.persist().expect("");
     }
-    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
-        .expect("open existing paged store with embedded options");
+    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     assert!(runtime.db().is_paged());
     assert_eq!(
         runtime.db().store().config().resident_memory_bytes_max,
-        None,
-        "automatic selection must not upgrade an unprepared native file"
+        None
     );
     let (sender, receiver) = mpsc::channel();
     let worker = std::thread::spawn(move || {
         let pending = runtime.db().embedded_pending_wal_records();
         let stats = runtime.execute_query("SHOW STATS stats_probe");
-        sender
-            .send((pending, stats.is_ok()))
-            .expect("send stats result");
+        sender.send((pending, stats.is_ok())).expect("");
     });
-    let (pending, stats_ok) = receiver
-        .recv_timeout(Duration::from_secs(3))
-        .expect("stats must not wait on the pager's exclusive data-file lock");
-    worker.join().expect("stats worker must close the runtime");
-    assert_eq!(
-        pending, None,
-        "paged stores do not have an embedded WAL region"
-    );
-    assert!(stats_ok, "SHOW STATS must remain usable");
+    let (pending, stats_ok) = receiver.recv_timeout(Duration::from_secs(3)).expect("");
+    worker.join().expect("");
+    assert_eq!(pending, None);
+    assert!(stats_ok);
 }
 
 #[test]
 fn native_embedded_stats_still_report_the_embedded_wal() {
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
     )
-    .expect("new embedded runtime");
+    .expect("");
     assert!(!runtime.db().is_paged());
     assert!(runtime.db().embedded_pending_wal_records().is_some());
     runtime.exec("CREATE TABLE stats_probe (n INT)");
     runtime.exec("INSERT INTO stats_probe (n) VALUES (1)");
     runtime.exec("SHOW STATS stats_probe");
-    runtime.checkpoint().expect("embedded checkpoint");
+    runtime.checkpoint().expect("");
     assert_eq!(runtime.db().embedded_pending_wal_records(), Some(0));
 }

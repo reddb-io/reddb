@@ -482,7 +482,7 @@ mod tests {
             .build();
 
         let QueryExpr::Table(table) = query else {
-            panic!("expected table query");
+            panic!();
         };
         assert_eq!(table.table, "hosts");
         assert_eq!(table.alias.as_deref(), Some("h"));
@@ -498,7 +498,7 @@ mod tests {
         assert_eq!(table.offset, Some(5));
 
         let QueryExpr::Table(table) = TableQueryBuilder::new("hosts").select_all().build() else {
-            panic!("expected table query");
+            panic!();
         };
         assert_eq!(table.select_items, vec![SelectItem::Wildcard]);
         assert!(table.columns.is_empty());
@@ -517,7 +517,7 @@ mod tests {
             .build();
 
         let QueryExpr::Graph(graph) = query else {
-            panic!("expected graph query");
+            panic!();
         };
         assert_eq!(graph.alias.as_deref(), Some("g"));
         assert_eq!(graph.pattern.nodes.len(), 1);
@@ -563,7 +563,7 @@ mod tests {
                 .build();
 
             let QueryExpr::Join(join) = query else {
-                panic!("expected join query");
+                panic!();
             };
             assert_eq!(join.join_type, JoinType::FullOuter);
             assert!(join.filter.is_some());
@@ -578,7 +578,7 @@ mod tests {
                 QueryExpr::Path(path) => assert_eq!(path.alias.as_deref(), Some("rhs")),
                 QueryExpr::Vector(vector) => assert_eq!(vector.alias.as_deref(), Some("rhs")),
                 QueryExpr::Hybrid(hybrid) => assert_eq!(hybrid.alias.as_deref(), Some("rhs")),
-                other => panic!("unexpected right source: {other:?}"),
+                other => panic!("{other:?}"),
             }
         }
     }
@@ -599,7 +599,7 @@ mod tests {
         };
         let query = builder.right_alias("ignored").build();
         let QueryExpr::Join(join) = query else {
-            panic!("expected join query");
+            panic!();
         };
         assert!(matches!(*join.right, QueryExpr::SetTenant(Some(ref tenant)) if tenant == "acme"));
     }
@@ -614,7 +614,7 @@ mod tests {
             .build();
 
         let QueryExpr::Path(path) = query else {
-            panic!("expected path query");
+            panic!();
         };
         assert_eq!(path.alias.as_deref(), Some("p"));
         assert_eq!(path.via, vec!["CONNECTS_TO"]);
@@ -652,9 +652,9 @@ mod tests {
             .recursive_cte("two", base.clone())
             .cte_with_columns("three", vec!["id".to_string()], base.clone())
             .build(base);
-        let clause = built.with_clause.expect("with clause");
+        let clause = built.with_clause.expect("");
         assert_eq!(clause.ctes.len(), 3);
         assert!(clause.has_recursive);
-        assert_eq!(clause.get("three").expect("cte").columns, vec!["id"]);
+        assert_eq!(clause.get("three").expect("").columns, vec!["id"]);
     }
 }

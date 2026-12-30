@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 fn spawn_http_server() -> (support::TempDbFile, String) {
     let (db, rt) = support::persistent_runtime("snowplow-http");
     let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("local addr");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("");
     server.serve_in_background_on(listener);
     (db, addr.to_string())
 }
@@ -25,20 +25,17 @@ fn post_query(addr: &str, query: &str) -> Value {
         body.len(),
         body
     );
-    let mut stream = TcpStream::connect(addr).expect("connect");
+    let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    stream.write_all(request.as_bytes()).expect("write");
-    stream.flush().expect("flush");
+    stream.write_all(request.as_bytes()).expect("");
+    stream.flush().expect("");
     let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read");
-    assert!(
-        response.starts_with("HTTP/1.1 200"),
-        "expected 200 for query {query:?}, got:\n{response}"
-    );
+    stream.read_to_string(&mut response).expect("");
+    assert!(response.starts_with("HTTP/1.1 200"));
     let body = response.split_once("\r\n\r\n").map(|(_, b)| b).unwrap();
-    serde_json::from_str(body).expect("json body")
+    serde_json::from_str(body).expect("")
 }
 
 fn node_available() -> bool {
@@ -71,21 +68,15 @@ fn snowplow_adapter_example_ingests_events_end_to_end() {
         .env("REDDB_URL", format!("http://{}", addr))
         .env("FLUSH_EVERY", "1")
         .output()
-        .expect("spawn node");
-    assert!(
-        output.status.success(),
-        "node example failed: status={:?}\nstdout:\n{}\nstderr:\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+        .expect("");
+    assert!(output.status.success());
 
     let rows = post_query(
         &addr,
         "SELECT event_id, event_name FROM events ORDER BY event_id",
     );
-    let records = rows["result"]["records"].as_array().expect("records");
-    assert_eq!(records.len(), 2, "got rows: {rows}");
+    let records = rows["result"]["records"].as_array().expect("");
+    assert_eq!(records.len(), 2);
     assert_eq!(
         records[0]["values"]["event_id"].as_str(),
         Some("11111111-1111-1111-1111-111111111111")

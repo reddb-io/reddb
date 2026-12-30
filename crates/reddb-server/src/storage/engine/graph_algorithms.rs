@@ -875,12 +875,12 @@ mod tests {
         let assignment = louvain(&nodes, &edges, 1.0);
         let map: BTreeMap<String, usize> = assignment.iter().cloned().collect();
 
-        assert_eq!(community_count(&assignment), 2, "expected two communities");
+        assert_eq!(community_count(&assignment), 2);
         for i in 1..5 {
-            assert_eq!(map[&format!("a{i}")], map["a0"], "clique A coheres");
-            assert_eq!(map[&format!("b{i}")], map["b0"], "clique B coheres");
+            assert_eq!(map[&format!("a{i}")], map["a0"]);
+            assert_eq!(map[&format!("b{i}")], map["b0"]);
         }
-        assert_ne!(map["a0"], map["b0"], "the two cliques are distinct");
+        assert_ne!(map["a0"], map["b0"]);
         assert_eq!(map["a0"], 0);
     }
 
@@ -980,18 +980,12 @@ mod tests {
         let map: BTreeMap<String, usize> = assignment.iter().cloned().collect();
 
         let k = community_count(&assignment);
-        assert!((2..=5).contains(&k), "expected 2..=5 communities, got {k}");
+        assert!((2..=5).contains(&k));
 
         let q = modularity(&nodes, &edges, &assignment, 1.0);
-        assert!(
-            q >= 0.38,
-            "modularity {q} should clear the 0.38 literature bar"
-        );
+        assert!(q >= 0.38);
 
-        assert_ne!(
-            map["n00"], map["n33"],
-            "the two faction leaders land in different communities"
-        );
+        assert_ne!(map["n00"], map["n33"]);
     }
 
     #[test]
@@ -999,10 +993,7 @@ mod tests {
         let (nodes, edges) = two_cliques_bridge();
         let low = community_count(&louvain(&nodes, &edges, 0.1));
         let high = community_count(&louvain(&nodes, &edges, 2.0));
-        assert!(
-            high >= low,
-            "higher resolution must not reduce community count ({low} -> {high})"
-        );
+        assert!(high >= low);
     }
 
     #[test]
@@ -1071,10 +1062,10 @@ mod tests {
             ("c".to_string(), "d".to_string(), 1.0),
             ("b".to_string(), "d".to_string(), 5.0),
         ];
-        let path = shortest_path(&nodes, &edges, &"a".to_string(), &"d".to_string(), None)
-            .expect("a reaches d");
+        let path =
+            shortest_path(&nodes, &edges, &"a".to_string(), &"d".to_string(), None).expect("");
         let route: Vec<String> = path.iter().map(|(n, _)| n.clone()).collect();
-        assert_eq!(route, vec!["a", "b", "c", "d"], "min-weight route");
+        assert_eq!(route, vec!["a", "b", "c", "d"]);
         assert_eq!(path[0], ("a".to_string(), 0.0));
         assert_eq!(path[1].1, 1.0);
         assert_eq!(path[2].1, 2.0);
@@ -1085,8 +1076,8 @@ mod tests {
     fn shortest_path_self_is_zero_length() {
         let nodes: Vec<String> = ["a", "b"].iter().map(|s| s.to_string()).collect();
         let edges = vec![("a".to_string(), "b".to_string(), 1.0f32)];
-        let path = shortest_path(&nodes, &edges, &"a".to_string(), &"a".to_string(), None)
-            .expect("self path exists");
+        let path =
+            shortest_path(&nodes, &edges, &"a".to_string(), &"a".to_string(), None).expect("");
         assert_eq!(path, vec![("a".to_string(), 0.0)]);
     }
 
@@ -1158,13 +1149,9 @@ mod tests {
     fn betweenness_golden_star_centre_carries_all_pairs() {
         let (nodes, edges) = star();
         let got = map_of(betweenness(&nodes, &edges));
-        assert!(
-            (got["c"] - 3.0).abs() < 1e-9,
-            "centre = 3.0, got {}",
-            got["c"]
-        );
+        assert!((got["c"] - 3.0).abs() < 1e-9);
         for leaf in ["l1", "l2", "l3"] {
-            assert!(got[leaf].abs() < 1e-9, "{leaf} = 0.0, got {}", got[leaf]);
+            assert!(got[leaf].abs() < 1e-9);
         }
     }
 
@@ -1172,11 +1159,7 @@ mod tests {
     fn betweenness_golden_path_middle_is_one() {
         let (nodes, edges) = path3();
         let got = map_of(betweenness(&nodes, &edges));
-        assert!(
-            (got["b"] - 1.0).abs() < 1e-9,
-            "middle = 1.0, got {}",
-            got["b"]
-        );
+        assert!((got["b"] - 1.0).abs() < 1e-9);
         assert!(got["a"].abs() < 1e-9);
         assert!(got["c"].abs() < 1e-9);
     }
@@ -1186,7 +1169,7 @@ mod tests {
         let nodes: Vec<String> = ["a", "b", "iso"].iter().map(|s| s.to_string()).collect();
         let edges = vec![w("a", "b")];
         let got = map_of(betweenness(&nodes, &edges));
-        assert!(got["iso"].abs() < 1e-9, "isolated node scores 0.0");
+        assert!(got["iso"].abs() < 1e-9);
         assert!(got["a"].abs() < 1e-9);
         assert!(got["b"].abs() < 1e-9);
     }
@@ -1202,23 +1185,11 @@ mod tests {
         let (nodes, edges) = path3();
         let got = map_of(eigenvector(&nodes, &edges, EIG_ITERS, EIG_TOL));
         let inv_sqrt2 = 1.0 / 2.0_f64.sqrt();
-        assert!(
-            (got["b"] - inv_sqrt2).abs() < 1e-6,
-            "centre {} ~ {inv_sqrt2}",
-            got["b"]
-        );
-        assert!(
-            (got["a"] - 0.5).abs() < 1e-6,
-            "endpoint a {} ~ 0.5",
-            got["a"]
-        );
-        assert!(
-            (got["c"] - 0.5).abs() < 1e-6,
-            "endpoint c {} ~ 0.5",
-            got["c"]
-        );
+        assert!((got["b"] - inv_sqrt2).abs() < 1e-6);
+        assert!((got["a"] - 0.5).abs() < 1e-6);
+        assert!((got["c"] - 0.5).abs() < 1e-6);
         let sumsq: f64 = got.values().map(|v| v * v).sum();
-        assert!((sumsq - 1.0).abs() < 1e-6, "unit L2 norm, got {sumsq}");
+        assert!((sumsq - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1227,7 +1198,7 @@ mod tests {
         let got = map_of(eigenvector(&nodes, &edges, EIG_ITERS, EIG_TOL));
         let expect = 1.0 / 3.0_f64.sqrt();
         for k in ["a", "b", "c"] {
-            assert!((got[k] - expect).abs() < 1e-6, "{k} = 1/√3, got {}", got[k]);
+            assert!((got[k] - expect).abs() < 1e-6);
         }
     }
 
@@ -1236,11 +1207,7 @@ mod tests {
         let nodes: Vec<String> = ["a", "b", "iso"].iter().map(|s| s.to_string()).collect();
         let edges = vec![w("a", "b")];
         let got = map_of(eigenvector(&nodes, &edges, EIG_ITERS, EIG_TOL));
-        assert!(
-            got["iso"].abs() < 1e-9,
-            "isolated node scores 0.0, got {}",
-            got["iso"]
-        );
+        assert!(got["iso"].abs() < 1e-9);
     }
 
     #[test]
@@ -1272,7 +1239,7 @@ mod tests {
         let got = map_of(eigenvector(&nodes, &[], EIG_ITERS, EIG_TOL));
         let expect = 1.0 / 4.0_f64.sqrt();
         for k in ["x", "y", "z", "q"] {
-            assert!((got[k] - expect).abs() < 1e-9, "uniform 1/√n");
+            assert!((got[k] - expect).abs() < 1e-9);
         }
     }
 
@@ -1281,14 +1248,10 @@ mod tests {
         let (nodes, edges) = triangle();
         let got = map_of(pagerank(&nodes, &edges, PR_DAMPING, PR_ITERS));
         for k in ["a", "b", "c"] {
-            assert!(
-                (got[k] - 1.0 / 3.0).abs() < 1e-9,
-                "{k} = 1/3, got {}",
-                got[k]
-            );
+            assert!((got[k] - 1.0 / 3.0).abs() < 1e-9);
         }
         let sum: f64 = got.values().sum();
-        assert!((sum - 1.0).abs() < 1e-9, "sums to 1");
+        assert!((sum - 1.0).abs() < 1e-9);
     }
 
     #[test]
@@ -1296,11 +1259,11 @@ mod tests {
         let (nodes, edges) = star();
         let got = map_of(pagerank(&nodes, &edges, PR_DAMPING, PR_ITERS));
         for leaf in ["l1", "l2", "l3"] {
-            assert!(got["c"] > got[leaf], "centre outranks {leaf}");
-            assert!((got[leaf] - got["l1"]).abs() < 1e-9, "leaves share rank");
+            assert!(got["c"] > got[leaf]);
+            assert!((got[leaf] - got["l1"]).abs() < 1e-9);
         }
         let sum: f64 = got.values().sum();
-        assert!((sum - 1.0).abs() < 1e-9, "sums to 1");
+        assert!((sum - 1.0).abs() < 1e-9);
     }
 
     #[test]
@@ -1309,10 +1272,10 @@ mod tests {
         let edges = vec![w("a", "b")];
         let got = map_of(pagerank(&nodes, &edges, PR_DAMPING, PR_ITERS));
         let sum: f64 = got.values().sum();
-        assert!((sum - 1.0).abs() < 1e-9, "sums to 1");
+        assert!((sum - 1.0).abs() < 1e-9);
         let floor = (1.0 - PR_DAMPING) / 3.0;
         for v in got.values() {
-            assert!(*v + 1e-12 >= floor, "score {v} >= floor {floor}");
+            assert!(*v + 1e-12 >= floor);
         }
         assert!(got["iso"] < got["a"]);
         assert!(got["iso"] < got["b"]);
@@ -1336,19 +1299,13 @@ mod tests {
         let (nodes, edges) = two_cliques_bridge();
         let rows = spectral_embedding(&nodes, &edges, SPECTRAL_ITERS, SPECTRAL_TOL);
         for (node, (x, y)) in &rows {
-            assert!(
-                (0.0..=1.0).contains(x) && (0.0..=1.0).contains(y),
-                "node {node} hint ({x}, {y}) must be normalised to [0, 1]²"
-            );
+            assert!((0.0..=1.0).contains(x) && (0.0..=1.0).contains(y));
         }
         let xs: Vec<f64> = rows.iter().map(|(_, (x, _))| *x).collect();
         let min_x = xs.iter().cloned().fold(f64::INFINITY, f64::min);
         let max_x = xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        assert!(min_x.abs() < 1e-9, "x min anchored at 0, got {min_x}");
-        assert!(
-            (max_x - 1.0).abs() < 1e-9,
-            "x max anchored at 1, got {max_x}"
-        );
+        assert!(min_x.abs() < 1e-9);
+        assert!((max_x - 1.0).abs() < 1e-9);
     }
 
     #[test]
@@ -1358,8 +1315,7 @@ mod tests {
         for _ in 0..100 {
             assert_eq!(
                 spectral_embedding(&nodes, &edges, SPECTRAL_ITERS, SPECTRAL_TOL),
-                first,
-                "spectral embedding must be bit-for-bit reproducible"
+                first
             );
         }
     }
@@ -1384,7 +1340,7 @@ mod tests {
             SPECTRAL_ITERS,
             SPECTRAL_TOL,
         ));
-        assert_eq!(a, b, "hint is keyed on node identity, not input order");
+        assert_eq!(a, b);
     }
 
     #[test]
@@ -1409,11 +1365,7 @@ mod tests {
         ));
         let left = (map["a"].0 + map["b"].0 + map["c"].0) / 3.0;
         let right = (map["d"].0 + map["e"].0 + map["f"].0) / 3.0;
-        assert!(
-            (left - right).abs() > 0.25,
-            "disconnected components should separate on the layout (Δx = {})",
-            (left - right).abs()
-        );
+        assert!((left - right).abs() > 0.25, "{}", (left - right).abs());
     }
 
     #[test]
@@ -1425,7 +1377,7 @@ mod tests {
         assert_eq!(rows, vec![("solo".to_string(), (0.5, 0.5))]);
         let nodes: Vec<String> = ["x", "y", "z"].iter().map(|s| s.to_string()).collect();
         for (_, (x, y)) in spectral_embedding(&nodes, &[], SPECTRAL_ITERS, SPECTRAL_TOL) {
-            assert!(x.is_finite() && y.is_finite(), "edgeless hint stays finite");
+            assert!(x.is_finite() && y.is_finite());
             assert!((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y));
         }
     }

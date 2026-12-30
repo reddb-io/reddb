@@ -40,7 +40,7 @@ pub fn temp_data_path(name: &str) -> TempDataPath {
     let dir = tempfile::Builder::new()
         .prefix(&format!("reddb-test-{name}-"))
         .tempdir()
-        .expect("temp dir");
+        .expect("");
     let path = dir.path().join(format!("{name}.rdb"));
     TempDataPath { _dir: dir, path }
 }
@@ -60,7 +60,7 @@ pub fn cleanup(data_path: &Path) {
 pub fn show_config_value(runtime: &RedDBRuntime, key: &str) -> String {
     let config = runtime
         .execute_query(&format!("SHOW CONFIG {key}"))
-        .unwrap_or_else(|err| panic!("show config {key}: {err:?}"));
+        .unwrap_or_else(|err| panic!("{key} {err:?}"));
     config
         .result
         .records

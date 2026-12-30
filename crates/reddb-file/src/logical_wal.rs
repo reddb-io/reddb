@@ -492,7 +492,7 @@ mod tests {
     fn temp_path(name: &str) -> std::path::PathBuf {
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("clock")
+            .expect("")
             .as_nanos();
         std::env::temp_dir().join(format!("reddb-file-logical-wal-{name}-{suffix}.wal"))
     }
@@ -500,10 +500,10 @@ mod tests {
     #[test]
     fn v3_roundtrip_preserves_framing_term_and_timestamp() {
         let path = temp_path("v3");
-        let frame = encode_logical_wal_v3(7, None, 42, 99, b"payload").expect("encode");
-        std::fs::write(&path, frame).expect("write");
+        let frame = encode_logical_wal_v3(7, None, 42, 99, b"payload").expect("");
+        std::fs::write(&path, frame).expect("");
 
-        let entries = read_and_repair_logical_wal_entries(&path).expect("read");
+        let entries = read_and_repair_logical_wal_entries(&path).expect("");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].term, 7);
         assert_eq!(entries[0].lsn, 42);
@@ -520,24 +520,16 @@ mod tests {
         let mut bytes = Vec::new();
         for lsn in 1..=3 {
             bytes.extend_from_slice(
-                &encode_logical_wal_v3(
-                    1,
-                    None,
-                    lsn,
-                    lsn,
-                    &vec![u8::try_from(lsn).expect("fixture LSN fits in u8"); 600],
-                )
-                .expect("encode"),
+                &encode_logical_wal_v3(1, None, lsn, lsn, &vec![u8::try_from(lsn).expect(""); 600])
+                    .expect(""),
             );
         }
-        std::fs::write(&path, bytes).expect("write");
+        std::fs::write(&path, bytes).expect("");
 
-        let first =
-            read_logical_wal_entries_from_bounded(&path, 0, 0, 10, 1000).expect("bounded read");
+        let first = read_logical_wal_entries_from_bounded(&path, 0, 0, 10, 1000).expect("");
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].lsn, 1);
-        let second =
-            read_logical_wal_entries_from_bounded(&path, 0, 1, 10, 500).expect("oversized read");
+        let second = read_logical_wal_entries_from_bounded(&path, 0, 1, 10, 500).expect("");
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].lsn, 2);
         assert!(second[0].data.len() > 500);
@@ -548,18 +540,16 @@ mod tests {
     #[test]
     fn repair_truncates_torn_tail_to_last_valid_record() {
         let path = temp_path("repair");
-        let first = encode_logical_wal_v3(1, None, 1, 10, b"ok").expect("first");
+        let first = encode_logical_wal_v3(1, None, 1, 10, b"ok").expect("");
         let mut bytes = first.clone();
-        bytes.extend_from_slice(
-            &encode_logical_wal_v3(1, None, 2, 11, b"torn").expect("second")[..12],
-        );
-        std::fs::write(&path, bytes).expect("write");
+        bytes.extend_from_slice(&encode_logical_wal_v3(1, None, 2, 11, b"torn").expect("")[..12]);
+        std::fs::write(&path, bytes).expect("");
 
-        let entries = read_and_repair_logical_wal_entries(&path).expect("repair");
+        let entries = read_and_repair_logical_wal_entries(&path).expect("");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].lsn, 1);
         assert_eq!(
-            std::fs::metadata(&path).expect("metadata").len(),
+            std::fs::metadata(&path).expect("").len(),
             first.len() as u64
         );
 
@@ -569,10 +559,10 @@ mod tests {
     #[test]
     fn v2_compat_roundtrip_marks_missing_framing_term() {
         let path = temp_path("v2");
-        let frame = encode_logical_wal_v2_for_compat(3, 44, b"legacy").expect("encode");
-        std::fs::write(&path, frame).expect("write");
+        let frame = encode_logical_wal_v2_for_compat(3, 44, b"legacy").expect("");
+        std::fs::write(&path, frame).expect("");
 
-        let entries = read_and_repair_logical_wal_entries(&path).expect("read");
+        let entries = read_and_repair_logical_wal_entries(&path).expect("");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].term, 0);
         assert_eq!(entries[0].lsn, 3);
@@ -585,13 +575,11 @@ mod tests {
     #[test]
     fn mixed_v2_v3_readback_surfaces_framing_term_and_epoch() {
         let path = temp_path("mixed-v2-v3-authority");
-        let mut frames = encode_logical_wal_v2_for_compat(3, 44, b"legacy").expect("encode v2");
-        frames.extend_from_slice(
-            &encode_logical_wal_v3(7, Some(11), 4, 45, b"current").expect("encode v3"),
-        );
-        std::fs::write(&path, frames).expect("write");
+        let mut frames = encode_logical_wal_v2_for_compat(3, 44, b"legacy").expect("");
+        frames.extend_from_slice(&encode_logical_wal_v3(7, Some(11), 4, 45, b"current").expect(""));
+        std::fs::write(&path, frames).expect("");
 
-        let entries = read_and_repair_logical_wal_entries(&path).expect("read");
+        let entries = read_and_repair_logical_wal_entries(&path).expect("");
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].term, 0);
         assert_eq!(entries[0].ownership_epoch, None);
@@ -611,31 +599,31 @@ mod tests {
         for lsn in 1..=200u64 {
             let data = vec![lsn as u8; if lsn == 70 { BUFFER_BYTES + 5 } else { 9 }];
             bytes.extend(if lsn % 3 == 0 {
-                encode_logical_wal_v2_for_compat(lsn, 1, &data).expect("encode")
+                encode_logical_wal_v2_for_compat(lsn, 1, &data).expect("")
             } else {
-                encode_logical_wal_v3(2, None, lsn, 1, &data).expect("encode")
+                encode_logical_wal_v3(2, None, lsn, 1, &data).expect("")
             });
         }
         let whole = bytes.len();
-        let last = encode_logical_wal_v3(2, None, 201, 1, b"last").expect("encode");
+        let last = encode_logical_wal_v3(2, None, 201, 1, b"last").expect("");
         bytes.extend(&last);
         let (path, copy) = (temp_path("one-pass"), temp_path("two-passes"));
         for torn in [0, 1, 3, 4, 5, 20, last.len() - 1, last.len()] {
             for path in [&path, &copy] {
-                std::fs::write(path, &bytes[..whole + torn]).expect("write");
+                std::fs::write(path, &bytes[..whole + torn]).expect("");
             }
-            let index = repair_and_index_logical_wal(&path).expect("one pass");
-            let entries = read_and_repair_logical_wal_entries(&copy).expect("repair");
-            let two = build_logical_wal_seek_index(&copy).expect("index");
+            let index = repair_and_index_logical_wal(&path).expect("");
+            let entries = read_and_repair_logical_wal_entries(&copy).expect("");
+            let two = build_logical_wal_seek_index(&copy).expect("");
             let last_lsn = if torn == last.len() { 201 } else { 200 };
-            assert_eq!(index.last_lsn, last_lsn, "{torn} bytes of the last record");
+            assert_eq!(index.last_lsn, last_lsn);
             assert_eq!(entries.last().map(|entry| entry.lsn), Some(last_lsn));
             assert_eq!(index.record_count, last_lsn);
             assert_eq!(index.seek_index.len(), 4);
             assert_eq!(two, (index.seek_index, index.write_offset, last_lsn));
             assert_eq!(
-                std::fs::read(&path).expect("read"),
-                std::fs::read(&copy).expect("read")
+                std::fs::read(&path).expect(""),
+                std::fs::read(&copy).expect("")
             );
         }
         for path in [path, copy] {
@@ -661,7 +649,7 @@ mod tests {
         }
         let mut bytes = Vec::new();
         for lsn in 1..=1000 {
-            bytes.extend(encode_logical_wal_v3(1, None, lsn, 1, b"payload").expect("encode"));
+            bytes.extend(encode_logical_wal_v3(1, None, lsn, 1, b"payload").expect(""));
         }
         let end = bytes.len() as u64;
         bytes.extend(b"RDL");
@@ -673,9 +661,9 @@ mod tests {
         };
         let mut records = 0;
         let found = SpoolReader::new(&mut disk, 0, file_len).each(|_, _| records += 1);
-        assert_eq!(found.expect("whole records"), end);
+        assert_eq!(found.expect(""), end);
         assert_eq!(records, 1000);
-        assert!(disk.reads <= 3, "{} reads", disk.reads);
+        assert!(disk.reads <= 3);
 
         disk.bytes.set_position(0);
         disk.fails = true;
@@ -838,7 +826,7 @@ mod tests {
             bytes.extend_from_slice(&tail);
             std::fs::write(&path, bytes).unwrap();
             let entries = read_and_repair_logical_wal_entries(&path).unwrap();
-            assert_eq!(entries.len(), 1, "{name}");
+            assert_eq!(entries.len(), 1);
             assert_eq!(std::fs::metadata(&path).unwrap().len(), valid.len() as u64);
             let _ = std::fs::remove_file(path);
         }

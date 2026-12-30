@@ -38,7 +38,7 @@ fn collection(saved: Saved, others: u64) -> SegmentManager {
     ];
     if saved == Saved::Never {
         for (id, key) in first {
-            manager.insert(row(id, key)).expect("first row");
+            manager.insert(row(id, key)).expect("");
         }
     } else {
         let pages = Arc::new(Pages::default());
@@ -46,10 +46,10 @@ fn collection(saved: Saved, others: u64) -> SegmentManager {
         let keys = Arc::new(BTree::new(pages));
         for (id, key) in first {
             let record = serialize_entity_record(&row(id, key), None, FORMAT);
-            rows.insert(&id.to_be_bytes(), &record).expect("saved row");
+            rows.insert(&id.to_be_bytes(), &record).expect("");
             let candidate =
                 native_key_index::encode_candidate(&native_key_index::fingerprint(key), id);
-            keys.insert(&candidate, b"").expect("saved key");
+            keys.insert(&candidate, b"").expect("");
         }
         let base = match saved {
             Saved::WithKeyIndex => PagedCollection::with_key_index(rows, keys),
@@ -58,15 +58,13 @@ fn collection(saved: Saved, others: u64) -> SegmentManager {
         manager.install_backing(Arc::new(base), 1, FORMAT, 64 * 1024, first.len() as u64);
     }
 
-    manager.update(row(2, "new name")).expect("renamed row");
-    manager.delete(EntityId::new(3)).expect("removed row");
-    manager.update(row(6, "replaced")).expect("replaced row");
+    manager.update(row(2, "new name")).expect("");
+    manager.delete(EntityId::new(3)).expect("");
+    manager.update(row(6, "replaced")).expect("");
     for id in 100..100 + others {
-        manager
-            .insert(row(id, &format!("other {id}")))
-            .expect("other row");
+        manager.insert(row(id, &format!("other {id}"))).expect("");
         if id == 100 + others / 2 {
-            manager.force_seal().expect("second segment");
+            manager.force_seal().expect("");
         }
     }
     for (id, key) in [
@@ -74,11 +72,9 @@ fn collection(saved: Saved, others: u64) -> SegmentManager {
         (1_000_002, "new"),
         (1_000_003, "short"),
     ] {
-        manager.insert(row(id, key)).expect("new row");
+        manager.insert(row(id, key)).expect("");
     }
-    manager
-        .delete(EntityId::new(1_000_003))
-        .expect("short life");
+    manager.delete(EntityId::new(1_000_003)).expect("");
     manager
 }
 
@@ -101,7 +97,7 @@ fn read_visible(manager: &SegmentManager, key: &str) -> (Vec<u64>, u64) {
     let before = manager.rows_walked_in_memory();
     let rows = manager
         .try_visible_key_entities(key, &see_everything())
-        .expect("rows of the key");
+        .expect("");
     let walked = manager.rows_walked_in_memory() - before;
     let mut ids: Vec<u64> = rows.iter().map(|(entity, _)| entity.id.raw()).collect();
     ids.sort_unstable();
@@ -127,7 +123,7 @@ fn a_key_is_found_without_reading_the_other_changed_rows() {
             let manager = collection(saved, others);
             for (key, ids) in EXPECTED {
                 let found = read_visible(&manager, key);
-                assert_eq!(found, (ids.to_vec(), 0), "{saved:?}, {others}, {key}");
+                assert_eq!(found, (ids.to_vec(), 0));
             }
         }
     }
@@ -140,9 +136,9 @@ fn a_key_is_found_without_reading_the_other_changed_rows() {
                 found.push(entity.id.raw());
                 true
             })
-            .expect("versions of the key");
-        assert_eq!(found, ids, "{key}");
-        assert_eq!(manager.rows_walked_in_memory(), before, "{key}");
+            .expect("");
+        assert_eq!(found, ids);
+        assert_eq!(manager.rows_walked_in_memory(), before);
     }
 }
 
@@ -150,7 +146,7 @@ fn a_key_is_found_without_reading_the_other_changed_rows() {
 fn a_saved_collection_without_a_key_index_gives_the_same_rows() {
     let manager = collection(Saved::WithoutKeyIndex, 10);
     for (key, ids) in EXPECTED {
-        assert_eq!(read_visible(&manager, key).0, ids, "{key}");
+        assert_eq!(read_visible(&manager, key).0, ids);
     }
 }
 
@@ -173,11 +169,11 @@ fn a_row_without_column_names_is_found_by_its_key() {
                 vec![Value::Integer(1)],
                 vec!["value".into()],
             ));
-            manager.insert(without_key).expect("row without a key");
-            manager.update(positional(1_000_100)).expect("replaced");
+            manager.insert(without_key).expect("");
+            manager.update(positional(1_000_100)).expect("");
             1_000_100
         } else {
-            manager.insert(positional(1_000_200)).expect("inserted");
+            manager.insert(positional(1_000_200)).expect("");
             1_000_200
         };
         let mut found = Vec::new();
@@ -186,7 +182,7 @@ fn a_row_without_column_names_is_found_by_its_key() {
                 found.push(entity.id.raw());
                 true
             })
-            .expect("rows of the key");
-        assert_eq!(found, [id], "replaced: {replaced}");
+            .expect("");
+        assert_eq!(found, [id]);
     }
 }

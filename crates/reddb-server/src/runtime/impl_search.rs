@@ -6273,7 +6273,7 @@ mod planner_scope_tests {
 
     #[test]
     fn exploratory_and_final_queries_reinstall_the_ask_callers_scope() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.exec(
             "CREATE TABLE travelers (id TEXT PRIMARY KEY, name TEXT, owner TEXT, \
                  tenant_id TEXT)",
@@ -6307,14 +6307,14 @@ mod planner_scope_tests {
                 },
                 PLANNER_TOOL_OBSERVATION_BYTES_MAX,
             )
-            .expect("execute exploratory query");
-        assert!(exploration.contains("Alice"), "{exploration}");
-        assert!(!exploration.contains("Eve"), "{exploration}");
-        assert!(!exploration.contains("Mallory"), "{exploration}");
+            .expect("");
+        assert!(exploration.contains("Alice"));
+        assert!(!exploration.contains("Eve"));
+        assert!(!exploration.contains("Mallory"));
 
         let result = runtime
             .execute_planner_candidate(&scope, "SELECT * FROM travelers", &[])
-            .expect("execute final query");
+            .expect("");
 
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
@@ -6333,7 +6333,7 @@ mod planner_scope_tests {
 
     #[test]
     fn planner_metadata_tool_keeps_model_input_in_a_bind_parameter() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.exec(
             "CREATE TABLE people (id INTEGER PRIMARY KEY, passport_number TEXT, \
                  tenant_id TEXT) TENANT BY (tenant_id)",
@@ -6352,17 +6352,17 @@ mod planner_scope_tests {
                 },
                 PLANNER_TOOL_OBSERVATION_BYTES_MAX,
             )
-            .expect("metadata tool result");
+            .expect("");
 
-        assert!(output.contains("\"rows\":[]"), "{output}");
-        assert!(!output.contains("people"), "{output}");
-        assert!(!output.contains("visits"), "{output}");
+        assert!(output.contains("\"rows\":[]"));
+        assert!(!output.contains("people"));
+        assert!(!output.contains("visits"));
         assert!(crate::runtime::impl_core::current_tenant().is_none());
     }
 
     #[test]
     fn ask_executor_rejects_a_mutation_even_after_argument_parsing() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.exec("CREATE TABLE protected (id INTEGER PRIMARY KEY)");
         let scope = runtime.ai_scope();
 
@@ -6379,7 +6379,7 @@ mod planner_scope_tests {
             )
             .expect_err("the ASK executor must enforce read-only queries itself");
 
-        assert!(error.to_string().contains("read-only"), "{error}");
+        assert!(error.to_string().contains("read-only"));
         runtime.exec("SELECT * FROM protected");
     }
 
@@ -6407,7 +6407,7 @@ mod planner_scope_tests {
         assert!(
             matches!(err, RedDBError::QuotaExceeded(ref message) if message.contains("max_sources_bytes"))
         );
-        assert_eq!(seen, 2, "stop conversion at the first oversized source");
+        assert_eq!(seen, 2);
         assert!(planner_sources_from_rows([], 1).is_err());
         assert_eq!(planner_sources_from_rows([], 2).unwrap().2, 2);
     }
@@ -6427,11 +6427,8 @@ mod planner_scope_tests {
 
         let observation = planner_tool_observation(&result, PLANNER_TOOL_OBSERVATION_BYTES_MAX);
         assert!(observation.len() <= PLANNER_TOOL_OBSERVATION_BYTES_MAX);
-        let parsed: crate::json::Value =
-            crate::json::from_str(&observation).expect("bounded observation must be valid JSON");
-        let object = parsed
-            .as_object()
-            .expect("observation root must be an object");
+        let parsed: crate::json::Value = crate::json::from_str(&observation).expect("");
+        let object = parsed.as_object().expect("");
         assert_eq!(
             object.get("truncated"),
             Some(&crate::json::Value::Bool(true))
@@ -6439,7 +6436,7 @@ mod planner_scope_tests {
         let rows = object
             .get("rows")
             .and_then(crate::json::Value::as_array)
-            .expect("observation rows must be an array");
+            .expect("");
         assert_eq!(rows.len(), 1);
         assert!(observation.contains("visible"));
         assert!(!observation.contains(&"x".repeat(1024)));
@@ -6459,14 +6456,11 @@ mod planner_scope_tests {
             let limit = planner_observation_limit(8192, sent);
             let observation = planner_tool_observation(&result, limit);
             assert!(observation.contains(r#""truncated":true"#));
-            assert!(
-                observation.contains("quoted"),
-                "every look-up gets some room"
-            );
+            assert!(observation.contains("quoted"));
             sent += crate::json::Value::String(observation)
                 .to_string_compact()
                 .len();
-            assert!(sent < prompt_limit, "{sent}");
+            assert!(sent < prompt_limit);
         }
         assert_eq!(planner_observation_limit(8192, prompt_limit + 1), 0);
     }
@@ -6535,19 +6529,10 @@ mod render_prompt_tests {
         let rows = vec![make_filtered_row("travel", "incident FDD-12313")];
         let ctx = make_ctx(rows);
         let out = render_prompt(&ctx, "passport FDD-12313");
-        assert!(!out.is_empty(), "rendered prompt must be non-empty");
-        assert!(
-            out.contains("FDD-12313"),
-            "rendered prompt must include the matched literal, got: {out}"
-        );
-        assert!(
-            out.contains("travel"),
-            "rendered prompt must reference the matched collection, got: {out}"
-        );
-        assert!(
-            out.contains("Question: passport FDD-12313"),
-            "rendered prompt must carry the user question, got: {out}"
-        );
+        assert!(!out.is_empty());
+        assert!(out.contains("FDD-12313"));
+        assert!(out.contains("travel"));
+        assert!(out.contains("Question: passport FDD-12313"));
     }
 
     #[test]
@@ -6600,10 +6585,7 @@ mod h3_cover_agreement_tests {
             for radius_km in [0.0, 0.05, 1.0, 25.0, 500.0, 20_000.0, f64::NAN] {
                 let explained = explain_h3_cover_is_enumerable(lat, lon, radius_km, res);
                 let executed = radius_cover_cells(lat, lon, radius_km, res).is_some();
-                assert_eq!(
-                    explained, executed,
-                    "EXPLAIN/executor disagree at res {res}, radius {radius_km} km"
-                );
+                assert_eq!(explained, executed);
             }
         }
     }
@@ -6636,9 +6618,9 @@ mod citation_wedge_tests {
         let cit = parse_json(&cit_bytes);
         let val = parse_json(&val_bytes);
 
-        let arr = cit.as_array().expect("citations is array");
+        let arr = cit.as_array().expect("");
         assert_eq!(arr.len(), 2);
-        let first = arr[0].as_object().expect("obj");
+        let first = arr[0].as_object().expect("");
         assert_eq!(first.get("marker").and_then(|v| v.as_u64()), Some(1));
         assert_eq!(first.get("source_index").and_then(|v| v.as_u64()), Some(0));
         assert_eq!(
@@ -6652,12 +6634,12 @@ mod citation_wedge_tests {
                 .and_then(|v| v.as_str()),
             Some("reddb:incidents/2")
         );
-        let span = first.get("span").and_then(|v| v.as_array()).expect("span");
+        let span = first.get("span").and_then(|v| v.as_array()).expect("");
         assert_eq!(span.len(), 2);
         let start = span[0].as_u64().unwrap() as usize;
         let end = span[1].as_u64().unwrap() as usize;
         assert_eq!(&answer[start..end], "[^1]");
-        let obj = val.as_object().expect("obj");
+        let obj = val.as_object().expect("");
         assert_eq!(obj.get("ok").and_then(|v| v.as_bool()), Some(true));
         assert_eq!(
             obj.get("warnings")
@@ -6691,14 +6673,10 @@ mod citation_wedge_tests {
         let cit = citations_to_json(&r.citations, &[]);
         let val = validation_to_json(&r.warnings, &[], r.warnings.is_empty());
         let bytes = crate::json::to_vec(&cit).unwrap();
-        assert_eq!(bytes, b"[]", "empty array literal");
+        assert_eq!(bytes, b"[]");
         let val_bytes = crate::json::to_vec(&val).unwrap();
         let v = parse_json(&val_bytes);
-        assert_eq!(
-            v.get("ok").and_then(|x| x.as_bool()),
-            Some(true),
-            "ok=true when no warnings"
-        );
+        assert_eq!(v.get("ok").and_then(|x| x.as_bool()), Some(true));
     }
 
     #[test]
@@ -6798,22 +6776,22 @@ mod citation_wedge_tests {
         assert_eq!(urns[1], "reddb:docs/9#0.5");
         assert_eq!(urns[2], "reddb:incidents/42");
         assert_eq!(urns[3], "reddb:topology/7");
-        let arr = sources_flat.as_array().expect("arr");
+        let arr = sources_flat.as_array().expect("");
         assert_eq!(arr.len(), 4);
-        let first = arr[0].as_object().expect("obj");
+        let first = arr[0].as_object().expect("");
         assert_eq!(first.get("kind").and_then(|v| v.as_str()), Some("text_hit"));
         assert_eq!(
             first.get("urn").and_then(|v| v.as_str()),
             Some(urns[0].as_str())
         );
-        let second = arr[1].as_object().expect("obj");
+        let second = arr[1].as_object().expect("");
         assert_eq!(
             second.get("kind").and_then(|v| v.as_str()),
             Some("vector_hit")
         );
-        let third = arr[2].as_object().expect("obj");
+        let third = arr[2].as_object().expect("");
         assert_eq!(third.get("kind").and_then(|v| v.as_str()), Some("row"));
-        let fourth = arr[3].as_object().expect("obj");
+        let fourth = arr[3].as_object().expect("");
         assert_eq!(
             fourth.get("kind").and_then(|v| v.as_str()),
             Some("graph_node")
@@ -6822,7 +6800,7 @@ mod citation_wedge_tests {
         let dec = decode(&urns[1], KindHint::VectorHit).unwrap();
         match dec.kind {
             UrnKind::VectorHit { score } => assert!((score - 0.5).abs() < 1e-5),
-            _ => panic!("vector_hit kind expected"),
+            _ => panic!(),
         }
         assert_eq!(decode(&urns[2], KindHint::Row).unwrap().kind, UrnKind::Row);
         assert_eq!(
@@ -6871,15 +6849,12 @@ mod citation_wedge_tests {
         let urns = vec!["reddb:incidents/1".to_string()];
         let _ = r;
         let json = citations_to_json(&cit, &urns);
-        let arr = json.as_array().expect("arr");
-        assert!(
-            arr[0]
-                .as_object()
-                .and_then(|o| o.get("urn"))
-                .map(|v| matches!(v, crate::json::Value::Null))
-                .unwrap_or(false),
-            "expected urn=null for out-of-range source_index"
-        );
+        let arr = json.as_array().expect("");
+        assert!(arr[0]
+            .as_object()
+            .and_then(|o| o.get("urn"))
+            .map(|v| matches!(v, crate::json::Value::Null))
+            .unwrap_or(false));
     }
 
     #[test]
@@ -6901,7 +6876,7 @@ mod citation_wedge_tests {
 
     #[test]
     fn ask_daily_cost_state_is_per_tenant_and_resets_at_utc_midnight() {
-        let rt = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
+        let rt = crate::runtime::RedDBRuntime::in_memory().expect("");
         let settings = crate::runtime::ai::cost_guard::Settings {
             daily_cost_cap_usd: Some(0.000_020),
             ..Default::default()
@@ -6914,19 +6889,16 @@ mod citation_wedge_tests {
         let day1 = crate::runtime::ai::cost_guard::Now { epoch_secs: 86_401 };
 
         rt.check_and_record_ask_daily_cost_at("tenant:a", &usage, &settings, day0)
-            .expect("tenant a first call fits");
+            .expect("");
         let err = rt
             .check_and_record_ask_daily_cost_at("tenant:a", &usage, &settings, day0)
             .expect_err("tenant a second same-day call exceeds cap");
-        assert!(
-            err.to_string().contains("daily_cost_cap_usd"),
-            "unexpected error: {err}"
-        );
+        assert!(err.to_string().contains("daily_cost_cap_usd"));
 
         rt.check_and_record_ask_daily_cost_at("tenant:b", &usage, &settings, day0)
-            .expect("tenant b has independent spend");
+            .expect("");
         rt.check_and_record_ask_daily_cost_at("tenant:a", &usage, &settings, day1)
-            .expect("tenant a resets after UTC midnight");
+            .expect("");
     }
 
     #[test]
@@ -6971,7 +6943,7 @@ mod citation_wedge_tests {
 
     #[test]
     fn a_paid_reply_survives_a_higher_prompt_count_from_the_provider() {
-        let rt = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
+        let rt = crate::runtime::RedDBRuntime::in_memory().expect("");
         let settings = crate::runtime::ai::cost_guard::Settings {
             daily_cost_cap_usd: Some(0.000_020),
             ..Default::default()
@@ -6984,11 +6956,11 @@ mod citation_wedge_tests {
         let now = crate::runtime::ai::cost_guard::Now { epoch_secs: 1 };
 
         rt.check_and_record_ask_daily_cost_at("tenant:a", &usage, &settings, now)
-            .expect("the prompt limit applies before the call");
+            .expect("");
         let err = rt
             .check_and_record_ask_daily_cost_at("tenant:a", &usage, &settings, now)
             .expect_err("the first call's cost was recorded");
-        assert!(err.to_string().contains("daily_cost_cap_usd"), "{err}");
+        assert!(err.to_string().contains("daily_cost_cap_usd"));
     }
 
     #[test]
@@ -7103,7 +7075,7 @@ mod citation_wedge_tests {
 
     #[test]
     fn an_answer_from_before_a_change_of_rights_is_not_kept() {
-        let rt = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
+        let rt = crate::runtime::RedDBRuntime::in_memory().expect("");
         rt.exec("CREATE TABLE incidents (id INT, note TEXT)");
         let put = |definitions: u64| {
             rt.put_ask_answer_cache_payload(
@@ -7126,16 +7098,16 @@ mod citation_wedge_tests {
             "ALTER TABLE incidents ALTER COLUMN note SET MASKED WITH (FUNCTION = 'default()')",
         ] {
             let before = rt.ddl_epoch();
-            assert!(put(before) && kept(), "{change}: nothing changed yet");
+            assert!(put(before) && kept());
             rt.execute_query(change).expect(change);
-            assert!(!kept(), "{change}: the kept answer goes");
-            assert!(!put(before) && !kept(), "{change}: a late answer too");
+            assert!(!kept());
+            assert!(!put(before) && !kept());
         }
         let before = rt.ddl_epoch();
         rt.exec("INSERT INTO incidents (id) VALUES (1)");
-        assert!(put(before), "an answer beside a write is kept");
+        assert!(put(before));
         drop(rt.forget_answers_after());
-        assert!(!put(before) && !kept(), "GRANT, REVOKE and the like");
+        assert!(!put(before) && !kept());
     }
 
     #[test]
@@ -7164,13 +7136,13 @@ mod citation_wedge_tests {
 
     #[test]
     fn table_cache_invalidation_clears_ask_answer_cache() {
-        let rt = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
+        let rt = crate::runtime::RedDBRuntime::in_memory().expect("");
         let payload = ask_cache_put_payload_for_test();
 
         rt.apply_primary_ask_side_effects_payload(&payload)
-            .expect("cache put applies");
-        assert!(
-            rt.get_ask_answer_cache_attempt(
+            .expect("");
+        assert!(rt
+            .get_ask_answer_cache_attempt(
                 "ask-cache-key",
                 crate::runtime::ai::strict_validator::Mode::Lenient,
                 None,
@@ -7178,14 +7150,12 @@ mod citation_wedge_tests {
                 Some(1),
                 0,
             )
-            .is_some(),
-            "precondition: cache hit exists"
-        );
+            .is_some());
 
         rt.invalidate_result_cache_for_table("incidents");
 
-        assert!(
-            rt.get_ask_answer_cache_attempt(
+        assert!(rt
+            .get_ask_answer_cache_attempt(
                 "ask-cache-key",
                 crate::runtime::ai::strict_validator::Mode::Lenient,
                 None,
@@ -7193,9 +7163,7 @@ mod citation_wedge_tests {
                 Some(1),
                 0,
             )
-            .is_none(),
-            "ASK cache must be cleared when a source table changes"
-        );
+            .is_none());
     }
 
     #[test]
@@ -7207,11 +7175,11 @@ mod citation_wedge_tests {
 
     #[test]
     fn ask_audit_retention_purge_deletes_rows_older_than_setting() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(directory.path().join("data.rdb"));
-        let rt = crate::runtime::RedDBRuntime::with_options(options.clone()).expect("runtime");
+        let rt = crate::runtime::RedDBRuntime::with_options(options.clone()).expect("");
         rt.exec("SET CONFIG ask.audit.retention_days = 1");
-        rt.ensure_ask_audit_collection().expect("audit collection");
+        rt.ensure_ask_audit_collection().expect("");
 
         let urns: Vec<String> = Vec::new();
         let citations: Vec<u32> = Vec::new();
@@ -7249,29 +7217,28 @@ mod citation_wedge_tests {
                 &state,
                 crate::runtime::ai::audit_record_builder::Settings::default(),
             );
-            rt.insert_ask_audit_row(row).expect("insert audit row");
+            rt.insert_ask_audit_row(row).expect("");
         }
-        rt.checkpoint().expect("checkpoint");
+        rt.checkpoint().expect("");
         drop(rt);
-        let rt = crate::runtime::RedDBRuntime::with_options(options).expect("runtime");
+        let rt = crate::runtime::RedDBRuntime::with_options(options).expect("");
 
-        rt.purge_ask_audit_retention(172_800_000_000_000)
-            .expect("purge audit retention");
+        rt.purge_ask_audit_retention(172_800_000_000_000).expect("");
 
         let manager = rt
             .db()
             .store()
             .get_collection(ASK_AUDIT_COLLECTION)
-            .expect("audit collection");
+            .expect("");
         let mut rows = Vec::new();
         manager
             .try_for_each_entity(usize::MAX, |entity| {
                 rows.push(entity.clone());
                 true
             })
-            .expect("read the audit rows");
+            .expect("");
         assert_eq!(rows.len(), 1);
-        let row = rows[0].data.as_row().expect("audit row");
+        let row = rows[0].data.as_row().expect("");
         assert!(matches!(
             row.get_field("question"),
             Some(Value::Text(text)) if text.as_ref() == "fresh audit row"
@@ -7371,10 +7338,7 @@ mod citation_wedge_tests {
             timings: StageTimings::default(),
         };
         let out = render_prompt(&ctx, "why?");
-        assert!(
-            out.contains("[^N]"),
-            "system prompt must mention `[^N]` directive, got: {out}"
-        );
+        assert!(out.contains("[^N]"));
     }
 }
 
@@ -7445,11 +7409,11 @@ mod search_scan_tests {
         RedDBRuntime::with_options(
             crate::RedDBOptions::persistent(path)
                 .with_storage_profile(crate::StorageDeployPreset::Embedded.selection())
-                .expect("paged storage profile")
+                .expect("")
                 .with_bounded_disk_residency(true)
                 .with_memory_budget(1 << 30),
         )
-        .expect("persistent runtime")
+        .expect("")
     }
 
     fn execute(runtime: &RedDBRuntime, query: &str) {
@@ -7491,7 +7455,7 @@ mod search_scan_tests {
                 limit: Some(limit),
                 ..Default::default()
             })
-            .expect("context search");
+            .expect("");
         let mut found: Vec<_> = [
             result.tables,
             result.graph.nodes,
@@ -7522,7 +7486,7 @@ mod search_scan_tests {
                 None,
                 Some(limit),
             )
-            .expect("multimodal search")
+            .expect("")
             .matches
             .into_iter()
             .map(|found| {
@@ -7548,7 +7512,7 @@ mod search_scan_tests {
                 Some(limit),
                 false,
             )
-            .expect("text search")
+            .expect("")
             .matches
             .into_iter()
             .map(|found| {
@@ -7563,7 +7527,7 @@ mod search_scan_tests {
         let mut collections = store.list_collections().into_iter();
         collections
             .find(|name| store.get(name, id).is_some())
-            .expect("stored row")
+            .expect("")
     }
 
     fn owned(names: Option<&[&str]>) -> Option<Vec<String>> {
@@ -7585,24 +7549,19 @@ mod search_scan_tests {
             .get_collection(collection)
             .expect(collection)
             .try_with_pinned_backing(|base| Ok(base.total_entities()))
-            .expect("read base")
+            .expect("")
             .unwrap_or(0)
     }
 
     #[test]
     fn b188_searches_find_rows_of_every_model_on_disk() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("search.rdb");
         let check = |runtime: &RedDBRuntime, stage: &str| {
-            assert_eq!(
-                collections(context(runtime, "needle", None, 25)),
-                MODELS,
-                "context, {stage}"
-            );
+            assert_eq!(collections(context(runtime, "needle", None, 25)), MODELS);
             assert_eq!(
                 collections(multimodal(runtime, "needle", None, None, 25)),
-                MODELS,
-                "multimodal, {stage}"
+                MODELS
             );
             for collection in MODELS {
                 let scope = Some(&[collection][..]);
@@ -7619,9 +7578,9 @@ mod search_scan_tests {
         let runtime = open_paged(&path);
         insert_every_model(&runtime);
         check(&runtime, "in memory");
-        runtime.checkpoint().expect("move rows to disk");
+        runtime.checkpoint().expect("");
         for collection in MODELS {
-            assert_eq!(rows_on_disk(&runtime, collection), 2, "{collection}");
+            assert_eq!(rows_on_disk(&runtime, collection), 2);
         }
         check(&runtime, "on disk");
         drop(runtime);
@@ -7633,8 +7592,7 @@ mod search_scan_tests {
         assert_eq!(collections(context(&runtime, "needle", None, 25)), both);
         assert_eq!(
             collections(multimodal(&runtime, "needle", None, None, 25)),
-            both,
-            "disk and memory"
+            both
         );
     }
 
@@ -7656,7 +7614,7 @@ mod search_scan_tests {
     }
 
     fn assert_limits_cut_the_full_ranking(types: Option<&[&str]>, matches: usize) {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let runtime = ranking_fixture(&directory.path().join("search.rdb"));
         let search = |limit| multimodal(&runtime, "one two three", None, types, limit);
         let full = search(200);
@@ -7665,9 +7623,9 @@ mod search_scan_tests {
             assert_eq!(rows_on_disk(&runtime, "people"), on_disk);
             assert_eq!(search(200), full);
             for limit in [1, 7, 25, 45] {
-                assert_eq!(search(limit), full[..limit], "limit {limit}, {on_disk}");
+                assert_eq!(search(limit), full[..limit]);
             }
-            runtime.checkpoint().expect("move rows to disk");
+            runtime.checkpoint().expect("");
         }
         assert_eq!(context(&runtime, "one", Some(&["people"]), 5).len(), 5);
     }
@@ -7685,7 +7643,7 @@ mod search_scan_tests {
 
     #[test]
     fn context_fallback_stops_at_the_limit_and_restarts_after_publication() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let rt = open_paged(&directory.path().join("bounded-search.rdb"));
         execute(&rt, "CREATE TABLE people (name TEXT)");
         let values = (0..600)
@@ -7693,26 +7651,26 @@ mod search_scan_tests {
             .collect::<Vec<_>>()
             .join(",");
         execute(&rt, &format!("INSERT INTO people (name) VALUES {values}"));
-        let view = rt.read_view().expect("read view");
+        let view = rt.read_view().expect("");
         let store = rt.db().store();
-        let manager = store.get_collection("people").expect("people");
+        let manager = store.get_collection("people").expect("");
         let mut seen = 0;
         let hits = RedDBRuntime::context_scan_matches(&store, &manager, &view.snapshot, 2, |_| {
             seen += 1;
             Some(1.0)
         })
-        .expect("bounded resident scan");
+        .expect("");
         assert_eq!(seen, 2);
         assert_eq!(hits.len(), 2);
         let mut checkpointed = false;
         let hits = RedDBRuntime::context_scan_matches(&store, &manager, &view.snapshot, 3, |_| {
             if !checkpointed {
-                rt.checkpoint().expect("publish while scoring");
+                rt.checkpoint().expect("");
                 checkpointed = true;
             }
             Some(1.0)
         })
-        .expect("bounded scan during checkpoint");
+        .expect("");
         assert!(checkpointed);
         assert_eq!(rows_on_disk(&rt, "people"), 600);
         let unique: std::collections::HashSet<_> = hits.iter().map(|(row, _)| row.id).collect();
@@ -7723,13 +7681,13 @@ mod search_scan_tests {
     #[test]
     fn b188_checkpoint_during_the_scan_does_not_lose_rows() {
         for search in ["context", "multimodal", "text"] {
-            let directory = tempfile::tempdir().expect("temporary database");
+            let directory = tempfile::tempdir().expect("");
             let runtime = open_paged(&directory.path().join("search.rdb"));
             execute(&runtime, "CREATE TABLE people (name TEXT)");
             execute(&runtime, "INSERT INTO people (name) VALUES ('needle')");
             let checkpointing = runtime.clone();
             BEFORE_MEMORY_SCAN.set(Some(Box::new(move || {
-                checkpointing.checkpoint().expect("checkpoint during scan");
+                checkpointing.checkpoint().expect("");
             })));
             let scope = Some(&["people"][..]);
             let found = match search {
@@ -7737,9 +7695,9 @@ mod search_scan_tests {
                 "text" => text(&runtime, "needle", scope, 25),
                 _ => multimodal(&runtime, "needle", scope, None, 25),
             };
-            assert!(BEFORE_MEMORY_SCAN.take().is_none(), "{search}: memory scan");
+            assert!(BEFORE_MEMORY_SCAN.take().is_none());
             assert_eq!(rows_on_disk(&runtime, "people"), 1);
-            assert_eq!(collections(found), ["people"], "{search}");
+            assert_eq!(collections(found), ["people"]);
         }
     }
 
@@ -7750,10 +7708,10 @@ mod search_scan_tests {
         use crate::auth::{AuthConfig, AuthStore, Role, UserId};
         use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
 
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let runtime = open_paged(&directory.path().join("search.rdb"));
         insert_every_model(&runtime);
-        runtime.checkpoint().expect("move rows to disk");
+        runtime.checkpoint().expect("");
         let auth = std::sync::Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
@@ -7763,16 +7721,15 @@ mod search_scan_tests {
         const DENY: &str =
             r#",{"effect":"deny","actions":["select"],"resources":["collection:notes"]}"#;
         for (user, deny) in [("full", ""), ("limited", DENY)] {
-            auth.create_user(user, "password", Role::Write)
-                .expect("user");
+            auth.create_user(user, "password", Role::Write).expect("");
             let policy = format!(r#"{{"id":"p_{user}","version":1,"statements":[{ALLOW}{deny}]}}"#);
-            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-                .expect("put policy");
+            auth.put_policy(Policy::from_json_str(&policy).expect(""))
+                .expect("");
             auth.attach_policy(
                 PrincipalRef::User(UserId::platform(user)),
                 &format!("p_{user}"),
             )
-            .expect("attach policy");
+            .expect("");
         }
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
         runtime.set_auth_store(auth);
@@ -7785,13 +7742,11 @@ mod search_scan_tests {
             with_snapshot_bundle(&bundle, || {
                 assert_eq!(
                     collections(context(&runtime, "needle", scope, 25)),
-                    expected,
-                    "{user}, context"
+                    expected
                 );
                 assert_eq!(
                     collections(multimodal(&runtime, "needle", scope, None, 25)),
-                    expected,
-                    "{user}, multimodal"
+                    expected
                 );
             });
         };
@@ -7809,23 +7764,18 @@ mod search_scan_tests {
 
     #[test]
     fn b326_text_search_finds_rows_on_disk() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("search.rdb");
         const MODELS: [&str; 5] = ["faces", "links", "notes", "people", "settings"];
         let check = |runtime: &RedDBRuntime, stage: &str| {
-            assert_eq!(
-                collections(text(runtime, "needle", None, 25)),
-                MODELS,
-                "{stage}"
-            );
+            assert_eq!(collections(text(runtime, "needle", None, 25)), MODELS);
             for collection in MODELS {
                 assert_eq!(
                     collections(text(runtime, "needle", Some(&[collection]), 25)),
-                    [collection],
-                    "{stage}"
+                    [collection]
                 );
             }
-            assert!(text(runtime, "absentword", None, 25).is_empty(), "{stage}");
+            assert!(text(runtime, "absentword", None, 25).is_empty());
         };
         let runtime = open_paged(&path);
         insert_every_model(&runtime);
@@ -7839,9 +7789,9 @@ mod search_scan_tests {
             );
         }
         check(&runtime, "in memory");
-        runtime.checkpoint().expect("move rows to disk");
+        runtime.checkpoint().expect("");
         for collection in MODELS {
-            assert_eq!(rows_on_disk(&runtime, collection), 2, "{collection}");
+            assert_eq!(rows_on_disk(&runtime, collection), 2);
         }
         check(&runtime, "on disk");
         drop(runtime);
@@ -7859,19 +7809,15 @@ mod search_scan_tests {
         execute(&runtime, "DELETE FROM links WHERE label = 'needle'");
         let changed = ["faces", "notes", "people", "people", "settings"];
         for stage in ["disk and memory", "on disk again"] {
-            assert_eq!(
-                collections(text(&runtime, "needle", None, 25)),
-                changed,
-                "{stage}"
-            );
+            assert_eq!(collections(text(&runtime, "needle", None, 25)), changed);
             assert_eq!(collections(text(&runtime, "pin", None, 25)), ["people"]);
-            runtime.checkpoint().expect("move rows to disk");
+            runtime.checkpoint().expect("");
         }
     }
 
     #[test]
     fn b326_text_search_limits_keep_the_best_matches() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let runtime = ranking_fixture(&directory.path().join("search.rdb"));
         let scope: &[&str] = &["links", "people"];
         let search = |limit| text(&runtime, "one two three", Some(scope), limit);
@@ -7881,15 +7827,15 @@ mod search_scan_tests {
             assert_eq!(rows_on_disk(&runtime, "people"), on_disk);
             assert_eq!(search(200), full);
             for limit in [1, 7, 25, 45] {
-                assert_eq!(search(limit), full[..limit], "limit {limit}, {on_disk}");
+                assert_eq!(search(limit), full[..limit]);
             }
-            runtime.checkpoint().expect("move rows to disk");
+            runtime.checkpoint().expect("");
         }
     }
 
     #[test]
     fn b188_text_search_applies_row_policies_to_graph_rows() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         insert_every_model(&runtime);
         let search = |types: Option<&[&str]>, limit| {
             let found = runtime
@@ -7902,7 +7848,7 @@ mod search_scan_tests {
                     limit,
                     false,
                 )
-                .expect("text search")
+                .expect("")
                 .matches
                 .into_iter()
                 .map(|found| (collection_of(&runtime, found.entity.id), 0));
@@ -7938,7 +7884,7 @@ mod search_scan_tests {
                 None,
                 Some(50),
             )
-            .expect("index search");
+            .expect("");
         let hybrid = runtime
             .search_hybrid(
                 None,
@@ -7953,7 +7899,7 @@ mod search_scan_tests {
                 None,
                 Some(50),
             )
-            .expect("hybrid search");
+            .expect("");
         vec![
             ("text", text(runtime, word, Some(&[collection]), 50).len()),
             (
@@ -7972,7 +7918,7 @@ mod search_scan_tests {
     #[test]
     fn b945_a_direct_search_sees_only_committed_rows() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let runtime = open_paged(&directory.path().join("search.rdb"));
         for query in [
             "CREATE TABLE people (name TEXT)",
@@ -7995,11 +7941,11 @@ mod search_scan_tests {
         let vectors = || {
             let similar = runtime
                 .search_similar("faces", &[1.0, 0.0], 50, 0.5)
-                .expect("similar vectors")
+                .expect("")
                 .len();
             let lists = runtime
                 .search_ivf("faces", &[1.0, 0.0], 50, 1, Some(1))
-                .expect("vector lists")
+                .expect("")
                 .matches
                 .len();
             (similar, lists)
@@ -8028,17 +7974,17 @@ mod search_scan_tests {
                 ] {
                     for (search, found) in found_by_each_search(&runtime, collection, word, "name")
                     {
-                        assert_eq!(found, expected, "{search}: {word} in {collection}, {when}");
+                        assert_eq!(found, expected);
                     }
                 }
             }
-            assert_eq!(vectors(), (2 + pending, 2 + pending), "{when}");
+            assert_eq!(vectors(), (2 + pending, 2 + pending));
         };
         check("in memory", 0);
         set_current_connection_id(9);
         check("for the transaction itself", 1);
         clear_current_connection_id();
-        runtime.checkpoint().expect("move rows to disk");
+        runtime.checkpoint().expect("");
         check("on disk", 0);
         set_current_connection_id(9);
         execute(&runtime, "COMMIT");
@@ -8049,7 +7995,7 @@ mod search_scan_tests {
     #[test]
     fn b945_a_search_finds_all_it_can_behind_uncommitted_rows() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         execute(&runtime, "CREATE TABLE people (name TEXT)");
         set_current_connection_id(7);
         execute(&runtime, "BEGIN");
@@ -8062,7 +8008,7 @@ mod search_scan_tests {
         }
         let check = |when: &str| {
             for (search, found) in found_by_each_search(&runtime, "people", "needle", "name") {
-                assert_eq!(found, 50, "{search}, {when}");
+                assert_eq!(found, 50);
             }
         };
         check("behind an open transaction");
@@ -8076,7 +8022,7 @@ mod search_scan_tests {
     fn b945_a_direct_search_keeps_to_the_tenant() {
         use crate::runtime::execution_context::SessionTenantGuard;
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let runtime = open_paged(&directory.path().join("search.rdb"));
         execute(
             &runtime,
@@ -8108,20 +8054,20 @@ mod search_scan_tests {
                     (format!("open{other}"), 0),
                 ] {
                     for (search, found) in found_by_each_search(&runtime, "people", &word, "name") {
-                        assert_eq!(found, expected, "{search}: {word} for {tenant}, {when}");
+                        assert_eq!(found, expected);
                     }
                 }
             }
         };
         check("in memory");
-        runtime.checkpoint().expect("move rows to disk");
+        runtime.checkpoint().expect("");
         check("on disk");
     }
 
     #[test]
     fn b344_text_search_looks_inside_documents() {
         for binary in [true, false] {
-            let runtime = RedDBRuntime::in_memory().expect("runtime");
+            let runtime = RedDBRuntime::in_memory().expect("");
             for query in [
                 &format!("SET CONFIG storage.binary_document_body = {binary}"),
                 "CREATE DOCUMENT papers",
@@ -8135,17 +8081,17 @@ mod search_scan_tests {
             }
             let count =
                 |word: &str, collection: &str| text(&runtime, word, Some(&[collection]), 25).len();
-            assert_eq!(count("zebra", "papers"), 2, "{binary}");
-            assert_eq!(count("okapi", "papers"), 1, "{binary}");
-            assert_eq!(count("okapi", "cells"), 1, "{binary}");
-            assert_eq!(count("author", "papers"), 0, "{binary}");
+            assert_eq!(count("zebra", "papers"), 2);
+            assert_eq!(count("okapi", "papers"), 1);
+            assert_eq!(count("okapi", "cells"), 1);
+            assert_eq!(count("author", "papers"), 0);
         }
     }
 
     #[test]
     fn b846_every_search_applies_row_policies_to_documents_saved_as_text() {
         for binary in [true, false] {
-            let runtime = RedDBRuntime::in_memory().expect("runtime");
+            let runtime = RedDBRuntime::in_memory().expect("");
             for query in [
                 &format!("SET CONFIG storage.binary_document_body = {binary}"),
                 "CREATE DOCUMENT papers",
@@ -8170,8 +8116,7 @@ mod search_scan_tests {
                 let scope = Some(vec!["papers".to_string()]);
                 assert_eq!(
                     text(&runtime, "zebra", Some(&["papers"]), 25).len(),
-                    expected,
-                    "text: {place}"
+                    expected
                 );
                 let hybrid = runtime
                     .search_hybrid(
@@ -8187,17 +8132,17 @@ mod search_scan_tests {
                         None,
                         None,
                     )
-                    .expect("hybrid search");
-                assert_eq!(hybrid.matches.len(), expected, "hybrid: {place}");
+                    .expect("");
+                assert_eq!(hybrid.matches.len(), expected);
                 let context = runtime
                     .search_context(SearchContextInput {
                         query: "zebra".into(),
                         collections: scope,
                         ..Default::default()
                     })
-                    .expect("context search");
+                    .expect("");
                 let found = context.documents.len() + context.tables.len();
-                assert_eq!(found, expected, "context: {place}");
+                assert_eq!(found, expected);
                 execute(&runtime, "DROP POLICY own ON papers");
             }
         }
@@ -8211,16 +8156,16 @@ mod search_scan_tests {
                 panic!("{search}: {row:?}");
             };
             let entity = runtime.db().store().get("words", EntityId::new(*rid));
-            let entity = entity.expect("found row");
+            let entity = entity.expect("");
             let name = entity.data.as_row().and_then(|row| row.get_field("name"));
-            name.and_then(Value::as_text).expect("name").to_string()
+            name.and_then(Value::as_text).expect("").to_string()
         })
         .collect()
     }
 
     #[test]
     fn b833_fuzzy_text_search_finds_words_with_wrong_letters() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         for query in [
             "CREATE TABLE words (name TEXT)",
             "INSERT INTO words (name) VALUES ('Machine-Learning, part 1'), ('machine tools'), ('hay')",
@@ -8254,7 +8199,7 @@ mod search_scan_tests {
         assert_eq!(fuzzy("replikazion"), ["replication"]);
         assert!(fuzzy("replikazjon").is_empty());
         assert!(fuzzy("cut").is_empty());
-        assert_eq!(fuzzy("cat"), ["cat", "replication"], "part of a word");
+        assert_eq!(fuzzy("cat"), ["cat", "replication"]);
         assert!(fuzzy("?!").is_empty());
     }
 
@@ -8281,7 +8226,7 @@ mod search_scan_tests {
     #[test]
     fn b834_text_search_looks_only_in_the_named_fields() {
         for binary in [true, false] {
-            let runtime = RedDBRuntime::in_memory().expect("runtime");
+            let runtime = RedDBRuntime::in_memory().expect("");
             for query in [
                 &format!("SET CONFIG storage.binary_document_body = {binary}"),
                 "CREATE TABLE books (title TEXT, notes TEXT, isbn TEXT)",
@@ -8297,22 +8242,22 @@ mod search_scan_tests {
             let count = |query: &str, collection: &str, fields: &[&str]| {
                 text_in_fields(&runtime, query, Some(&[collection]), fields)
             };
-            assert_eq!(count("fox", "books", &[]), Ok(3), "{binary}");
-            assert_eq!(count("fox", "books", &["title"]), Ok(1), "{binary}");
-            assert_eq!(count("fox", "books", &["notes"]), Ok(2), "{binary}");
+            assert_eq!(count("fox", "books", &[]), Ok(3));
+            assert_eq!(count("fox", "books", &["title"]), Ok(1));
+            assert_eq!(count("fox", "books", &["notes"]), Ok(2));
             assert_eq!(count("fox", "books", &["title", "notes"]), Ok(3));
             assert_eq!(count("books", "books", &["title"]), Ok(0));
-            assert_eq!(count("ana", "papers", &["title"]), Ok(1), "{binary}");
-            assert_eq!(count("ana", "papers", &["author"]), Ok(1), "{binary}");
-            assert_eq!(count("ana", "papers", &["author.name"]), Ok(1), "{binary}");
-            assert_eq!(count("fox", "net", &["label"]), Ok(1), "{binary}");
-            assert_eq!(count("fox", "net", &["title"]), Ok(1), "{binary}");
+            assert_eq!(count("ana", "papers", &["title"]), Ok(1));
+            assert_eq!(count("ana", "papers", &["author"]), Ok(1));
+            assert_eq!(count("ana", "papers", &["author.name"]), Ok(1));
+            assert_eq!(count("fox", "net", &["label"]), Ok(1));
+            assert_eq!(count("fox", "net", &["title"]), Ok(1));
         }
     }
 
     #[test]
     fn b834_a_field_that_no_row_has_is_an_error() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         for query in [
             "CREATE TABLE books (title TEXT, isbn TEXT)",
             "INSERT INTO books (title) VALUES ('red fox')",
@@ -8325,7 +8270,7 @@ mod search_scan_tests {
             text_in_fields(&runtime, "fox", Some(collections), fields)
         };
         let error = count(&["books"], &["title", "titel"]).expect_err("a typo");
-        assert!(error.contains("has the field `titel`"), "{error}");
+        assert!(error.contains("has the field `titel`"));
         assert_eq!(count(&["books"], &["isbn"]), Ok(0));
         assert_eq!(count(&["empty"], &["titel"]), Ok(0));
         assert_eq!(count(&["papers"], &["name"]), Ok(0));
@@ -8359,7 +8304,7 @@ mod search_scan_tests {
             as_user("analyst", crate::auth::Role::Read, || {
                 for word in ["alice", "4111", "Rio"] {
                     let found = text(&runtime, word, None, 25);
-                    assert!(found.is_empty(), "{binary} {word}: {found:?}");
+                    assert!(found.is_empty());
                 }
             });
         }
@@ -8367,7 +8312,7 @@ mod search_scan_tests {
 
     #[test]
     fn b188_text_search_applies_row_policies_to_time_series_rows() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         for query in [
             "CREATE TIMESERIES readings",
             "INSERT INTO readings (metric, value, timestamp) VALUES ('needle', 1, 1000)",
@@ -8389,7 +8334,7 @@ mod search_scan_tests {
                 ..Default::default()
             })),
         );
-        store.insert("readings", point).expect("stored point");
+        store.insert("readings", point).expect("");
         let found = || {
             runtime
                 .search_text(
@@ -8401,7 +8346,7 @@ mod search_scan_tests {
                     None,
                     false,
                 )
-                .expect("text search")
+                .expect("")
                 .matches
                 .len()
         };
@@ -8412,12 +8357,12 @@ mod search_scan_tests {
         ] {
             execute(&runtime, query);
         }
-        assert_eq!(found(), 2, "allowed by the policy");
+        assert_eq!(found(), 2);
         execute(&runtime, "DROP POLICY visible_points ON readings");
         execute(
             &runtime,
             "CREATE POLICY visible_points ON POINTS OF readings USING (metric = 'hay')",
         );
-        assert_eq!(found(), 0, "hidden by the policy");
+        assert_eq!(found(), 0);
     }
 }

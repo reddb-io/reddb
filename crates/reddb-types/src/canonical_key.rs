@@ -540,8 +540,8 @@ mod tests {
         ];
 
         for (value, family) in samples {
-            let key = value_to_canonical_key(&value).expect("indexable value");
-            assert_eq!(key.family(), family, "{value:?}");
+            let key = value_to_canonical_key(&value).expect("");
+            assert_eq!(key.family(), family);
         }
     }
 
@@ -608,8 +608,8 @@ mod tests {
 
         for key in keys {
             let value = key.clone().into_value();
-            let recovered = value_to_canonical_key(&value).expect("round-tripped key is indexable");
-            assert_eq!(recovered.family(), key.family(), "{key:?}");
+            let recovered = value_to_canonical_key(&value).expect("");
+            assert_eq!(recovered.family(), key.family());
         }
     }
 
@@ -624,7 +624,7 @@ mod tests {
         ];
 
         for value in values {
-            assert!(value_to_canonical_key(&value).is_none(), "{value:?}");
+            assert!(value_to_canonical_key(&value).is_none());
         }
     }
 

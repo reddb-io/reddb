@@ -148,26 +148,26 @@ mod b155_tests {
             require_auth: true,
             ..AuthConfig::default()
         }));
-        let server = RedDBServer::new(RedDBRuntime::in_memory().expect("runtime"))
-            .with_auth(Arc::clone(&auth));
+        let server =
+            RedDBServer::new(RedDBRuntime::in_memory().expect("")).with_auth(Arc::clone(&auth));
         for kind in ["table", "collection"] {
             let policy = format!(
                 r#"{{"id":"{kind}","version":1,"statements":[{{"effect":"allow","actions":["*"],"resources":["*"]}},{{"effect":"deny","actions":["select"],"resources":["{kind}:b155_kv"]}}]}}"#
             );
-            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-                .expect("install policy");
-            auth.create_user(kind, "pw", Role::Write).expect("user");
+            auth.put_policy(Policy::from_json_str(&policy).expect(""))
+                .expect("");
+            auth.create_user(kind, "pw", Role::Write).expect("");
             auth.attach_policy(PrincipalRef::User(UserId::platform(kind)), kind)
-                .expect("attach policy");
-            let token = auth.authenticate(kind, "pw").expect("login").token;
+                .expect("");
+            let token = auth.authenticate(kind, "pw").expect("").token;
             let headers =
                 BTreeMap::from([("authorization".to_string(), format!("Bearer {token}"))]);
             let check = |action, name| server.check_collection_http_policy(&headers, action, name);
 
-            let refusal = check("select", "b155_kv").expect("denied read");
-            assert_eq!(refusal.status, 403, "{kind}");
-            assert!(check("insert", "b155_kv").is_none(), "{kind}");
-            assert!(check("select", "b155_other").is_none(), "{kind}");
+            let refusal = check("select", "b155_kv").expect("");
+            assert_eq!(refusal.status, 403);
+            assert!(check("insert", "b155_kv").is_none());
+            assert!(check("select", "b155_other").is_none());
         }
     }
 
@@ -179,7 +179,7 @@ mod b155_tests {
             ..AuthConfig::default()
         }));
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.set_auth_store(Arc::clone(&auth));
         let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
         for (user, more) in [
@@ -192,20 +192,20 @@ mod b155_tests {
             let policy = format!(
                 r#"{{"id":"{user}","version":1,"statements":[{{"effect":"allow","actions":["insert","drop"],"resources":["table:b290"]}}{more}]}}"#
             );
-            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-                .expect("install policy");
-            auth.create_user(user, "pw", Role::Write).expect("user");
+            auth.put_policy(Policy::from_json_str(&policy).expect(""))
+                .expect("");
+            auth.create_user(user, "pw", Role::Write).expect("");
             auth.attach_policy(PrincipalRef::User(UserId::platform(user)), user)
-                .expect("attach policy");
-            let token = auth.authenticate(user, "pw").expect("login").token;
+                .expect("");
+            let token = auth.authenticate(user, "pw").expect("").token;
             let headers =
                 BTreeMap::from([("authorization".to_string(), format!("Bearer {token}"))]);
             let check = |action, name| server.check_collection_http_policy(&headers, action, name);
 
             assert_eq!(check("insert", "b290").is_none(), user == "granted");
-            assert!(check("insert", "b290_other").is_some(), "{user}");
-            assert!(check("delete", "b290").is_some(), "{user}");
-            assert!(check("drop", "b290").is_some(), "{user}");
+            assert!(check("insert", "b290_other").is_some());
+            assert!(check("delete", "b290").is_some());
+            assert!(check("drop", "b290").is_some());
         }
     }
 }

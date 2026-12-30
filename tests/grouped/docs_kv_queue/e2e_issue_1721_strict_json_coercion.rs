@@ -17,10 +17,7 @@ fn document_body_param_bound_string_is_rejected() {
         )
         .expect_err("a parameter-bound string body must be rejected, not coerced");
     let message = err.to_string();
-    assert!(
-        message.contains("JSON_PARSE"),
-        "error should point at JSON_PARSE, got: {message}"
-    );
+    assert!(message.contains("JSON_PARSE"));
 }
 
 #[test]
@@ -37,10 +34,7 @@ fn json_column_string_literal_is_rejected() {
 
     let err = rt.exec_err("INSERT INTO issue1721_things (id, payload) VALUES (1, '{\"a\":1}')");
     let message = err.to_string();
-    assert!(
-        message.contains("JSON_PARSE"),
-        "error should point at JSON_PARSE, got: {message}"
-    );
+    assert!(message.contains("JSON_PARSE"));
 }
 
 #[test]

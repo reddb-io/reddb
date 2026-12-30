@@ -2322,24 +2322,20 @@ pub use self::statement_frame::EffectiveScope;
 fn ran_page_counter_test_in_child() -> bool {
     const CHILD: &str = "REDDB_PAGE_COUNTER_TEST";
     let thread = std::thread::current();
-    let name = thread.name().expect("test name");
+    let name = thread.name().expect("");
     if let Some(requested) = std::env::var_os(CHILD) {
         assert_eq!(requested, name);
         return false;
     }
 
-    let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+    let child = std::process::Command::new(std::env::current_exe().expect(""))
         .args(["--exact", name, "--nocapture", "--color=never"])
         .env(CHILD, name)
         .output()
-        .expect("run page counter test");
+        .expect("");
     let stdout = String::from_utf8_lossy(&child.stdout);
     let stderr = String::from_utf8_lossy(&child.stderr);
-    assert!(
-        child.status.success() && stdout.contains("test result: ok. 1 passed;"),
-        "{name} exited with {}\n{stdout}{stderr}",
-        child.status
-    );
+    assert!(child.status.success() && stdout.contains("test result: ok. 1 passed;"));
     eprint!("{stderr}");
     true
 }
@@ -2438,7 +2434,7 @@ mod query_envelope_metadata_tests {
                 current_query_request_options().and_then(|o| o.operation_id),
                 Some("op-panic".to_string())
             );
-            panic!("simulated panic during query execution");
+            panic!();
         }));
         assert!(unwind_result.is_err());
         assert_eq!(current_query_request_options(), Some(outer_opts));
@@ -2455,8 +2451,7 @@ mod query_envelope_metadata_tests {
                 max_event_ts_ns: Some(1_700_000_000_000_000_000),
             },
         );
-        let report =
-            build_scatter_report(false, 7, regions, Vec::new()).expect("complete scatter report");
+        let report = build_scatter_report(false, 7, regions, Vec::new()).expect("");
         record_query_freshness(report.clone());
 
         let outer_meta = outer_scope.finish();

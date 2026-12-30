@@ -12,7 +12,7 @@ const ARRIVAL: Duration = Duration::from_millis(300);
 const LAST: i64 = 2_400;
 
 fn tables() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let rows: Vec<String> = (1..=LAST).map(|id| format!("({id}, {id}, 'a')")).collect();
     for sql in [
         "CREATE TABLE t (id INT PRIMARY KEY, n INT, v TEXT)",
@@ -42,12 +42,12 @@ fn run(runtime: &RedDBRuntime, client: u64, sql: &str) -> Result<u64, String> {
 }
 
 fn ok(runtime: &RedDBRuntime, client: u64, sql: &str) -> u64 {
-    run(runtime, client, sql).unwrap_or_else(|error| panic!("client {client}: {sql}: {error}"))
+    run(runtime, client, sql).unwrap_or_else(|error| panic!("{client} {sql} {error}"))
 }
 
 fn lock(runtime: &RedDBRuntime, client: u64, sql: &str, nowait: bool) -> Result<usize, String> {
     set_current_connection_id(client);
-    let query = reddb_rql::modes::parse_multi(sql).expect("query");
+    let query = reddb_rql::modes::parse_multi(sql).expect("");
     runtime
         .select_for_update(&query, None, nowait)
         .map(|answer| answer.result.records.len())
@@ -67,12 +67,12 @@ fn write(runtime: &RedDBRuntime, client: u64, what: Write) -> Result<(), String>
     set_current_connection_id(client);
     let collection = "t".to_string();
     let first_row = || {
-        let rows = runtime.db().store().get_collection("t").expect("t");
+        let rows = runtime.db().store().get_collection("t").expect("");
         let found = rows.query_all(|row| {
             let id = row.data.as_row().and_then(|row| row.get_field("id"));
             matches!(id, Some(Value::BigInt(1) | Value::Integer(1)))
         });
-        found.first().expect("row 1").logical_id()
+        found.first().expect("").logical_id()
     };
     match what {
         Write::Sql(sql) => run(runtime, client, sql).map(drop),
@@ -145,9 +145,9 @@ fn the_owner_of_a_locked_row_does_not_wait_for_who_wants_it() {
         let (done, is_done) = mpsc::channel();
         std::thread::scope(|scope| {
             let runtime = &runtime;
-            scope.spawn(move || done.send(write(runtime, 3, what)).expect("test waits"));
+            scope.spawn(move || done.send(write(runtime, 3, what)).expect(""));
             let early = is_done.recv_timeout(ARRIVAL);
-            assert!(early.is_err(), "{what:?} did not wait: {early:?}");
+            assert!(early.is_err());
             let others = scope.spawn(move || {
                 let started = Instant::now();
                 ok(
@@ -164,23 +164,23 @@ fn the_owner_of_a_locked_row_does_not_wait_for_who_wants_it() {
                 "UPDATE t SET n = n + 1 WHERE id = 1",
             ] {
                 let started = Instant::now();
-                assert_eq!(ok(runtime, 2, sql), 1, "{what:?}: {sql}");
+                assert_eq!(ok(runtime, 2, sql), 1);
                 let took = started.elapsed();
-                assert!(took < SHORT, "{what:?}: {sql} took {took:?}");
+                assert!(took < SHORT);
             }
-            let took = others.join().expect("client 4");
-            assert!(took < SHORT, "{what:?}: client 4 took {took:?}");
+            let took = others.join().expect("");
+            assert!(took < SHORT);
             ok(runtime, 2, "COMMIT");
-            let answer = is_done.recv_timeout(LONG).expect("the row is free");
+            let answer = is_done.recv_timeout(LONG).expect("");
             let refused = matches!(what, Write::InTransaction(_))
                 && matches!(&answer, Err(error) if error.contains("serialization conflict"));
             if !refused {
-                assert_eq!(answer, Ok(()), "{what:?}");
-                assert_eq!(ok(runtime, 1, after), rows, "{what:?}: {after}");
+                assert_eq!(answer, Ok(()));
+                assert_eq!(ok(runtime, 1, after), rows);
             }
         });
         let all = lock(&runtime, 1, "SELECT * FROM t WHERE id < 10", true);
-        assert!(all.is_ok(), "{what:?}: {all:?}");
+        assert!(all.is_ok());
     }
 }
 
@@ -202,9 +202,9 @@ fn a_delete_in_batches_waits_before_its_first_batch() {
         let started = Instant::now();
         assert_eq!(ok(runtime, 2, "UPDATE t SET v = 'c' WHERE n = 7"), 1);
         let took = started.elapsed();
-        assert!(took < SHORT, "{took:?}");
+        assert!(took < SHORT);
         ok(runtime, 2, "COMMIT");
-        let (rows, committed) = delete.join().expect("client 3");
+        let (rows, committed) = delete.join().expect("");
         assert_eq!(rows, LAST as u64);
         let left = if committed { 0 } else { rows };
         assert_eq!(ok(runtime, 1, "SELECT id FROM t"), left);
@@ -224,13 +224,10 @@ fn an_open_update_keeps_its_row_from_a_locking_read() {
         assert_eq!(ok(&runtime, 2, sql), 1);
         let started = Instant::now();
         let error = lock(&runtime, 3, row, true).expect_err(sql);
-        assert!(
-            error.contains("could not obtain row lock"),
-            "{sql}: {error}"
-        );
-        assert!(started.elapsed() < SHORT, "{sql}: NOWAIT has waited");
+        assert!(error.contains("could not obtain row lock"));
+        assert!(started.elapsed() < SHORT);
         ok(&runtime, 2, "ROLLBACK");
-        assert_eq!(lock(&runtime, 3, row, true), Ok(1), "{sql}");
+        assert_eq!(lock(&runtime, 3, row, true), Ok(1));
     }
 }
 
@@ -244,12 +241,9 @@ fn a_wait_ends_with_an_error() {
     }
     let started = Instant::now();
     let error = run(&runtime, 3, "UPDATE t SET n = 0 WHERE id < 10").expect_err("locked");
-    assert!(error.contains("could not obtain row lock"), "{error}");
+    assert!(error.contains("could not obtain row lock"));
     let took = started.elapsed();
-    assert!(
-        took > Duration::from_secs(4) && took < Duration::from_secs(9),
-        "{took:?}"
-    );
+    assert!(took > Duration::from_secs(4) && took < Duration::from_secs(9));
     for client in [2, 5] {
         ok(&runtime, client, "COMMIT");
     }
@@ -284,7 +278,7 @@ fn forty_eight_clients_change_one_row_in_both_orders() {
                             answer.map(drop)
                         }
                     };
-                    report.send(answer).expect("test reads");
+                    report.send(answer).expect("");
                 }
             });
         }
@@ -294,16 +288,16 @@ fn forty_eight_clients_change_one_row_in_both_orders() {
     let added = answers.iter().filter(|answer| answer.is_ok()).count() as i64;
     println!("{added} of {} changes", answers.len());
     for error in answers.iter().filter_map(|answer| answer.as_ref().err()) {
-        assert!(!error.contains("could not obtain row lock"), "{error}");
+        assert!(!error.contains("could not obtain row lock"));
     }
     assert!(added > 0);
     let sum = format!("SELECT id FROM t WHERE id = 1 AND n = {}", 1 + added);
-    assert_eq!(ok(&runtime, 1, &sum), 1, "{added} changes are confirmed");
+    assert_eq!(ok(&runtime, 1, &sum), 1);
 }
 
 #[test]
 fn a_statement_that_runs_again_counts_once() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE t (id INT PRIMARY KEY, n INT) WITH EVENTS TO heard",
         "INSERT INTO t (id, n) VALUES (1, 0), (2, 0)",
@@ -315,7 +309,7 @@ fn a_statement_that_runs_again_counts_once() {
     let heard = || {
         set_current_connection_id(1);
         let events = runtime.execute_query("QUEUE PEEK heard 100");
-        events.expect("events").result.records.len() as u64
+        events.expect("").result.records.len() as u64
     };
     let cases = [
         ("t", "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING n", 1),
@@ -345,16 +339,16 @@ fn a_statement_that_runs_again_counts_once() {
             });
             std::thread::sleep(ARRIVAL);
             if waits.is_finished() {
-                panic!("{sql} did not wait: {:?}", waits.join().expect("client 3"));
+                panic!("{sql} {:?}", waits.join().expect(""));
             }
             ok(runtime, 2, "COMMIT");
-            waits.join().expect("client 3")
+            waits.join().expect("")
         });
         let answer = answer.unwrap_or_else(|error| panic!("{sql}: {error}"));
-        assert_eq!(answer.affected_rows, rows, "{sql}");
-        assert_eq!(answer.result.records.len() as u64, rows, "{sql}");
+        assert_eq!(answer.affected_rows, rows);
+        assert_eq!(answer.result.records.len() as u64, rows);
         if table == "t" {
-            assert_eq!(heard(), events + rows, "{sql}");
+            assert_eq!(heard(), events + rows);
         }
     }
     for (left, rows) in [
@@ -363,7 +357,7 @@ fn a_statement_that_runs_again_counts_once() {
         ("SELECT id FROM numbered", 1),
         ("SELECT id FROM numbered WHERE id = 1 AND n = 9", 1),
     ] {
-        assert_eq!(ok(&runtime, 1, left), rows, "{left}");
+        assert_eq!(ok(&runtime, 1, left), rows);
     }
 }
 
@@ -401,13 +395,13 @@ fn a_large_update_does_not_starve_beside_many_locks() {
             .collect();
         end.store(true, std::sync::atomic::Ordering::Relaxed);
         for client in clients {
-            assert!(client.join().expect("client") > 0);
+            assert!(client.join().expect("") > 0);
         }
         println!("{updates:?}");
         assert_eq!(updates[0].0, Ok(229));
         assert_eq!(updates[1].0, Ok(LAST as u64));
         for (_, took) in &updates {
-            assert!(*took < Duration::from_secs(5), "{took:?}");
+            assert!(*took < Duration::from_secs(5));
         }
     });
 }
@@ -426,8 +420,8 @@ fn a_locked_row_can_be_locked_again_beside_a_waiting_update() {
         assert_eq!(lock(runtime, 2, row, false), Ok(1));
         assert!(started.elapsed() < SHORT);
         let other = lock(runtime, 4, "SELECT * FROM t WHERE id = 2", true);
-        assert!(other.is_err(), "{other:?}");
+        assert!(other.is_err());
         ok(runtime, 2, "COMMIT");
-        assert_eq!(update.join().expect("client 3"), Ok(9));
+        assert_eq!(update.join().expect(""), Ok(9));
     });
 }

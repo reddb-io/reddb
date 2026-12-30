@@ -1434,25 +1434,18 @@ mod fast_classify_tests {
             "SELECT id FROM t WHERE id=0",
         ];
         for sql in should_fast_accept {
-            assert!(
-                is_strict_simple_pk_select(sql, 0),
-                "expected fast accept for: {sql}"
-            );
+            assert!(is_strict_simple_pk_select(sql, 0));
             assert_eq!(
-                commit_statement_kind(sql, None, 0).expect("fast kind"),
-                slow_commit_statement_kind(sql).expect("slow kind"),
-                "oracle mismatch for: {sql}"
+                commit_statement_kind(sql, None, 0).expect(""),
+                slow_commit_statement_kind(sql).expect("")
             );
-            assert!(
-                matches!(parse_multi(sql), Ok(QueryExpr::Table(_))),
-                "accepted SQL must parse as QueryExpr::Table: {sql}"
-            );
+            assert!(matches!(parse_multi(sql), Ok(QueryExpr::Table(_))));
         }
         let within_sql = "WITHIN TENANT 'acme' SELECT id, amount FROM m14_orders WHERE id = 7";
         assert!(!is_strict_simple_pk_select(within_sql, 0));
         assert_eq!(
-            commit_statement_kind(within_sql, None, 0).expect("within fast"),
-            slow_commit_statement_kind(within_sql).expect("within slow")
+            commit_statement_kind(within_sql, None, 0).expect(""),
+            slow_commit_statement_kind(within_sql).expect("")
         );
 
         let must_reject_to_full_parser = [
@@ -1484,14 +1477,10 @@ mod fast_classify_tests {
             "SELECT",
         ];
         for sql in must_reject_to_full_parser {
-            assert!(
-                !is_strict_simple_pk_select(sql, 0),
-                "must reject to full parser: {sql}"
-            );
+            assert!(!is_strict_simple_pk_select(sql, 0));
             assert_eq!(
-                commit_statement_kind(sql, None, 0).expect("fast fallback"),
-                slow_commit_statement_kind(sql).expect("slow oracle"),
-                "fallback oracle mismatch for: {sql}"
+                commit_statement_kind(sql, None, 0).expect(""),
+                slow_commit_statement_kind(sql).expect("")
             );
         }
     }
@@ -1528,26 +1517,24 @@ mod fast_classify_tests {
             let inner = sql.trim_start_matches("WITHIN TENANT 'acme'");
             assert_eq!(
                 super::super::statement_frame::statement_is_vector_search(inner),
-                short,
-                "{sql}"
+                short
             );
             assert_eq!(
-                commit_statement_kind(sql, None, 0).expect("short way"),
-                slow_commit_statement_kind(sql).expect("full way"),
-                "{sql}"
+                commit_statement_kind(sql, None, 0).expect(""),
+                slow_commit_statement_kind(sql).expect("")
             );
         }
-        let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+        let runtime = crate::RedDBRuntime::in_memory().expect("");
         runtime.exec("CREATE VECTOR v DIM 2 METRIC cosine");
         for sql in [
             "VECTOR SEARCH v SIMILAR TO [1, 2] LIMIT",
             "VECTOR SEARCH v SIMILAR TO [1, 2] DELETE FROM v",
             "VECTOR SEARCH",
         ] {
-            let kind = commit_statement_kind(sql, None, 0).expect("kind");
-            assert_eq!(kind, (false, false), "{sql}");
+            let kind = commit_statement_kind(sql, None, 0).expect("");
+            assert_eq!(kind, (false, false));
             let error = runtime.execute_query(sql).expect_err(sql).to_string();
-            assert!(error.contains("Parse error"), "{sql}: {error}");
+            assert!(error.contains("Parse error"));
         }
     }
 
@@ -1557,13 +1544,13 @@ mod fast_classify_tests {
         if crate::runtime::ran_page_counter_test_in_child() {
             return;
         }
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("m14-overflow-e2e.rdb");
         let opts = crate::RedDBOptions::persistent(&path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0);
-        let mut runtime = RedDBRuntime::with_options(opts).expect("runtime");
+        let mut runtime = RedDBRuntime::with_options(opts).expect("");
         runtime.stop_background_tasks_for_test();
         runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         runtime.exec("CREATE TABLE m14_ovf (id INTEGER PRIMARY KEY, tag TEXT, payload BLOB)");
@@ -1592,7 +1579,7 @@ mod fast_classify_tests {
                 ],
             );
         }
-        runtime.checkpoint().expect("checkpoint to paged B-tree");
+        runtime.checkpoint().expect("");
 
         let prepared = PreparedRegistry::new();
         let executor = QueryRequestExecutor::new(&runtime, &prepared);
@@ -1602,14 +1589,14 @@ mod fast_classify_tests {
         assert!(is_strict_simple_pk_select(overflow_sql, 0));
         let warm_inline = executor
             .execute(QueryRequest::sql(inline_sql, Vec::new()))
-            .expect("warm inline read");
+            .expect("");
         assert_eq!(
             warm_inline.result.records[0].get("payload"),
             Some(&Value::Blob(inline_payload.clone()))
         );
         let warm_overflow = executor
             .execute(QueryRequest::sql(overflow_sql, Vec::new()))
-            .expect("warm overflow read");
+            .expect("");
         assert_eq!(
             warm_overflow.result.records[0].get("payload"),
             Some(&Value::Blob(overflow_payload.clone()))
@@ -1621,7 +1608,7 @@ mod fast_classify_tests {
         for _ in 0..32 {
             let res = executor
                 .execute(QueryRequest::sql(inline_sql, Vec::new()))
-                .expect("hot inline read");
+                .expect("");
             assert_eq!(res.result.records.len(), 1);
             assert_eq!(res.result.records[0].get("id"), Some(&Value::Integer(3)));
             assert_eq!(
@@ -1642,7 +1629,7 @@ mod fast_classify_tests {
         for _ in 0..32 {
             let res = executor
                 .execute(QueryRequest::sql(overflow_sql, Vec::new()))
-                .expect("hot overflow read");
+                .expect("");
             assert_eq!(res.result.records.len(), 1);
             assert_eq!(res.result.records[0].get("id"), Some(&Value::Integer(12)));
             assert_eq!(
@@ -1656,14 +1643,8 @@ mod fast_classify_tests {
             .borrowed_hits_total
             .saturating_sub(overflow_borrowed_before);
 
-        assert_eq!(
-            overflow_clones, inline_clones,
-            "8 KiB overflow chain reads must add 0 extra hot 16 KiB Page::clones vs inline reads"
-        );
-        assert!(
-            overflow_borrowed >= inline_borrowed.saturating_add(32),
-            "each warm 8 KiB overflow read must hit borrowed with_read_page: overflow={overflow_borrowed} inline={inline_borrowed}"
-        );
+        assert_eq!(overflow_clones, inline_clones);
+        assert!(overflow_borrowed >= inline_borrowed.saturating_add(32));
     }
 
     #[test]
@@ -1679,9 +1660,8 @@ mod fast_classify_tests {
         ];
         for sql in valid_batches {
             assert_eq!(
-                commit_statement_kind(sql, None, 0).expect("fast kind"),
-                slow_commit_statement_kind(sql).expect("slow oracle"),
-                "valid batch oracle mismatch: {sql}"
+                commit_statement_kind(sql, None, 0).expect(""),
+                slow_commit_statement_kind(sql).expect("")
             );
         }
         let non_strict = [
@@ -1716,13 +1696,11 @@ mod fast_classify_tests {
         ];
         for sql in non_strict {
             assert_eq!(
-                commit_statement_kind(sql, None, 0).expect("fallback kind"),
-                slow_commit_statement_kind(sql).expect("slow oracle"),
-                "fallback oracle mismatch: {sql}"
+                commit_statement_kind(sql, None, 0).expect(""),
+                slow_commit_statement_kind(sql).expect("")
             );
         }
-        let runtime =
-            RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("in-memory rt");
+        let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         runtime.exec("CREATE TABLE b114a_docs (id INTEGER PRIMARY KEY, note TEXT)");
         let prepared = PreparedRegistry::new();
         let executor = QueryRequestExecutor::new(&runtime, &prepared);
@@ -1738,14 +1716,10 @@ mod fast_classify_tests {
         reset_b114a_batch_insert_counters();
         let res = executor
             .execute(QueryRequest::sql(batch_sql, Vec::new()))
-            .expect("single-pass batch insert");
+            .expect("");
         assert_eq!(res.statement_type, "insert");
         assert_eq!(b114a_bind_fast_batch_insert_hits(), 1);
-        assert_eq!(
-            b114a_batch_insert_counters(),
-            (1, 0),
-            "expected 1 preparsed handoff hit and 0 reparses"
-        );
+        assert_eq!(b114a_batch_insert_counters(), (1, 0));
 
         let rows = runtime.exec("SELECT id, note FROM b114a_docs ORDER BY id ASC");
         assert_eq!(rows.result.records.len(), 2);
@@ -1762,7 +1736,7 @@ mod fast_classify_tests {
                 "INSERT INTO b114a_docs (id, note) VALUES (3, 'ret-row') RETURNING id, note",
                 Vec::new(),
             ))
-            .expect("returning fallback");
+            .expect("");
         assert_eq!(ret.result.records.len(), 1);
         assert_eq!(ret.result.records[0].get("id"), Some(&Value::Integer(3)));
 
@@ -1773,10 +1747,7 @@ mod fast_classify_tests {
             "INSERT INTO b114a_checked (id, score) VALUES (1, -5)",
             Vec::new(),
         ));
-        assert!(
-            check_err.is_err(),
-            "CHECK constraint must be enforced on fallback"
-        );
+        assert!(check_err.is_err());
         runtime.exec("CREATE TABLE b114a_rls (id INTEGER PRIMARY KEY, owner TEXT)");
         runtime.exec("ALTER TABLE b114a_rls ENABLE ROW LEVEL SECURITY");
         runtime.exec("CREATE POLICY p_owner ON b114a_rls FOR ALL USING (owner = 'alice')");
@@ -1792,10 +1763,7 @@ mod fast_classify_tests {
                 crate::auth::Role::Write,
             );
             let _auth_guard = ClearAuthGuard;
-            assert!(
-                !runtime.can_preparse_fast_literal_batch_insert(),
-                "active auth identity must disable speculative fast batch preparse"
-            );
+            assert!(!runtime.can_preparse_fast_literal_batch_insert());
             reset_b114a_bind_fast_batch_insert_hits();
             reset_b114a_batch_insert_counters();
             let rls_ok = executor
@@ -1803,21 +1771,14 @@ mod fast_classify_tests {
                     "INSERT INTO b114a_rls (id, owner) VALUES (1, 'alice')",
                     Vec::new(),
                 ))
-                .expect("rls allowed row");
+                .expect("");
             assert_eq!(rls_ok.statement_type, "insert");
-            assert_eq!(
-                b114a_batch_insert_counters(),
-                (0, 0),
-                "fast insert execution must stay bypassed under auth + RLS"
-            );
+            assert_eq!(b114a_batch_insert_counters(), (0, 0));
             let rls_denied = executor.execute(QueryRequest::sql(
                 "INSERT INTO b114a_rls (id, owner) VALUES (2, 'mallory')",
                 Vec::new(),
             ));
-            assert!(
-                rls_denied.is_err(),
-                "RLS policy violation must be rejected via full planner"
-            );
+            assert!(rls_denied.is_err());
         }
         let bad_policy_err = executor.bind(
             QueryRequest::sql(
@@ -1826,29 +1787,26 @@ mod fast_classify_tests {
             )
             .with_commit_policy(crate::replication::CommitPolicy::Quorum),
         );
-        assert!(
-            bad_policy_err.is_err(),
-            "unsupported CommitPolicy must be rejected during bind for strict batch INSERT"
-        );
-        let ro_dir = tempfile::tempdir().expect("ro tempdir");
+        assert!(bad_policy_err.is_err());
+        let ro_dir = tempfile::tempdir().expect("");
         let ro_path = ro_dir.path().join("b114a_ro.rdb");
         {
-            let rw_rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&ro_path))
-                .expect("rw runtime");
+            let rw_rt =
+                RedDBRuntime::with_options(crate::RedDBOptions::persistent(&ro_path)).expect("");
             rw_rt.exec("CREATE TABLE b114a_docs (id INTEGER PRIMARY KEY, note TEXT)");
-            rw_rt.checkpoint().expect("checkpoint ro table");
+            rw_rt.checkpoint().expect("");
         }
         let ro_rt = RedDBRuntime::with_options(
             crate::RedDBOptions::persistent(&ro_path).with_read_only(true),
         )
-        .expect("read-only runtime");
+        .expect("");
         let ro_prep = PreparedRegistry::new();
         let ro_exec = QueryRequestExecutor::new(&ro_rt, &ro_prep);
         let ro_err = ro_exec.execute(QueryRequest::sql(
             "INSERT INTO b114a_docs (id, note) VALUES (100, 'blocked')",
             Vec::new(),
         ));
-        assert!(ro_err.is_err(), "read-only mode must reject batch INSERT");
+        assert!(ro_err.is_err());
         let ro_count = ro_rt.exec("SELECT COUNT(*) AS n FROM b114a_docs");
         assert_eq!(
             ro_count.result.records[0].get("n"),
@@ -1882,7 +1840,7 @@ mod fast_classify_tests {
             " FOR UPDATE",
         ] {
             let sql = format!("SELECT id FROM items WHERE id = ?{suffix}");
-            assert!(!is_strict_simple_pk_select(&sql, 1), "{sql}");
+            assert!(!is_strict_simple_pk_select(&sql, 1));
             assert_eq!(
                 commit_statement_kind(&sql, None, 1).unwrap(),
                 slow_commit_statement_kind(&sql).unwrap()
@@ -1958,10 +1916,7 @@ mod fast_classify_tests {
 
         runtime.exec("ALTER TABLE planned ADD COLUMN extra TEXT DEFAULT 'new'");
         let refused = executor.execute(request().pinned()).unwrap_err();
-        assert!(
-            matches!(&refused, RedDBError::Query(message) if message == NEEDS_REPLAN),
-            "{refused:?}"
-        );
+        assert!(matches!(&refused, RedDBError::Query(message) if message == NEEDS_REPLAN));
         for _ in 0..2 {
             let result = executor.execute(request()).unwrap();
             assert_eq!(result.result.records.len(), 1);
@@ -1987,7 +1942,7 @@ mod fast_classify_tests {
             .result
             .records
             .iter()
-            .map(|row| match row.get(column).expect("column") {
+            .map(|row| match row.get(column).expect("") {
                 Value::Text(text) => text.to_string(),
                 value => value.display_string(),
             })
@@ -2041,9 +1996,9 @@ mod fast_classify_tests {
                     let result = executor
                         .execute(QueryRequest::prepared(id, Vec::new()))
                         .unwrap();
-                    assert_eq!(values(&result, column), expected, "{sql}");
+                    assert_eq!(values(&result, column), expected);
                     let after = runtime.exec(everyone);
-                    assert_eq!(values(&after, "val"), before, "after {sql}");
+                    assert_eq!(values(&after, "val"), before);
                 }
             }
         }
@@ -2055,9 +2010,9 @@ mod fast_classify_tests {
             let result = executor
                 .execute(QueryRequest::prepared(id, params.clone()))
                 .unwrap();
-            assert_eq!(values(&result, "val"), expected, "row {row}");
+            assert_eq!(values(&result, "val"), expected);
             let result = executor.execute(QueryRequest::sql(by_id, params)).unwrap();
-            assert_eq!(values(&result, "val"), expected, "row {row}");
+            assert_eq!(values(&result, "val"), expected);
         }
         let sql = "WITHIN TENANT 'acme' INSERT INTO ten (id, val) VALUES ($1, $2)";
         let id = registry.prepare(&runtime, sql).unwrap().id;
@@ -2098,8 +2053,8 @@ mod fast_classify_tests {
                     format!("WITHIN TENANT '{tenant}' SELECT val FROM ten WHERE id IN (1, 2)");
                 let id = registry.prepare(&runtime, &sql).unwrap().id;
                 let prepared = executor.execute(QueryRequest::prepared(id, Vec::new()));
-                assert_eq!(prepared.is_ok(), own, "{sql}");
-                assert_eq!(runtime.execute_query(&sql).is_ok(), own, "{sql}");
+                assert_eq!(prepared.is_ok(), own);
+                assert_eq!(runtime.execute_query(&sql).is_ok(), own);
             }
         });
     }
@@ -2157,9 +2112,9 @@ mod fast_classify_tests {
             }
             for id in ids {
                 let seen = read(id);
-                assert_eq!(seen.result.records.len(), rows, "{changes:?}");
+                assert_eq!(seen.result.records.len(), rows);
                 for row in &seen.result.records {
-                    assert_ne!(row.get("note"), Some(&Value::text("hidden")), "{changes:?}");
+                    assert_ne!(row.get("note"), Some(&Value::text("hidden")));
                 }
             }
         }
@@ -2169,8 +2124,7 @@ mod fast_classify_tests {
     fn b118a_session_read_only_sql_guard_and_hash_slot_parity() {
         use super::super::execution_context::{session_read_only_active, SessionReadOnlyGuard};
 
-        let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-            .expect("in-memory runtime");
+        let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         runtime.exec("CREATE TABLE b118a_items (id INTEGER PRIMARY KEY, val TEXT)");
         runtime.exec("INSERT INTO b118a_items (id, val) VALUES (1, 'one'), (2, 'two')");
         runtime.exec("CREATE KV b118a_kv");
@@ -2182,19 +2136,19 @@ mod fast_classify_tests {
         let executor = QueryRequestExecutor::new(&runtime, &registry);
         let prepared_select = registry
             .prepare(&runtime, "SELECT val FROM b118a_items WHERE id = $1")
-            .expect("prepare select");
+            .expect("");
         let prepared_insert = registry
             .prepare(
                 &runtime,
                 "INSERT INTO b118a_items (id, val) VALUES ($1, $2)",
             )
-            .expect("prepare insert");
+            .expect("");
         let prebound_write = executor
             .bind(QueryRequest::sql(
                 "INSERT INTO b118a_items (id, val) VALUES (50, 'prebound')",
                 Vec::new(),
             ))
-            .expect("bind while rw");
+            .expect("");
 
         assert!(!session_read_only_active());
         {
@@ -2217,14 +2171,14 @@ mod fast_classify_tests {
             ] {
                 executor
                     .execute(QueryRequest::sql(sql, Vec::new()))
-                    .unwrap_or_else(|err| panic!("read-only session must allow `{sql}`: {err}"));
+                    .unwrap_or_else(|err| panic!("{sql} {err}"));
             }
             let prep_res = executor
                 .execute(QueryRequest::prepared(
                     prepared_select.id,
                     vec![ParamValue::Int64(1)],
                 ))
-                .expect("prepared select must succeed in read-only session");
+                .expect("");
             assert_eq!(prep_res.result.records.len(), 1);
             for sql in [
                 "INSERT INTO b118a_items (id, val) VALUES (3, 'three'), (4, 'four')",
@@ -2250,10 +2204,7 @@ mod fast_classify_tests {
                 let err = executor
                     .execute(QueryRequest::sql(sql, Vec::new()))
                     .expect_err(&format!("read-only session must reject `{sql}`"));
-                assert!(
-                    matches!(err, RedDBError::ReadOnly(_)),
-                    "expected RedDBError::ReadOnly for `{sql}`, got: {err:?}"
-                );
+                assert!(matches!(err, RedDBError::ReadOnly(_)));
             }
 
             let prep_write_err = executor
@@ -2275,7 +2226,7 @@ mod fast_classify_tests {
                 "INSERT INTO b118a_items (id, val) VALUES (3, 'after-ro')",
                 Vec::new(),
             ))
-            .expect("sibling/subsequent read-write insert must succeed");
+            .expect("");
         let count = runtime.exec("SELECT COUNT(*) AS n FROM b118a_items");
         assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(3)));
         assert_eq!(

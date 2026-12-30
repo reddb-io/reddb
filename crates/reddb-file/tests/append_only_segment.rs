@@ -29,7 +29,7 @@ fn append_only_segment_frame_round_trips_metadata_and_checksums() {
     assert_eq!(decoded.rows, rows);
     assert_eq!(decoded.primary_min.as_deref(), Some(&b"0001"[..]));
     assert_eq!(decoded.primary_max.as_deref(), Some(&b"0002"[..]));
-    let bloom = decoded.primary_bloom.as_ref().expect("primary bloom");
+    let bloom = decoded.primary_bloom.as_ref().expect("");
     assert!(append_only_segment_primary_bloom_might_contain(
         bloom, b"0001"
     ));
@@ -82,10 +82,7 @@ fn operational_manifest_publishes_closed_append_only_segment_once() {
         AppendOnlySegmentCodec::None,
         b"different bytes",
     );
-    assert!(
-        republish.is_err(),
-        "closed append-only segment path must not be modified in place"
-    );
+    assert!(republish.is_err());
 
     let loaded = manifest.append_only_segments_for_test().unwrap();
     assert_eq!(loaded, vec![segment]);
@@ -513,10 +510,7 @@ fn interrupted_append_only_segment_retirement_recovers_without_orphaning_live_se
     assert!(manifest
         .begin_retire_append_only_segment("events", 1)
         .unwrap());
-    assert!(
-        expired_path.exists(),
-        "begin phase must not remove bytes yet"
-    );
+    assert!(expired_path.exists());
     let pending = manifest
         .append_only_segments_with_pending_for_test()
         .unwrap();
@@ -525,11 +519,8 @@ fn interrupted_append_only_segment_retirement_recovers_without_orphaning_live_se
 
     manifest.recover_or_bootstrap(&[]).unwrap();
 
-    assert!(
-        !expired_path.exists(),
-        "recovery completes pending retirement"
-    );
-    assert!(live_path.exists(), "live segment must not be touched");
+    assert!(!expired_path.exists());
+    assert!(live_path.exists());
     assert!(!manifest
         .quarantine_path_for_test(&expired_segment.path)
         .exists());

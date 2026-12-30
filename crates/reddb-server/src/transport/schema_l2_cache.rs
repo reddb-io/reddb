@@ -218,12 +218,9 @@ mod tests {
         }
 
         let results: Vec<Arc<String>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        assert_eq!(builds.load(Ordering::SeqCst), 1, "must build exactly once");
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
         for ptr in &results {
-            assert!(
-                Arc::ptr_eq(&results[0], ptr),
-                "all 128 sessions must share ONE immutable Arc descriptor"
-            );
+            assert!(Arc::ptr_eq(&results[0], ptr));
         }
         let stats = cache.stats();
         assert_eq!(stats.misses, 1);

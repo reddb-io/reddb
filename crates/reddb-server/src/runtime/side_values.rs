@@ -128,16 +128,16 @@ mod tests {
     fn a_name_in_capitals_reads_the_side_values() {
         let columns = |name: &str| BTreeSet::from([name.to_string()]);
         for name in ["metadata", "metadata.org", "METADATA", "METADATA.org"] {
-            assert!(names(&columns(name), "metadata"), "{name}");
+            assert!(names(&columns(name), "metadata"));
         }
         for name in ["metadata_org", "org.metadata", "meta"] {
-            assert!(!names(&columns(name), "metadata"), "{name}");
+            assert!(!names(&columns(name), "metadata"));
         }
     }
 
     #[test]
     fn delete_reads_the_tags_like_select() {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         let conditions = [
             ("tags.org = 'a'", Some("m0")),
             ("tags.org <> 'b'", None),
@@ -155,7 +155,7 @@ mod tests {
             series(&rt, &table);
             let shown = metrics(&rt, &format!("SELECT * FROM {table} WHERE {condition}"));
             if let Some(only) = only {
-                assert_eq!(shown, [only], "SELECT with {condition}");
+                assert_eq!(shown, [only]);
             }
             run(&rt, &format!("DELETE FROM {table} WHERE {condition}"));
             let left = metrics(&rt, &format!("SELECT * FROM {table}"));
@@ -163,13 +163,13 @@ mod tests {
                 .into_iter()
                 .filter(|name| !shown.iter().any(|shown| shown == name))
                 .collect();
-            assert_eq!(left, expected, "DELETE with {condition}");
+            assert_eq!(left, expected);
         }
     }
 
     #[test]
     fn delete_by_tag_ignores_a_field_of_the_same_name() {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         run(&rt, "CREATE TIMESERIES both RETENTION 700 d");
         run(&rt, "ALTER TABLE both SET APPEND_ONLY = false");
         for (metric, field, tag) in [("m0", "x", "y"), ("m1", "y", "x")] {
@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn delete_with_a_subquery_reads_the_tags() {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         series(&rt, "outer_tags");
         run(&rt, "CREATE TABLE keep (org TEXT)");
         run(&rt, "INSERT INTO keep (org) VALUES ('b')");
@@ -202,22 +202,20 @@ mod tests {
 
     #[test]
     fn delete_stops_when_the_tags_are_missing() {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         series(&rt, "lost");
         let store = rt.db().store();
-        let catalog = store
-            .get_collection("red.timeseries.series")
-            .expect("series");
+        let catalog = store.get_collection("red.timeseries.series").expect("");
         let ids: Vec<_> = catalog
             .query_all(|_| true)
             .into_iter()
             .map(|entity| entity.id)
             .collect();
         for id in ids {
-            store.delete("red.timeseries.series", id).expect("delete");
+            store.delete("red.timeseries.series", id).expect("");
         }
         let error = rt.exec_err("DELETE FROM lost WHERE tags.org NOT IN ('b')");
-        assert!(error.to_string().contains("tags of series"), "{error}");
+        assert!(error.to_string().contains("tags of series"));
         assert_eq!(metrics(&rt, "SELECT * FROM lost").len(), 3);
         run(&rt, "DELETE FROM lost WHERE metric = 'm0'");
         assert_eq!(metrics(&rt, "SELECT * FROM lost"), ["m1", "m2"]);
@@ -225,7 +223,7 @@ mod tests {
 
     #[test]
     fn delete_by_vector_metadata_is_refused() {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         run(&rt, "CREATE VECTOR vecs DIM 2 METRIC cosine");
         for (content, metadata) in [
             ("m0", "{org:'a'}"),
@@ -256,10 +254,7 @@ mod tests {
             let error = rt
                 .execute_query(&format!("DELETE FROM vecs WHERE {condition}"))
                 .expect_err(condition);
-            assert!(
-                error.to_string().contains("metadata"),
-                "{condition}: {error}"
-            );
+            assert!(error.to_string().contains("metadata"));
         }
         assert_eq!(run(&rt, "SELECT * FROM vecs").result.records.len(), 3);
         run(&rt, "DELETE FROM vecs WHERE content = 'm0'");

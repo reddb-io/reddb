@@ -1,5 +1,4 @@
-use crate::runtime_ext::rt;
-use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{rt, RuntimeTestExt};
 use reddb::application::ExecuteQueryInput;
 use reddb::RedDBRuntime;
 
@@ -10,7 +9,7 @@ fn exec(q: &RedDBRuntime, sql: &str) {
 
 fn exec_err(q: &RedDBRuntime, sql: &str) -> String {
     match q.execute(ExecuteQueryInput { query: sql.into() }) {
-        Ok(_) => panic!("expected error for: {sql}"),
+        Ok(_) => panic!("{sql}"),
         Err(err) => err.to_string(),
     }
 }
@@ -33,15 +32,12 @@ fn append_only_table_rejects_update_with_clear_message() {
     exec(&q, "CREATE TABLE events (id INT, v TEXT) APPEND ONLY");
     exec(&q, "INSERT INTO events (id, v) VALUES (1, 'x')");
     let err = exec_err(&q, "UPDATE events SET v = 'y' WHERE id = 1");
-    assert!(err.contains("events"), "error names the table: {err}");
-    assert!(err.contains("APPEND ONLY"), "error cites DDL: {err}");
-    assert!(err.contains("UPDATE"), "error names the operation: {err}");
+    assert!(err.contains("events"));
+    assert!(err.contains("APPEND ONLY"));
+    assert!(err.contains("UPDATE"));
     let sel = q.exec("SELECT v FROM events WHERE id = 1");
-    let v = sel.result.records[0]
-        .get("v")
-        .expect("v present")
-        .to_string();
-    assert!(v.contains('x'), "v must stay 'x': {v}");
+    let v = sel.result.records[0].get("v").expect("").to_string();
+    assert!(v.contains('x'));
 }
 
 #[test]
@@ -92,10 +88,10 @@ fn alter_table_set_append_only_flips_on() {
     exec(&q, "UPDATE flips SET v = 'b' WHERE id = 1");
     exec(&q, "ALTER TABLE flips SET APPEND_ONLY = true");
     let err = exec_err(&q, "UPDATE flips SET v = 'c' WHERE id = 1");
-    assert!(err.contains("APPEND ONLY"), "error should cite flag: {err}");
+    assert!(err.contains("APPEND ONLY"));
     let sel = q.exec("SELECT v FROM flips WHERE id = 1");
     let v = sel.result.records[0].get("v").unwrap().to_string();
-    assert!(v.contains('b'), "v expected 'b', got {v}");
+    assert!(v.contains('b'));
 }
 
 #[test]
@@ -109,7 +105,7 @@ fn alter_table_unset_append_only_re_enables_mutations() {
     exec(&q, "UPDATE switch SET v = 'y' WHERE id = 1");
     let sel = q.exec("SELECT v FROM switch WHERE id = 1");
     let v = sel.result.records[0].get("v").unwrap().to_string();
-    assert!(v.contains('y'), "v expected 'y', got {v}");
+    assert!(v.contains('y'));
 }
 
 #[test]

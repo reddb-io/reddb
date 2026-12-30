@@ -109,11 +109,7 @@ mod tests {
     fn simd_matches_software_across_corpus() {
         for len in 0..=600usize {
             let data: Vec<u8> = (0..len as u64).map(corpus_byte).collect();
-            assert_eq!(
-                crc32(&data),
-                crc32_scalar_reference(&data),
-                "SIMD/software CRC32 diverged at len={len}"
-            );
+            assert_eq!(crc32(&data), crc32_scalar_reference(&data));
         }
     }
 
@@ -138,7 +134,7 @@ mod tests {
         for split in 0..=data.len() {
             let (head, tail) = data.split_at(split);
             let crc = crc32_update(crc32(head), tail);
-            assert_eq!(crc, expected, "chunk split at {split} diverged");
+            assert_eq!(crc, expected);
         }
     }
 

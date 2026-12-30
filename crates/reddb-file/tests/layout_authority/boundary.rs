@@ -16,9 +16,7 @@ fn context_declares_file_and_protocol_authority_boundary() {
         "must not introduce new persistent file formats or protocol payload formats directly",
     ] {
         assert!(
-            persistence.contains(required),
-            "persistence context must declare ownership boundary: {required}"
-        );
+            persistence.contains(required));
     }
 }
 
@@ -26,10 +24,7 @@ fn context_declares_file_and_protocol_authority_boundary() {
 fn replication_slot_contract_lives_only_in_reddb_file() {
     let root = repo_root();
     let file_slots = read(root.join("crates/reddb-file/src/primary_replica/slots.rs"));
-    assert!(
-        file_slots.contains("pub struct ReplicationSlot"),
-        "reddb-file should own the ReplicationSlot persisted contract"
-    );
+    assert!(file_slots.contains("pub struct ReplicationSlot"));
 
     let server_root = root.join("crates/reddb-server/src");
     for path in rust_files_under(&server_root) {
@@ -41,11 +36,7 @@ fn replication_slot_contract_lives_only_in_reddb_file() {
             "enum ReplicationSlot",
             "type ReplicationSlot",
         ] {
-            assert!(
-                !text.contains(forbidden),
-                "{} must use reddb_file::ReplicationSlot instead of declaring {forbidden:?}",
-                path.display()
-            );
+            assert!(!text.contains(forbidden));
         }
     }
 }

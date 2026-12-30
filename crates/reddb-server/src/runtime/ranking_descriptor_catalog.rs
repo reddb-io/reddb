@@ -442,14 +442,9 @@ mod tests {
                         .map_err(|e| e.to_string()),
                     parse_create_ranking_unfiltered(statement)
                         .transpose()
-                        .map_err(|e| e.to_string()),
-                    "{sql:?}"
+                        .map_err(|e| e.to_string())
                 );
-                assert_eq!(
-                    parse_show_rankings(&sql),
-                    parse_show_rankings_full(&sql),
-                    "{sql:?}"
-                );
+                assert_eq!(parse_show_rankings(&sql), parse_show_rankings_full(&sql));
             }
         }
     }
@@ -457,8 +452,8 @@ mod tests {
     #[test]
     fn parse_create_ranking_full() {
         let req = parse_create_ranking("CREATE RANKING top_players ON players (score DESC) TOP 50")
-            .expect("recognised")
-            .expect("valid");
+            .expect("")
+            .expect("");
         assert_eq!(
             req,
             CreateRankingRequest {
@@ -474,26 +469,26 @@ mod tests {
     #[test]
     fn parse_create_ranking_defaults_desc_and_top_k() {
         let req = parse_create_ranking("create ranking r ON t (pts)")
-            .expect("recognised")
-            .expect("valid");
-        assert!(req.descending, "direction defaults to DESC (leaderboard)");
+            .expect("")
+            .expect("");
+        assert!(req.descending);
         assert_eq!(req.top_k, DEFAULT_TOP_K);
     }
 
     #[test]
     fn parse_create_ranking_asc() {
         let req = parse_create_ranking("CREATE RANKING r ON t (latency ASC)")
-            .expect("recognised")
-            .expect("valid");
+            .expect("")
+            .expect("");
         assert!(!req.descending);
     }
 
     #[test]
     fn parse_create_ranking_rejects_missing_on() {
         let err = parse_create_ranking("CREATE RANKING r t (score)")
-            .expect("recognised")
+            .expect("")
             .expect_err("malformed");
-        assert!(err.to_string().contains("ON"), "{err}");
+        assert!(err.to_string().contains("ON"));
     }
 
     #[test]
@@ -505,8 +500,8 @@ mod tests {
     #[test]
     fn parse_rank_of_full() {
         let req = parse_rank_of("RANK OF 42 IN top_players")
-            .expect("recognised")
-            .expect("valid");
+            .expect("")
+            .expect("");
         assert_eq!(
             req,
             RankOfRequest {
@@ -519,9 +514,9 @@ mod tests {
     #[test]
     fn parse_rank_of_rejects_non_numeric_id() {
         let err = parse_rank_of("RANK OF abc IN r")
-            .expect("recognised")
+            .expect("")
             .expect_err("bad id");
-        assert!(err.to_string().contains("RANK OF"), "{err}");
+        assert!(err.to_string().contains("RANK OF"));
     }
 
     #[test]
@@ -533,8 +528,8 @@ mod tests {
     #[test]
     fn parse_rank_range_full() {
         let req = parse_rank_range("RANK RANGE 100 TO 110 IN top_players")
-            .expect("recognised")
-            .expect("valid");
+            .expect("")
+            .expect("");
         assert_eq!(
             req,
             RankRangeRequest {
@@ -548,8 +543,8 @@ mod tests {
     #[test]
     fn parse_rank_range_is_case_insensitive() {
         let req = parse_rank_range("rank range 1 to 5 in r")
-            .expect("recognised")
-            .expect("valid");
+            .expect("")
+            .expect("");
         assert_eq!(req.lo, 1);
         assert_eq!(req.hi, 5);
         assert_eq!(req.ranking, "r");
@@ -558,14 +553,14 @@ mod tests {
     #[test]
     fn parse_rank_range_rejects_bad_bounds() {
         let err = parse_rank_range("RANK RANGE 0 TO 5 IN r")
-            .expect("recognised")
+            .expect("")
             .expect_err("zero lower bound");
-        assert!(err.to_string().contains("RANK RANGE"), "{err}");
+        assert!(err.to_string().contains("RANK RANGE"));
 
         let err = parse_rank_range("RANK RANGE 5 TO 4 IN r")
-            .expect("recognised")
+            .expect("")
             .expect_err("inverted bounds");
-        assert!(err.to_string().contains("RANK RANGE"), "{err}");
+        assert!(err.to_string().contains("RANK RANGE"));
     }
 
     #[test]
@@ -577,8 +572,8 @@ mod tests {
     #[test]
     fn parse_approx_rank_of_full() {
         let req = parse_approx_rank_of("APPROX RANK OF 7 IN top_players")
-            .expect("recognised")
-            .expect("valid");
+            .expect("")
+            .expect("");
         assert_eq!(
             req,
             ApproxRankOfRequest {
@@ -591,8 +586,8 @@ mod tests {
     #[test]
     fn parse_approx_rank_of_accepts_long_keyword_and_is_case_insensitive() {
         let req = parse_approx_rank_of("approximate rank of 9 in r")
-            .expect("recognised")
-            .expect("valid");
+            .expect("")
+            .expect("");
         assert_eq!(req.entity_id, 9);
         assert_eq!(req.ranking, "r");
     }
@@ -606,9 +601,9 @@ mod tests {
     #[test]
     fn parse_approx_rank_of_rejects_non_numeric_id() {
         let err = parse_approx_rank_of("APPROX RANK OF xyz IN r")
-            .expect("recognised")
+            .expect("")
             .expect_err("bad id");
-        assert!(err.to_string().contains("APPROX RANK OF"), "{err}");
+        assert!(err.to_string().contains("APPROX RANK OF"));
     }
 
     #[test]

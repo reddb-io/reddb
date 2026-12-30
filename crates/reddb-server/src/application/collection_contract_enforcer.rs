@@ -1451,7 +1451,7 @@ mod tests {
             let result = CollectionContractEnforcer::new(&contract)
                 .normalize_insert_at(vec![("nickname".to_string(), Value::Text("Al".into()))], 7);
 
-            assert_eq!(result.is_ok(), allowed, "schema mode: {mode:?}");
+            assert_eq!(result.is_ok(), allowed);
         }
     }
 
@@ -1487,7 +1487,7 @@ mod tests {
     #[test]
     fn uniqueness_rules_cover_primary_unique_and_null_edges() {
         let mut contract = table_contract(SchemaMode::Strict);
-        let table = contract.table_def.as_mut().expect("table contract");
+        let table = contract.table_def.as_mut().expect("");
         table.columns.push(ColumnDef::new("id", DataType::Integer));
         table.columns.push(ColumnDef::new("email", DataType::Text));
         table.primary_key = vec!["id".to_string()];
@@ -1541,7 +1541,7 @@ mod tests {
     #[test]
     fn uniqueness_verdict_compares_rows_and_excludes_the_updated_entity() {
         let mut contract = table_contract(SchemaMode::Strict);
-        let table = contract.table_def.as_mut().expect("table contract");
+        let table = contract.table_def.as_mut().expect("");
         table.columns.push(ColumnDef::new("id", DataType::Integer));
         table.primary_key = vec!["id".to_string()];
         let existing = ContractRow {
@@ -1576,7 +1576,7 @@ mod tests {
     fn insert_and_update_normalization_apply_defaults_and_managed_timestamps() {
         let mut contract = table_contract(SchemaMode::Strict);
         contract.timestamps_enabled = true;
-        contract.table_def.as_mut().expect("table contract").columns = vec![
+        contract.table_def.as_mut().expect("").columns = vec![
             ColumnDef::new("count", DataType::Integer)
                 .not_null()
                 .with_default(b"5".to_vec()),
@@ -1631,11 +1631,11 @@ mod tests {
 
         for (data_type, value, allowed) in cases {
             let mut contract = table_contract(SchemaMode::Strict);
-            contract.table_def.as_mut().expect("table contract").columns =
+            contract.table_def.as_mut().expect("").columns =
                 vec![ColumnDef::new("value", data_type).not_null()];
             let result = CollectionContractEnforcer::new(&contract)
                 .normalize_insert_at(vec![("value".to_string(), value)], 1);
-            assert_eq!(result.is_ok(), allowed, "data type: {data_type:?}");
+            assert_eq!(result.is_ok(), allowed);
         }
     }
 }

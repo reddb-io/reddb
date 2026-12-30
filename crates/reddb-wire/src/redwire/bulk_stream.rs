@@ -245,10 +245,7 @@ mod tests {
         payload.extend_from_slice(&u32::MAX.to_le_bytes());
         let err = decode_bulk_stream_rows_payload(&payload, 4)
             .expect_err("a row count with no rows behind it must be refused");
-        assert!(
-            matches!(err, BulkStreamError::RowCountOverflow),
-            "unexpected error: {err:?}"
-        );
+        assert!(matches!(err, BulkStreamError::RowCountOverflow));
     }
 
     #[test]
@@ -257,9 +254,6 @@ mod tests {
         payload.extend_from_slice(&0x0a7f_007fu32.to_le_bytes());
         let err = decode_bulk_stream_rows_payload(&payload, 0)
             .expect_err("a rows frame with no columns carries no data");
-        assert!(
-            matches!(err, BulkStreamError::RowWidthMismatch { .. }),
-            "unexpected error: {err:?}"
-        );
+        assert!(matches!(err, BulkStreamError::RowWidthMismatch { .. }));
     }
 }

@@ -33,8 +33,8 @@ mod tests {
         let ms = now_unix_millis();
         let ns = now_unix_nanos();
         let s = now_unix_secs();
-        assert!(ms > 1_700_000_000_000, "ms must be after 2023");
-        assert!(ns > 1_700_000_000_000_000_000, "ns must be after 2023");
-        assert!(s > 1_700_000_000, "s must be after 2023");
+        assert!(ms > 1_700_000_000_000);
+        assert!(ns > 1_700_000_000_000_000_000);
+        assert!(s > 1_700_000_000);
     }
 }

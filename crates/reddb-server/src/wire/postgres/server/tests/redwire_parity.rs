@@ -14,12 +14,7 @@ async fn exchange(client: &mut DuplexStream, frame: Frame, kind: MessageKind) ->
     write_frame_async(client, &frame).await.unwrap();
     let reply = read_frame_async(client).await.unwrap();
     assert_eq!(reply.correlation_id, frame.correlation_id);
-    assert_eq!(
-        reply.kind,
-        kind,
-        "{}",
-        String::from_utf8_lossy(&reply.payload)
-    );
+    assert_eq!(reply.kind, kind);
     reply
 }
 
@@ -48,11 +43,7 @@ async fn pg_execute(
     write_frontend_frame(client, b'E', execute_body("", 0)).await;
     write_frontend_frame(client, b'S', Vec::new()).await;
     let frames = read_until_ready(client).await;
-    assert_eq!(
-        frames.iter().map(|frame| frame.0).collect::<Vec<_>>(),
-        tags,
-        "{frames:?}"
-    );
+    assert_eq!(frames.iter().map(|frame| frame.0).collect::<Vec<_>>(), tags);
     frames
 }
 
@@ -188,7 +179,7 @@ async fn redwire_write_pg_read(native: &mut DuplexStream, pg: &mut DuplexStream)
                     assert_eq!(*oid, [23, 25, 16, 23][i]);
                 }
                 let expected = if formats[i] == 0 { text[i] } else { binary[i] };
-                assert_eq!(cells[i].as_deref(), Some(expected), "mask {mask}, {name}");
+                assert_eq!(cells[i].as_deref(), Some(expected));
             }
         }
     }
@@ -214,7 +205,7 @@ async fn partial_parameter_payloads_cannot_become_valid_shorter_writes() {
         let mut packet = Vec::new();
         write_frontend_frame(&mut packet, b'B', pg[..end].to_vec()).await;
         let result = read_frame(&mut packet.as_slice()).await;
-        assert_eq!(result.is_ok(), end == pg.len(), "Bind at byte {end}");
+        assert_eq!(result.is_ok(), end == pg.len());
     }
     let native = encode_query_with_params(
         INSERT,
@@ -228,11 +219,7 @@ async fn partial_parameter_payloads_cannot_become_valid_shorter_writes() {
     .unwrap();
     for end in 0..=native.len() {
         let result = decode_query_with_params_request(&native[..end]);
-        assert_eq!(
-            result.is_ok(),
-            end == native.len(),
-            "QueryWithParams at byte {end}"
-        );
+        assert_eq!(result.is_ok(), end == native.len());
     }
 }
 
@@ -273,7 +260,7 @@ async fn bind_reads_every_mixed_input_format_without_reordering_or_losing_nulls(
             .await;
             let FrontendMessage::Bind(bind) = read_frame(&mut packet.as_slice()).await.unwrap()
             else {
-                panic!("expected Bind");
+                panic!();
             };
             let actual = bind_pg_params(&statement, &bind).unwrap();
             let mut expected = [
@@ -287,7 +274,7 @@ async fn bind_reads_every_mixed_input_format_without_reordering_or_losing_nulls(
                     *param = ParamValue::Null;
                 }
             }
-            assert_eq!(actual, expected, "formats {mask}, nulls {nulls}");
+            assert_eq!(actual, expected);
         }
     }
 }

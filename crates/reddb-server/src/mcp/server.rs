@@ -12,8 +12,7 @@ use crate::json::{
 };
 use crate::mcp::capability::McpCapability;
 use crate::mcp::{protocol, tools};
-use crate::presentation::entity_json::created_entity_output_json;
-use crate::presentation::entity_json::storage_value_to_json;
+use crate::presentation::entity_json::{created_entity_output_json, storage_value_to_json};
 use crate::presentation::query_result_json::{
     runtime_query_json, runtime_stats_json, write_runtime_query_json,
 };
@@ -2039,12 +2038,12 @@ mod tests {
     static ASK_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn make_server() -> McpServer {
-        let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         McpServer::new(rt).with_capability(McpCapability::Admin)
     }
 
     fn make_read_only_server() -> McpServer {
-        let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         McpServer::new(rt)
     }
 
@@ -2054,7 +2053,7 @@ mod tests {
         srv.tool_auth_bootstrap(&parse_json(
             r#"{"username":"admin","password":"test-password"}"#,
         ))
-        .expect("bootstrap");
+        .expect("");
         let policies = srv
             .auth_store
             .effective_policies(&crate::auth::UserId::platform("admin"));
@@ -2067,21 +2066,21 @@ mod tests {
         srv.tool_query(&parse_json(
             r#"{"sql":"CREATE TABLE mcp_upd (id INTEGER, name TEXT)"}"#,
         ))
-        .expect("create");
+        .expect("");
         srv.tool_query(&parse_json(
             r#"{"sql":"INSERT INTO mcp_upd (id, name) VALUES (1, 'a')"}"#,
         ))
-        .expect("seed");
+        .expect("");
         srv.tool_update(&parse_json(
             r#"{"collection":"mcp_upd","set":{"name":"o'brien"},"where_filter":"id = 1"}"#,
         ))
-        .expect("escaped value");
+        .expect("");
         let rows = srv
             .tool_query(&parse_json(
                 r#"{"sql":"SELECT name FROM mcp_upd WHERE id = 1"}"#,
             ))
-            .expect("read back");
-        assert!(rows.contains("o'brien"), "{rows}");
+            .expect("");
+        assert!(rows.contains("o'brien"));
 
         for args in [
             r#"{"collection":"mcp_upd; DROP TABLE mcp_upd","set":{"name":"x"}}"#,
@@ -2090,18 +2089,18 @@ mod tests {
             let err = srv
                 .tool_update(&parse_json(args))
                 .expect_err("crafted identifier must be refused");
-            assert!(err.contains("invalid"), "{err}");
+            assert!(err.contains("invalid"));
         }
         let err = srv
             .tool_update(&parse_json(
                 r#"{"collection":"mcp_upd","set":{"name":"oops"}}"#,
             ))
             .expect_err("unfiltered update without allow_all must be refused");
-        assert!(err.contains("allow_all"), "{err}");
+        assert!(err.contains("allow_all"));
         srv.tool_update(&parse_json(
             r#"{"collection":"mcp_upd","set":{"name":"all_updated"},"allow_all":true}"#,
         ))
-        .expect("explicit allow_all update succeeds");
+        .expect("");
     }
 
     #[test]
@@ -2113,7 +2112,7 @@ mod tests {
             .get("result")
             .and_then(|r| r.get("tools"))
             .and_then(JsonValue::as_array)
-            .expect("tools array");
+            .expect("");
         let names: Vec<&str> = tools
             .iter()
             .filter_map(|t| t.get("name").and_then(JsonValue::as_str))
@@ -2130,11 +2129,10 @@ mod tests {
             let ann = tool
                 .get("annotations")
                 .and_then(JsonValue::as_object)
-                .expect("every advertised tool carries MCP annotations");
+                .expect("");
             assert_eq!(
                 ann.get("readOnlyHint").and_then(JsonValue::as_bool),
-                Some(true),
-                "read-only session tool must advertise readOnlyHint=true: {tool:?}"
+                Some(true)
             );
         }
     }
@@ -2142,37 +2140,34 @@ mod tests {
     #[test]
     fn vcs_sandbox_tools_lifecycle_checkpoint_branch_checkout_and_status() {
         let srv = make_server();
-        let status_json = parse_json(&srv.tool_vcs_status().expect("vcs status"));
+        let status_json = parse_json(&srv.tool_vcs_status().expect(""));
         assert!(status_json.get("detached").is_some());
 
         let cp = parse_json(
             &srv.tool_vcs_checkpoint(&parse_json(
                 r#"{"message":"initial snapshot","allow_empty":true}"#,
             ))
-            .expect("checkpoint"),
+            .expect(""),
         );
         assert_eq!(cp.get("ok").and_then(JsonValue::as_bool), Some(true));
         assert!(cp.get("hash").and_then(JsonValue::as_str).is_some());
 
         let created = parse_json(
             &srv.tool_vcs_branch_create(&parse_json(r#"{"name":"agent-sandbox"}"#))
-                .expect("create branch"),
+                .expect(""),
         );
         assert_eq!(created.get("ok").and_then(JsonValue::as_bool), Some(true));
 
-        let branches = parse_json(&srv.tool_vcs_branches().expect("list branches"));
-        let arr = branches.as_array().expect("branches array");
-        assert!(
-            arr.iter().any(|b| b
-                .get("name")
-                .and_then(JsonValue::as_str)
-                .is_some_and(|n| n.ends_with("agent-sandbox"))),
-            "agent-sandbox missing from {branches:?}"
-        );
+        let branches = parse_json(&srv.tool_vcs_branches().expect(""));
+        let arr = branches.as_array().expect("");
+        assert!(arr.iter().any(|b| b
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|n| n.ends_with("agent-sandbox"))));
 
         let checked = parse_json(
             &srv.tool_vcs_checkout(&parse_json(r#"{"target":"agent-sandbox"}"#))
-                .expect("checkout"),
+                .expect(""),
         );
         assert_eq!(checked.get("ok").and_then(JsonValue::as_bool), Some(true));
     }
@@ -2191,20 +2186,16 @@ mod tests {
             let err = srv
                 .check_tool_capability(tool)
                 .expect_err("mutating tool must be refused by default");
-            assert!(err.contains("read-only"), "{tool}: {err}");
+            assert!(err.contains("read-only"));
         }
-        srv.check_tool_capability("reddb_query")
-            .expect("reads stay available");
-        srv.check_tool_capability("reddb_collections")
-            .expect("introspection stays available");
-        srv.check_tool_capability("reddb_catalog")
-            .expect("catalog inspection stays available");
+        srv.check_tool_capability("reddb_query").expect("");
+        srv.check_tool_capability("reddb_collections").expect("");
+        srv.check_tool_capability("reddb_catalog").expect("");
         srv.check_tool_capability("reddb_describe_collection")
-            .expect("collection descriptions stay available");
-        srv.check_tool_capability("reddb_find_field")
-            .expect("field discovery stays available");
+            .expect("");
+        srv.check_tool_capability("reddb_find_field").expect("");
         srv.check_tool_capability(crate::runtime::ai::mcp_ask_tool::TOOL_NAME)
-            .expect("grounded ASK stays available");
+            .expect("");
     }
 
     #[test]
@@ -2213,39 +2204,39 @@ mod tests {
         srv.tool_query(&parse_json(
             r#"{"sql":"CREATE TABLE people (id INTEGER PRIMARY KEY, passport_number TEXT)"}"#,
         ))
-        .expect("create people table");
+        .expect("");
         srv.tool_query(&parse_json(
             r#"{"sql":"CREATE TABLE visits (id INTEGER PRIMARY KEY, arrived_at TIMESTAMP)"}"#,
         ))
-        .expect("create visits table");
+        .expect("");
 
-        let collections = srv.tool_collections().expect("list collection names");
-        assert!(collections.contains("people"), "{collections}");
-        assert!(!collections.contains("table"), "{collections}");
+        let collections = srv.tool_collections().expect("");
+        assert!(collections.contains("people"));
+        assert!(!collections.contains("table"));
 
-        let catalog = srv.tool_catalog().expect("list collection metadata");
-        assert!(catalog.contains("people"), "{catalog}");
-        assert!(catalog.contains("table"), "{catalog}");
+        let catalog = srv.tool_catalog().expect("");
+        assert!(catalog.contains("people"));
+        assert!(catalog.contains("table"));
 
         let description = srv
             .tool_describe_collection(&parse_json(r#"{"collection":"people"}"#))
-            .expect("describe people");
-        assert!(description.contains("passport_number"), "{description}");
-        assert!(description.contains("is_primary_key"), "{description}");
+            .expect("");
+        assert!(description.contains("passport_number"));
+        assert!(description.contains("is_primary_key"));
 
         let matches = srv
             .tool_find_field(&parse_json(r#"{"field":"passport_number"}"#))
-            .expect("find passport field");
-        assert!(matches.contains("people"), "{matches}");
-        assert!(!matches.contains("visits"), "{matches}");
+            .expect("");
+        assert!(matches.contains("people"));
+        assert!(!matches.contains("visits"));
 
         let injected = srv
             .tool_describe_collection(&parse_json(
                 r#"{"collection":"people' OR collection = 'visits"}"#,
             ))
-            .expect("crafted collection remains a bind value");
-        assert!(!injected.contains("passport_number"), "{injected}");
-        assert!(!injected.contains("arrived_at"), "{injected}");
+            .expect("");
+        assert!(!injected.contains("passport_number"));
+        assert!(!injected.contains("arrived_at"));
     }
 
     #[test]
@@ -2254,31 +2245,30 @@ mod tests {
         let err = srv
             .tool_query(&parse_json(r#"{"sql":"DROP TABLE users"}"#))
             .expect_err("DDL must be refused in a read-only session");
-        assert!(err.contains("write"), "{err}");
+        assert!(err.contains("write"));
 
         let err = srv
             .tool_query(&parse_json(r#"{"sql":"SHOW SECRETS"}"#))
             .expect_err("secret reads must require admin");
-        assert!(err.contains("admin"), "{err}");
+        assert!(err.contains("admin"));
 
         srv.tool_query(&parse_json(r#"{"sql":"SELECT 1 AS one"}"#))
-            .expect("plain reads still work");
+            .expect("");
     }
 
     #[test]
     fn allow_write_does_not_unlock_vault_or_auth_tools() {
-        let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         let srv = McpServer::new(rt).with_capability(McpCapability::Write);
-        srv.check_tool_capability("reddb_insert_row")
-            .expect("writes are enabled");
+        srv.check_tool_capability("reddb_insert_row").expect("");
         let err = srv
             .check_tool_capability("reddb_vault_get")
             .expect_err("vault stays behind --allow-admin");
-        assert!(err.contains("admin"), "{err}");
+        assert!(err.contains("admin"));
     }
 
     fn parse_json(s: &str) -> JsonValue {
-        json_from_str(s).expect("valid json")
+        json_from_str(s).expect("")
     }
 
     #[test]
@@ -2290,7 +2280,7 @@ mod tests {
             .get("result")
             .and_then(|result| result.get("capabilities"))
             .and_then(|caps| caps.get("resources"))
-            .expect("resources capability advertised");
+            .expect("");
         assert_eq!(
             resources.get("subscribe").and_then(JsonValue::as_bool),
             Some(false)
@@ -2301,18 +2291,18 @@ mod tests {
     fn resources_list_includes_rql_knowledge() {
         let mut srv = make_server();
         let request = parse_json(r#"{"jsonrpc":"2.0","id":7,"method":"resources/list"}"#);
-        let response = srv.handle_message(&request).expect("response");
+        let response = srv.handle_message(&request).expect("");
         let parsed = parse_json(&response);
         let resources = parsed
             .get("result")
             .and_then(|result| result.get("resources"))
             .and_then(JsonValue::as_array)
-            .expect("resources array");
+            .expect("");
 
         let rql = resources
             .iter()
             .find(|res| res.get("uri").and_then(JsonValue::as_str) == Some("reddb://knowledge/rql"))
-            .expect("rql knowledge resource listed");
+            .expect("");
         assert_eq!(
             rql.get("mimeType").and_then(JsonValue::as_str),
             Some("text/markdown")
@@ -2324,13 +2314,13 @@ mod tests {
     fn resources_list_includes_connection_knowledge() {
         let mut srv = make_server();
         let request = parse_json(r#"{"jsonrpc":"2.0","id":11,"method":"resources/list"}"#);
-        let response = srv.handle_message(&request).expect("response");
+        let response = srv.handle_message(&request).expect("");
         let parsed = parse_json(&response);
         let resources = parsed
             .get("result")
             .and_then(|result| result.get("resources"))
             .and_then(JsonValue::as_array)
-            .expect("resources array");
+            .expect("");
 
         let connection = resources
             .iter()
@@ -2338,7 +2328,7 @@ mod tests {
                 res.get("uri").and_then(JsonValue::as_str)
                     == Some(reddb_wire::knowledge::RESOURCE_URI)
             })
-            .expect("connection knowledge resource listed");
+            .expect("");
         assert_eq!(
             connection.get("mimeType").and_then(JsonValue::as_str),
             Some("text/markdown")
@@ -2352,7 +2342,7 @@ mod tests {
         let request = parse_json(
             r#"{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"reddb://knowledge/rql"}}"#,
         );
-        let response = srv.handle_message(&request).expect("response");
+        let response = srv.handle_message(&request).expect("");
         let parsed = parse_json(&response);
         let text = parsed
             .get("result")
@@ -2361,10 +2351,10 @@ mod tests {
             .and_then(|contents| contents.first())
             .and_then(|item| item.get("text"))
             .and_then(JsonValue::as_str)
-            .expect("resource text");
+            .expect("");
         assert_eq!(text, reddb_rql::knowledge::rql_reference_markdown());
-        assert!(text.contains("`SELECT`"), "keyword missing: {text:.120}");
-        assert!(text.contains("`COUNT`"), "function missing");
+        assert!(text.contains("`SELECT`"));
+        assert!(text.contains("`COUNT`"));
     }
 
     #[test]
@@ -2373,7 +2363,7 @@ mod tests {
         let request = parse_json(
             r#"{"jsonrpc":"2.0","id":10,"method":"resources/read","params":{"uri":"reddb://knowledge/types"}}"#,
         );
-        let response = srv.handle_message(&request).expect("response");
+        let response = srv.handle_message(&request).expect("");
         let parsed = parse_json(&response);
         let text = parsed
             .get("result")
@@ -2382,13 +2372,10 @@ mod tests {
             .and_then(|contents| contents.first())
             .and_then(|item| item.get("text"))
             .and_then(JsonValue::as_str)
-            .expect("resource text");
+            .expect("");
         assert_eq!(text, reddb_types::knowledge::type_reference_markdown());
-        assert!(
-            text.contains("`INTEGER`"),
-            "value type missing: {text:.120}"
-        );
-        assert!(text.contains("Multi-model map"), "multi-model map missing");
+        assert!(text.contains("`INTEGER`"));
+        assert!(text.contains("Multi-model map"));
     }
 
     #[test]
@@ -2397,7 +2384,7 @@ mod tests {
         let request = parse_json(
             r#"{"jsonrpc":"2.0","id":12,"method":"resources/read","params":{"uri":"reddb://knowledge/connections"}}"#,
         );
-        let response = srv.handle_message(&request).expect("response");
+        let response = srv.handle_message(&request).expect("");
         let parsed = parse_json(&response);
         let text = parsed
             .get("result")
@@ -2406,24 +2393,15 @@ mod tests {
             .and_then(|contents| contents.first())
             .and_then(|item| item.get("text"))
             .and_then(JsonValue::as_str)
-            .expect("resource text");
+            .expect("");
         assert_eq!(text, reddb_wire::knowledge::connection_reference_markdown());
-        assert!(text.contains("`red://`"), "red scheme missing: {text:.120}");
-        assert!(text.contains("`reds://`"), "reds scheme missing");
-        assert!(
-            text.contains("principal transport"),
-            "principal transport narrative missing"
-        );
-        assert!(
-            text.contains("Embedded / standalone"),
-            "embedded topology missing"
-        );
-        assert!(text.contains("Serverless"), "serverless topology missing");
-        assert!(
-            text.contains("Primary-replica"),
-            "primary-replica topology missing"
-        );
-        assert!(text.contains("Cluster"), "cluster topology missing");
+        assert!(text.contains("`red://`"));
+        assert!(text.contains("`reds://`"));
+        assert!(text.contains("principal transport"));
+        assert!(text.contains("Embedded / standalone"));
+        assert!(text.contains("Serverless"));
+        assert!(text.contains("Primary-replica"));
+        assert!(text.contains("Cluster"));
     }
 
     #[test]
@@ -2432,12 +2410,9 @@ mod tests {
         let request = parse_json(
             r#"{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"reddb://knowledge/nope"}}"#,
         );
-        let response = srv.handle_message(&request).expect("response");
+        let response = srv.handle_message(&request).expect("");
         let parsed = parse_json(&response);
-        assert!(
-            parsed.get("error").is_some(),
-            "unknown resource must error: {response}"
-        );
+        assert!(parsed.get("error").is_some());
     }
 
     #[test]
@@ -2449,20 +2424,20 @@ mod tests {
             .get("result")
             .and_then(|result| result.get("tools"))
             .and_then(JsonValue::as_array)
-            .expect("tools array");
+            .expect("");
 
         let ask = tools
             .iter()
             .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some("reddb.ask"))
-            .expect("reddb.ask registered");
+            .expect("");
 
         let desc = ask
             .get("description")
             .and_then(JsonValue::as_str)
-            .expect("description");
-        assert!(desc.contains("citations"), "description: {desc}");
-        assert!(desc.contains("sources_flat"), "description: {desc}");
-        assert!(desc.contains("URN"), "description: {desc}");
+            .expect("");
+        assert!(desc.contains("citations"));
+        assert!(desc.contains("sources_flat"));
+        assert!(desc.contains("URN"));
 
         let options = ask
             .get("inputSchema")
@@ -2470,7 +2445,7 @@ mod tests {
             .and_then(|props| props.get("options"))
             .and_then(|opts| opts.get("properties"))
             .and_then(JsonValue::as_object)
-            .expect("options properties");
+            .expect("");
         for key in [
             "strict",
             "using",
@@ -2483,10 +2458,7 @@ mod tests {
             "cache",
             "nocache",
         ] {
-            assert!(
-                options.contains_key(key),
-                "missing option {key} in {options:?}"
-            );
+            assert!(options.contains_key(key));
         }
     }
 
@@ -2508,19 +2480,16 @@ mod tests {
                 })),
             );
             let parsed = parse_json(&response);
-            let result = parsed.get("result").expect("tool result");
+            let result = parsed.get("result").expect("");
             let text = result
                 .get("content")
                 .and_then(JsonValue::as_array)
                 .and_then(|content| content.first())
                 .and_then(|item| item.get("text"))
                 .and_then(JsonValue::as_str)
-                .expect("tool result text");
+                .expect("");
 
-            assert!(
-                !text.contains("unknown tool") && !text.contains("denied by policy"),
-                "embedded tool {tool_name} did not reach its dispatch arm: {text}"
-            );
+            assert!(!text.contains("unknown tool") && !text.contains("denied by policy"));
         }
     }
 
@@ -2539,7 +2508,7 @@ mod tests {
 
         let response = srv.handle_tools_call(Some(&JsonValue::Number(1.0)), Some(&params));
         let parsed = parse_json(&response);
-        let result = parsed.get("result").expect("result");
+        let result = parsed.get("result").expect("");
         assert_eq!(
             result.get("isError").and_then(JsonValue::as_bool),
             Some(true)
@@ -2550,26 +2519,22 @@ mod tests {
             .and_then(|content| content.first())
             .and_then(|item| item.get("text"))
             .and_then(JsonValue::as_str)
-            .expect("error text");
-        assert!(text.contains("options.tempurature"), "text: {text}");
+            .expect("");
+        assert!(text.contains("options.tempurature"));
     }
 
     fn call_type_of(srv: &mut McpServer, arguments: &str) -> JsonValue {
         let request = parse_json(&format!(
             r#"{{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{{"name":"reddb_type_of","arguments":{arguments}}}}}"#
         ));
-        let response = srv.handle_message(&request).expect("response");
-        parse_json(&response)
-            .get("result")
-            .cloned()
-            .expect("result object")
+        let response = srv.handle_message(&request).expect("");
+        parse_json(&response).get("result").cloned().expect("")
     }
 
     fn type_of_result_json(result: &JsonValue) -> JsonValue {
         assert_ne!(
             result.get("isError").and_then(JsonValue::as_bool),
-            Some(true),
-            "tool returned an error: {result:?}"
+            Some(true)
         );
         let text = result
             .get("content")
@@ -2577,7 +2542,7 @@ mod tests {
             .and_then(|content| content.first())
             .and_then(|item| item.get("text"))
             .and_then(JsonValue::as_str)
-            .expect("result text");
+            .expect("");
         parse_json(text)
     }
 
@@ -2590,13 +2555,10 @@ mod tests {
             .get("result")
             .and_then(|result| result.get("tools"))
             .and_then(JsonValue::as_array)
-            .expect("tools array");
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.get("name").and_then(JsonValue::as_str) == Some("reddb_type_of")),
-            "reddb_type_of must be advertised in tools/list"
-        );
+            .expect("");
+        assert!(tools
+            .iter()
+            .any(|tool| tool.get("name").and_then(JsonValue::as_str) == Some("reddb_type_of")));
     }
 
     #[test]
@@ -2613,23 +2575,17 @@ mod tests {
             Some("Numeric")
         );
         let casts = facts.get("casts").and_then(JsonValue::as_array).unwrap();
-        assert!(
-            casts.iter().any(|c| {
-                c.get("target").and_then(JsonValue::as_str) == Some("FLOAT")
-                    && c.get("context").and_then(JsonValue::as_str) == Some("implicit")
-            }),
-            "casts: {casts:?}"
-        );
+        assert!(casts.iter().any(|c| {
+            c.get("target").and_then(JsonValue::as_str) == Some("FLOAT")
+                && c.get("context").and_then(JsonValue::as_str) == Some("implicit")
+        }));
         let operators = facts
             .get("operators")
             .and_then(JsonValue::as_array)
             .unwrap();
-        assert!(
-            operators
-                .iter()
-                .any(|o| o.get("symbol").and_then(JsonValue::as_str) == Some("+")),
-            "operators: {operators:?}"
-        );
+        assert!(operators
+            .iter()
+            .any(|o| o.get("symbol").and_then(JsonValue::as_str) == Some("+")));
     }
 
     #[test]
@@ -2657,8 +2613,8 @@ mod tests {
             .and_then(|content| content.first())
             .and_then(|item| item.get("text"))
             .and_then(JsonValue::as_str)
-            .expect("error text");
-        assert!(text.contains("frobnicate"), "text: {text}");
+            .expect("");
+        assert!(text.contains("frobnicate"));
     }
 
     #[test]
@@ -2673,7 +2629,7 @@ mod tests {
 
     #[test]
     fn tools_call_reddb_ask_returns_canonical_citation_envelope() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let _guard = ASK_ENV_LOCK.lock().expect("");
         let stub = AskStub::start();
         let _api_base = EnvVarGuard::set(
             "REDDB_OLLAMA_API_BASE",
@@ -2684,11 +2640,11 @@ mod tests {
         srv.tool_query(&parse_json(
             r#"{"sql":"CREATE TABLE travel (id INTEGER, passport TEXT, notes TEXT)"}"#,
         ))
-        .expect("ddl ok");
+        .expect("");
         srv.tool_query(&parse_json(
             r#"{"sql":"INSERT INTO travel (id, passport, notes) VALUES (1, 'PT-002', 'incident FDD-12313 escalated')"}"#,
         ))
-        .expect("insert ok");
+        .expect("");
 
         let params = parse_json(
             r#"{
@@ -2712,11 +2668,10 @@ mod tests {
 
         let response = srv.handle_tools_call(Some(&JsonValue::Number(1.0)), Some(&params));
         let parsed = parse_json(&response);
-        let result = parsed.get("result").expect("result");
+        let result = parsed.get("result").expect("");
         assert_ne!(
             result.get("isError").and_then(JsonValue::as_bool),
-            Some(true),
-            "response: {response}"
+            Some(true)
         );
         let text = result
             .get("content")
@@ -2724,7 +2679,7 @@ mod tests {
             .and_then(|content| content.first())
             .and_then(|item| item.get("text"))
             .and_then(JsonValue::as_str)
-            .expect("tool text");
+            .expect("");
         let envelope = parse_json(text);
 
         assert_eq!(
@@ -2757,18 +2712,15 @@ mod tests {
             .get("validation")
             .and_then(JsonValue::as_object)
             .is_some());
-        assert!(
-            envelope.get("rows").is_none(),
-            "ASK must not be row-wrapped: {text}"
-        );
+        assert!(envelope.get("rows").is_none());
     }
 
     #[test]
     fn tool_query_without_params_keeps_legacy_path() {
         let srv = make_server();
         let args = parse_json(r#"{"sql":"SELECT 1 AS one"}"#);
-        let out = srv.tool_query(&args).expect("query ok");
-        assert!(out.contains("\"one\""), "expected 'one' column in {out}");
+        let out = srv.tool_query(&args).expect("");
+        assert!(out.contains("\"one\""));
     }
 
     #[test]
@@ -2777,23 +2729,23 @@ mod tests {
         srv.tool_query(&parse_json(
             r#"{"sql":"CREATE TABLE mcpp (id INTEGER, name TEXT)"}"#,
         ))
-        .expect("ddl ok");
+        .expect("");
         srv.tool_query(&parse_json(
             r#"{"sql":"INSERT INTO mcpp (id, name) VALUES (1, 'Alice')"}"#,
         ))
-        .expect("insert 1");
+        .expect("");
         srv.tool_query(&parse_json(
             r#"{"sql":"INSERT INTO mcpp (id, name) VALUES (2, 'Bob')"}"#,
         ))
-        .expect("insert 2");
+        .expect("");
 
         let out = srv
             .tool_query(&parse_json(
                 r#"{"sql":"SELECT * FROM mcpp WHERE id = $1 AND name = $2","params":[1,"Alice"]}"#,
             ))
-            .expect("query with params ok");
-        assert!(out.contains("Alice"), "expected Alice in {out}");
-        assert!(!out.contains("Bob"), "Bob must not match: {out}");
+            .expect("");
+        assert!(out.contains("Alice"));
+        assert!(!out.contains("Bob"));
     }
 
     #[test]
@@ -2804,23 +2756,20 @@ mod tests {
                 r#"{"sql":"SELECT 1","params":{"not":"array"}}"#,
             ))
             .expect_err("must reject non-array params");
-        assert!(err.contains("array"), "got {err}");
+        assert!(err.contains("array"));
     }
 
     #[test]
     fn tool_query_param_arity_mismatch_surfaces_error() {
         let srv = make_server();
         srv.tool_query(&parse_json(r#"{"sql":"CREATE TABLE mcpa (id INTEGER)"}"#))
-            .expect("ddl ok");
+            .expect("");
         let err = srv
             .tool_query(&parse_json(
                 r#"{"sql":"SELECT * FROM mcpa WHERE id = $1","params":[1,2]}"#,
             ))
             .expect_err("arity mismatch");
-        assert!(
-            err.contains("number of parameters") || err.contains("expects"),
-            "got {err}"
-        );
+        assert!(err.contains("number of parameters") || err.contains("expects"));
     }
 
     #[test]
@@ -2830,10 +2779,7 @@ mod tests {
             r#"{"sql":"SEARCH SIMILAR $1 COLLECTION mcpv LIMIT 5","params":[[0.1,0.2,0.3]]}"#,
         ));
         if let Err(e) = out {
-            assert!(
-                !e.contains("placeholder") && !e.contains("Parameter"),
-                "param did not bind: {e}"
-            );
+            assert!(!e.contains("placeholder") && !e.contains("Parameter"));
         }
     }
 
@@ -2848,7 +2794,7 @@ mod tests {
                 );
                 JsonValue::Object(p)
             })
-            .expect("serialize params"),
+            .expect(""),
         );
         let response = srv.handle_tools_call(Some(&JsonValue::Number(1.0)), Some(&params));
         parse_json(&response)
@@ -2862,7 +2808,7 @@ mod tests {
             .and_then(|content| content.first())
             .and_then(|item| item.get("text"))
             .and_then(JsonValue::as_str)
-            .expect("tool text")
+            .expect("")
             .to_string()
     }
 
@@ -2875,20 +2821,20 @@ mod tests {
             .get("result")
             .and_then(|result| result.get("tools"))
             .and_then(JsonValue::as_array)
-            .expect("tools array");
+            .expect("");
         let names: Vec<&str> = tools
             .iter()
             .filter_map(|t| t.get("name").and_then(JsonValue::as_str))
             .collect();
-        assert!(names.contains(&"reddb_rql_validate"), "{names:?}");
-        assert!(names.contains(&"reddb_rql_explain"), "{names:?}");
+        assert!(names.contains(&"reddb_rql_validate"));
+        assert!(names.contains(&"reddb_rql_explain"));
     }
 
     #[test]
     fn tools_call_rql_validate_accepts_valid_query() {
         let srv = make_server();
         let parsed = call_tool(&srv, "reddb_rql_validate", "SELECT * FROM users");
-        let result = parsed.get("result").expect("result");
+        let result = parsed.get("result").expect("");
         assert_ne!(
             result.get("isError").and_then(JsonValue::as_bool),
             Some(true)
@@ -2913,7 +2859,7 @@ mod tests {
             envelope.get("valid").and_then(JsonValue::as_bool),
             Some(false)
         );
-        let error = envelope.get("error").expect("structured error");
+        let error = envelope.get("error").expect("");
         assert!(error
             .get("message")
             .and_then(JsonValue::as_str)
@@ -2958,7 +2904,7 @@ mod tests {
         let params = parse_json(r#"{"name":"reddb_rql_validate","arguments":{}}"#);
         let response = srv.handle_tools_call(Some(&JsonValue::Number(1.0)), Some(&params));
         let parsed = parse_json(&response);
-        let result = parsed.get("result").expect("result");
+        let result = parsed.get("result").expect("");
         assert_eq!(
             result.get("isError").and_then(JsonValue::as_bool),
             Some(true)
@@ -2983,15 +2929,14 @@ mod tests {
                 );
                 JsonValue::Object(request)
             })
-            .expect("serialize request"),
+            .expect(""),
         );
-        let response = srv.handle_message(&request).expect("response");
+        let response = srv.handle_message(&request).expect("");
         let parsed = parse_json(&response);
-        let result = parsed.get("result").expect("result");
+        let result = parsed.get("result").expect("");
         assert_ne!(
             result.get("isError").and_then(JsonValue::as_bool),
-            Some(true),
-            "tool returned error: {parsed:?}"
+            Some(true)
         );
         parse_json(&tool_result_text(&parsed))
     }
@@ -3015,20 +2960,14 @@ mod tests {
         ] {
             let envelope = call_explain_connection(&mut srv, uri);
             assert_eq!(envelope.get("uri").and_then(JsonValue::as_str), Some(uri));
-            assert_eq!(
-                envelope.get("mode").and_then(JsonValue::as_str),
-                Some(mode),
-                "{uri}: {envelope:?}"
-            );
+            assert_eq!(envelope.get("mode").and_then(JsonValue::as_str), Some(mode));
             assert_eq!(
                 envelope.get("transport").and_then(JsonValue::as_str),
-                Some(transport),
-                "{uri}: {envelope:?}"
+                Some(transport)
             );
             assert_eq!(
                 envelope.get("topology").and_then(JsonValue::as_str),
-                Some(topology),
-                "{uri}: {envelope:?}"
+                Some(topology)
             );
         }
 

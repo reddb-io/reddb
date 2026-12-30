@@ -25,9 +25,9 @@ fn current_pointer_publish_survives_crash_points() {
         let first = ServerlessFilePlan::new(root.path(), "db", 1);
         let first_pointer = first
             .publish_core_generation(&extent_index(1, b"first"), b"first", b"secondary")
-            .expect("publish first generation");
+            .expect("");
 
-        let child = Command::new(std::env::current_exe().expect("current test exe"))
+        let child = Command::new(std::env::current_exe().expect(""))
             .arg("--exact")
             .arg("serverless_current_pointer_crash_child")
             .arg("--nocapture")
@@ -35,30 +35,17 @@ fn current_pointer_publish_survives_crash_points() {
             .env(ROOT_ENV, root.path())
             .env(CRASH_ENV, point)
             .status()
-            .expect("run crash child");
-        assert_eq!(
-            child.code(),
-            Some(173),
-            "child should crash at {point}, status={child:?}"
-        );
+            .expect("");
+        assert_eq!(child.code(), Some(173));
 
-        let current = first
-            .read_current_pointer()
-            .expect("current pointer decodes");
-        assert!(
-            current.generation == 1 || current.generation == 2,
-            "current pointer must be old or new, got generation {} after {point}",
-            current.generation
-        );
+        let current = first.read_current_pointer().expect("");
+        assert!(current.generation == 1 || current.generation == 2);
         if current.generation == 1 {
             assert_eq!(current, first_pointer);
         } else {
             let second = ServerlessFilePlan::new(root.path(), "db", 2);
-            let manifest =
-                ServerlessManifest::read_from_path(second.manifest_path()).expect("read manifest");
-            second
-                .validate_complete_generation(&manifest)
-                .expect("new generation is complete when pointer advanced");
+            let manifest = ServerlessManifest::read_from_path(second.manifest_path()).expect("");
+            second.validate_complete_generation(&manifest).expect("");
         }
     }
 }
@@ -79,9 +66,9 @@ fn generation_pack_publish_does_not_advance_current_on_crash() {
         let first = ServerlessFilePlan::new(root.path(), "db", 1);
         let first_pointer = first
             .publish_core_generation(&extent_index(1, b"first"), b"first", b"secondary")
-            .expect("publish first generation");
+            .expect("");
 
-        let child = Command::new(std::env::current_exe().expect("current test exe"))
+        let child = Command::new(std::env::current_exe().expect(""))
             .arg("--exact")
             .arg("serverless_current_pointer_crash_child")
             .arg("--nocapture")
@@ -89,20 +76,11 @@ fn generation_pack_publish_does_not_advance_current_on_crash() {
             .env(ROOT_ENV, root.path())
             .env(CRASH_ENV, point)
             .status()
-            .expect("run crash child");
-        assert_eq!(
-            child.code(),
-            Some(173),
-            "child should crash at {point}, status={child:?}"
-        );
+            .expect("");
+        assert_eq!(child.code(), Some(173));
 
-        let current = first
-            .read_current_pointer_verified()
-            .expect("current pointer remains verified");
-        assert_eq!(
-            current, first_pointer,
-            "pack crash at {point} must not advance CURRENT"
-        );
+        let current = first.read_current_pointer_verified().expect("");
+        assert_eq!(current, first_pointer);
     }
 }
 
@@ -111,7 +89,7 @@ fn serverless_current_pointer_crash_child() -> ExitCode {
     if std::env::var(CHILD_ENV).ok().as_deref() != Some("1") {
         return ExitCode::SUCCESS;
     }
-    let root = PathBuf::from(std::env::var(ROOT_ENV).expect("root env"));
+    let root = PathBuf::from(std::env::var(ROOT_ENV).expect(""));
     let second = ServerlessFilePlan::new(&root, "db", 2);
     let _ = second.publish_core_generation(&extent_index(2, b"second"), b"second", b"secondary");
     ExitCode::from(1)
@@ -129,7 +107,7 @@ fn extent_index(generation: u64, payload: &[u8]) -> ServerlessExtentIndex {
             payload,
             true,
         )
-        .expect("extent"),
+        .expect(""),
     );
     index
 }
@@ -138,5 +116,5 @@ fn temp_root(label: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix(&format!("reddb-test-serverless-current-crash-{label}-"))
         .tempdir()
-        .expect("temp dir")
+        .expect("")
 }

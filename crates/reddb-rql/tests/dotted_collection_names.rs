@@ -3,7 +3,7 @@ use reddb_rql::parser::Parser;
 
 fn parse(sql: &str) -> QueryExpr {
     Parser::new(sql)
-        .expect("lexer")
+        .expect("")
         .parse()
         .unwrap_or_else(|error| panic!("{sql}: {error}"))
 }
@@ -60,7 +60,7 @@ fn dotted_collection_spellings_have_the_same_ast() {
         let expected = semantic_ast(&parse(&template.replace("{}", "app.audit.items")));
         for name in ["\"app\".\"audit\".\"items\"", "\"app.audit.items\""] {
             let sql = template.replace("{}", name);
-            assert_eq!(semantic_ast(&parse(&sql)), expected, "{sql}");
+            assert_eq!(semantic_ast(&parse(&sql)), expected);
         }
     }
 }
@@ -77,11 +77,7 @@ fn collection_rendering_preserves_the_catalog_name() {
     ] {
         let original = parse(sql);
         let rendered = reddb_rql::renderer::render(&original);
-        assert_eq!(
-            semantic_ast(&parse(&rendered)),
-            semantic_ast(&original),
-            "{sql} -> {rendered}"
-        );
+        assert_eq!(semantic_ast(&parse(&rendered)), semantic_ast(&original));
     }
 }
 
@@ -102,14 +98,14 @@ fn invalid_collection_segments_and_dotted_columns_remain_rejected() {
         "\"app\0items\"",
     ] {
         let sql = format!("CREATE TABLE {name} (id INT)");
-        assert!(Parser::new(&sql).expect("lexer").parse().is_err(), "{sql}");
+        assert!(Parser::new(&sql).expect("").parse().is_err());
     }
     for sql in [
         "CREATE TABLE ordinary (\"column.dot\" INT)",
         "SELECT \"column.dot\" FROM ordinary",
         "SELECT id AS \"alias.dot\" FROM ordinary",
     ] {
-        assert!(Parser::new(sql).expect("lexer").parse().is_err(), "{sql}");
+        assert!(Parser::new(sql).expect("").parse().is_err());
     }
     parse("SHOW INDEXES ON data");
     parse("DROP COLLECTION app.*");

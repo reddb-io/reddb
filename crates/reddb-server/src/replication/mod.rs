@@ -185,7 +185,7 @@ mod tests {
             profile.validate().expect(profile.name_str());
             assert!(
                 profile.lease_safety_margin_ms() >= profile.max_clock_drift_ms,
-                "{} profile violates lease clock-discipline margin",
+                "{}",
                 profile.name_str()
             );
         }
@@ -203,8 +203,8 @@ mod tests {
 
         let err = invalid.validate().expect_err("profile must be rejected");
 
-        assert!(err.contains("lease safety margin"), "{err}");
-        assert!(err.contains("max clock drift"), "{err}");
+        assert!(err.contains("lease safety margin"));
+        assert!(err.contains("max clock drift"));
     }
 
     #[test]
@@ -220,12 +220,12 @@ mod tests {
             .with_replication(ReplicationConfig::primary().with_failover_profile(invalid));
 
         let err = match crate::RedDBRuntime::with_options(options) {
-            Ok(_) => panic!("boot must reject config"),
+            Ok(_) => panic!(),
             Err(err) => err,
         };
 
-        assert!(err.to_string().contains("invalid config"), "{err}");
-        assert!(err.to_string().contains("lease safety margin"), "{err}");
+        assert!(err.to_string().contains("invalid config"));
+        assert!(err.to_string().contains("lease safety margin"));
     }
 
     #[test]
@@ -234,7 +234,7 @@ mod tests {
 
         config
             .change_failover_profile(FailoverProfile::AGGRESSIVE, "test")
-            .expect("valid profile applies");
+            .expect("");
 
         assert_eq!(
             config.failover_profile.name,

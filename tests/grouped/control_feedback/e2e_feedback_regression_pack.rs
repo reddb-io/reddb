@@ -6,14 +6,14 @@ use reddb_types::Value;
 fn text(row: &UnifiedRecord, column: &str) -> String {
     match row.get(column) {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text column {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
 fn bool_value(row: &UnifiedRecord, column: &str) -> bool {
     match row.get(column) {
         Some(Value::Boolean(value)) => *value,
-        other => panic!("expected bool column {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -101,7 +101,7 @@ fn feedback_timeseries_tags_return_json_values() {
     assert_eq!(text(row, "metric"), "tale.reads");
     match row.get("tags") {
         Some(Value::Json(bytes)) => {
-            let tags: JsonValue = reddb::json::from_slice(bytes).expect("tags should be JSON");
+            let tags: JsonValue = reddb::json::from_slice(bytes).expect("");
             assert_eq!(
                 tags.get("tale").and_then(JsonValue::as_str),
                 Some("hansel-gretel")
@@ -111,7 +111,7 @@ fn feedback_timeseries_tags_return_json_values() {
                 Some("black-forest")
             );
         }
-        other => panic!("expected JSON tags, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 

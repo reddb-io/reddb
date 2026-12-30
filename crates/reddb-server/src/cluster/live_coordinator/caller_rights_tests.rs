@@ -329,11 +329,8 @@ impl Nodes {
 
     fn assert_refused(&self, table: &str, what: &str, answer: RedDBResult<u64>) {
         let error = answer.expect_err(what).to_string();
-        assert!(
-            error.contains("denie") || error.contains("must match active tenant"),
-            "{what}: {error}"
-        );
-        assert_eq!(self.stored(table), 0, "{what}: a part of the rows stayed");
+        assert!(error.contains("denie") || error.contains("must match active tenant"));
+        assert_eq!(self.stored(table), 0);
     }
 }
 
@@ -365,8 +362,8 @@ fn an_insert_for_several_nodes_keeps_the_rights_of_its_user() {
             ("no_email", "people", "note", "'words'"),
         ] {
             let inserted = nodes.insert(user, table, columns, values).unwrap();
-            assert_eq!(inserted, ROWS as u64, "{user} {table}");
-            assert_eq!(nodes.stored(table), ROWS, "{user} {table}");
+            assert_eq!(inserted, ROWS as u64);
+            assert_eq!(nodes.stored(table), ROWS);
         }
         let seen = nodes.sql("ann", "SELECT n, org FROM orders").unwrap();
         let orgs: Vec<_> = seen
@@ -407,10 +404,7 @@ fn denied_columns_need_a_shared_secret_for_rows_of_another_node() {
             "UPDATE people SET note = 'new' WHERE note = 'words'".into(),
         ]) {
             let error = nodes.sql("no_email", &sql).unwrap_err().to_string();
-            assert!(
-                error.contains("must target locally owned ranges") || error.contains("denie"),
-                "{sql}: {error}"
-            );
+            assert!(error.contains("must target locally owned ranges") || error.contains("denie"));
         }
         assert_eq!(nodes.stored("people"), ROWS);
         let seen = nodes.sql("free", "SELECT n FROM people").unwrap();
@@ -430,13 +424,13 @@ fn a_refused_part_of_an_insert_stores_none_of_its_rows() {
                 .collect();
             let sql = format!("INSERT INTO ruled (n, note) VALUES {}", rows.join(", "));
             let error = nodes.sql("free", &sql).unwrap_err().to_string();
-            assert!(error.contains("denie"), "{error}");
+            assert!(error.contains("denie"));
         }
         for runtime in &nodes.runtimes {
             let _local = LocalExecGuard::enter();
             let stored = runtime.exec("SELECT n, note FROM ruled");
             let stored = format!("{:?}", stored.result.records);
-            assert!(!stored.contains("other"), "{stored}");
+            assert!(!stored.contains("other"));
         }
     });
 }
@@ -454,7 +448,7 @@ fn changes_on_several_nodes_keep_the_rights_of_their_user() {
                 "DELETE FROM people WHERE email IS NULL",
             ] {
                 let error = nodes.sql(user, sql).unwrap_err().to_string();
-                assert!(error.contains("denie"), "{user}: {sql}: {error}");
+                assert!(error.contains("denie"));
             }
         }
         let unchanged = "note = 'words' AND email IS NULL";
@@ -463,7 +457,7 @@ fn changes_on_several_nodes_keep_the_rights_of_their_user() {
             "UPDATE orders SET note = 'x' WHERE note = 'words'",
             "DELETE FROM orders WHERE note = 'words'",
         ] {
-            assert_eq!(nodes.sql("bob", sql).unwrap().affected_rows, 0, "{sql}");
+            assert_eq!(nodes.sql("bob", sql).unwrap().affected_rows, 0);
         }
         assert_eq!(nodes.found("ann", "orders", "note = 'words'"), ROWS);
         for sql in [
@@ -471,7 +465,7 @@ fn changes_on_several_nodes_keep_the_rights_of_their_user() {
             "DELETE FROM orders WHERE note = 'new'",
         ] {
             let changed = nodes.sql("ann", sql).unwrap().affected_rows;
-            assert_eq!(changed, ROWS as u64, "{sql}");
+            assert_eq!(changed, ROWS as u64);
         }
         assert_eq!(nodes.found("ann", "orders", "n >= 0"), 0);
     });
@@ -584,27 +578,23 @@ fn a_statement_within_a_tenant_answers_as_on_one_server() {
         let cases = good.iter().map(|case| (case, true));
         for ((user, sql), works) in cases.chain(refused.iter().map(|case| (case, false))) {
             let wanted = nodes.as_user(user, || answer(&one, sql));
-            assert_eq!(
-                wanted.is_ok(),
-                works,
-                "one server, {user}: {sql}: {wanted:?}"
-            );
+            assert_eq!(wanted.is_ok(), works);
             let got = nodes.as_user(user, || answer(&nodes.runtimes[0], sql));
-            assert_eq!(got, wanted, "{user}: {sql}");
+            assert_eq!(got, wanted);
         }
         for tenant in ["'acme'", "'globex'"] {
             let sql = within(tenant, all);
             let wanted = nodes.as_user("chief", || answer(&one, &sql));
             for runtime in &nodes.runtimes {
                 let got = nodes.as_user("chief", || answer(runtime, &sql));
-                assert_eq!(got, wanted, "{sql}");
+                assert_eq!(got, wanted);
             }
         }
         assert_eq!(nodes.stored("people"), 0);
         assert_eq!(nodes.found("chief", "orders", "n >= 0"), 0);
         let named = within("'acme' USER 'ann'", all);
         let error = nodes.sql("chief", &named).unwrap_err().to_string();
-        assert!(error.contains("no USER and no ROLE"), "{error}");
+        assert!(error.contains("no USER and no ROLE"));
     });
 }
 
@@ -632,8 +622,8 @@ fn a_statement_within_a_tenant_reaches_every_node_without_a_login() {
         for statement in statements {
             let sql = format!("WITHIN TENANT 'acme' {statement}");
             let wanted = answer(&one, &sql);
-            assert!(wanted.is_ok(), "one server: {sql}: {wanted:?}");
-            assert_eq!(answer(&nodes.runtimes[0], &sql), wanted, "{sql}");
+            assert!(wanted.is_ok());
+            assert_eq!(answer(&nodes.runtimes[0], &sql), wanted);
         }
         for sql in [
             "SELECT n, note FROM people",
@@ -642,9 +632,9 @@ fn a_statement_within_a_tenant_reaches_every_node_without_a_login() {
             "WITHIN TENANT 'globex' SELECT n, org, note FROM orders",
         ] {
             let wanted = answer(&one, sql);
-            assert!(wanted.is_ok(), "one server: {sql}: {wanted:?}");
+            assert!(wanted.is_ok());
             for runtime in &nodes.runtimes {
-                assert_eq!(answer(runtime, sql), wanted, "{sql}");
+                assert_eq!(answer(runtime, sql), wanted);
             }
         }
     });
@@ -685,12 +675,9 @@ fn an_insert_must_name_the_column_that_places_its_rows() {
             }
             for (number, answer) in answers.into_iter().enumerate() {
                 let error = answer.expect_err(table).to_string();
-                assert!(
-                    error.contains("must name the column `n`"),
-                    "{table} {number}: {error}"
-                );
+                assert!(error.contains("must name the column `n`"));
             }
-            assert_eq!(nodes.stored(table), 0, "{table}");
+            assert_eq!(nodes.stored(table), 0);
             let mut rows: Vec<_> = (0..ROWS).map(|n| format!("({n}, 'x')")).collect();
             if table == "loose" {
                 rows[0] = "(NULL, 'x')".into();
@@ -705,7 +692,7 @@ fn an_insert_must_name_the_column_that_places_its_rows() {
             run(&nodes.runtimes[0], &sql);
             for node in &nodes.runtimes {
                 let read = format!("SELECT n FROM {table} WHERE note = 'x'");
-                assert_eq!(run(node, &read).result.records.len(), ROWS, "{table}");
+                assert_eq!(run(node, &read).result.records.len(), ROWS);
             }
         }
     });
@@ -729,8 +716,8 @@ fn an_insert_can_leave_out_the_tenant_that_places_its_rows() {
                     for statement in statements {
                         let sql = format!("WITHIN TENANT '{tenant}' {statement}");
                         let wanted = answer(&one, &sql);
-                        assert!(wanted.is_ok(), "one server: {sql}: {wanted:?}");
-                        assert_eq!(answer(runtime, &sql), wanted, "{sql}");
+                        assert!(wanted.is_ok());
+                        assert_eq!(answer(runtime, &sql), wanted);
                     }
                 }
             }
@@ -744,7 +731,7 @@ fn an_insert_can_leave_out_the_tenant_that_places_its_rows() {
             for statement in &statements[..2] {
                 nodes.sql(user, statement).unwrap();
             }
-            assert_eq!(nodes.found(user, "of_org", "note <> ''"), 3, "{user}");
+            assert_eq!(nodes.found(user, "of_org", "note <> ''"), 3);
         }
         assert_eq!(nodes.stored("of_org"), 6);
     });

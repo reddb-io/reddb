@@ -859,27 +859,16 @@ mod tests {
     #[test]
     fn tagged_jsonrpc_ask_target_is_the_shared_envelope() {
         let rendered = tagged_summary(&ask_fixture()).to_string_compact();
-        assert!(
-            rendered.contains(r#""answer":"Deploy failed [^1].""#),
-            "ASK envelope, got {rendered}"
-        );
-        assert!(
-            rendered.contains(r#""citations":[{"marker":1,"urn":"urn:reddb:row:d:1"}]"#),
-            "citations survive the tagged target, got {rendered}"
-        );
-        assert!(
-            !rendered.contains(r#""rows""#),
-            "ASK must not be row-wrapped, got {rendered}"
-        );
+        assert!(rendered.contains(r#""answer":"Deploy failed [^1].""#));
+        assert!(rendered.contains(r#""citations":[{"marker":1,"urn":"urn:reddb:row:d:1"}]"#));
+        assert!(!rendered.contains(r#""rows""#));
     }
 
     #[test]
     fn canonical_envelope_non_finite_float_golden_round_trips() {
         let result = non_finite_fixture();
         let envelope = json(&result, &None, &None);
-        let records = envelope["result"]["records"]
-            .as_array()
-            .expect("canonical query envelope records must be an array");
+        let records = envelope["result"]["records"].as_array().expect("");
         let values = &records[0]["values"];
         assert_eq!(
             values.to_string_compact(),
@@ -890,18 +879,14 @@ mod tests {
         );
 
         let rendered = envelope.to_string_compact();
-        let parsed: JsonValue = crate::json::from_slice(rendered.as_bytes())
-            .expect("canonical query envelope must parse after encoding");
+        let parsed: JsonValue = crate::json::from_slice(rendered.as_bytes()).expect("");
         assert_eq!(parsed.to_string_compact(), rendered);
-        let parsed_records = parsed["result"]["records"]
-            .as_array()
-            .expect("parsed canonical query envelope records must be an array");
+        let parsed_records = parsed["result"]["records"].as_array().expect("");
         assert_eq!(&parsed_records[0]["values"], values);
 
         let frame = envelope_frame(29, Ok(&result));
         assert_eq!(frame.payload, rendered.as_bytes());
-        let parsed_frame: JsonValue = crate::json::from_slice(&frame.payload)
-            .expect("RedWire canonical query envelope must parse after encoding");
+        let parsed_frame: JsonValue = crate::json::from_slice(&frame.payload).expect("");
         assert_eq!(parsed_frame, parsed);
     }
 
@@ -916,8 +901,7 @@ mod tests {
                 r#""nan":null,"positive_infinity":null,"negative_infinity":null}]}"#
             )
         );
-        let _: JsonValue = crate::json::from_slice(reply.result_json.as_bytes())
-            .expect("gRPC result_json must remain parseable JSON");
+        let _: JsonValue = crate::json::from_slice(reply.result_json.as_bytes()).expect("");
     }
 
     #[test]
@@ -986,20 +970,13 @@ mod tests {
             notice: None,
         };
         let reply = proto_reply(runtime_result, &None, &None);
-        let parsed: JsonValue = crate::json::from_slice(reply.result_json.as_bytes())
-            .expect("gRPC result_json must be valid JSON");
-        let records = parsed["records"]
-            .as_array()
-            .expect("gRPC result_json records must be an array");
+        let parsed: JsonValue = crate::json::from_slice(reply.result_json.as_bytes()).expect("");
+        let records = parsed["records"].as_array().expect("");
         let row = &records[0];
         assert_eq!(row["big"], JsonValue::Integer(42));
-        assert!(
-            reply
-                .result_json
-                .contains(r#""neg_big":-9223372036854775808"#),
-            "got {}",
-            reply.result_json
-        );
+        assert!(reply
+            .result_json
+            .contains(r#""neg_big":-9223372036854775808"#));
         assert_eq!(row["ts_ms"], JsonValue::Integer(1_700_000_000_123));
         assert_eq!(row["date"], JsonValue::Integer(19_723));
         assert_eq!(row["time"], JsonValue::Integer(43_200_000));
@@ -1022,31 +999,19 @@ mod tests {
             &Some(vec!["row".to_string()]),
             &None,
         );
-        assert!(
-            reply
-                .result_json
-                .contains(r#""selection":{"scope":"filtered"},"#),
-            "got {}",
-            reply.result_json
-        );
+        assert!(reply
+            .result_json
+            .contains(r#""selection":{"scope":"filtered"},"#));
     }
 
     #[test]
     fn grpc_ask_target_renders_the_shared_envelope() {
         let reply = proto_reply(ask_fixture(), &None, &None);
         assert_eq!(reply.record_count, 1);
-        assert!(
-            reply
-                .result_json
-                .contains(r#""answer":"Deploy failed [^1].""#),
-            "got {}",
-            reply.result_json
-        );
-        assert!(
-            !reply.result_json.contains(r#""records""#),
-            "ASK must not be row-wrapped, got {}",
-            reply.result_json
-        );
+        assert!(reply
+            .result_json
+            .contains(r#""answer":"Deploy failed [^1].""#));
+        assert!(!reply.result_json.contains(r#""records""#));
     }
 
     #[test]
@@ -1070,7 +1035,7 @@ mod tests {
             .and_then(|result| result.get("records"))
             .and_then(JsonValue::as_array)
             .and_then(|records| records.first())
-            .expect("HTTP ASK result has one grounding record")
+            .expect("")
             .to_string_compact();
         let grpc = proto_reply(ask_fixture(), &None, &None).result_json;
         let stdio = tagged_summary(&ask_fixture()).to_string_compact();
@@ -1102,7 +1067,7 @@ mod tests {
             .and_then(|result| result.get("records"))
             .and_then(JsonValue::as_array)
             .and_then(|records| records.first())
-            .expect("one ASK record")
+            .expect("")
             .clone()
     }
 
@@ -1138,7 +1103,7 @@ mod tests {
             r#""suggestion":[{"mutating":true,"rql":"ALTER TABLE t ADD COLUMN phone TEXT"}]"#,
             r#""executed":false"#,
         ] {
-            assert!(http.contains(expected), "missing {expected}: {http}");
+            assert!(http.contains(expected));
         }
         assert_eq!(tagged_summary(&how_to).to_string_compact(), http);
         assert_eq!(proto_reply(how_to, &None, &None).result_json, http);
@@ -1157,9 +1122,9 @@ mod tests {
             )
         };
         let http = http_ask_record(&plan()).to_string_compact();
-        assert!(http.contains(r#""candidate_query":"SELECT 1""#), "{http}");
+        assert!(http.contains(r#""candidate_query":"SELECT 1""#));
         let grpc = proto_reply(plan(), &None, &None).result_json;
-        assert!(grpc.contains(r#""candidate_query":"SELECT 1""#), "{grpc}");
+        assert!(grpc.contains(r#""candidate_query":"SELECT 1""#));
     }
 
     #[test]
@@ -1175,7 +1140,7 @@ mod tests {
     #[test]
     fn grpc_answers_a_read_by_row_id_like_a_scan() {
         let runtime =
-            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime");
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         for sql in [
             "CREATE DOCUMENT docs",
             r#"INSERT INTO docs DOCUMENT VALUES ({"name": "a", "deep": {"n": [1, 2.5]}})"#,
@@ -1187,19 +1152,19 @@ mod tests {
         let records = |sql: &str| {
             let result = runtime.execute_query(sql).expect(sql);
             let reply = proto_reply(result, &None, &None);
-            assert_eq!(reply.record_count, 1, "{sql}");
+            assert_eq!(reply.record_count, 1);
             let json: crate::json::Value = crate::json::from_str(&reply.result_json)
                 .unwrap_or_else(|error| panic!("{sql}: {error}: {}", reply.result_json));
-            json.get("records").cloned().expect("records")
+            json.get("records").cloned().expect("")
         };
         for table in ["docs", "t"] {
-            let rid = runtime.scan_collection(table, None, 1).expect("scan").items[0]
+            let rid = runtime.scan_collection(table, None, 1).expect("").items[0]
                 .logical_id()
                 .raw();
             let scanned = records(&format!("SELECT * FROM {table}"));
             for condition in ["rid", "entity_id", "_entity_id"] {
                 let sql = format!("SELECT * FROM {table} WHERE {condition} = {rid}");
-                assert_eq!(records(&sql), scanned, "{sql}");
+                assert_eq!(records(&sql), scanned);
             }
         }
     }
@@ -1228,8 +1193,7 @@ mod tests {
         let zero = exotic_fixture("delete", 0);
         assert_eq!(
             String::from_utf8(summary_frame(12, Ok(&zero)).payload).unwrap(),
-            r#"{"affected":0,"ok":true,"statement":"delete"}"#,
-            "affected must be present when it is 0"
+            r#"{"affected":0,"ok":true,"statement":"delete"}"#
         );
     }
 
@@ -1241,17 +1205,11 @@ mod tests {
         assert_ne!(summary.payload, envelope.payload);
 
         let summary_json: JsonValue = crate::json::from_slice(&summary.payload).unwrap();
-        assert!(
-            summary_json.get("result").is_none(),
-            "Query (0x01) must not carry the full result envelope"
-        );
+        assert!(summary_json.get("result").is_none());
         assert!(summary_json.get("affected").is_some());
 
         let envelope_json: JsonValue = crate::json::from_slice(&envelope.payload).unwrap();
-        assert!(
-            envelope_json.get("result").is_some(),
-            "QueryWithParams (0x28) carries the full result envelope"
-        );
+        assert!(envelope_json.get("result").is_some());
     }
 
     #[test]
@@ -1309,8 +1267,7 @@ mod tests {
             let tagged = tagged_summary(&result).to_string_compact();
             assert!(
                 tagged.starts_with(&format!(r#"{{"affected":{affected},"#))
-                    && tagged.ends_with(&format!(r#""statement":"{statement}"}}"#)),
-                "tagged summary for {statement}, got {tagged}"
+                    && tagged.ends_with(&format!(r#""statement":"{statement}"}}"#))
             );
 
             assert_eq!(

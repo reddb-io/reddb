@@ -113,8 +113,7 @@ fn aliases_and_identity() {
     }
     assert_eq!(
         resolve(field("foreign", "quantity")),
-        Some(Value::Integer(3)),
-        "preserve the native flattened document-path fallback"
+        Some(Value::Integer(3))
     );
     assert_eq!(
         resolve(field("o", "entity_id")),
@@ -123,14 +122,12 @@ fn aliases_and_identity() {
     record.set("entity_id", Value::text("user field"));
     assert_eq!(
         resolve_runtime_field(&record, &field("", "entity_id"), Some("orders"), None),
-        Some(Value::text("user field")),
-        "legacy aliases cannot shadow a real field"
+        Some(Value::text("user field"))
     );
     record.set("foreign.quantity", Value::Integer(7));
     assert_eq!(
         resolve_runtime_field(&record, &field("foreign", "quantity"), Some("orders"), None),
-        Some(Value::Integer(7)),
-        "qualified materialized key wins"
+        Some(Value::Integer(7))
     );
     for name in ["ANY", "_any", "all", "entity", "universal", "mixed", "*"] {
         assert!(is_universal_entity_source(name));
@@ -147,8 +144,7 @@ fn aliases_and_identity() {
 fn json_and_binary_paths() {
     let mut binary = vec![];
     let nested = Value::Json(br#"{"Items":[{"count":9007199254740993}],"flag":true}"#.to_vec());
-    reddb_types::document_body_codec::encode(&[("nested", &nested)], &mut binary)
-        .expect("binary document");
+    reddb_types::document_body_codec::encode(&[("nested", &nested)], &mut binary).expect("");
     for body in [
         Value::Json(binary.clone()),
         Value::Blob(binary),
@@ -252,11 +248,7 @@ fn nullable_column_lookup() {
         ),
         Some(Value::Integer(3))
     );
-    assert_eq!(
-        lookups.get(),
-        0,
-        "hot field resolution does not consult the catalog"
-    );
+    assert_eq!(lookups.get(), 0);
     assert_eq!(
         resolve_filter_row_value(
             &record,
@@ -266,8 +258,7 @@ fn nullable_column_lookup() {
             &plaintext,
             nullable
         ),
-        Some(Value::Null),
-        "universal records retain their source collection"
+        Some(Value::Null)
     );
     assert_eq!(
         resolve_filter_row_value(
@@ -292,11 +283,7 @@ fn nullable_column_lookup() {
         ),
         None
     );
-    assert_eq!(
-        lookups.get(),
-        before,
-        "foreign aliases do not trigger catalog reads"
-    );
+    assert_eq!(lookups.get(), before);
     record.set("kind", Value::text("document"));
     assert_eq!(
         resolve_filter_row_value(
@@ -309,11 +296,7 @@ fn nullable_column_lookup() {
         ),
         Some(Value::Null)
     );
-    assert_eq!(
-        lookups.get(),
-        before,
-        "sparse documents do not consult table nullability"
-    );
+    assert_eq!(lookups.get(), before);
 }
 
 fn exact_values_and_metadata() {
@@ -382,16 +365,14 @@ fn exact_values_and_metadata() {
         (r"a\", r"a\", true),
         ("a", r"a\", false),
     ] {
-        assert_eq!(like_matches(value, pattern), expected, "{value} {pattern}");
+        assert_eq!(like_matches(value, pattern), expected);
     }
 }
 
 pub fn table_query(sql: &str) -> TableQuery {
-    let query = reddb_rql::parse_frontend(sql)
-        .expect("bounded RQL query")
-        .into_query_expr();
+    let query = reddb_rql::parse_frontend(sql).expect("").into_query_expr();
     let reddb_rql::ast::QueryExpr::Table(query) = query else {
-        panic!("fixture is a table query")
+        panic!()
     };
     query
 }
@@ -417,11 +398,7 @@ fn predicates_and_errors() {
         ("quantity * 2 = 6", true),
     ] {
         let query = table_query(&format!("SELECT * FROM orders AS o WHERE {predicate}"));
-        assert_eq!(
-            matches_where(&record, &query, None).expect("WHERE verdict"),
-            expected,
-            "{predicate}"
-        );
+        assert_eq!(matches_where(&record, &query, None).expect(""), expected);
     }
     let query = table_query("SELECT * FROM orders WHERE quantity / 0 > 1");
     assert!(matches!(
@@ -456,7 +433,7 @@ fn short_circuit_and_host_errors() {
     record.set("quantity", Value::Integer(3));
     let expression = || {
         reddb_rql::schema_expression::SchemaExpression::parse("1 / 0".into())
-            .expect("expression")
+            .expect("")
             .expression()
             .clone()
     };
@@ -480,16 +457,12 @@ fn short_circuit_and_host_errors() {
             Ok(expected)
         );
     }
-    assert_eq!(
-        host.calls.get(),
-        0,
-        "short circuit does not invoke expression effects"
-    );
+    assert_eq!(host.calls.get(), 0);
     assert_eq!(
         evaluate_runtime_filter_result_with_host(&host, &record, &fail, Some("orders"), None),
         Err("host expression failure")
     );
-    assert_eq!(host.calls.get(), 1, "left error prevents right evaluation");
+    assert_eq!(host.calls.get(), 1);
 }
 
 fn secret_admission() {

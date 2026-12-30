@@ -1162,10 +1162,10 @@ mod tests {
                 .map(|name| name.to_string())
                 .collect::<Vec<_>>();
             let mut row = RowData::with_names(vec![Value::Null; names.len()], names.clone());
-            assert_eq!(row.has_kv_shape(), expected, "{fields:?}");
+            assert_eq!(row.has_kv_shape(), expected);
             row.named = None;
             row.schema = Some(std::sync::Arc::new(names));
-            assert_eq!(row.has_kv_shape(), expected, "{fields:?}");
+            assert_eq!(row.has_kv_shape(), expected);
             row.columns.clear();
             assert!(!row.has_kv_shape());
         }

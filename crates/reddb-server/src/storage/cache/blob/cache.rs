@@ -1405,7 +1405,7 @@ impl BlobCache {
     #[cfg(test)]
     fn inject_l2_fault_after_blob_write_once(&self) {
         self.l2_handle()
-            .expect("L2 enabled")
+            .expect("")
             .inject_fault_after_blob_write_once();
     }
 
@@ -1423,7 +1423,7 @@ impl BlobCache {
         key: &str,
         payload: &[u8],
     ) -> Result<(), CacheError> {
-        let l2 = self.l2_handle().expect("L2 enabled");
+        let l2 = self.l2_handle().expect("");
         let cache_key = BlobCacheKey::new(namespace, key);
         l2.inject_v1_entry(&cache_key, payload)
     }

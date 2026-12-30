@@ -36,7 +36,7 @@ fn selected_ids(rt: &RedDBRuntime, sql: &str) -> Vec<i64> {
         .map(
             |record| match record.get("id").or_else(|| record.get("c0")) {
                 Some(Value::Integer(id)) => *id,
-                other => panic!("expected integer id, got {other:?} in record {record:?}"),
+                other => panic!("{other:?} {record:?}"),
             },
         )
         .collect()
@@ -51,12 +51,7 @@ fn cte_single_reference_filters_through_inlined_subquery() {
         "WITH active_users AS (SELECT id, name FROM users WHERE status = 'active') \
              SELECT * FROM active_users",
     );
-    assert_eq!(
-        r.result.records.len(),
-        3,
-        "expected 3 active users, got {}",
-        r.result.records.len()
-    );
+    assert_eq!(r.result.records.len(), 3);
 }
 
 #[test]
@@ -70,12 +65,7 @@ fn cte_chained_definitions_resolve_in_declaration_order() {
                 young_active AS (SELECT id, name FROM active WHERE age < 30) \
              SELECT * FROM young_active",
     );
-    assert_eq!(
-        r.result.records.len(),
-        1,
-        "expected 1 young active user (dave), got {}",
-        r.result.records.len()
-    );
+    assert_eq!(r.result.records.len(), 1);
 }
 
 #[test]
@@ -117,13 +107,13 @@ fn explain_renders_cte_marker_node_per_named_cte() {
                 .map(|s| s == "CteScan")
                 .unwrap_or(false)
         })
-        .expect("EXPLAIN output should contain a CteScan row");
+        .expect("");
 
     let source = cte_row
         .get("source")
         .and_then(|v| v.as_text())
         .unwrap_or_default();
-    assert_eq!(source, "active", "CteScan should name the CTE");
+    assert_eq!(source, "active");
 }
 
 #[test]
@@ -222,9 +212,7 @@ fn scalar_subquery_in_select_list_can_reference_named_cte() {
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(
         result.result.records[0].get("matched_user"),
-        Some(&Value::Integer(3)),
-        "record={:?}",
-        result.result.records[0]
+        Some(&Value::Integer(3))
     );
 }
 
@@ -238,8 +226,5 @@ fn correlated_where_subquery_returns_clear_error() {
              WHERE age > (SELECT age FROM users WHERE id = u.id)",
     );
     let msg = format!("{err}");
-    assert!(
-        msg.contains("correlated subqueries are not supported"),
-        "expected correlated-subquery error, got `{msg}`"
-    );
+    assert!(msg.contains("correlated subqueries are not supported"));
 }

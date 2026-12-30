@@ -211,10 +211,7 @@ mod tests {
             RESERVED_SIGNER_PUBKEY_COL,
             RESERVED_SIGNATURE_COL,
         ] {
-            assert!(
-                RESERVED_COLUMNS_SIGNED_CHAIN.contains(&col),
-                "missing reserved column {col}"
-            );
+            assert!(RESERVED_COLUMNS_SIGNED_CHAIN.contains(&col));
         }
     }
 
@@ -227,7 +224,7 @@ mod tests {
             .unwrap();
         match &pk.1 {
             Value::Blob(b) => assert_eq!(&b[..], &GENESIS_SIGNER_PUBKEY[..]),
-            other => panic!("signer_pubkey must be Blob, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         let sig = fields
             .iter()
@@ -238,7 +235,7 @@ mod tests {
                 assert_eq!(b.len(), SIGNATURE_LEN);
                 assert!(b.iter().all(|x| *x == 0));
             }
-            other => panic!("signature must be Blob, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         let height = fields.iter().find(|(k, _)| k == COL_BLOCK_HEIGHT).unwrap();
         assert_eq!(height.1, Value::UnsignedInteger(0));
@@ -269,7 +266,7 @@ mod tests {
         let sk = signing_key(3);
         let chain = build_signed_chain(&sk, [b"a".as_slice(), b"b".as_slice(), b"c".as_slice()]);
         let out = verify_chain_with_signatures(&chain);
-        assert!(out.ok, "{out:?}");
+        assert!(out.ok);
         assert_eq!(out.checked, 4);
         assert!(out.first_bad_height.is_none());
     }
@@ -322,10 +319,7 @@ mod tests {
         let out = verify_chain_with_signatures(&chain);
         assert!(!out.ok);
         assert_eq!(out.first_bad_height, Some(2));
-        assert!(
-            out.signature_failure,
-            "expected signature_failure, got {out:?}"
-        );
+        assert!(out.signature_failure);
     }
 
     #[test]
@@ -368,7 +362,7 @@ mod tests {
                 assert!(fields.contains(&RESERVED_SIGNER_PUBKEY_COL));
                 assert!(fields.contains(&RESERVED_SIGNATURE_COL));
             }
-            other => panic!("expected MissingSignatureFields, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 

@@ -11,7 +11,7 @@ use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn binary_runtime() -> RedDBRuntime {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("SET CONFIG storage.binary_document_body = true");
     rt
 }
@@ -23,9 +23,7 @@ fn insert(rt: &RedDBRuntime, collection: &str, body_json: &str) {
 }
 
 fn stored_columns(rt: &RedDBRuntime, collection: &str) -> BTreeSet<String> {
-    let page = rt
-        .scan_collection(collection, None, 10_000)
-        .expect("scan_collection");
+    let page = rt.scan_collection(collection, None, 10_000).expect("");
     let mut cols = BTreeSet::new();
     for entity in &page.items {
         if let EntityData::Row(row) = &entity.data {
@@ -40,15 +38,15 @@ fn stored_columns(rt: &RedDBRuntime, collection: &str) -> BTreeSet<String> {
 fn as_text(value: Option<&Value>) -> String {
     match value {
         Some(Value::Text(text)) => text.to_string(),
-        other => panic!("expected text, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
 fn as_int(value: Option<&Value>) -> i64 {
     match value {
         Some(Value::Integer(v)) => *v,
-        Some(Value::UnsignedInteger(v)) => i64::try_from(*v).expect("u64 fits i64"),
-        other => panic!("expected int, got {other:?}"),
+        Some(Value::UnsignedInteger(v)) => i64::try_from(*v).expect(""),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -62,29 +60,24 @@ fn texts(rt: &RedDBRuntime, sql: &str, col: &str) -> Vec<String> {
 }
 
 fn body_bytes(rt: &RedDBRuntime, collection: &str) -> Vec<u8> {
-    let page = rt
-        .scan_collection(collection, None, 1)
-        .expect("scan_collection");
-    let row = page.items[0].data.as_row().expect("row");
+    let page = rt.scan_collection(collection, None, 1).expect("");
+    let row = page.items[0].data.as_row().expect("");
     match row.get_field("body") {
         Some(Value::Json(bytes)) => bytes.clone(),
-        other => panic!("expected document body bytes, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
 #[test]
 fn default_writes_binary_single_source_documents() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE DOCUMENT docs");
     insert(&rt, "docs", r#"{"name":"alice","score":30,"city":"SP"}"#);
 
     let cols = stored_columns(&rt, "docs");
-    assert!(cols.contains("body"), "the body is always stored: {cols:?}");
+    assert!(cols.contains("body"));
     for promoted in ["name", "score", "city"] {
-        assert!(
-            !cols.contains(promoted),
-            "default document write must not materialise `{promoted}`: {cols:?}"
-        );
+        assert!(!cols.contains(promoted));
     }
     assert_eq!(
         texts(&rt, "SELECT name FROM docs WHERE score = 30", "name"),
@@ -100,12 +93,9 @@ fn writes_do_not_materialise_promoted_columns() {
     insert(&rt, "docs", r#"{"name":"bob","score":10,"city":"RJ"}"#);
 
     let cols = stored_columns(&rt, "docs");
-    assert!(cols.contains("body"), "the body is always stored: {cols:?}");
+    assert!(cols.contains("body"));
     for promoted in ["name", "score", "city"] {
-        assert!(
-            !cols.contains(promoted),
-            "promoted column `{promoted}` must NOT be materialised: {cols:?}"
-        );
+        assert!(!cols.contains(promoted));
     }
 }
 
@@ -129,10 +119,7 @@ fn live_predicates_read_binary_body_not_stale_materialised_columns() {
         },
         EntityData::Row(row),
     );
-    rt.db()
-        .store()
-        .insert("stale_docs", entity)
-        .expect("insert stale-shaped row");
+    rt.db().store().insert("stale_docs", entity).expect("");
 
     assert_eq!(
         texts(
@@ -140,8 +127,7 @@ fn live_predicates_read_binary_body_not_stale_materialised_columns() {
             "SELECT name FROM stale_docs WHERE name = 'body'",
             "name"
         ),
-        vec!["body"],
-        "live predicates and projections must source document fields from the body"
+        vec!["body"]
     );
 }
 
@@ -156,10 +142,7 @@ fn bare_filter_and_projection_resolve_through_the_body() {
         texts(&rt, "SELECT name FROM docs WHERE score = 30", "name"),
         vec!["alice"],
     );
-    assert!(
-        texts(&rt, "SELECT name FROM docs WHERE score = 999", "name").is_empty(),
-        "a non-matching predicate returns nothing"
-    );
+    assert!(texts(&rt, "SELECT name FROM docs WHERE score = 999", "name").is_empty());
     let rows = rt.exec("SELECT name, score FROM docs WHERE name = 'carol'");
     assert_eq!(rows.result.records.len(), 1);
     assert_eq!(as_text(rows.result.records[0].get("name")), "carol");
@@ -182,10 +165,7 @@ fn range_and_order_by_route_through_the_ordered_index() {
         );
     }
     rt.exec("CREATE INDEX idx_score ON docs (score) USING BTREE");
-    assert!(
-        rt.index_store_ref().sorted.has_index("docs", "score"),
-        "the ordered index is registered on the document field"
-    );
+    assert!(rt.index_store_ref().sorted.has_index("docs", "score"));
     assert_eq!(
         texts(
             &rt,
@@ -206,10 +186,7 @@ fn range_and_order_by_route_through_the_ordered_index() {
         texts(&rt, "SELECT name FROM docs ORDER BY score DESC", "name"),
         vec!["carol", "alice", "dave", "bob"],
     );
-    assert!(
-        !stored_columns(&rt, "docs").contains("score"),
-        "indexed field must still live only in the body"
-    );
+    assert!(!stored_columns(&rt, "docs").contains("score"));
 }
 
 #[test]
@@ -220,10 +197,7 @@ fn update_keeps_single_source_and_refreshes_index() {
     rt.exec("CREATE INDEX idx_score ON docs (score) USING BTREE");
 
     rt.exec("UPDATE docs SET score = 80 WHERE name = 'alice'");
-    assert!(
-        !stored_columns(&rt, "docs").contains("score"),
-        "update must not re-materialise the promoted column"
-    );
+    assert!(!stored_columns(&rt, "docs").contains("score"));
     assert_eq!(
         texts(
             &rt,
@@ -232,10 +206,7 @@ fn update_keeps_single_source_and_refreshes_index() {
         ),
         vec!["alice"],
     );
-    assert!(
-        texts(&rt, "SELECT name FROM docs WHERE score = 30", "name").is_empty(),
-        "the stale index key must be removed on update"
-    );
+    assert!(texts(&rt, "SELECT name FROM docs WHERE score = 30", "name").is_empty());
     let rows = rt.exec("SELECT score FROM docs WHERE name = 'alice'");
     assert_eq!(as_int(rows.result.records[0].get("score")), 80);
 }
@@ -252,7 +223,7 @@ fn commit(rt: &RedDBRuntime, conn: u64, message: &str) -> String {
             allow_empty: true,
             ..Default::default()
         })
-        .expect("commit")
+        .expect("")
         .hash
 }
 
@@ -265,7 +236,7 @@ fn versioned_document_as_of_projects_the_historical_body() {
     rt.exec("CREATE DOCUMENT vdocs");
     VcsUseCases::new(&rt)
         .set_versioned("vdocs", true)
-        .expect("versioned");
+        .expect("");
 
     insert(&rt, "vdocs", r#"{"name":"alice","score":1}"#);
     let p1 = commit(&rt, conn, "p1");
@@ -273,28 +244,13 @@ fn versioned_document_as_of_projects_the_historical_body() {
     rt.exec("UPDATE vdocs SET score = 2 WHERE name = 'alice'");
     let _p2 = commit(&rt, conn, "p2");
     let live = rt.exec("SELECT score FROM vdocs WHERE name = 'alice'");
-    assert_eq!(
-        as_int(live.result.records[0].get("score")),
-        2,
-        "live is newest"
-    );
+    assert_eq!(as_int(live.result.records[0].get("score")), 2);
     let historical = rt.exec(&format!(
         "SELECT score FROM vdocs AS OF COMMIT '{p1}' WHERE name = 'alice'"
     ));
-    assert_eq!(
-        historical.result.records.len(),
-        1,
-        "AS OF must resolve exactly one historical version"
-    );
-    assert_eq!(
-        as_int(historical.result.records[0].get("score")),
-        1,
-        "AS OF P1 must project the historical body value"
-    );
-    assert!(
-        !stored_columns(&rt, "vdocs").contains("score"),
-        "versioned writes must not materialise promoted columns"
-    );
+    assert_eq!(historical.result.records.len(), 1);
+    assert_eq!(as_int(historical.result.records[0].get("score")), 1);
+    assert!(!stored_columns(&rt, "vdocs").contains("score"));
 
     clear_current_connection_id();
 }

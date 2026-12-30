@@ -11,9 +11,9 @@ fn run_with_large_stack(name: &str, f: fn()) {
         .name(name.to_string())
         .stack_size(16 * 1024 * 1024)
         .spawn(f)
-        .expect("spawn within-clause e2e test")
+        .expect("")
         .join()
-        .expect("within-clause e2e test panicked");
+        .expect("");
 }
 
 #[test]
@@ -130,7 +130,7 @@ fn within_filters_update_and_delete() {
     );
     let r = rt.exec("WITHIN TENANT 'acme' SELECT * FROM t");
     let dbg = format!("{:?}", r.result.records);
-    assert!(dbg.contains("99"), "expected updated val=99 in {dbg}");
+    assert!(dbg.contains("99"));
     exec(&rt, "WITHIN TENANT 'acme' DELETE FROM t WHERE id = 2");
     assert_eq!(rows(&rt, "WITHIN TENANT 'acme' SELECT * FROM t"), 1);
     assert_eq!(rows(&rt, "WITHIN TENANT 'globex' SELECT * FROM t"), 1);
@@ -164,7 +164,7 @@ fn within_filters_join_between_two_tenant_tables() {
         "WITHIN TENANT 'acme' \
              FROM customers JOIN orders ON customers.id = orders.customer_id",
     );
-    assert_eq!(r.result.records.len(), 1, "got {:?}", r.result.records);
+    assert_eq!(r.result.records.len(), 1);
 }
 
 #[test]
@@ -274,10 +274,7 @@ fn set_local_tenant_outside_transaction_errors() {
     exec(&rt, "CREATE TABLE t (id INT, tenant_id TEXT)");
     let err = rt.exec_err("SET LOCAL TENANT 'acme'");
     let msg = format!("{err:?}");
-    assert!(
-        msg.contains("active transaction"),
-        "expected transaction error, got: {msg}"
-    );
+    assert!(msg.contains("active transaction"));
 }
 
 #[test]
@@ -335,16 +332,16 @@ fn scalar_select_returns_session_context() {
     exec(&rt, "SET TENANT 'acme'");
     let r = rt.exec("SELECT CURRENT_TENANT()");
     let dbg = format!("{:?}", r.result.records);
-    assert!(dbg.contains("acme"), "session tenant: {dbg}");
+    assert!(dbg.contains("acme"));
 
     let r = rt.exec(
         "WITHIN TENANT 'globex' USER 'filipe' AS ROLE 'admin' \
              SELECT CURRENT_TENANT(), CURRENT_USER(), CURRENT_ROLE()",
     );
     let dbg = format!("{:?}", r.result.records[0]);
-    assert!(dbg.contains("globex"), "WITHIN tenant: {dbg}");
-    assert!(dbg.contains("filipe"), "WITHIN user: {dbg}");
-    assert!(dbg.contains("admin"), "WITHIN role: {dbg}");
+    assert!(dbg.contains("globex"));
+    assert!(dbg.contains("filipe"));
+    assert!(dbg.contains("admin"));
 }
 
 #[test]

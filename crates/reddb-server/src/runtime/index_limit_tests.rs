@@ -17,9 +17,9 @@ fn open(path: &Path, on_disk: bool) -> RedDBRuntime {
     } else {
         options
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
-            .expect("profile")
+            .expect("")
     };
-    let runtime = RedDBRuntime::with_options(options).expect("runtime");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
     runtime
 }
@@ -32,7 +32,7 @@ fn ids(runtime: &RedDBRuntime, sql: &str) -> Vec<i64> {
     let result = runtime.exec(sql);
     let records = result.result.records.iter();
     records
-        .map(|record| record.get("id").and_then(Value::as_integer).expect("id"))
+        .map(|record| record.get("id").and_then(Value::as_integer).expect(""))
         .collect()
 }
 
@@ -116,18 +116,14 @@ fn assert_limits(runtime: &RedDBRuntime, when: &str) {
                 let sql = format!("{select} {window}");
                 let found = ids(runtime, &sql);
                 let distinct: BTreeSet<i64> = found.iter().copied().collect();
-                assert_eq!(
-                    found.len(),
-                    all.len().saturating_sub(offset).min(limit),
-                    "{when}: {sql}"
-                );
-                assert_eq!(distinct.len(), found.len(), "{when}, twice: {sql}");
-                assert!(distinct.is_subset(&matching), "{when}, wrong row: {sql}");
+                assert_eq!(found.len(), all.len().saturating_sub(offset).min(limit));
+                assert_eq!(distinct.len(), found.len());
+                assert!(distinct.is_subset(&matching));
 
                 let sql = format!("{select} ORDER BY a DESC {window}");
                 let expected: Vec<i64> =
                     all.iter().rev().skip(offset).take(limit).copied().collect();
-                assert_eq!(ids(runtime, &sql), expected, "{when}: {sql}");
+                assert_eq!(ids(runtime, &sql), expected);
             }
         }
     }
@@ -136,7 +132,7 @@ fn assert_limits(runtime: &RedDBRuntime, when: &str) {
 #[test]
 fn b410_limit_counts_rows_that_match_the_whole_condition() {
     for on_disk in [false, true] {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("limit.rdb");
         let runtime = open(&path, on_disk);
         create(&runtime, "plain", &[]);
@@ -144,7 +140,7 @@ fn b410_limit_counts_rows_that_match_the_whole_condition() {
             create(&runtime, table, indexes);
         }
         assert_limits(&runtime, "before a restart");
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         drop(runtime);
         let runtime = open(&path, on_disk);
         assert_limits(&runtime, "after a restart");
@@ -154,7 +150,7 @@ fn b410_limit_counts_rows_that_match_the_whole_condition() {
 #[test]
 fn b410_writes_reach_every_row() {
     for on_disk in [false, true] {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let runtime = open(&directory.path().join("writes.rdb"), on_disk);
         create(&runtime, "plain", &[]);
         for (table, indexes) in TABLES {
@@ -175,11 +171,7 @@ fn b410_writes_reach_every_row() {
                 let expected = ids(&runtime, &rows.replace("{t}", "plain"));
                 for (table, _) in TABLES {
                     run(&runtime, &sql.replace("{t}", table));
-                    assert_eq!(
-                        ids(&runtime, &rows.replace("{t}", table)),
-                        expected,
-                        "{table}: {sql}"
-                    );
+                    assert_eq!(ids(&runtime, &rows.replace("{t}", table)), expected);
                 }
             }
         }
@@ -189,7 +181,7 @@ fn b410_writes_reach_every_row() {
 #[test]
 fn b410_limit_skips_rows_of_an_open_transaction() {
     for on_disk in [false, true] {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let runtime = open(&directory.path().join("open.rdb"), on_disk);
         create(&runtime, "items", &["btree a"]);
         set_current_connection_id(41001);
@@ -206,8 +198,8 @@ fn b410_limit_skips_rows_of_an_open_transaction() {
         );
         set_current_connection_id(41002);
         let found = ids(&runtime, "SELECT id FROM items WHERE a > -500 LIMIT 10");
-        assert_eq!(found.len(), 10, "on disk: {on_disk}");
-        assert!(found.iter().all(|id| *id < 1000), "{found:?}");
+        assert_eq!(found.len(), 10);
+        assert!(found.iter().all(|id| *id < 1000));
         set_current_connection_id(41001);
         run(&runtime, "ROLLBACK");
         clear_current_connection_id();
@@ -217,7 +209,7 @@ fn b410_limit_skips_rows_of_an_open_transaction() {
 #[test]
 fn b410_deleted_rows_do_not_use_up_the_limit() {
     for on_disk in [false, true] {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let runtime = open(&directory.path().join("deleted.rdb"), on_disk);
         create(&runtime, "never_updated", &["btree a"]);
         create(&runtime, "updated", &["btree a"]);
@@ -226,11 +218,7 @@ fn b410_deleted_rows_do_not_use_up_the_limit() {
             run(&runtime, &format!("DELETE FROM {table} WHERE id < 200"));
             for (condition, right) in [("a >= 0", 10), ("a BETWEEN 195 AND 202", 3)] {
                 let sql = format!("SELECT id FROM {table} WHERE {condition} LIMIT 10");
-                assert_eq!(
-                    ids(&runtime, &sql).len(),
-                    right,
-                    "on disk: {on_disk}: {sql}"
-                );
+                assert_eq!(ids(&runtime, &sql).len(), right);
             }
         }
     }

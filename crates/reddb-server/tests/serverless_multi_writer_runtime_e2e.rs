@@ -32,7 +32,7 @@ fn open_runtime(local_path: &Path, backend: Arc<LocalBackend>, remote_key: &Path
             .with_remote_backend(backend.clone(), remote_key.to_string_lossy())
             .with_atomic_remote_backend(backend),
     )
-    .expect("serverless runtime boots")
+    .expect("")
 }
 
 fn attach_writer(
@@ -51,10 +51,7 @@ fn attach_writer(
         DATABASE_KEY.to_string(),
         60_000,
     ));
-    assert!(
-        runtime.set_lease_lifecycle(lifecycle.clone()).is_ok(),
-        "one lease lifecycle per runtime"
-    );
+    assert!(runtime.set_lease_lifecycle(lifecycle.clone()).is_ok());
     WriterNode {
         holder,
         runtime,
@@ -72,7 +69,7 @@ fn row_count(runtime: &RedDBRuntime) -> usize {
 
 #[test]
 fn concurrent_instances_fence_losers_and_cold_successor_preserves_commits() {
-    let root = tempfile::tempdir().expect("private serverless drill directory");
+    let root = tempfile::tempdir().expect("");
     let remote_key = root.path().join("remote").join("main.rdb");
     let lease_prefix = format!(
         "{}{}",
@@ -124,57 +121,36 @@ fn concurrent_instances_fence_losers_and_cold_successor_preserves_commits() {
         .collect();
     let attempts: Vec<_> = handles
         .into_iter()
-        .map(|handle| handle.join().expect("writer contender does not panic"))
+        .map(|handle| handle.join().expect(""))
         .collect();
 
     let winners: Vec<_> = attempts
         .iter()
         .filter(|attempt| attempt.acquire.is_ok())
         .collect();
-    assert_eq!(winners.len(), 1, "exactly one lease winner: {attempts:?}");
+    assert_eq!(winners.len(), 1);
     let winner_index = winners[0].index;
-    assert!(
-        winners[0].write.is_ok(),
-        "the lease holder must be able to write: {attempts:?}"
-    );
+    assert!(winners[0].write.is_ok());
     for loser in attempts
         .iter()
         .filter(|attempt| attempt.index != winner_index)
     {
-        assert!(
-            loser.acquire.is_err(),
-            "loser acquired the lease: {loser:?}"
-        );
+        assert!(loser.acquire.is_err());
         let error = loser.write.as_ref().expect_err("loser write must fail");
-        assert!(
-            error.contains("writer lease not held"),
-            "loser must fail at the runtime write gate, got: {error}"
-        );
+        assert!(error.contains("writer lease not held"));
     }
 
     let winner = &nodes[winner_index];
-    winner
-        .runtime
-        .checkpoint()
-        .expect("lease holder publishes the remote snapshot");
-    assert!(
-        remote_key.exists(),
-        "winner published the shared remote database"
-    );
+    winner.runtime.checkpoint().expect("");
+    assert!(remote_key.exists());
     let loser = nodes
         .iter()
         .enumerate()
         .find(|(index, _)| *index != winner_index)
         .map(|(_, node)| node)
-        .expect("at least one losing contender");
-    loser
-        .runtime
-        .checkpoint()
-        .expect("loser checkpoint remains local-only");
-    winner
-        .lifecycle
-        .release()
-        .expect("winner releases the lease");
+        .expect("");
+    loser.runtime.checkpoint().expect("");
+    winner.lifecycle.release().expect("");
 
     let successor_path = root.path().join("successor").join("data.rdb");
     let successor = attach_writer(
@@ -182,32 +158,15 @@ fn concurrent_instances_fence_losers_and_cold_successor_preserves_commits() {
         store.clone(),
         "writer-successor",
     );
-    successor
-        .lifecycle
-        .try_acquire()
-        .expect("cold successor acquires the released lease");
-    assert_eq!(
-        row_count(&successor.runtime),
-        1,
-        "successor hydrates the winner's committed snapshot"
-    );
+    successor.lifecycle.try_acquire().expect("");
+    assert_eq!(row_count(&successor.runtime), 1);
     successor
         .runtime
         .exec("INSERT INTO serverless_writes (id, holder) VALUES (100, 'writer-successor')");
-    successor
-        .runtime
-        .checkpoint()
-        .expect("successor publishes the next remote snapshot");
-    successor
-        .lifecycle
-        .release()
-        .expect("successor releases the lease");
+    successor.runtime.checkpoint().expect("");
+    successor.lifecycle.release().expect("");
 
     let observer_path = root.path().join("cold-observer").join("data.rdb");
     let observer = open_runtime(&observer_path, backend, &remote_key);
-    assert_eq!(
-        row_count(&observer),
-        2,
-        "a cold reopen observes both sequential writer generations"
-    );
+    assert_eq!(row_count(&observer), 2);
 }

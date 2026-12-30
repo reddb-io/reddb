@@ -621,12 +621,9 @@ mod tests {
         };
         let peer = tokio::spawn(async move {
             let mut server: Stream = Box::pin(server);
-            let request = io::read_frame(&mut server)
-                .await
-                .expect("typed insert request");
+            let request = io::read_frame(&mut server).await.expect("");
             assert_eq!(request.kind, MessageKind::TypedInsert);
-            let decoded = reddb_wire::redwire::decode_typed_insert(&request.payload)
-                .expect("typed insert payload");
+            let decoded = reddb_wire::redwire::decode_typed_insert(&request.payload).expect("");
             assert_eq!(decoded.collection, "users");
             assert_eq!(decoded.fields.len(), 2);
             assert_eq!(decoded.fields[0].name, "name");
@@ -642,23 +639,18 @@ mod tests {
                 MessageKind::BulkOk,
                 payload,
             )
-            .expect("typed insert reply");
-            io::write_frame(&mut server, &reply)
-                .await
-                .expect("write reply");
+            .expect("");
+            io::write_frame(&mut server, &reply).await.expect("");
         });
 
         let fields = vec![
             ("name".to_string(), Value::Text("Ada".into())),
             ("age".to_string(), Value::Int(37)),
         ];
-        let result = client
-            .typed_insert("users", &fields)
-            .await
-            .expect("typed insert");
+        let result = client.typed_insert("users", &fields).await.expect("");
         assert_eq!(result.affected, 1);
         assert_eq!(result.rid.as_deref(), Some("9007199254740993"));
-        peer.await.expect("peer");
+        peer.await.expect("");
     }
 
     #[tokio::test]
@@ -674,17 +666,15 @@ mod tests {
         };
         let peer = tokio::spawn(async move {
             let mut server: Stream = Box::pin(server);
-            let request = io::read_frame(&mut server).await.expect("next request");
+            let request = io::read_frame(&mut server).await.expect("");
             assert_eq!(request.kind, MessageKind::Ping);
             let reply = reddb_wire::redwire::build_reply_frame(
                 request.correlation_id,
                 MessageKind::Pong,
                 Vec::new(),
             )
-            .expect("pong");
-            io::write_frame(&mut server, &reply)
-                .await
-                .expect("write pong");
+            .expect("");
+            io::write_frame(&mut server, &reply).await.expect("");
         });
 
         let error = client
@@ -692,8 +682,8 @@ mod tests {
             .await
             .expect_err("feature is required");
         assert_eq!(error.code, ErrorCode::TypedMutationsUnsupported);
-        client.ping().await.expect("connection remains usable");
-        peer.await.expect("peer");
+        client.ping().await.expect("");
+        peer.await.expect("");
     }
 
     #[tokio::test]
@@ -740,21 +730,19 @@ mod tests {
         };
         let mut server: Stream = Box::pin(server);
         let peer = tokio::spawn(async move {
-            let request = io::read_frame(&mut server).await.expect("request");
+            let request = io::read_frame(&mut server).await.expect("");
             let reply = reddb_wire::redwire::build_reply_frame(
                 request.correlation_id + 1,
                 MessageKind::Pong,
                 Vec::new(),
             )
-            .expect("build mismatched reply");
-            io::write_frame(&mut server, &reply)
-                .await
-                .expect("wrong response");
+            .expect("");
+            io::write_frame(&mut server, &reply).await.expect("");
             let mut byte = [0];
             assert_eq!(
                 tokio::io::AsyncReadExt::read(&mut server, &mut byte)
                     .await
-                    .expect("closed"),
+                    .expect(""),
                 0
             );
         });
@@ -767,14 +755,11 @@ mod tests {
                 client.ping().await.expect_err("poisoned connection").code,
                 ErrorCode::Network
             );
-            client
-                .close()
-                .await
-                .expect("drop poisoned connection without another frame");
-            peer.await.expect("peer task");
+            client.close().await.expect("");
+            peer.await.expect("");
         })
         .await
-        .expect("bounded protocol regression");
+        .expect("");
     }
 
     #[tokio::test]
@@ -801,10 +786,7 @@ mod tests {
                 .code,
             ErrorCode::Network
         );
-        client
-            .close()
-            .await
-            .expect("close without appending a Bye frame");
+        client.close().await.expect("");
     }
 
     #[tokio::test]
@@ -831,28 +813,26 @@ mod tests {
                 }]
             }
         });
-        let response = serde_json::to_vec(&expected).expect("response JSON");
+        let response = serde_json::to_vec(&expected).expect("");
         let peer = tokio::spawn(async move {
-            let request = io::read_frame(&mut server).await.expect("query request");
+            let request = io::read_frame(&mut server).await.expect("");
             assert_eq!(request.kind, MessageKind::QueryWithParams);
             let reply = reddb_wire::redwire::build_reply_frame(
                 request.correlation_id,
                 MessageKind::Result,
                 response,
             )
-            .expect("query reply frame");
-            io::write_frame(&mut server, &reply)
-                .await
-                .expect("query reply");
+            .expect("");
+            io::write_frame(&mut server, &reply).await.expect("");
         });
 
         let actual = client
             .query_envelope_json("ASK 'who is allowed?'", &[])
             .await
-            .expect("canonical query envelope");
+            .expect("");
 
         assert_eq!(actual, expected);
-        peer.await.expect("peer task");
+        peer.await.expect("");
     }
 
     #[test]

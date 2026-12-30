@@ -766,7 +766,7 @@ mod tests {
     #[test]
     fn runtime_index_registry_uses_canonical_control_collection_name() {
         assert_eq!(RUNTIME_INDEX_REGISTRY_COLLECTION, "red.index.registry");
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.exec("CREATE TABLE registry_name_probe (id INTEGER)");
         runtime.exec("CREATE INDEX registry_name_idx ON registry_name_probe (id)");
         let collections = runtime.db().store().list_collections();
@@ -814,14 +814,14 @@ mod tests {
         let runtime = RedDBRuntime::with_options(
             crate::api::RedDBOptions::in_memory().with_memory_budget(64 * MIB),
         )
-        .expect("resident runtime");
+        .expect("");
         runtime.exec("CREATE TABLE eager_scan_payloads (id INTEGER, payload BLOB)");
         runtime.exec("CREATE INDEX eager_scan_id ON eager_scan_payloads (id) USING BTREE");
         let manager = runtime
             .db()
             .store()
             .get_collection("eager_scan_payloads")
-            .expect("source manager");
+            .expect("");
         let schema = std::sync::Arc::new(vec!["id".into(), "payload".into()]);
         for id in 1..=32 {
             let mut entity = UnifiedEntity::table_row(
@@ -838,57 +838,44 @@ mod tests {
                 named: None,
                 schema: Some(std::sync::Arc::clone(&schema)),
             });
-            manager.insert(entity).expect("source row");
+            manager.insert(entity).expect("");
         }
-        assert!(!manager.has_backing(), "resident-only source");
+        assert!(!manager.has_backing());
         let resident_bytes = manager.resident_bytes();
         assert!(resident_bytes >= 32 * MIB);
-        assert!(
-            resident_bytes < 40 * MIB,
-            "compact recovered row payloads plus zone bounds: {resident_bytes}"
-        );
+        assert!(resident_bytes < 40 * MIB);
         runtime
             .rebuild_runtime_indexes_for_table("eager_scan_payloads")
-            .expect("backfill must not reserve a second copy of borrowed source payloads");
+            .expect("");
 
         let held = runtime
             .try_reserve_query_buffer(16 * MIB as usize)
-            .expect("independent retained query workspace fits");
+            .expect("");
         runtime
             .rebuild_runtime_indexes_for_table("eager_scan_payloads")
-            .expect("backfill adapts its owned read workspace to remaining headroom");
+            .expect("");
         drop(held);
-        drop(
-            runtime
-                .try_reserve_query_buffer(0)
-                .expect("refresh accounting"),
-        );
+        drop(runtime.try_reserve_query_buffer(0).expect(""));
         let available = runtime.memory_accounting().budget().resolved_bytes
             - runtime.memory_accounting().total_used_bytes();
         let registry_headroom = 16 * MIB + 256 * 1024 + 1;
         assert!(available > registry_headroom);
         let held = runtime
             .try_reserve_query_buffer((available - registry_headroom) as usize)
-            .expect("independent workspace leaves room for a complete registry rebuild");
-        runtime
-            .rehydrate_runtime_index_registry()
-            .expect("completed registry decoding must release unused scratch before backfill");
+            .expect("");
+        runtime.rehydrate_runtime_index_registry().expect("");
         drop(held);
-        drop(
-            runtime
-                .try_reserve_query_buffer(0)
-                .expect("refresh after registry rebuild"),
-        );
+        drop(runtime.try_reserve_query_buffer(0).expect(""));
         let available = runtime.memory_accounting().budget().resolved_bytes
             - runtime.memory_accounting().total_used_bytes();
         assert!(available > 32 * 1024);
         let held = runtime
             .try_reserve_query_buffer((available - 32 * 1024) as usize)
-            .expect("retain all but a small amount of actual headroom");
+            .expect("");
         let error = runtime
             .rebuild_runtime_indexes_for_table("eager_scan_payloads")
             .expect_err("minimum scan scratch still competes with retained query workspace");
-        assert!(error.to_string().contains("workspace exceeds"), "{error}");
+        assert!(error.to_string().contains("workspace exceeds"));
         drop(held);
         let result = runtime.exec("SELECT id FROM eager_scan_payloads WHERE id = 17");
         assert_eq!(result.result.records.len(), 1);
@@ -898,6 +885,6 @@ mod tests {
         );
         runtime
             .rebuild_runtime_indexes_for_table("eager_scan_payloads")
-            .expect("retry after the owned query workspace is released");
+            .expect("");
     }
 }

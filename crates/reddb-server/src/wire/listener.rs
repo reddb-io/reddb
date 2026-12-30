@@ -766,18 +766,14 @@ mod tests {
                     .collect::<Vec<_>>()
             });
             for count in counts {
-                assert_eq!(count.allocated_bytes, count.deallocated_bytes,
-                    "encoder retains requested allocation bytes after responses drop ({workers} workers): {count:?}");
-                assert!(
-                    count.allocated_bytes <= 192 * 1024 + 8192,
-                    "encoding must not clone complete payload/frame buffers: {count:?}"
-                );
+                assert_eq!(count.allocated_bytes, count.deallocated_bytes);
+                assert!(count.allocated_bytes <= 192 * 1024 + 8192);
             }
         }
     }
 
     fn create_runtime() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("failed to create in-memory runtime")
+        RedDBRuntime::in_memory().expect("")
     }
 
     fn create_primary_runtime(data_path: &std::path::Path) -> RedDBRuntime {
@@ -785,7 +781,7 @@ mod tests {
             crate::api::RedDBOptions::persistent(data_path)
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
-        .expect("failed to create primary runtime")
+        .expect("")
     }
 
     fn temp_data_path(name: &str) -> std::path::PathBuf {
@@ -812,7 +808,7 @@ mod tests {
 
     fn decode_error_message(response: &[u8]) -> String {
         assert_eq!(response.get(4), Some(&MSG_ERROR));
-        String::from_utf8(response[5..].to_vec()).expect("wire error should be utf-8")
+        String::from_utf8(response[5..].to_vec()).expect("")
     }
 
     #[test]
@@ -840,7 +836,7 @@ mod tests {
     }
 
     fn prepare_payload(stmt_id: u32, sql: &str) -> Vec<u8> {
-        reddb_wire::redwire::encode_prepare_payload(stmt_id, sql).expect("encode prepare payload")
+        reddb_wire::redwire::encode_prepare_payload(stmt_id, sql).expect("")
     }
 
     fn execute_payload(stmt_id: u32, binds: &[Value]) -> Vec<u8> {
@@ -848,8 +844,7 @@ mod tests {
             .iter()
             .map(reddb_wire::legacy::WireValue::from)
             .collect();
-        reddb_wire::redwire::encode_execute_prepared_payload(stmt_id, &params)
-            .expect("encode execute payload")
+        reddb_wire::redwire::encode_execute_prepared_payload(stmt_id, &params).expect("")
     }
 
     fn seed_users_table(rt: &RedDBRuntime) {
@@ -875,7 +870,7 @@ mod tests {
         let sid = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
         let npc = u16::from_le_bytes([body[4], body[5]]);
         assert_eq!(sid, 42);
-        assert_eq!(npc, 1, "WHERE id = 5 should parameterize one literal");
+        assert_eq!(npc, 1);
         assert!(stmts.wire_ids.contains_key(&42));
         assert_eq!(stmts.wire_ids[&42].1, 1);
     }
@@ -909,7 +904,7 @@ mod tests {
             handle_execute_prepared(&runtime, &execute_payload(1, &[Value::Integer(5)]), &stmts);
         assert_eq!(prepared_resp.get(4), Some(&MSG_RESULT));
         let inline = handle_query(&runtime, b"SELECT * FROM users WHERE id = 5");
-        assert_eq!(prepared_resp, inline, "prepared result must match inline");
+        assert_eq!(prepared_resp, inline);
     }
 
     #[test]
@@ -934,7 +929,7 @@ mod tests {
             (4, "SELECT * FROM accounts WHERE id = 1"),
         ] {
             let answer = handle_prepare(&runtime, &prepare_payload(id, sql), &mut stmts);
-            assert_eq!(answer.get(4), Some(&MSG_PREPARED_OK), "{sql}");
+            assert_eq!(answer.get(4), Some(&MSG_PREPARED_OK));
         }
         let answers = || {
             let mut all = Vec::new();
@@ -952,18 +947,18 @@ mod tests {
             stmts
                 .registry
                 .try_point_read(&runtime, id, &params)
-                .map(|answer| answer.expect("read").result.records.len())
+                .map(|answer| answer.expect("").result.records.len())
         };
         let direct = |statement: u32, key: i64| {
             let (id, _) = stmts.wire_ids[&statement];
             let request = QueryRequest::prepared(id, vec![ParamValue::Int64(key)]);
             let executor = QueryRequestExecutor::new(&runtime, &stmts.registry);
-            let bound = executor.bind(request).expect("bind");
+            let bound = executor.bind(request).expect("");
             let Some(reddb_rql::ast::QueryExpr::Table(query)) = bound.prepared_expr() else {
-                panic!("a read of one table")
+                panic!()
             };
             let answer = super::super::query_direct::try_direct_scan(&runtime, query);
-            answer.expect("nobody writes").to_vec()
+            answer.expect("").to_vec()
         };
         let expected: Vec<_> = [1, 2]
             .into_iter()
@@ -983,12 +978,12 @@ mod tests {
         let expected = values(expected);
         set_current_connection_id(7_031);
         runtime.exec("BEGIN");
-        assert_eq!(short(1, 1), None, "inside a transaction");
+        assert_eq!(short(1, 1), None);
         assert_eq!(values(answers()), expected);
         runtime.exec("ROLLBACK");
         clear_current_connection_id();
-        assert_eq!(short(3, 1), None, "a table with a row policy");
-        assert_eq!(short(4, 1), None, "its value is no placeholder");
+        assert_eq!(short(3, 1), None);
+        assert_eq!(short(4, 1), None);
 
         let other = |sql: &'static str| {
             let runtime = runtime.clone();
@@ -998,13 +993,13 @@ mod tests {
                 clear_current_connection_id();
             })
             .join()
-            .expect("the other session");
+            .expect("");
         };
         other("BEGIN");
         other("UPDATE accounts SET n = 21 WHERE id = 2");
         assert_eq!(short(1, 1), Some(1));
         assert_eq!(short(2, 3), Some(1));
-        assert_eq!(values(answers()), expected, "nobody sees the change yet");
+        assert_eq!(values(answers()), expected);
         other("COMMIT");
         assert_ne!(values(answers()), expected);
         assert_eq!(short(1, 2), Some(1));
@@ -1017,7 +1012,7 @@ mod tests {
         let mut names = Vec::with_capacity(columns);
         for _ in 0..columns {
             let end = at + 2 + usize::from(u16::from_le_bytes([body[at], body[at + 1]]));
-            names.push(String::from_utf8(body[at + 2..end].to_vec()).expect("name"));
+            names.push(String::from_utf8(body[at + 2..end].to_vec()).expect(""));
             at = end;
         }
         let rows = decoded_rows(answer).into_iter();
@@ -1036,9 +1031,9 @@ mod tests {
         for _ in 0..columns {
             at += 2 + usize::from(u16::from_le_bytes([body[at], body[at + 1]]));
         }
-        let rows = u32::from_le_bytes(body[at..at + 4].try_into().expect("row count"));
+        let rows = u32::from_le_bytes(body[at..at + 4].try_into().expect(""));
         at += 4;
-        let mut value = || reddb_wire::legacy::try_decode_value(body, &mut at).expect("value");
+        let mut value = || reddb_wire::legacy::try_decode_value(body, &mut at).expect("");
         let rows = (0..rows)
             .map(|_| (0..columns).map(|_| value()).collect())
             .collect();
@@ -1086,13 +1081,11 @@ mod tests {
             let one = format!("SELECT v FROM t{number} WHERE id = 1");
             assert_eq!(
                 decoded_rows(&handle_query(&runtime, one.as_bytes())),
-                [[expected.clone()]],
-                "{kind}"
+                [[expected.clone()]]
             );
             assert_eq!(
                 decoded_rows(&handle_query_binary(&runtime, one.as_bytes())),
-                [[expected.clone()]],
-                "{kind}, direct"
+                [[expected.clone()]]
             );
             let all = format!("SELECT v FROM t{number} WHERE id > 0");
             for answer in [
@@ -1100,9 +1093,9 @@ mod tests {
                 handle_query_binary(&runtime, all.as_bytes()),
             ] {
                 let rows = decoded_rows(&answer);
-                assert_eq!(rows.len(), 2, "{kind}");
-                assert!(rows.contains(&vec![expected.clone()]), "{kind}: {rows:?}");
-                assert!(rows.contains(&vec![WireValue::Null]), "{kind}: {rows:?}");
+                assert_eq!(rows.len(), 2);
+                assert!(rows.contains(&vec![expected.clone()]));
+                assert!(rows.contains(&vec![WireValue::Null]));
             }
 
             let mut statements = PreparedStatements::default();
@@ -1110,8 +1103,7 @@ mod tests {
             let bound = execute_payload(1, &[Value::Integer(1)]);
             assert_eq!(
                 decoded_rows(&handle_execute_prepared(&runtime, &bound, &statements)),
-                [[expected]],
-                "{kind}, prepared"
+                [[expected]]
             );
         }
     }
@@ -1145,8 +1137,7 @@ mod tests {
         let response = handle_execute_prepared(&runtime, &execute_payload(77, &binds), &stmts);
         let message = decode_error_message(&response);
         assert!(
-            message.contains("commit_uncertain: ") && message.contains("is stored on this server"),
-            "prepared write should identify commit timeout, got {message}"
+            message.contains("commit_uncertain: ") && message.contains("is stored on this server")
         );
         assert!(runtime.cdc_current_lsn() > 0);
 
@@ -1167,11 +1158,11 @@ mod tests {
         for (id, tenant) in [(1, "acme"), (2, "globex"), (3, "none")] {
             let sql = format!("WITHIN TENANT '{tenant}' SELECT id, val FROM ten WHERE id >= 1");
             let prepared = handle_prepare(&runtime, &prepare_payload(id, &sql), &mut stmts);
-            assert_eq!(prepared.get(4), Some(&MSG_PREPARED_OK), "{sql}");
-            assert_eq!(stmts.wire_ids[&id].1, 1, "{sql}");
+            assert_eq!(prepared.get(4), Some(&MSG_PREPARED_OK));
+            assert_eq!(stmts.wire_ids[&id].1, 1);
             let params = [Value::Integer(1)];
             let answer = handle_execute_prepared(&runtime, &execute_payload(id, &params), &stmts);
-            assert_eq!(answer, handle_query(&runtime, sql.as_bytes()), "{sql}");
+            assert_eq!(answer, handle_query(&runtime, sql.as_bytes()));
         }
     }
 
@@ -1227,8 +1218,7 @@ mod tests {
             let prepared = prepare_payload(60, statement);
             assert_eq!(
                 handle_prepare(runtime, &prepared, &mut stmts).get(4),
-                Some(&MSG_PREPARED_OK),
-                "{statement}"
+                Some(&MSG_PREPARED_OK)
             );
             [
                 answer(&handle_query_binary(runtime, statement.as_bytes())),
@@ -1314,17 +1304,17 @@ mod tests {
             (Some("acme"), "member", ALL.to_string()),
         ] {
             auth.create_user_in_tenant(tenant, user, "pw", crate::auth::Role::Write)
-                .expect("user");
+                .expect("");
             if !statements.is_empty() {
                 let policy =
                     format!(r#"{{"id":"p_{user}","version":1,"statements":[{statements}]}}"#);
-                auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-                    .expect("install policy");
+                auth.put_policy(Policy::from_json_str(&policy).expect(""))
+                    .expect("");
                 auth.attach_policy(
                     PrincipalRef::User(crate::auth::UserId::from_parts(tenant, user)),
                     &format!("p_{user}"),
                 )
-                .expect("attach policy");
+                .expect("");
             }
         }
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
@@ -1352,13 +1342,10 @@ mod tests {
             for statement in direct_shapes(table) {
                 for answer in read_as(&runtime, tenant, user, &statement) {
                     match answer {
-                        Err(error) => assert!(
-                            refused && error.contains("permission denied"),
-                            "{user}: {statement}: {error}"
-                        ),
+                        Err(error) => assert!(refused && error.contains("permission denied")),
                         Ok(seen) => {
-                            assert!(!refused, "{user}: {statement}: {seen:?}");
-                            assert!(!seen.contains("MARK"), "{user}: {statement}: {seen:?}");
+                            assert!(!refused);
+                            assert!(!seen.contains("MARK"));
                         }
                     }
                 }
@@ -1366,8 +1353,8 @@ mod tests {
         }
         for statement in direct_shapes("plain") {
             for answer in read_as(&runtime, None, "reader", &statement) {
-                let seen = answer.expect("the reader may read this table");
-                assert!(seen.contains("MARK"), "{statement}: {seen:?}");
+                let seen = answer.expect("");
+                assert!(seen.contains("MARK"));
             }
         }
     }
@@ -1379,23 +1366,20 @@ mod tests {
             let mut stmts = PreparedStatements::default();
             as_user(None, "reader", || {
                 let _ = handle_prepare(&runtime, &prepare_payload(61, &statement), &mut stmts);
-                let seen = execute_literals(&runtime, &stmts, 61, &statement).expect("allowed");
-                assert!(seen.contains("MARK"), "{statement}: {seen:?}");
+                let seen = execute_literals(&runtime, &stmts, 61, &statement).expect("");
+                assert!(seen.contains("MARK"));
             });
             auth.detach_policy(
                 crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform("reader")),
                 "p_reader",
             )
-            .expect("take the right away");
+            .expect("");
             let refused = as_user(None, "reader", || {
                 execute_literals(&runtime, &stmts, 61, &statement)
             });
-            assert!(
-                refused
-                    .as_ref()
-                    .is_err_and(|error| error.contains("permission denied")),
-                "{statement}: {refused:?}"
-            );
+            assert!(refused
+                .as_ref()
+                .is_err_and(|error| error.contains("permission denied")));
         }
     }
 
@@ -1414,7 +1398,7 @@ mod tests {
                 &execute_payload(62, &[Value::Integer(20)]),
                 &stmts,
             ))
-            .expect("prepared read")
+            .expect("")
         };
         assert!(read().contains("u2"));
 
@@ -1426,7 +1410,7 @@ mod tests {
         set_current_connection_id(62_001);
         runtime.exec("ROLLBACK");
         clear_current_connection_id();
-        assert!(seen.contains("u2"), "the update is not committed: {seen:?}");
+        assert!(seen.contains("u2"));
     }
 
     #[test]
@@ -1444,7 +1428,7 @@ mod tests {
         let prepared =
             handle_execute_prepared(&runtime, &execute_payload(50, &[Value::Integer(5)]), &stmts);
         let inline = handle_query(&runtime, b"SELECT * FROM users WHERE id = 5");
-        assert_eq!(prepared, inline, "prepared+direct-scan must match inline");
+        assert_eq!(prepared, inline);
     }
 
     #[test]
@@ -1452,7 +1436,7 @@ mod tests {
         assert_eq!(
             wire_param_value(reddb_wire::legacy::WireValue::U64(u64::MAX))
                 .map(Value::from)
-                .expect("u64::MAX is a valid bind"),
+                .expect(""),
             Value::UnsignedInteger(u64::MAX)
         );
         assert_eq!(
@@ -1498,12 +1482,9 @@ mod tests {
 
         let payload = reddb_wire::redwire::encode_deallocate_payload(3);
         let resp = handle_deallocate(&payload, &mut stmts);
-        assert!(resp.is_empty(), "deallocate success sends no response");
+        assert!(resp.is_empty());
         assert!(!stmts.wire_ids.contains_key(&3));
-        assert!(
-            stmts.registry.ddl_epoch(prepared_id).is_none(),
-            "deallocate must free the prepared shape, not just the wire id"
-        );
+        assert!(stmts.registry.ddl_epoch(prepared_id).is_none());
     }
 
     #[test]
@@ -1525,8 +1506,7 @@ mod tests {
         );
         let message = decode_error_message(&response);
         assert!(
-            message.contains("commit_uncertain: ") && message.contains("is stored on this server"),
-            "listener write should report the resolved commit policy, got {message}"
+            message.contains("commit_uncertain: ") && message.contains("is stored on this server")
         );
         let read = handle_query(&runtime, b"SELECT id FROM wire_request_policy");
         assert_eq!(read.get(4), Some(&MSG_RESULT));
@@ -1559,8 +1539,7 @@ mod tests {
     }
 
     fn declare_cursor_payload(cursor_id: u32, sql: &str) -> Vec<u8> {
-        reddb_wire::redwire::encode_declare_cursor_payload(cursor_id, sql)
-            .expect("encode declare cursor payload")
+        reddb_wire::redwire::encode_declare_cursor_payload(cursor_id, sql).expect("")
     }
 
     fn fetch_payload(cursor_id: u32, max_rows: u32) -> Vec<u8> {
@@ -1698,7 +1677,7 @@ mod tests {
                 &declare_cursor_payload(i, "SELECT id FROM users"),
                 &mut cursors,
             );
-            assert_eq!(resp.get(4), Some(&MSG_CURSOR_OK), "i={i}");
+            assert_eq!(resp.get(4), Some(&MSG_CURSOR_OK));
         }
         let over = handle_declare_cursor(
             &runtime,
@@ -1759,7 +1738,7 @@ mod tests {
             _ => {
                 let mut session = with_test_session(0, 0);
                 let answer = handle_stream_rows(&runtime, rows, &mut session);
-                assert!(answer.is_empty(), "the rows wait for the commit");
+                assert!(answer.is_empty());
                 handle_stream_commit(&runtime, &mut session)
             }
         };
@@ -1770,14 +1749,14 @@ mod tests {
                 (Value::text("five"), Value::text("a")),
             ] {
                 let answer = send(call, &rows(id, name));
-                assert_eq!(answer.get(4), Some(&MSG_ERROR), "{call}");
+                assert_eq!(answer.get(4), Some(&MSG_ERROR));
             }
             let answer = send(call, &rows(Value::Integer(1), Value::text("a")));
-            assert_eq!(answer.get(4), Some(&MSG_BULK_OK), "{call}");
+            assert_eq!(answer.get(4), Some(&MSG_BULK_OK));
             let stored = runtime.exec("SELECT id FROM target WHERE state = 'new'");
-            assert_eq!(stored.result.records.len(), index + 1, "{call}");
+            assert_eq!(stored.result.records.len(), index + 1);
             let all = runtime.exec("SELECT id FROM target");
-            assert_eq!(all.result.records.len(), index + 1, "{call}");
+            assert_eq!(all.result.records.len(), index + 1);
         }
     }
 
@@ -1801,11 +1780,11 @@ mod tests {
         let mut session = with_test_session(3, 0);
         let rows: Vec<(i64, &str)> = (0..7).map(|i| (i, "x")).collect();
         let resp = handle_stream_rows(&runtime, &stream_rows_payload(&rows), &mut session);
-        assert!(resp.is_empty(), "success path emits no ack");
+        assert!(resp.is_empty());
 
         let state = session.as_ref().unwrap();
-        assert_eq!(state.total_flushed, 6, "two flushes of 3 rows each");
-        assert_eq!(state.pending.len(), 1, "residual row not yet flushed");
+        assert_eq!(state.total_flushed, 6);
+        assert_eq!(state.pending.len(), 1);
     }
 
     #[test]
@@ -1835,7 +1814,7 @@ mod tests {
         let rows: Vec<(i64, &str)> = (0..9).map(|i| (i, "x")).collect();
         let _ = handle_stream_rows(&runtime, &stream_rows_payload(&rows), &mut session);
         let state = session.as_ref().unwrap();
-        assert_eq!(state.total_flushed, 9, "byte threshold caught every 3 rows");
+        assert_eq!(state.total_flushed, 9);
         assert_eq!(state.pending.len(), 0);
     }
 
@@ -1910,22 +1889,16 @@ mod tests {
 
         crate::runtime::mvcc::with_snapshot_bundle(&reader, || {
             let binary = handle_bulk_insert_binary(&runtime, &payload);
-            assert!(
-                decode_error_message(&binary).contains("cannot insert"),
-                "binary bulk must enforce the role floor"
-            );
+            assert!(decode_error_message(&binary).contains("cannot insert"));
 
             let prevalidated = handle_bulk_insert_binary_prevalidated(&runtime, &payload);
-            assert!(
-                decode_error_message(&prevalidated).contains("cannot insert"),
-                "prevalidated bulk must enforce the role floor"
-            );
+            assert!(decode_error_message(&prevalidated).contains("cannot insert"));
         });
 
         match runtime.scan_collection("role_protected", None, 10) {
             Ok(page) => assert!(page.items.is_empty()),
             Err(crate::RedDBError::NotFound(_)) => {}
-            Err(error) => panic!("unexpected scan error: {error}"),
+            Err(error) => panic!("{error}"),
         }
     }
 
@@ -1945,10 +1918,7 @@ mod tests {
         let response = crate::runtime::mvcc::with_snapshot_bundle(&reader, || {
             handle_stream_commit(&runtime, &mut session)
         });
-        assert!(
-            decode_error_message(&response).contains("cannot insert"),
-            "streaming bulk must enforce the role floor"
-        );
+        assert!(decode_error_message(&response).contains("cannot insert"));
         assert!(runtime
             .exec("SELECT id FROM target")
             .result
@@ -1996,15 +1966,9 @@ mod tests {
     }
 
     fn decode_bulk_ok_count(response: &[u8]) -> u64 {
-        assert_eq!(
-            response.get(4),
-            Some(&MSG_BULK_OK),
-            "expected MSG_BULK_OK, got {:?} (raw: {:?})",
-            response.get(4),
-            response
-        );
+        assert_eq!(response.get(4), Some(&MSG_BULK_OK));
         let body = &response[5..];
-        decode_bulk_ok_count_payload(body).expect("decode MSG_BULK_OK count")
+        decode_bulk_ok_count_payload(body).expect("")
     }
 
     #[test]
@@ -2056,8 +2020,7 @@ mod tests {
         let response = handle_bulk_insert_binary(&runtime, &payload);
         let message = decode_error_message(&response);
         assert!(
-            message.contains("commit_uncertain: ") && message.contains("is stored on this server"),
-            "binary bulk write should identify commit timeout, got {message}"
+            message.contains("commit_uncertain: ") && message.contains("is stored on this server")
         );
         assert!(runtime.cdc_current_lsn() > 0);
 
@@ -2092,8 +2055,7 @@ mod tests {
         let response = handle_bulk_insert_binary_prevalidated(&runtime, &payload);
         let message = decode_error_message(&response);
         assert!(
-            message.contains("commit_uncertain: ") && message.contains("is stored on this server"),
-            "prevalidated bulk write should identify commit timeout, got {message}"
+            message.contains("commit_uncertain: ") && message.contains("is stored on this server")
         );
         assert!(runtime.cdc_current_lsn() > 0);
 

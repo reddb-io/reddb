@@ -119,7 +119,7 @@ fn corpus_dir() -> PathBuf {
 
 fn slt_files(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-        .unwrap_or_else(|e| panic!("read corpus dir {}: {e}", dir.display()))
+        .unwrap_or_else(|e| panic!("{} {e}", dir.display()))
         .filter_map(|entry| entry.ok().map(|e| e.path()))
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("slt"))
         .collect();
@@ -136,21 +136,16 @@ struct Excluded {
 fn standard_sql_corpus_matches_sqlite_oracle() {
     let dir = corpus_dir();
     let files = slt_files(&dir);
-    assert!(
-        !files.is_empty(),
-        "no .slt corpus files found under {}",
-        dir.display()
-    );
+    assert!(!files.is_empty());
 
     let mut compared = 0_usize;
     let mut excluded: Vec<Excluded> = Vec::new();
 
     for file in &files {
-        let records: Vec<Record<DefaultColumnType>> = parse_file(file)
-            .unwrap_or_else(|e| panic!("parse corpus {} failed: {e}", file.display()));
+        let records: Vec<Record<DefaultColumnType>> =
+            parse_file(file).unwrap_or_else(|e| panic!("{} {e}", file.display()));
         let runtime = persistent_test_runtime("surface-rql-sqlite-equivalence");
-        let sqlite = SqliteConnection::open_in_memory()
-            .expect("open in-memory SQLite oracle for differential conformance");
+        let sqlite = SqliteConnection::open_in_memory().expect("");
 
         let display = file
             .file_name()
@@ -164,14 +159,14 @@ fn standard_sql_corpus_matches_sqlite_oracle() {
                     sql, conditions, ..
                 } => {
                     if !skipped_for(&conditions, REDDB_LABEL) {
-                        runtime.execute_query(&sql).unwrap_or_else(|err| {
-                            panic!("{display}: reddb setup failed for `{sql}`: {err:?}")
-                        });
+                        runtime
+                            .execute_query(&sql)
+                            .unwrap_or_else(|err| panic!("{display} {sql} {err:?}"));
                     }
                     if !skipped_for(&conditions, "SQLite") {
-                        sqlite.execute_batch(&sql).unwrap_or_else(|err| {
-                            panic!("{display}: sqlite setup failed for `{sql}`: {err}")
-                        });
+                        sqlite
+                            .execute_batch(&sql)
+                            .unwrap_or_else(|err| panic!("{display} {sql} {err}"));
                     }
                 }
                 Record::Query {
@@ -195,23 +190,15 @@ fn standard_sql_corpus_matches_sqlite_oracle() {
 
                     let reddb = match reddb_rows(&runtime, &sql) {
                         Ok(Some(rows)) => apply_sort(rows, sort_mode),
-                        Ok(None) => panic!("{display}: `{sql}` is not a SELECT on reddb"),
+                        Ok(None) => panic!("{display} {sql}"),
                         Err(err) => panic!("{display}: `{sql}` -> {err}"),
                     };
 
-                    let oracle = sqlite_rows(&sqlite, &sql).unwrap_or_else(|err| {
-                        panic!("{display}: sqlite query failed for `{sql}`: {err}")
-                    });
+                    let oracle = sqlite_rows(&sqlite, &sql)
+                        .unwrap_or_else(|err| panic!("{display} {sql} {err}"));
                     let oracle = apply_sort(oracle, sort_mode);
 
-                    assert!(
-                        reddb == oracle,
-                        "differential conformance divergence in {display}\n  query: {sql}\n  \
-                         reddb : {reddb:?}\n  sqlite: {oracle:?}\n\
-                         If this is an intended RQL-vs-standard-SQL decision, pin it in the \
-                         corpus with `skipif reddb-server` and a reason (see PRD #1098 / #1100); \
-                         otherwise it is a real regression."
-                    );
+                    assert!(reddb == oracle);
                     compared += 1;
                 }
                 _ => {}
@@ -219,10 +206,7 @@ fn standard_sql_corpus_matches_sqlite_oracle() {
         }
     }
 
-    assert!(
-        compared > 0,
-        "differential harness compared no queries; the corpus produced no runnable SELECTs"
-    );
+    assert!(compared > 0);
     eprintln!(
         "RQL-vs-SQLite differential conformance: {compared} queries matched the SQLite oracle; \
          {} pinned divergence(s) excluded:",

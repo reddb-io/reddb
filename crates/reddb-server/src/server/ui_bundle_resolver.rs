@@ -375,7 +375,7 @@ mod tests {
         let sha256 = sha256_hex(&tgz);
         let fetcher = FakeFetcher::new(tgz);
 
-        let bundle_dir = resolve_with_pin(dir.path(), &fetcher, "1.0.0", &sha256).expect("resolve");
+        let bundle_dir = resolve_with_pin(dir.path(), &fetcher, "1.0.0", &sha256).expect("");
 
         assert!(bundle_dir.exists());
         assert!(bundle_dir.join("index.html").exists());
@@ -397,8 +397,8 @@ mod tests {
             .expect_err("should reject mismatched checksum");
 
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
-        assert!(err.to_string().contains(wrong_sha256), "{err}");
+        assert!(err.to_string().contains("SHA-256 mismatch"));
+        assert!(err.to_string().contains(wrong_sha256));
     }
 
     #[test]
@@ -410,7 +410,7 @@ mod tests {
         resolve_with_pin(dir.path(), &fetcher, "2.0.0", &sha256).unwrap();
         assert_eq!(fetcher.calls(), 1);
         resolve_with_pin(dir.path(), &fetcher, "2.0.0", &sha256).unwrap();
-        assert_eq!(fetcher.calls(), 1, "cache hit must not call the fetcher");
+        assert_eq!(fetcher.calls(), 1);
     }
 
     #[test]
@@ -427,10 +427,7 @@ mod tests {
         .expect_err("offline should fail");
 
         let msg = err.to_string();
-        assert!(
-            msg.contains("no network"),
-            "error should name the cause: {msg}"
-        );
+        assert!(msg.contains("no network"));
     }
 
     #[test]
@@ -444,11 +441,8 @@ mod tests {
         let sha256 = sha256_hex(&tgz);
         let fetcher = FakeFetcher::new(tgz);
 
-        let bundle_dir = resolve_with_pin(dir.path(), &fetcher, "3.0.0", &sha256).expect("resolve");
-        assert!(
-            bundle_dir.join("index.html").exists(),
-            "index.html should be at bundle root after stripping"
-        );
+        let bundle_dir = resolve_with_pin(dir.path(), &fetcher, "3.0.0", &sha256).expect("");
+        assert!(bundle_dir.join("index.html").exists());
         assert!(bundle_dir.join("app.js").exists());
     }
 
@@ -464,12 +458,12 @@ mod tests {
         let sha256 = sha256_hex(&tgz);
         let fetcher = FakeFetcher::new(tgz);
 
-        let bundle_dir = resolve_with_pin(dir.path(), &fetcher, "4.0.0", &sha256).expect("resolve");
+        let bundle_dir = resolve_with_pin(dir.path(), &fetcher, "4.0.0", &sha256).expect("");
 
         let expected: HashSet<&str> = files.iter().map(|(n, _)| *n).collect();
         for name in &expected {
             let p = bundle_dir.join(name);
-            assert!(p.exists(), "expected {name} at {}", p.display());
+            assert!(p.exists());
         }
     }
 }

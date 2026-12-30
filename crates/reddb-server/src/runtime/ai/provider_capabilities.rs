@@ -353,10 +353,10 @@ mod tests {
     fn openai_compatible_family_uniform() {
         for token in ["groq", "together", "openrouter", "venice", "deepseek"] {
             let c = Capabilities::for_provider(token);
-            assert!(c.supports_citations, "{token} citations");
-            assert!(c.supports_seed, "{token} seed");
-            assert!(c.supports_temperature_zero, "{token} temp0");
-            assert!(c.supports_streaming, "{token} streaming");
+            assert!(c.supports_citations);
+            assert!(c.supports_seed);
+            assert!(c.supports_temperature_zero);
+            assert!(c.supports_streaming);
         }
     }
 
@@ -451,8 +451,7 @@ mod tests {
                 outcome,
                 ModeOutcome::Allowed {
                     effective: Mode::Lenient
-                },
-                "lenient should pass through for {token}"
+                }
             );
             assert!(outcome.warning().is_none());
         }
@@ -485,7 +484,7 @@ mod tests {
                 assert!(warning.detail.contains("huggingface"));
                 assert!(warning.detail.contains("strict"));
             }
-            other => panic!("expected Fallback, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         assert_eq!(outcome.effective(), Mode::Lenient);
         assert!(outcome.warning().is_some());
@@ -501,7 +500,7 @@ mod tests {
                 assert_eq!(warning.kind, ModeWarningKind::ModeFallback);
                 assert!(warning.detail.contains("brand-new-provider"));
             }
-            other => panic!("expected Fallback, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -546,7 +545,7 @@ mod tests {
                 assert_eq!(warning.kind, ModeWarningKind::ModeFallback);
                 assert!(warning.detail.contains("openai"));
             }
-            other => panic!("expected Fallback, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -580,16 +579,10 @@ mod tests {
         ];
         let non_citing = ["ollama", "huggingface", "local"];
         for t in citing {
-            assert!(
-                Capabilities::for_provider(t).supports_citations,
-                "{t} should cite"
-            );
+            assert!(Capabilities::for_provider(t).supports_citations);
         }
         for t in non_citing {
-            assert!(
-                !Capabilities::for_provider(t).supports_citations,
-                "{t} should not cite"
-            );
+            assert!(!Capabilities::for_provider(t).supports_citations);
         }
         assert_eq!(
             Capabilities::for_provider("custom"),
@@ -600,7 +593,7 @@ mod tests {
     #[test]
     fn modality_token_roundtrips_through_parse() {
         for m in Modality::ALL {
-            assert_eq!(Modality::parse(m.token()), Some(m), "{m:?}");
+            assert_eq!(Modality::parse(m.token()), Some(m));
         }
         assert_eq!(Modality::parse("EMBEDDING"), Some(Modality::Embed));
         assert_eq!(Modality::parse("chat"), Some(Modality::Generate));
@@ -627,7 +620,7 @@ mod tests {
     fn openai_serves_every_modality() {
         let c = Modalities::for_provider("openai");
         for m in Modality::ALL {
-            assert!(c.supports(m), "openai should serve {m:?}");
+            assert!(c.supports(m));
         }
     }
 
@@ -682,9 +675,9 @@ mod tests {
         assert_eq!(err.provider, "local");
         assert_eq!(err.modality, Modality::Generate);
         let msg = err.to_string();
-        assert!(msg.contains("local"), "{msg}");
-        assert!(msg.contains("generate"), "{msg}");
-        assert!(msg.contains("all-MiniLM-L6-v2"), "{msg}");
+        assert!(msg.contains("local"));
+        assert!(msg.contains("generate"));
+        assert!(msg.contains("all-MiniLM-L6-v2"));
     }
 
     #[test]

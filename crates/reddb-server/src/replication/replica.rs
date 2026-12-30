@@ -447,7 +447,7 @@ mod tests {
     }
 
     fn open_log(path: &PathBuf) -> AdminIntentLog {
-        AdminIntentLog::open(path).expect("open intent log")
+        AdminIntentLog::open(path).expect("")
     }
 
     #[test]
@@ -471,12 +471,12 @@ mod tests {
                 timeline: reddb_file::TimelineId::initial(),
             },
         )
-        .expect("write marker");
-        let ready = reddb_file::read_rebootstrap_ready_marker(&data_path).expect("read marker");
+        .expect("");
+        let ready = reddb_file::read_rebootstrap_ready_marker(&data_path).expect("");
         assert_eq!(ready.checkpoint_lsn, 7);
         assert_eq!(ready.pending_path, pending_path);
 
-        fs::write(&tmp_path, b"stale tmp").expect("write stale tmp");
+        fs::write(&tmp_path, b"stale tmp").expect("");
         reddb_file::write_rebootstrap_ready_marker(
             &data_path,
             &reddb_file::ReplicaRebootstrapReadyMarker {
@@ -485,9 +485,8 @@ mod tests {
                 timeline: reddb_file::TimelineId(3),
             },
         )
-        .expect("replace marker");
-        let ready =
-            reddb_file::read_rebootstrap_ready_marker(&data_path).expect("read replaced marker");
+        .expect("");
+        let ready = reddb_file::read_rebootstrap_ready_marker(&data_path).expect("");
         assert_eq!(ready.checkpoint_lsn, 8);
         assert_eq!(ready.timeline, reddb_file::TimelineId(3));
 
@@ -523,7 +522,7 @@ mod tests {
         }
         {
             let log2 = open_log(&path);
-            let resume = bootstrapper.scan_for_resume(&log2).expect("should resume");
+            let resume = bootstrapper.scan_for_resume(&log2).expect("");
             assert_eq!(resume.last_applied_lsn, 500);
 
             let mut handle = bootstrapper.begin(&log2, 500, 1000).unwrap();
@@ -556,9 +555,9 @@ mod tests {
         let r2 = b2.scan_for_resume(&log2).map(|r| r.last_applied_lsn);
         let r3 = b3.scan_for_resume(&log2);
 
-        assert_eq!(r1, Some(300), "replica-1 resumes at 300");
-        assert_eq!(r2, Some(700), "replica-2 resumes at 700");
-        assert!(r3.is_none(), "replica-3 has no intent");
+        assert_eq!(r1, Some(300));
+        assert_eq!(r2, Some(700));
+        assert!(r3.is_none());
 
         let _ = std::fs::remove_file(&path);
     }
@@ -577,7 +576,7 @@ mod tests {
         }
         {
             let log2 = open_log(&path);
-            let resume = bootstrapper.scan_for_resume(&log2).expect("should resume");
+            let resume = bootstrapper.scan_for_resume(&log2).expect("");
             assert_eq!(resume.last_applied_lsn, 10);
             assert_eq!(resume.snapshot_token.as_deref(), Some("snapshot-token-10"));
             assert_eq!(resume.snapshot_offset, 4096);
@@ -600,7 +599,7 @@ mod tests {
         }
         {
             let log = open_log(&path);
-            let (resume, mut handle) = bootstrapper.resume(&log).expect("resume handle");
+            let (resume, mut handle) = bootstrapper.resume(&log).expect("");
             assert_eq!(resume.last_applied_lsn, 10);
             assert_eq!(resume.snapshot_token.as_deref(), Some("snapshot-token-10"));
             assert_eq!(resume.snapshot_offset, 4096);
@@ -612,10 +611,7 @@ mod tests {
         }
 
         let log = open_log(&path);
-        assert!(
-            log.list_unfinished().is_empty(),
-            "resumed handle must complete the original dangling intent"
-        );
+        assert!(log.list_unfinished().is_empty());
 
         let _ = std::fs::remove_file(&path);
     }
@@ -631,7 +627,7 @@ mod tests {
         }
 
         let log2 = open_log(&path);
-        assert_eq!(log2.list_unfinished().len(), 0, "aborted is terminal");
+        assert_eq!(log2.list_unfinished().len(), 0);
 
         let _ = std::fs::remove_file(&path);
     }
@@ -648,7 +644,7 @@ mod tests {
         handle.complete(1000, 300).unwrap();
 
         let log2 = open_log(&path);
-        assert_eq!(log2.list_unfinished().len(), 0, "completed is terminal");
+        assert_eq!(log2.list_unfinished().len(), 0);
 
         let _ = std::fs::remove_file(&path);
     }
@@ -663,7 +659,7 @@ mod tests {
 
         let log2 = open_log(&path);
         let resume = bootstrapper.scan_for_resume(&log2);
-        assert!(resume.is_none(), "no checkpoint → no resume point");
+        assert!(resume.is_none());
 
         let _ = std::fs::remove_file(&path);
     }

@@ -43,19 +43,16 @@ fn check_in_any_order(runtime: &RedDBRuntime, sql: &str) -> usize {
 
 fn compare(runtime: &RedDBRuntime, sql: &str, uses_index: Option<bool>, any_order: bool) -> usize {
     let (mut expected, none) = answer(runtime, sql, true);
-    assert_eq!(none, 0, "{sql}");
+    assert_eq!(none, 0);
     let (mut actual, reads) = answer(runtime, sql, false);
     if any_order {
         for (_, rows) in [&mut expected, &mut actual].into_iter().flatten() {
             rows.sort();
         }
     }
-    assert!(
-        actual == expected,
-        "{sql}\nthrough the index: {actual:?}\nbefore: {expected:?}"
-    );
+    assert!(actual == expected);
     if let Some(uses_index) = uses_index {
-        assert_eq!(reads > 0, uses_index, "{sql}: {reads} reads, {actual:?}");
+        assert_eq!(reads > 0, uses_index);
     }
     actual.map_or(0, |(_, rows)| rows.len())
 }
@@ -75,7 +72,7 @@ fn insert(runtime: &RedDBRuntime, into: &str, rows: impl Iterator<Item = String>
 }
 
 fn shop() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE customers (id INT PRIMARY KEY, name TEXT, region TEXT, note TEXT, big BIGINT)",
         "CREATE TABLE orders (id INT PRIMARY KEY, customer INT, big BIGINT, code TEXT, total INT, note TEXT)",
@@ -274,7 +271,7 @@ fn changed_rows_are_found() {
     run(&runtime, "UPDATE orders SET total = 1 WHERE id = 17");
     run(&runtime, "DELETE FROM orders WHERE id = 900");
     let after = check_in_any_order(&runtime, &sql);
-    assert!(after >= before, "{before} {after}");
+    assert!(after >= before);
     for id in [5, 17, 3000] {
         check_in_any_order(&runtime, &format!("{ONE} WHERE o.id = {id}"));
     }
@@ -299,25 +296,21 @@ fn a_transaction_sees_its_own_changes_and_others_do_not() {
         ] {
             run(&runtime, change);
         }
-        assert_eq!(check_in_any_order(&runtime, &sql), before + 2, "{end}");
-        assert_eq!(check_in_any_order(&runtime, left), before_left + 2, "{end}");
+        assert_eq!(check_in_any_order(&runtime, &sql), before + 2);
+        assert_eq!(check_in_any_order(&runtime, left), before_left + 2);
         run(&runtime, "DELETE FROM orders WHERE id = 9001");
-        assert_eq!(check_in_any_order(&runtime, &sql), before + 1, "{end}");
+        assert_eq!(check_in_any_order(&runtime, &sql), before + 1);
 
         set_current_connection_id(902);
-        assert_eq!(check_in_any_order(&runtime, &sql), before, "{end}");
-        assert_eq!(check_in_any_order(&runtime, left), before_left, "{end}");
+        assert_eq!(check_in_any_order(&runtime, &sql), before);
+        assert_eq!(check_in_any_order(&runtime, left), before_left);
 
         set_current_connection_id(901);
         run(&runtime, end);
         clear_current_connection_id();
         let stays = usize::from(end == "COMMIT");
-        assert_eq!(check_in_any_order(&runtime, &sql), before + stays, "{end}");
-        assert_eq!(
-            check_in_any_order(&runtime, left),
-            before_left + stays,
-            "{end}"
-        );
+        assert_eq!(check_in_any_order(&runtime, &sql), before + stays);
+        assert_eq!(check_in_any_order(&runtime, left), before_left + stays);
     }
 }
 
@@ -385,7 +378,7 @@ fn row_policies_and_masks_hold() {
     );
     for (customer, rows) in [(22, seen + 1), (14, 0)] {
         let sql = format!("{ONE} WHERE c.id = {customer}");
-        assert_eq!(check_in_any_order(&runtime, &sql), rows, "{sql}");
+        assert_eq!(check_in_any_order(&runtime, &sql), rows);
     }
     run(&runtime, "ROLLBACK");
     clear_current_connection_id();
@@ -408,17 +401,14 @@ fn row_policies_and_masks_hold() {
     let (masked, reads) = answer(&runtime, sql, false);
     let same = answer(&runtime, sql, true).0;
     clear_current_auth_identity();
-    assert_eq!(reads, 0, "{masked:?}");
-    assert!(masked == same, "{masked:?} {same:?}");
-    assert!(
-        !format!("{masked:?}").contains("ann@example.com"),
-        "{masked:?}"
-    );
+    assert_eq!(reads, 0);
+    assert!(masked == same);
+    assert!(!format!("{masked:?}").contains("ann@example.com"));
 }
 
 #[test]
 fn a_tenant_sees_its_own_rows_only() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE buyers (id INT PRIMARY KEY, org TEXT, name TEXT) TENANT BY (org)",
         "CREATE TABLE bills (id INT PRIMARY KEY, buyer INT, org TEXT) TENANT BY (org)",

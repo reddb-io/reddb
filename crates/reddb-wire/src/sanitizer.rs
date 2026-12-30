@@ -367,7 +367,7 @@ mod tests {
     fn tainted_is_not_display() {
         let t = Tainted::from("alice\nbob");
         let dbg = format!("{:?}", t);
-        assert!(dbg.contains("\\n"), "Debug must escape control bytes");
+        assert!(dbg.contains("\\n"));
     }
 
     #[test]
@@ -379,7 +379,7 @@ mod tests {
                 let h = endpoint.escape_for(Boundary::HttpHeader).unwrap();
                 assert!(!h.as_str().contains('\n'));
             }
-            other => panic!("unexpected variant: {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
 
@@ -392,7 +392,7 @@ mod tests {
                 assert_eq!(port, 9999);
                 assert!(tls);
             }
-            other => panic!("unexpected variant: {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
 

@@ -490,9 +490,7 @@ mod tests {
         };
 
         publish_backup_head(&backend, &head_key, &head).unwrap();
-        let loaded = load_backup_head(&backend, &head_key)
-            .unwrap()
-            .expect("head");
+        let loaded = load_backup_head(&backend, &head_key).unwrap().expect("");
         assert_eq!(loaded, head);
     }
 
@@ -523,7 +521,7 @@ mod tests {
         publish_snapshot_manifest(&backend, &manifest).unwrap();
         let loaded = load_snapshot_manifest(&backend, &manifest.snapshot_key)
             .unwrap()
-            .expect("manifest");
+            .expect("");
         assert_eq!(loaded, manifest);
     }
 
@@ -552,7 +550,7 @@ mod tests {
         let meta =
             archive_change_records(&backend, &prefix, &[(record.lsn, record.encode())], None)
                 .unwrap()
-                .expect("meta");
+                .expect("");
         let loaded = load_archived_change_records(&backend, &meta.key).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].lsn, 7);
@@ -582,12 +580,12 @@ mod tests {
         let meta =
             archive_change_records(&backend, &prefix, &[(record.lsn, record.encode())], None)
                 .unwrap()
-                .expect("meta");
-        assert!(meta.sha256.is_some(), "WalSegmentMeta should carry sha256");
+                .expect("");
+        assert!(meta.sha256.is_some());
 
         let sidecar = load_wal_segment_manifest(&backend, &meta.key)
             .unwrap()
-            .expect("sidecar");
+            .expect("");
         assert_eq!(sidecar.key, meta.key);
         assert_eq!(sidecar.lsn_start, meta.lsn_start);
         assert_eq!(sidecar.lsn_end, meta.lsn_end);
@@ -595,7 +593,7 @@ mod tests {
 
         let (_records, computed) =
             load_archived_change_records_with_sha256(&backend, &meta.key).unwrap();
-        assert_eq!(computed, meta.sha256, "computed sha must match sidecar");
+        assert_eq!(computed, meta.sha256);
     }
 
     #[test]
@@ -633,15 +631,9 @@ mod tests {
         assert_eq!(parsed.latest_lsn, 250);
         assert_eq!(parsed.wal_segments[0].prev_hash.as_deref(), Some("9f8b"));
         let wal_wire = String::from_utf8(json.clone()).unwrap();
-        assert!(
-            wal_wire.contains("\"prev_hash\":\"sha256:9f8b\""),
-            "wire form must include sha256: prefix on prev_hash; got: {wal_wire}"
-        );
+        assert!(wal_wire.contains("\"prev_hash\":\"sha256:9f8b\""));
         let body = String::from_utf8(json).unwrap();
-        assert!(
-            body.contains("\"sha256:9f8b\""),
-            "wire form must include sha256: prefix"
-        );
+        assert!(body.contains("\"sha256:9f8b\""));
         assert_eq!(parsed.snapshots[0].checksum.as_deref(), Some("9f8b"));
     }
 
@@ -657,9 +649,7 @@ mod tests {
         let backend = LocalBackend;
         let manifest = UnifiedManifest::new(vec![], vec![]);
         publish_unified_manifest(&backend, &prefix, &manifest).unwrap();
-        let loaded = load_unified_manifest(&backend, &prefix)
-            .unwrap()
-            .expect("manifest");
+        let loaded = load_unified_manifest(&backend, &prefix).unwrap().expect("");
         assert_eq!(loaded.version, "1.0");
         assert_eq!(loaded.latest_lsn, 0);
     }
@@ -690,7 +680,7 @@ mod tests {
         let r1 = mk(10);
         let m1 = archive_change_records(&backend, &prefix, &[(r1.lsn, r1.encode())], None)
             .unwrap()
-            .expect("seg 1");
+            .expect("");
         let r2 = mk(11);
         let m2 = archive_change_records(
             &backend,
@@ -699,7 +689,7 @@ mod tests {
             m1.sha256.clone(),
         )
         .unwrap()
-        .expect("seg 2");
+        .expect("");
         let r3 = mk(12);
         let m3 = archive_change_records(
             &backend,
@@ -708,7 +698,7 @@ mod tests {
             m2.sha256.clone(),
         )
         .unwrap()
-        .expect("seg 3");
+        .expect("");
 
         let s1 = load_wal_segment_manifest(&backend, &m1.key)
             .unwrap()
@@ -719,9 +709,9 @@ mod tests {
         let s3 = load_wal_segment_manifest(&backend, &m3.key)
             .unwrap()
             .unwrap();
-        assert!(s1.prev_hash.is_none(), "first segment has no prev_hash");
-        assert_eq!(s2.prev_hash, m1.sha256, "seg 2 links to seg 1 sha256");
-        assert_eq!(s3.prev_hash, m2.sha256, "seg 3 links to seg 2 sha256");
+        assert!(s1.prev_hash.is_none());
+        assert_eq!(s2.prev_hash, m1.sha256);
+        assert_eq!(s3.prev_hash, m2.sha256);
     }
 
     #[test]

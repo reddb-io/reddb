@@ -404,7 +404,7 @@ async fn heartbeats_that_were_held_back_give_no_lease() {
     while cluster.owner_known_to(2) == before && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(cluster.owner_known_to(2), cluster.owner(), "none arrived");
+    assert_eq!(cluster.owner_known_to(2), cluster.owner());
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!cluster.sups[2].has_valid_cluster_lease());
 

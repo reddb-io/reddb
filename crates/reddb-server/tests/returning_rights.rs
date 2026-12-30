@@ -60,7 +60,7 @@ struct Caller {
 }
 
 async fn start() -> (RedDBRuntime, Caller, Caller) {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in SETUP {
         runtime.execute_query(sql).expect(sql);
     }
@@ -74,7 +74,7 @@ async fn start() -> (RedDBRuntime, Caller, Caller) {
         ("clerk", r#""select","insert","update","delete""#),
         ("blind", r#""insert","update","delete""#),
     ] {
-        users.create_user(user, "p", Role::Write).expect("user");
+        users.create_user(user, "p", Role::Write).expect("");
         let policy = format!(
             r#"{{"id":"{user}","version":1,"statements":[
                 {{"effect":"allow","actions":["select"],
@@ -82,19 +82,19 @@ async fn start() -> (RedDBRuntime, Caller, Caller) {
                 {{"effect":"allow","actions":[{actions}],"resources":[{everything}]}}]}}"#
         );
         users
-            .put_policy(Policy::from_json_str(&policy).expect("policy"))
-            .expect("store the policy");
+            .put_policy(Policy::from_json_str(&policy).expect(""))
+            .expect("");
         users
             .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
-            .expect("attach the policy");
+            .expect("");
     }
     users.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     runtime.set_auth_store(Arc::clone(&users));
 
-    let listener = || std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+    let listener = || std::net::TcpListener::bind("127.0.0.1:0").expect("");
     let (http, grpc) = (listener(), listener());
-    let http_address = http.local_addr().expect("address");
-    let grpc_address = grpc.local_addr().expect("address");
+    let http_address = http.local_addr().expect("");
+    let grpc_address = grpc.local_addr().expect("");
     RedDBServer::new(runtime.clone())
         .with_auth(Arc::clone(&users))
         .serve_in_background_on(http);
@@ -106,14 +106,14 @@ async fn start() -> (RedDBRuntime, Caller, Caller) {
     tokio::spawn(async move {
         let _ = served.serve_on(grpc).await;
     });
-    let postgres = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-    let postgres_address = postgres.local_addr().expect("address");
+    let postgres = TcpListener::bind("127.0.0.1:0").await.expect("");
+    let postgres_address = postgres.local_addr().expect("");
     let served = Arc::new(runtime.clone());
     tokio::spawn(async move {
         let _ = start_pg_wire_listener_on(postgres, PgWireConfig::default(), served).await;
     });
-    let redwire = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-    let redwire_address = redwire.local_addr().expect("address");
+    let redwire = TcpListener::bind("127.0.0.1:0").await.expect("");
+    let redwire_address = redwire.local_addr().expect("");
     let served = Arc::new(runtime.clone());
     tokio::spawn(async move {
         let _ = start_redwire_listener_on(redwire, served).await;
@@ -121,7 +121,7 @@ async fn start() -> (RedDBRuntime, Caller, Caller) {
 
     let mut callers = Vec::new();
     for user in ["clerk", "blind"] {
-        let token = users.authenticate(user, "p").expect("login").token;
+        let token = users.authenticate(user, "p").expect("").token;
         callers.push(Caller {
             http: http_address,
             grpc: grpc_address,
@@ -130,17 +130,17 @@ async fn start() -> (RedDBRuntime, Caller, Caller) {
             token,
         });
     }
-    let blind = callers.pop().expect("blind");
-    (runtime, callers.pop().expect("clerk"), blind)
+    let blind = callers.pop().expect("");
+    (runtime, callers.pop().expect(""), blind)
 }
 
 async fn postgres_login(address: SocketAddr, user: &str) -> TcpStream {
-    let mut stream = TcpStream::connect(address).await.expect("connect");
+    let mut stream = TcpStream::connect(address).await.expect("");
     let mut startup = (3u32 << 16).to_be_bytes().to_vec();
     startup.extend_from_slice(format!("user\0{user}\0database\0reddb\0\0").as_bytes());
     let length = (startup.len() as u32 + 4).to_be_bytes();
-    stream.write_all(&length).await.expect("startup");
-    stream.write_all(&startup).await.expect("startup");
+    stream.write_all(&length).await.expect("");
+    stream.write_all(&startup).await.expect("");
     loop {
         match postgres_read(&mut stream).await {
             (b'R', body) if body == 3u32.to_be_bytes() => {
@@ -157,31 +157,31 @@ async fn postgres_send(stream: &mut TcpStream, tag: u8, body: &[u8]) {
     let mut frame = vec![tag];
     frame.extend_from_slice(&(body.len() as u32 + 4).to_be_bytes());
     frame.extend_from_slice(body);
-    stream.write_all(&frame).await.expect("send");
+    stream.write_all(&frame).await.expect("");
 }
 
 async fn postgres_read(stream: &mut TcpStream) -> (u8, Vec<u8>) {
-    let tag = stream.read_u8().await.expect("answer");
-    let length = stream.read_u32().await.expect("answer") as usize;
+    let tag = stream.read_u8().await.expect("");
+    let length = stream.read_u32().await.expect("") as usize;
     let mut body = vec![0; length - 4];
-    stream.read_exact(&mut body).await.expect("answer");
+    stream.read_exact(&mut body).await.expect("");
     (tag, body)
 }
 
 async fn redwire_ask(stream: &mut TcpStream, frame: Frame) -> Frame {
-    write_frame_async(stream, &frame).await.expect("send");
-    read_frame_async(stream).await.expect("answer")
+    write_frame_async(stream, &frame).await.expect("");
+    read_frame_async(stream).await.expect("")
 }
 
 async fn redwire_login(address: SocketAddr, token: &str) -> TcpStream {
-    let mut stream = TcpStream::connect(address).await.expect("connect");
+    let mut stream = TcpStream::connect(address).await.expect("");
     let version = [REDWIRE_MAGIC, MAX_KNOWN_MINOR_VERSION];
-    stream.write_all(&version).await.expect("version");
-    let hello = build_client_hello_frame(1, ["bearer"], 0, Some("returning")).expect("hello");
+    stream.write_all(&version).await.expect("");
+    let hello = build_client_hello_frame(1, ["bearer"], 0, Some("returning")).expect("");
     let answer = redwire_ask(&mut stream, hello).await;
     assert_eq!(answer.kind, MessageKind::HelloAck);
     let login = build_auth_response_bearer_payload(token);
-    let login = build_auth_response_frame(2, login).expect("login");
+    let login = build_auth_response_frame(2, login).expect("");
     let answer = redwire_ask(&mut stream, login).await;
     assert_eq!(answer.kind, MessageKind::AuthOk);
     stream
@@ -190,7 +190,7 @@ async fn redwire_login(address: SocketAddr, token: &str) -> TcpStream {
 impl Caller {
     async fn over_http(&self, sql: &str) -> Answer {
         let body = serde_json::json!({ "query": sql }).to_string();
-        let mut stream = TcpStream::connect(self.http).await.expect("connect");
+        let mut stream = TcpStream::connect(self.http).await.expect("");
         let request = format!(
             "POST /query HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
              Authorization: Bearer {}\r\nContent-Type: application/json\r\n\
@@ -198,9 +198,9 @@ impl Caller {
             self.token,
             body.len()
         );
-        stream.write_all(request.as_bytes()).await.expect("send");
+        stream.write_all(request.as_bytes()).await.expect("");
         let mut answer = Vec::new();
-        stream.read_to_end(&mut answer).await.expect("answer");
+        stream.read_to_end(&mut answer).await.expect("");
         let answer = String::from_utf8_lossy(&answer).to_string();
         if answer.starts_with("HTTP/1.1 200") {
             Ok(answer)
@@ -212,7 +212,7 @@ impl Caller {
     async fn over_grpc(&self, sql: &str) -> Answer {
         let mut client = RedDbClient::connect(format!("http://{}", self.grpc))
             .await
-            .expect("connect");
+            .expect("");
         let mut request = tonic::Request::new(QueryRequest {
             query: sql.to_string(),
             entity_types: vec![],
@@ -221,7 +221,7 @@ impl Caller {
         });
         request.metadata_mut().insert(
             "authorization",
-            format!("Bearer {}", self.token).parse().expect("header"),
+            format!("Bearer {}", self.token).parse().expect(""),
         );
         let reply = client.query(request).await;
         reply
@@ -250,8 +250,8 @@ impl Caller {
     }
 
     async fn over_redwire(&mut self, sql: &str) -> Answer {
-        let query = encode_query_with_params(sql, &[]).expect("query");
-        let frame = build_query_with_params_frame(3, query).expect("query");
+        let query = encode_query_with_params(sql, &[]).expect("");
+        let frame = build_query_with_params_frame(3, query).expect("");
         let answer = redwire_ask(&mut self.redwire, frame).await;
         let text = String::from_utf8_lossy(&answer.payload).to_string();
         if answer.kind == MessageKind::Error {
@@ -293,10 +293,10 @@ async fn a_write_returns_nothing_without_the_right_to_read() {
     for sql in WRITES.iter().chain(CONFLICTS).chain(&deletes) {
         for (over, answer) in blind.everywhere(sql).await {
             let error = answer.expect_err(&format!("{over}: {sql}"));
-            assert!(!error.contains("s3cr3t"), "{over}: {sql}: {error}");
+            assert!(!error.contains("s3cr3t"));
         }
     }
-    assert_eq!(unchanged(&runtime), 3, "a refused write changed a row");
+    assert_eq!(unchanged(&runtime), 3);
     for sql in [
         "UPDATE jobs SET word = 'b' RETURNING *",
         "DELETE FROM jobs RETURNING *",
@@ -305,7 +305,7 @@ async fn a_write_returns_nothing_without_the_right_to_read() {
     ] {
         for (over, answer) in blind.everywhere(sql).await {
             let shown = answer.unwrap_or_else(|error| error);
-            assert!(!shown.contains("s3cr3t"), "{over}: {sql}: {shown}");
+            assert!(!shown.contains("s3cr3t"));
         }
     }
     for sql in [
@@ -314,7 +314,7 @@ async fn a_write_returns_nothing_without_the_right_to_read() {
         "UPDATE web NODES SET word = 'd' WHERE n = 1",
     ] {
         for (over, answer) in blind.everywhere(sql).await {
-            assert!(answer.is_ok(), "{over}: {sql}: {answer:?}");
+            assert!(answer.is_ok());
         }
     }
     assert_eq!(unchanged(&runtime), 0);
@@ -326,7 +326,7 @@ async fn a_user_who_may_read_gets_the_same_answer_as_before() {
     for sql in WRITES {
         for (over, answer) in clerk.everywhere(sql).await {
             let shown = answer.unwrap_or_else(|error| panic!("{over}: {sql}: {error}"));
-            assert!(shown.contains("s3cr3t"), "{over}: {sql}: {shown}");
+            assert!(shown.contains("s3cr3t"));
         }
     }
 }
@@ -352,17 +352,17 @@ async fn masks_and_row_policies_hold_for_returned_rows() {
     ] {
         for (over, answer) in clerk.everywhere(sql).await {
             let shown = answer.unwrap_or_else(|error| panic!("{over}: {sql}: {error}"));
-            assert!(shown.contains(seen), "{over}: {sql}: {shown}");
-            assert!(!shown.contains("s3cr3t"), "{over}: {sql}: {shown}");
-            assert!(!shown.contains("boss"), "{over}: {sql}: {shown}");
+            assert!(shown.contains(seen));
+            assert!(!shown.contains("s3cr3t"));
+            assert!(!shown.contains("boss"));
         }
     }
     let stored = "SELECT id FROM card WHERE pin = 's3cr3t'";
     let stored = runtime.execute_query(stored).expect(stored);
-    assert_eq!(stored.result.records.len(), 1, "the value is kept");
+    assert_eq!(stored.result.records.len(), 1);
     let open = "ALTER TABLE letters DISABLE ROW LEVEL SECURITY";
     runtime.execute_query(open).expect(open);
     let kept = "SELECT id FROM letters WHERE phrase = 's3cr3t'";
     let kept = runtime.execute_query(kept).expect(kept);
-    assert_eq!(kept.result.records.len(), 1, "the hidden letter is changed");
+    assert_eq!(kept.result.records.len(), 1);
 }

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 #[test]
 fn an_index_that_a_lookup_took_last_does_not_change_under_it() {
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = tempfile::tempdir().expect("");
     let mut runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(directory.path().join("late.rdb"))
             .with_memory_budget(256 * 1024 * 1024)
@@ -12,7 +12,7 @@ fn an_index_that_a_lookup_took_last_does_not_change_under_it() {
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
             .with_auto_checkpoint(0),
     )
-    .expect("open store");
+    .expect("");
     runtime.stop_background_tasks_for_test();
     let sql = |sql: &str| runtime.exec(sql).result.records;
     sql("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER)");
@@ -24,7 +24,7 @@ fn an_index_that_a_lookup_took_last_does_not_change_under_it() {
             .join(",");
         sql(&format!("INSERT INTO scores (id, score) VALUES {rows}"));
     }
-    runtime.checkpoint().expect("first checkpoint");
+    runtime.checkpoint().expect("");
     sql("UPDATE scores SET score = score + 100 WHERE id < 100");
     let trees: Vec<_> = runtime.db().store().key_indices.read()["scores"]
         .secondary
@@ -37,42 +37,36 @@ fn an_index_that_a_lookup_took_last_does_not_change_under_it() {
         move || {
             let (took, waiting) = mpsc::channel();
             let reader = std::thread::spawn(move || {
-                let trees: Vec<_> = trees
-                    .iter()
-                    .map(|tree| tree.upgrade().expect("a published index"))
-                    .collect();
+                let trees: Vec<_> = trees.iter().map(|tree| tree.upgrade().expect("")).collect();
                 let entries = || {
                     let mut entries = Vec::new();
                     for tree in &trees {
-                        let mut cursor = tree.cursor_first().expect("cursor");
-                        while let Some((key, _)) = cursor.next().expect("an entry") {
+                        let mut cursor = tree.cursor_first().expect("");
+                        while let Some((key, _)) = cursor.next().expect("") {
                             entries.push(key);
                         }
                     }
                     entries
                 };
                 let first = entries();
-                took.send(()).expect("the checkpoint waits");
+                took.send(()).expect("");
                 std::thread::sleep(Duration::from_millis(500));
                 first == entries()
             });
-            waiting.recv().expect("the lookup has the trees");
-            *lookup.lock().expect("lookup") = Some(reader);
+            waiting.recv().expect("");
+            *lookup.lock().expect("") = Some(reader);
         }
     };
     super::checkpoint_cold_append::BEFORE_THE_TREES_CHANGE.set(Some(("scores", Box::new(hook))));
-    runtime.checkpoint().expect("checkpoint beside a lookup");
-    let reader = lookup.lock().expect("lookup").take().expect("a delta");
-    assert!(
-        reader.join().expect("lookup"),
-        "an index changed under its reader"
-    );
+    runtime.checkpoint().expect("");
+    let reader = lookup.lock().expect("").take().expect("");
+    assert!(reader.join().expect(""));
     for turn in 0..2 {
         for (score, rows) in [(103, 14), (3, 843)] {
             let found = sql(&format!("SELECT id FROM scores WHERE score = {score}"));
-            assert_eq!(found.len(), rows, "turn {turn}: rows with score {score}");
+            assert_eq!(found.len(), rows);
         }
-        runtime.checkpoint().expect("checkpoint without a reader");
+        runtime.checkpoint().expect("");
     }
-    runtime.graceful_shutdown(false).expect("shutdown");
+    runtime.graceful_shutdown(false).expect("");
 }

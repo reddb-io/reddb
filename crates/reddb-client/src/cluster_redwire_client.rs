@@ -511,8 +511,8 @@ mod tests {
         use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr").to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+        let addr = listener.local_addr().expect("").to_string();
         let queries = Arc::new(AtomicUsize::new(0));
         let recorded = Arc::clone(&queries);
         tokio::spawn(async move {
@@ -573,7 +573,7 @@ mod tests {
         client
             .cache
             .write()
-            .expect("lock")
+            .expect("")
             .apply_topology_ranges(vec![ClusterRangeRoute {
                 collection: "orders".to_string(),
                 range_id: 1,
@@ -596,16 +596,8 @@ mod tests {
             .await
             .expect_err("MOVED reason=transaction must be terminal");
         assert_eq!(err.code, ErrorCode::Protocol);
-        assert!(
-            err.message.contains("transaction"),
-            "unexpected error message: {}",
-            err.message
-        );
+        assert!(err.message.contains("transaction"));
         assert_eq!(owner1_queries.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            owner2_queries.load(Ordering::SeqCst),
-            0,
-            "MOVED reason=transaction must NEVER auto-retry on owner2"
-        );
+        assert_eq!(owner2_queries.load(Ordering::SeqCst), 0);
     }
 }

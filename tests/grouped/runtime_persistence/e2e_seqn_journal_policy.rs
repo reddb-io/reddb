@@ -27,17 +27,17 @@ fn reset_policy() {
 fn sidecar_options(path: &Path) -> RedDBOptions {
     RedDBOptions::persistent(path)
         .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
-        .expect("production HA profile")
+        .expect("")
 }
 
 fn run_a_few_saves(path: &Path, table: &str, n: usize) -> PhysicalMetadataFile {
-    let rt = RedDBRuntime::with_options(sidecar_options(path)).expect("persistent runtime opens");
+    let rt = RedDBRuntime::with_options(sidecar_options(path)).expect("");
     rt.exec(&format!("CREATE TABLE {table} (name TEXT)"));
     for i in 0..n {
         rt.exec(&format!("INSERT INTO {table} (name) VALUES ('row-{i}')"));
-        rt.checkpoint().expect("flush");
+        rt.checkpoint().expect("");
     }
-    rt.db().physical_metadata().expect("internal metadata")
+    rt.db().physical_metadata().expect("")
 }
 
 #[test]
@@ -49,16 +49,10 @@ fn journal_absent_by_default_outside_max_tier() {
 
     run_a_few_saves(&path, "seqn_off", 3);
 
-    let journals = PhysicalMetadataFile::journal_paths_for_data_path(&path).expect("list journals");
-    assert!(
-        journals.is_empty(),
-        "seq-N journal must be absent when policy is off: {journals:?}",
-    );
+    let journals = PhysicalMetadataFile::journal_paths_for_data_path(&path).expect("");
+    assert!(journals.is_empty());
     let binary = PhysicalMetadataFile::metadata_binary_path_for(&path);
-    assert!(
-        !binary.exists(),
-        "runtime metadata must stay inside the database"
-    );
+    assert!(!binary.exists());
 }
 
 #[test]
@@ -75,11 +69,8 @@ fn legacy_journal_opt_in_does_not_enable_runtime_sidecars() {
 
     run_a_few_saves(&path, "seqn_on", 10);
 
-    let journals = PhysicalMetadataFile::journal_paths_for_data_path(&path).expect("list journals");
-    assert!(
-        journals.is_empty(),
-        "legacy opt-in must not publish runtime journals"
-    );
+    let journals = PhysicalMetadataFile::journal_paths_for_data_path(&path).expect("");
+    assert!(journals.is_empty());
 
     reset_policy();
 }
@@ -93,32 +84,19 @@ fn recovery_handles_present_absent_and_corrupt_binary() {
     {
         let path = persistent_path("seqn_present");
         let metadata = run_a_few_saves(&path, "present", 3);
-        metadata
-            .save_for_data_path(&path)
-            .expect("explicit legacy fixture");
-        metadata
-            .save_for_data_path(&path)
-            .expect("journal the previous legacy generation");
-        let (_, source) = PhysicalMetadataFile::load_for_data_path_with_source(&path)
-            .expect("present binary loads");
+        metadata.save_for_data_path(&path).expect("");
+        metadata.save_for_data_path(&path).expect("");
+        let (_, source) = PhysicalMetadataFile::load_for_data_path_with_source(&path).expect("");
         assert_eq!(source.as_str(), "binary");
 
         let binary = PhysicalMetadataFile::metadata_binary_path_for(&path);
-        std::fs::write(&binary, b"not-valid-metadata-bytes").expect("corrupt binary");
-        let (_, source) = PhysicalMetadataFile::load_for_data_path_with_source(&path)
-            .expect("corrupt binary heals from journal");
-        assert_eq!(
-            source.as_str(),
-            "binary_journal",
-            "corrupt binary must heal from seq-N journal entry",
-        );
+        std::fs::write(&binary, b"not-valid-metadata-bytes").expect("");
+        let (_, source) = PhysicalMetadataFile::load_for_data_path_with_source(&path).expect("");
+        assert_eq!(source.as_str(), "binary_journal");
     }
     let path = persistent_path("seqn_absent");
     let result = PhysicalMetadataFile::load_for_data_path_with_source(&path);
-    assert!(
-        result.is_err(),
-        "absent metadata must surface a load error: {result:?}",
-    );
+    assert!(result.is_err());
 
     reset_policy();
 }

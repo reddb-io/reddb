@@ -546,20 +546,20 @@ mod tests {
             frames.len() as u64,
             &payload,
         )
-        .expect("encode segment")
+        .expect("")
     }
 
     #[test]
     fn segment_round_trips_and_links_previous_digest() {
         let (first, first_sha) = segment(1, &[b"alpha", b"beta"], None);
         let (second, _) = segment(3, &[b"gamma"], Some(first_sha));
-        let decoded_first = decode_serverless_wal_segment(&first).expect("decode first");
+        let decoded_first = decode_serverless_wal_segment(&first).expect("");
         assert_eq!(
             decoded_first.frames,
             vec![b"alpha".to_vec(), b"beta".to_vec()]
         );
         assert_eq!(decoded_first.sha256, first_sha);
-        let decoded_second = decode_serverless_wal_segment(&second).expect("decode second");
+        let decoded_second = decode_serverless_wal_segment(&second).expect("");
         assert_eq!(decoded_second.header.prev_sha256, Some(first_sha));
         assert_eq!(decoded_second.header.first_lsn, 3);
     }
@@ -570,7 +570,7 @@ mod tests {
         let middle = bytes.len() / 2;
         bytes[middle] ^= 0x40;
         let err = decode_serverless_wal_segment(&bytes).expect_err("corruption detected");
-        assert!(err.to_string().contains("checksum"), "{err}");
+        assert!(err.to_string().contains("checksum"));
         let (bytes, _) = segment(1, &[b"alpha"], None);
         assert!(decode_serverless_wal_segment(&bytes[..bytes.len() - 1]).is_err());
     }
@@ -580,7 +580,7 @@ mod tests {
         let key = serverless_wal_segment_key("db/main.rdb", 7, 11, 42);
         assert_eq!(parse_serverless_wal_segment_key(&key), Some((7, 11, 42)));
         let later = serverless_wal_segment_key("db/main.rdb", 7, 43, 50);
-        assert!(key < later, "zero padding keeps lexical == numeric order");
+        assert!(key < later);
         assert_eq!(
             parse_serverless_wal_segment_key("db/main.rdb.serverless/wal/x/y.seg"),
             None
@@ -614,9 +614,9 @@ mod tests {
             ],
         };
         let decoded = decode_serverless_generation_manifest_json(
-            &encode_serverless_generation_manifest_json(&manifest).expect("encode"),
+            &encode_serverless_generation_manifest_json(&manifest).expect(""),
         )
-        .expect("decode");
+        .expect("");
         assert_eq!(decoded, manifest);
         assert!(validate_serverless_generation_relative_path("../x").is_err());
         assert!(validate_serverless_generation_relative_path("/etc/passwd").is_err());

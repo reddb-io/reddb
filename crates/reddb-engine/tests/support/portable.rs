@@ -22,12 +22,11 @@ fn binding(value: i64) -> Binding {
 }
 
 pub fn scalar_goldens() {
-    let cases: json::Value = json::from_str(include_str!("../scalar-cases.json"))
-        .expect("checked-in scalar corpus is valid JSON");
-    for case in cases.as_array().expect("scalar corpus is an array") {
-        let sql = case["sql"].as_str().expect("each case has SQL");
+    let cases: json::Value = json::from_str(include_str!("../scalar-cases.json")).expect("");
+    for case in cases.as_array().expect("") {
+        let sql = case["sql"].as_str().expect("");
         let actual = scalar::execute(sql).expect(sql).to_json();
-        assert_eq!(actual, case["expected"], "{sql}");
+        assert_eq!(actual, case["expected"]);
     }
 }
 
@@ -42,36 +41,27 @@ pub fn scalar_failures() {
         "SELECT *",
         "SELECT 1 LIMIT $1",
     ] {
-        assert!(
-            matches!(scalar::execute(sql), Err(ScalarError::Unsupported)),
-            "{sql}"
-        );
+        assert!(matches!(
+            scalar::execute(sql),
+            Err(ScalarError::Unsupported)
+        ));
     }
     for sql in ["SELECT 1 / 0", "SELECT PG_ADVISORY_LOCK(1)", "SELECT $1"] {
-        assert!(
-            matches!(scalar::execute(sql), Err(ScalarError::Evaluation(_))),
-            "{sql}"
-        );
+        assert!(matches!(
+            scalar::execute(sql),
+            Err(ScalarError::Evaluation(_))
+        ));
     }
     for sql in [
         "SELECT FROM WHERE",
         "SELECT 1; SELECT 2",
         "SELECT no_such_function(1)",
     ] {
-        assert!(
-            matches!(scalar::execute(sql), Err(ScalarError::Parse(_))),
-            "{sql}"
-        );
+        assert!(matches!(scalar::execute(sql), Err(ScalarError::Parse(_))));
     }
     let deep = format!("SELECT {}1{}", "(".repeat(128), ")".repeat(128));
     assert!(matches!(scalar::execute(&deep), Err(ScalarError::Parse(_))));
-    assert_eq!(
-        scalar::execute("SELECT 1 AS n")
-            .expect("executor survives errors")
-            .rows
-            .len(),
-        1
-    );
+    assert_eq!(scalar::execute("SELECT 1 AS n").expect("").rows.len(), 1);
 }
 
 pub fn row_execution() {
@@ -92,19 +82,12 @@ pub fn row_execution() {
         .offset(1)
         .limit(1)
         .with_total_count();
-    let result = executor
-        .execute(&plan)
-        .expect("shared row execution succeeds");
+    let result = executor.execute(&plan).expect("");
     assert_eq!(result.columns, vec!["id"]);
     assert_eq!(result.rows[0].get(0), Some(&Value::Integer(3)));
     assert_eq!(result.total_count, Some(2));
     assert_eq!(result.stats.rows_scanned, 3);
-    assert_eq!(
-        executor
-            .count("people", plan.filter.as_ref())
-            .expect("count succeeds"),
-        2
-    );
+    assert_eq!(executor.count("people", plan.filter.as_ref()).expect(""), 2);
 }
 
 pub fn binary_document_evaluation() {
@@ -112,7 +95,7 @@ pub fn binary_document_evaluation() {
 
     let mut bytes = Vec::new();
     reddb_types::document_body_codec::encode(&[("count", &Value::Integer(42))], &mut bytes)
-        .expect("native document container encodes");
+        .expect("");
     let expression = Expr::FunctionCall {
         name: "JSON_EXTRACT_TEXT".into(),
         args: vec![
@@ -121,8 +104,8 @@ pub fn binary_document_evaluation() {
         ],
         span: Span::synthetic(),
     };
-    let value = reddb_engine::query::evaluator::evaluate(&expression, &|_: &FieldRef| None)
-        .expect("shared evaluator reads the native document container");
+    let value =
+        reddb_engine::query::evaluator::evaluate(&expression, &|_: &FieldRef| None).expect("");
     assert_eq!(value, Value::text("42"));
 }
 
@@ -172,9 +155,9 @@ pub fn window_execution() {
         .iter()
         .map(|row| {
             row.get(&Var::new("rank"))
-                .expect("rank was computed")
+                .expect("")
                 .as_integer()
-                .expect("rank is integer")
+                .expect("")
         })
         .collect();
     assert_eq!(ranks, [1, 1, 3, 4]);
@@ -191,10 +174,7 @@ pub fn set_execution() {
 pub fn cancellation() {
     let token = CancelToken::new();
     let mut iterator = QueryIterBase::new(vec![binding(1), binding(2)]).with_cancel(token.clone());
-    assert!(iterator
-        .next_binding()
-        .expect("first row succeeds")
-        .is_some());
+    assert!(iterator.next_binding().expect("").is_some());
     token.cancel();
     assert!(matches!(iterator.next_binding(), Err(IterError::Cancelled)));
 }

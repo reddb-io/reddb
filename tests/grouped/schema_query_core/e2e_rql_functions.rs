@@ -8,10 +8,10 @@ fn execute(runtime: &RedDBRuntime, source: &str) -> reddb::RuntimeQueryResult {
 
 fn scalar(runtime: &RedDBRuntime, source: &str) -> Value {
     let result = execute(runtime, source);
-    assert_eq!(result.result.records.len(), 1, "{source}");
+    assert_eq!(result.result.records.len(), 1);
     result.result.records[0]
         .get(&result.result.columns[0])
-        .expect("scalar field")
+        .expect("")
         .clone()
 }
 
@@ -36,7 +36,7 @@ fn define(runtime: &RedDBRuntime, signature: &str, body: &str) {
 
 #[test]
 fn pure_typed_parameters_expressions_and_injection_as_data() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     define(
         &runtime,
         "total(price INTEGER, quantity INTEGER) RETURNS INTEGER EFFECT PURE",
@@ -69,7 +69,7 @@ fn pure_typed_parameters_expressions_and_injection_as_data() {
 
 #[test]
 fn read_body_accepts_sparse_arguments_per_statement() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     accounts(&runtime);
     define(&runtime, "lookup(unused INTEGER, item INTEGER) RETURNS TABLE (id INTEGER, amount INTEGER) EFFECT READ", "SELECT $1; SELECT id, amount FROM accounts WHERE id = $2");
     let result = execute(&runtime, "CALL lookup(999, 1)");
@@ -86,7 +86,7 @@ fn read_body_accepts_sparse_arguments_per_statement() {
 
 #[test]
 fn write_body_commits_and_rolls_back_statement_and_return_failures() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     accounts(&runtime);
     define(&runtime, "adjust(delta INTEGER, item INTEGER) RETURNS TABLE (id INTEGER, amount INTEGER) EFFECT WRITE", "UPDATE accounts SET amount = amount + $1 WHERE id = $2; SELECT id, amount FROM accounts WHERE id = $2");
     execute(&runtime, "CALL adjust(5, 1)");
@@ -107,7 +107,7 @@ fn write_body_commits_and_rolls_back_statement_and_return_failures() {
 
 #[test]
 fn ambient_transaction_savepoint_preserves_caller_and_outer_rollback() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     accounts(&runtime);
     define(
         &runtime,
@@ -131,10 +131,10 @@ fn ambient_transaction_savepoint_preserves_caller_and_outer_rollback() {
 
 #[test]
 fn definition_lifecycle_export_and_clean_reopen() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("functions.rdb");
     {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         define(&runtime, "answer() RETURNS INTEGER EFFECT PURE", "SELECT 1");
         assert!(runtime
             .execute_query("CREATE FUNCTION answer() RETURNS INTEGER EFFECT PURE AS 'SELECT 2'")
@@ -146,10 +146,10 @@ fn definition_lifecycle_export_and_clean_reopen() {
         );
         assert_eq!(scalar(&runtime, "CALL answer()"), Value::Integer(2));
         let exported = execute(&runtime, "SHOW FUNCTION answer");
-        let Value::Text(ddl) = exported.result.records[0].get("ddl").expect("DDL") else {
-            panic!("DDL text");
+        let Value::Text(ddl) = exported.result.records[0].get("ddl").expect("") else {
+            panic!();
         };
-        let imported = RedDBRuntime::in_memory().expect("import target");
+        let imported = RedDBRuntime::in_memory().expect("");
         execute(&imported, ddl);
         assert_eq!(scalar(&imported, "CALL answer()"), Value::Integer(2));
         assert!(
@@ -157,14 +157,13 @@ fn definition_lifecycle_export_and_clean_reopen() {
         );
     }
     {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         assert_eq!(scalar(&runtime, "CALL answer()"), Value::Integer(2));
         execute(&runtime, "DROP FUNCTION answer");
         execute(&runtime, "DROP FUNCTION IF EXISTS answer");
         assert!(runtime.execute_query("CALL answer()").is_err());
     }
-    let runtime =
-        RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen dropped");
+    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     assert!(execute(&runtime, "SHOW FUNCTIONS")
         .result
         .records
@@ -173,7 +172,7 @@ fn definition_lifecycle_export_and_clean_reopen() {
 
 #[test]
 fn invalid_effects_and_control_flow_fail_before_catalog_mutation() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for (effect, body) in [
         ("PURE", "SELECT id FROM accounts"),
         ("READ", "UPDATE accounts SET amount = 1"),
@@ -190,7 +189,7 @@ fn invalid_effects_and_control_flow_fail_before_catalog_mutation() {
         let ddl = format!(
             "CREATE FUNCTION invalid(arg INTEGER) RETURNS INTEGER EFFECT {effect} AS '{body}'"
         );
-        assert!(runtime.execute_query(&ddl).is_err(), "{ddl}");
+        assert!(runtime.execute_query(&ddl).is_err());
     }
     assert!(execute(&runtime, "SHOW FUNCTIONS")
         .result
@@ -205,7 +204,7 @@ fn invalid_effects_and_control_flow_fail_before_catalog_mutation() {
 
 #[test]
 fn tenant_catalog_definitions_are_separate() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     execute(&runtime, "SET TENANT 'alpha'");
     define(&runtime, "answer() RETURNS INTEGER EFFECT PURE", "SELECT 1");
     execute(&runtime, "SET TENANT 'beta'");
@@ -226,7 +225,7 @@ fn invoker_execute_does_not_elevate_body_permissions() {
     use reddb::auth::{AuthConfig, AuthStore, Role};
     use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
     use std::sync::Arc;
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     accounts(&runtime);
     define(
         &runtime,
@@ -236,39 +235,35 @@ fn invoker_execute_does_not_elevate_body_permissions() {
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     store
         .create_user("alice", "test-password", Role::Read)
-        .expect("user");
+        .expect("");
     store.set_enforcement_mode(reddb::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
-    let policy = reddb::auth::policies::Policy::from_json_str(r#"{"id":"invoke","version":1,"statements":[{"effect":"allow","actions":["execute"],"resources":["function:lookup"]}]}"#).expect("policy");
-    store.put_policy(policy).expect("save policy");
+    let policy = reddb::auth::policies::Policy::from_json_str(r#"{"id":"invoke","version":1,"statements":[{"effect":"allow","actions":["execute"],"resources":["function:lookup"]}]}"#).expect("");
+    store.put_policy(policy).expect("");
     store
         .attach_policy(
             reddb::auth::store::PrincipalRef::User(reddb::auth::UserId::platform("alice")),
             "invoke",
         )
-        .expect("attach");
+        .expect("");
     runtime.set_auth_store(Arc::clone(&store));
     set_current_auth_identity("alice".to_string(), Role::Read);
     let denied = runtime.exec_err("CALL lookup()").to_string();
     clear_current_auth_identity();
-    assert!(denied.contains("accounts"), "{denied}");
-    let policy = reddb::auth::policies::Policy::from_json_str(r#"{"id":"invoke","version":1,"statements":[{"effect":"allow","actions":["execute"],"resources":["function:lookup"]},{"effect":"allow","actions":["select"],"resources":["table:accounts","table:accounts:*"]}]}"#).expect("policy");
-    store.put_policy(policy).expect("replace policy");
+    assert!(denied.contains("accounts"));
+    let policy = reddb::auth::policies::Policy::from_json_str(r#"{"id":"invoke","version":1,"statements":[{"effect":"allow","actions":["execute"],"resources":["function:lookup"]},{"effect":"allow","actions":["select"],"resources":["table:accounts","table:accounts:*"]}]}"#).expect("");
+    store.put_policy(policy).expect("");
     set_current_auth_identity("alice".to_string(), Role::Read);
     let result = runtime.execute_query("CALL lookup()");
     clear_current_auth_identity();
-    assert_eq!(result.expect("invoker can read").result.records.len(), 1);
-    let policy = reddb::auth::policies::Policy::from_json_str(r#"{"id":"invoke","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]},{"effect":"deny","actions":["execute"],"resources":["function:lookup"]}]}"#).expect("policy");
-    store.put_policy(policy).expect("replace policy");
+    assert_eq!(result.expect("").result.records.len(), 1);
+    let policy = reddb::auth::policies::Policy::from_json_str(r#"{"id":"invoke","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]},{"effect":"deny","actions":["execute"],"resources":["function:lookup"]}]}"#).expect("");
+    store.put_policy(policy).expect("");
     set_current_auth_identity("alice".to_string(), Role::Read);
     let denied = runtime.execute_query("CALL lookup()");
     let listed = runtime.execute_query("SHOW FUNCTIONS");
     clear_current_auth_identity();
     assert!(denied.is_err());
-    assert!(listed
-        .expect("list filters denied functions")
-        .result
-        .records
-        .is_empty());
+    assert!(listed.expect("").result.records.is_empty());
 }
 
 #[test]
@@ -284,10 +279,10 @@ fn missing_catalog_value_does_not_revive_an_older_definition() {
 fn assert_catalog_rejected(value: Option<Value>) {
     use reddb::storage::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
     use std::sync::Arc;
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("invalid.rdb");
     {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         define(&runtime, "answer() RETURNS INTEGER EFFECT PURE", "SELECT 1");
         runtime
             .db()
@@ -313,19 +308,19 @@ fn assert_catalog_rejected(value: Option<Value>) {
                     }),
                 ),
             )
-            .expect("inject malformed catalog");
-        runtime.db().flush().expect("flush");
+            .expect("");
+        runtime.db().flush().expect("");
     }
     let cause = match RedDBRuntime::with_options(RedDBOptions::persistent(&path)) {
-        Ok(_) => panic!("invalid catalog must prevent opening"),
+        Ok(_) => panic!(),
         Err(cause) => cause.to_string(),
     };
-    assert!(cause.contains("catalog"), "{cause}");
+    assert!(cause.contains("catalog"));
 }
 
 #[test]
 fn graph_read_binds_predicate_instead_of_reparsing_source() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     execute(
         &runtime,
         "INSERT INTO social NODE (label, name) VALUES ('Person', 'alice')",
@@ -353,7 +348,7 @@ fn graph_read_binds_predicate_instead_of_reparsing_source() {
 
 #[test]
 fn table_and_queue_writes_rollback_together() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     accounts(&runtime);
     execute(&runtime, "CREATE QUEUE jobs");
     define(&runtime, "enqueue() RETURNS INTEGER EFFECT WRITE", "UPDATE accounts SET amount = 25 WHERE id = 1; QUEUE PUSH jobs {payload: 'notice'}; SELECT 1");
@@ -373,7 +368,7 @@ fn pure_function_needs_execute_without_a_fictitious_any_table_grant() {
     use reddb::auth::{AuthConfig, AuthStore, Role};
     use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
     use std::sync::Arc;
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     define(
         &runtime,
         "answer() RETURNS INTEGER EFFECT PURE",
@@ -382,38 +377,31 @@ fn pure_function_needs_execute_without_a_fictitious_any_table_grant() {
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     store
         .create_user("alice", "test-password", Role::Read)
-        .expect("user");
+        .expect("");
     store.set_enforcement_mode(reddb::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
-    let policy = reddb::auth::policies::Policy::from_json_str(r#"{"id":"invoke","version":1,"statements":[{"effect":"allow","actions":["execute"],"resources":["function:answer"]}]}"#).expect("policy");
-    store.put_policy(policy).expect("policy");
+    let policy = reddb::auth::policies::Policy::from_json_str(r#"{"id":"invoke","version":1,"statements":[{"effect":"allow","actions":["execute"],"resources":["function:answer"]}]}"#).expect("");
+    store.put_policy(policy).expect("");
     store
         .attach_policy(
             reddb::auth::store::PrincipalRef::User(reddb::auth::UserId::platform("alice")),
             "invoke",
         )
-        .expect("attach");
+        .expect("");
     runtime.set_auth_store(store);
     set_current_auth_identity("alice".to_string(), Role::Read);
     let result = runtime.execute_query("CALL answer()");
     let aggregate = runtime.execute_query("SELECT count(1)");
     clear_current_auth_identity();
     assert_eq!(
-        result
-            .expect("execute alone admits pure function")
-            .result
-            .records[0]
-            .get("value"),
+        result.expect("").result.records[0].get("value"),
         Some(&Value::Integer(42))
     );
-    assert!(
-        aggregate.is_err(),
-        "aggregate still needs underlying read permission"
-    );
+    assert!(aggregate.is_err());
 }
 
 #[test]
 fn configuration_surface_hides_and_protects_function_catalog() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     define(
         &runtime,
         "answer() RETURNS INTEGER EFFECT PURE",
@@ -438,7 +426,7 @@ fn function_reads_follow_row_policies_and_schema_qualified_grants() {
     use reddb::auth::{AuthConfig, AuthStore, Role};
     use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
     use std::sync::Arc;
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     accounts(&runtime);
     execute(&runtime, "INSERT INTO accounts (id, amount) VALUES (2, 20)");
     define(
@@ -454,10 +442,10 @@ fn function_reads_follow_row_policies_and_schema_qualified_grants() {
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     store
         .create_user("alice", "test-password", Role::Read)
-        .expect("user");
+        .expect("");
     store
         .create_user("admin", "test-password", Role::Admin)
-        .expect("admin");
+        .expect("");
     runtime.set_auth_store(store);
     set_current_auth_identity("admin".to_string(), Role::Admin);
     execute(
@@ -468,29 +456,29 @@ fn function_reads_follow_row_policies_and_schema_qualified_grants() {
     set_current_auth_identity("alice".to_string(), Role::Read);
     let result = runtime.execute_query("CALL public.visible_accounts()");
     clear_current_auth_identity();
-    let result = result.expect("invoker follows row policy");
+    let result = result.expect("");
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(result.result.records[0].get("id"), Some(&Value::Integer(1)));
 }
 
 #[test]
 fn failed_catalog_flush_blocks_function_operations_until_reopen() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("functions.rdb");
     let retained = directory.path().join("retained.rdb");
     {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
         )
-        .expect("open");
+        .expect("");
         define(&runtime, "answer() RETURNS INTEGER EFFECT PURE", "SELECT 1");
-        std::fs::rename(&path, &retained).expect("retain test artifact");
-        std::fs::create_dir(&path).expect("block artifact publication with directory");
+        std::fs::rename(&path, &retained).expect("");
+        std::fs::create_dir(&path).expect("");
         let failed = runtime
             .execute_query("ALTER FUNCTION answer() RETURNS INTEGER EFFECT PURE AS 'SELECT 2'");
         let blocked = runtime.execute_query("CALL answer()");
-        std::fs::remove_dir(&path).expect("remove empty test blocker");
-        std::fs::rename(&retained, &path).expect("restore retained artifact");
+        std::fs::remove_dir(&path).expect("");
+        std::fs::rename(&retained, &path).expect("");
         assert!(failed
             .expect_err("publication must fail")
             .to_string()
@@ -503,11 +491,11 @@ fn failed_catalog_flush_blocks_function_operations_until_reopen() {
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
     )
-    .expect("reopen reconciles catalog");
-    assert!(
-        matches!(scalar(&runtime, "CALL answer()"), Value::Integer(1 | 2)),
-        "failed DDL may recover either complete catalog"
-    );
+    .expect("");
+    assert!(matches!(
+        scalar(&runtime, "CALL answer()"),
+        Value::Integer(1 | 2)
+    ));
 }
 
 fn work_budget(runtime: &RedDBRuntime, work_max: u64) {
@@ -534,15 +522,12 @@ fn budget_rows(runtime: &RedDBRuntime) {
 
 fn exhausted(runtime: &RedDBRuntime, source: &str) {
     let error = runtime.exec_err(source);
-    assert!(
-        error.to_string().contains("execution work_max exceeded"),
-        "{source}: {error}"
-    );
+    assert!(error.to_string().contains("execution work_max exceeded"));
 }
 
 #[test]
 fn function_budget_accumulates_across_statements_and_resets_between_calls() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     define(&runtime, "one() RETURNS INTEGER EFFECT PURE", "SELECT 1");
     define(
         &runtime,
@@ -559,7 +544,7 @@ fn function_budget_accumulates_across_statements_and_resets_between_calls() {
 
 #[test]
 fn function_budget_counts_rejected_scan_rows_and_aggregate_inputs() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     budget_rows(&runtime);
     define(
         &runtime,
@@ -598,7 +583,7 @@ fn function_budget_counts_rejected_scan_rows_and_aggregate_inputs() {
 
 #[test]
 fn function_budget_interrupts_join_expansion_before_return_row_limit() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     budget_rows(&runtime);
     define(
         &runtime,
@@ -626,7 +611,7 @@ fn function_budget_interrupts_join_expansion_before_return_row_limit() {
 
 #[test]
 fn function_budget_rolls_back_writes_in_owned_and_caller_transactions() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     accounts(&runtime);
     budget_rows(&runtime);
     define(
@@ -650,7 +635,7 @@ fn function_budget_rolls_back_writes_in_owned_and_caller_transactions() {
 
 #[test]
 fn function_budget_charges_mutations_and_table_return_rows() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     accounts(&runtime);
     define(
         &runtime,
@@ -670,7 +655,7 @@ fn function_budget_charges_mutations_and_table_return_rows() {
 
 #[test]
 fn zero_function_budget_is_rejected_without_opening_a_transaction() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     accounts(&runtime);
     define(
         &runtime,
@@ -708,7 +693,7 @@ fn vector_budget_rows(runtime: &RedDBRuntime, turbo: bool) {
 #[test]
 fn function_budget_interrupts_exact_and_approximate_vector_search_with_limit_one() {
     for turbo in [false, true] {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         vector_budget_rows(&runtime, turbo);
         let mode = if turbo { "APPROXIMATE" } else { "EXACT" };
         define(
@@ -722,12 +707,7 @@ fn function_budget_interrupts_exact_and_approximate_vector_search_with_limit_one
         let result = execute(&runtime, "CALL nearest()");
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
-            result
-                .result
-                .stats
-                .vector
-                .expect("vector stats")
-                .mode_executed,
+            result.result.stats.vector.expect("").mode_executed,
             if turbo { "approximate" } else { "exact" }
         );
     }
@@ -735,7 +715,7 @@ fn function_budget_interrupts_exact_and_approximate_vector_search_with_limit_one
 
 #[test]
 fn vector_budget_failure_rolls_back_prior_body_write_and_keeps_caller_transaction() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     accounts(&runtime);
     vector_budget_rows(&runtime, false);
     define(&runtime, "write_then_search() RETURNS TABLE (content TEXT) EFFECT WRITE",
@@ -751,7 +731,7 @@ fn vector_budget_failure_rolls_back_prior_body_write_and_keeps_caller_transactio
 
 #[test]
 fn graph_materialization_budget_rejects_instead_of_returning_an_empty_match() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     accounts(&runtime);
     for id in 0..40 {
         execute(
@@ -774,7 +754,7 @@ fn graph_materialization_budget_rejects_instead_of_returning_an_empty_match() {
 
 #[test]
 fn graph_expansion_budget_rolls_back_after_materialization_succeeds() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     accounts(&runtime);
     for id in 0..4 {
         execute(
@@ -816,7 +796,7 @@ fn graph_expansion_budget_rolls_back_after_materialization_succeeds() {
 fn budgeted_graph_materialization_preserves_invoker_node_and_edge_policies() {
     use reddb::auth::Role;
     use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for query in [
         "CREATE GRAPH guarded_graph",
         "INSERT INTO guarded_graph NODE (label,node_type,owner,name) VALUES ('alice','Paper','alice','Alice')",
@@ -841,7 +821,7 @@ fn budgeted_graph_materialization_preserves_invoker_node_and_edge_policies() {
         set_current_auth_identity(user.to_string(), Role::Read);
         let result = runtime.execute_query("CALL visible_graph()");
         clear_current_auth_identity();
-        let result = result.expect("budgeted graph respects invoker policies");
+        let result = result.expect("");
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
             result.result.records[0].get("name"),
@@ -852,7 +832,7 @@ fn budgeted_graph_materialization_preserves_invoker_node_and_edge_policies() {
 
 #[test]
 fn hybrid_children_and_fusion_share_the_call_budget() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     budget_rows(&runtime);
     vector_budget_rows(&runtime, false);
     define(
@@ -896,7 +876,7 @@ fn budgeted_graph_materialization_preserves_caller_snapshot_across_segments() {
         }
     }
     let _connection = ConnectionGuard;
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     set_current_connection_id(99820);
     execute(&runtime, "CREATE GRAPH snapshot_graph");
     execute(
@@ -912,9 +892,9 @@ fn budgeted_graph_materialization_preserves_caller_snapshot_across_segments() {
         .db()
         .store()
         .get_collection("snapshot_graph")
-        .expect("graph manager")
+        .expect("")
         .force_seal()
-        .expect("seal original nodes");
+        .expect("");
     execute(&runtime, "BEGIN ISOLATION LEVEL SNAPSHOT");
     assert_eq!(
         execute(&runtime, "CALL snapshot_nodes()")

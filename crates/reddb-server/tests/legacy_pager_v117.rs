@@ -4,36 +4,36 @@ use std::path::Path;
 use reddb_server::pager_zone_migration::{backup_path_for, migrate_to_zoned, ZoneMigrationError};
 
 fn copy_tree(from: &Path, to: &Path) {
-    fs::create_dir_all(to).expect("create fixture directory");
-    for entry in fs::read_dir(from).expect("read fixture directory") {
-        let entry = entry.expect("read fixture entry");
-        let kind = entry.file_type().expect("fixture file type");
+    fs::create_dir_all(to).expect("");
+    for entry in fs::read_dir(from).expect("") {
+        let entry = entry.expect("");
+        let kind = entry.file_type().expect("");
         let dest = to.join(entry.file_name());
         if kind.is_dir() {
             copy_tree(&entry.path(), &dest);
         } else {
-            assert!(kind.is_file(), "fixture must not contain symlinks");
-            fs::copy(entry.path(), dest).expect("copy fixture file");
+            assert!(kind.is_file());
+            fs::copy(entry.path(), dest).expect("");
         }
     }
 }
 
 fn snapshot_tree(root: &Path, current: &Path, files: &mut Vec<(String, Vec<u8>)>) {
-    for entry in fs::read_dir(current).expect("read fixture directory") {
-        let entry = entry.expect("read fixture entry");
-        let kind = entry.file_type().expect("fixture file type");
+    for entry in fs::read_dir(current).expect("") {
+        let entry = entry.expect("");
+        let kind = entry.file_type().expect("");
         if kind.is_dir() {
             snapshot_tree(root, &entry.path(), files);
         } else {
-            assert!(kind.is_file(), "fixture must not contain symlinks");
+            assert!(kind.is_file());
             files.push((
                 entry
                     .path()
                     .strip_prefix(root)
-                    .expect("relative path")
+                    .expect("")
                     .to_string_lossy()
                     .into_owned(),
-                fs::read(entry.path()).expect("read fixture file"),
+                fs::read(entry.path()).expect(""),
             ));
         }
     }
@@ -42,7 +42,7 @@ fn snapshot_tree(root: &Path, current: &Path, files: &mut Vec<(String, Vec<u8>)>
 
 #[test]
 fn v117_store_is_refused_without_changing_any_file_until_conversion_exists() {
-    let dir = tempfile::tempdir().expect("temporary database");
+    let dir = tempfile::tempdir().expect("");
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy-v117");
     copy_tree(&fixture, dir.path());
     let path = dir.path().join("data.rdb");
@@ -57,8 +57,5 @@ fn v117_store_is_refused_without_changing_any_file_until_conversion_exists() {
     assert!(!backup_path_for(&path).exists());
     let mut after = Vec::new();
     snapshot_tree(dir.path(), dir.path(), &mut after);
-    assert_eq!(
-        before, after,
-        "refusal must preserve every file byte-for-byte"
-    );
+    assert_eq!(before, after);
 }

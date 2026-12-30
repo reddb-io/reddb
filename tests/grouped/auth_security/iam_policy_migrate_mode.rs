@@ -11,8 +11,7 @@ use reddb::{RedDBOptions, RedDBRuntime};
 
 fn runtime_with_auth() -> (support::TempDataDir, RedDBRuntime, Arc<AuthStore>) {
     let dir = support::temp_data_dir("iam-migrate-mode");
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.join("data.rdb")))
-        .expect("runtime");
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.join("data.rdb"))).expect("");
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     store.set_enforcement_mode(PolicyEnforcementMode::LegacyRbac);
     store.create_user("admin", "p", Role::Admin).unwrap();
@@ -33,12 +32,9 @@ fn dry_run_returns_delta_without_changing_mode() {
     let result = as_user("admin", Role::Admin, || {
         rt.execute_query("MIGRATE POLICY MODE TO 'policy_only' DRY RUN")
     })
-    .expect("dry-run should succeed");
+    .expect("");
     assert_eq!(result.statement, "migrate_policy_mode");
-    assert!(
-        !result.result.records.is_empty(),
-        "expected at least one delta row, got {result:?}"
-    );
+    assert!(!result.result.records.is_empty());
     let columns: Vec<String> = result.result.columns.iter().cloned().collect();
     assert_eq!(
         columns,
@@ -62,10 +58,7 @@ fn non_dry_run_refuses_with_delta() {
     });
     let err = result.expect_err("non-dry-run with non-empty delta must refuse");
     let msg = format!("{err:?}");
-    assert!(
-        msg.contains("MIGRATE POLICY MODE refused"),
-        "wrong error: {msg}"
-    );
+    assert!(msg.contains("MIGRATE POLICY MODE refused"));
     assert_eq!(store.enforcement_mode(), PolicyEnforcementMode::LegacyRbac);
 }
 
@@ -100,12 +93,9 @@ fn non_dry_run_succeeds_when_delta_empty() {
     let result = as_user("admin", Role::Admin, || {
         rt.execute_query("MIGRATE POLICY MODE TO 'policy_only'")
     })
-    .expect("clean migration must succeed");
+    .expect("");
     assert_eq!(result.statement, "migrate_policy_mode");
-    assert!(
-        result.result.records.is_empty(),
-        "successful migration returns no delta rows: {result:?}"
-    );
+    assert!(result.result.records.is_empty());
     assert_eq!(store.enforcement_mode(), PolicyEnforcementMode::PolicyOnly);
 }
 
@@ -117,10 +107,7 @@ fn invalid_target_is_rejected() {
     })
     .expect_err("invalid target must be rejected");
     let msg = format!("{err:?}");
-    assert!(
-        msg.contains("invalid target") || msg.contains("not supported"),
-        "wrong error: {msg}"
-    );
+    assert!(msg.contains("invalid target") || msg.contains("not supported"));
 }
 
 #[test]
@@ -131,5 +118,5 @@ fn legacy_rbac_as_target_is_rejected() {
     })
     .expect_err("legacy_rbac target must be rejected");
     let msg = format!("{err:?}");
-    assert!(msg.contains("not supported"), "wrong error: {msg}");
+    assert!(msg.contains("not supported"));
 }

@@ -149,7 +149,7 @@ mod tests {
     }
 
     fn logged(test: impl FnOnce(&RedDBRuntime, &Seen)) {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let seen = Seen::default();
         let subscriber = tracing_subscriber::registry().with(seen.clone());
         tracing::subscriber::with_default(subscriber, || {

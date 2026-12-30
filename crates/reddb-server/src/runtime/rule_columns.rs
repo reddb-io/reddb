@@ -579,14 +579,14 @@ mod tests {
                 }
             }
             let db = runtime.db();
-            let manager = db.store().get_collection(&name).expect("collection");
+            let manager = db.store().get_collection(&name).expect("");
             as_user("writer", Role::Write, || {
                 let admitted = manager
                     .query_all(|_| true)
                     .iter()
                     .filter(|row| {
                         entity_passes_rls_action(&runtime, &name, PolicyAction::Select, row)
-                            .expect("policy")
+                            .expect("")
                     })
                     .count();
                 if admitted != 3 {
@@ -618,7 +618,7 @@ mod tests {
                 }
             }
         }
-        assert!(wrong.is_empty(), "{}", wrong.join(" || "));
+        assert!(wrong.is_empty());
     }
 
     #[test]
@@ -651,13 +651,11 @@ mod tests {
             admin(&format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"));
             assert_eq!(
                 ids(&runtime, &format!("SELECT id FROM {name}")),
-                [1, 11, 21],
-                "{name}"
+                [1, 11, 21]
             );
             assert_eq!(
                 ids(&runtime, &format!("SELECT id FROM {name} WHERE id > 1")),
-                [11, 21],
-                "{name}"
+                [11, 21]
             );
         }
     }
@@ -682,11 +680,7 @@ mod tests {
                 "CREATE POLICY few ON DOCUMENTS OF {name} USING ({policy})"
             ));
             admin(&format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"));
-            assert_eq!(
-                ids(&runtime, &format!("SELECT id FROM {name}")),
-                [2],
-                "{policy}"
-            );
+            assert_eq!(ids(&runtime, &format!("SELECT id FROM {name}")), [2]);
         }
     }
 
@@ -700,7 +694,7 @@ mod tests {
             let mut left: Vec<String> = as_user("admin", Role::Admin, || {
                 runtime.execute_query(&format!("SELECT metric FROM {name}"))
             })
-            .expect("read")
+            .expect("")
             .result
             .records
             .iter()
@@ -745,12 +739,12 @@ mod tests {
             if !policy.is_empty() {
                 admin(&format!("CREATE POLICY few ON {name} USING ({policy})"));
                 admin(&format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"));
-                let manager = runtime.db().store().get_collection(&name).expect("series");
+                let manager = runtime.db().store().get_collection(&name).expect("");
                 let shown = as_user("writer", Role::Write, || {
                     let rows = manager.query_all(|_| true);
                     let shown = rows.iter().filter(|row| {
                         entity_passes_rls_action(&runtime, &name, PolicyAction::Select, row)
-                            .expect("policy")
+                            .expect("")
                     });
                     shown.count()
                 });
@@ -769,7 +763,7 @@ mod tests {
                 wrong.push(format!("{policy}: {sql}: left {}", left(&name)));
             }
         }
-        assert!(wrong.is_empty(), "{}", wrong.join(" || "));
+        assert!(wrong.is_empty());
     }
 
     #[test]
@@ -808,12 +802,12 @@ mod tests {
                 let policy = policy.replace("{c}", column);
                 admin(&format!("CREATE POLICY few ON {name} USING ({policy})"));
                 admin(&format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"));
-                let manager = runtime.db().store().get_collection(name).expect("rows");
+                let manager = runtime.db().store().get_collection(name).expect("");
                 let answers = as_user("writer", Role::Write, || {
                     let rows = manager.query_all(|_| true);
                     let shown = rows.iter().filter(|row| {
                         entity_passes_rls_action(&runtime, name, PolicyAction::Select, row)
-                            .expect("policy")
+                            .expect("")
                     });
                     (
                         shown.count(),
@@ -826,7 +820,7 @@ mod tests {
                 }
             }
         }
-        assert!(wrong.is_empty(), "{}", wrong.join(" || "));
+        assert!(wrong.is_empty());
     }
 
     #[test]
@@ -842,7 +836,7 @@ mod tests {
         let admin = |sql: &str| {
             as_user("admin", Role::Admin, || runtime.execute_query(sql)).expect(sql);
         };
-        let json = |text: &str| crate::json::from_str::<JsonValue>(text).expect("json");
+        let json = |text: &str| crate::json::from_str::<JsonValue>(text).expect("");
         let mut wrong = Vec::new();
         for (number, policy) in [
             "{c}.org = 'a'",
@@ -872,14 +866,12 @@ mod tests {
                 admin(&format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"));
             }
             let rows = |name: &str| {
-                let manager = runtime.db().store().get_collection(name).expect("rows");
+                let manager = runtime.db().store().get_collection(name).expect("");
                 let mut rows: Vec<_> = manager
                     .query_all(|_| true)
                     .into_iter()
                     .map(|row| match &row.data {
-                        EntityData::Vector(vector) => {
-                            (vector.content.clone().expect("content"), row.id)
-                        }
+                        EntityData::Vector(vector) => (vector.content.clone().expect(""), row.id),
                         EntityData::TimeSeries(point) => (point.metric.to_string(), row.id),
                         other => panic!("{other:?}"),
                     })
@@ -956,7 +948,7 @@ mod tests {
                 wrong.push(format!("{policy}: own rows stay"));
             }
         }
-        assert!(wrong.is_empty(), "{}", wrong.join(" || "));
+        assert!(wrong.is_empty());
     }
 
     #[test]
@@ -1046,7 +1038,7 @@ mod tests {
                 }
             }
         }
-        assert!(wrong.is_empty(), "{}", wrong.join(" || "));
+        assert!(wrong.is_empty());
     }
 
     #[test]
@@ -1131,7 +1123,7 @@ mod tests {
                 wrong.push(format!("{rule}: {sql}: {deleted} rows"));
             }
         }
-        assert!(wrong.is_empty(), "{}", wrong.join(" || "));
+        assert!(wrong.is_empty());
     }
 
     #[test]
@@ -1185,7 +1177,7 @@ mod tests {
                 }
             }
         }
-        assert!(wrong.is_empty(), "{}", wrong.join(" || "));
+        assert!(wrong.is_empty());
     }
 
     #[test]
@@ -1211,8 +1203,8 @@ mod tests {
             }
             admin(&format!("CREATE POLICY few ON c USING ({policy})"));
             admin("ALTER TABLE c ENABLE ROW LEVEL SECURITY");
-            let result = as_user("writer", Role::Write, || runtime.execute_query("KV LIST c"))
-                .expect("KV LIST c");
+            let result =
+                as_user("writer", Role::Write, || runtime.execute_query("KV LIST c")).expect("");
             let mut keys: Vec<String> = result
                 .result
                 .records
@@ -1224,7 +1216,7 @@ mod tests {
                 wrong.push(format!("{policy}: {keys:?}"));
             }
         }
-        assert!(wrong.is_empty(), "{}", wrong.join(" || "));
+        assert!(wrong.is_empty());
     }
 
     #[test]
@@ -1257,10 +1249,10 @@ mod tests {
                 r#"{{"id":"few","version":1,"statements":[{}]}}"#,
                 rules.join(",")
             );
-            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-                .expect("stored");
+            auth.put_policy(Policy::from_json_str(&policy).expect(""))
+                .expect("");
             auth.attach_policy(PrincipalRef::User(UserId::platform("writer")), "few")
-                .expect("attached");
+                .expect("");
             let seen: Vec<&str> = as_user("writer", Role::Write, || {
                 ["level", "LEVEL", "salary", "SALARY"]
                     .into_iter()
@@ -1274,7 +1266,7 @@ mod tests {
                 wrong.push(format!("{effect} {named}: {seen:?}"));
             }
         }
-        assert!(wrong.is_empty(), "{}", wrong.join(" || "));
+        assert!(wrong.is_empty());
     }
 
     #[test]
@@ -1300,8 +1292,8 @@ mod tests {
             ("path = CURRENT_TENANT()", true),
         ] {
             let changed = with_other_spellings(&runtime.db(), "t", filter(policy));
-            assert_eq!(needs_own_row(&changed), changes, "{policy}");
-            assert_eq!(changed != filter(policy), changes, "{policy}");
+            assert_eq!(needs_own_row(&changed), changes);
+            assert_eq!(changed != filter(policy), changes);
         }
     }
 }

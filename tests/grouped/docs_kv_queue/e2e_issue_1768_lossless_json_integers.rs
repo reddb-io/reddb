@@ -10,10 +10,10 @@ fn select_one(rt: &RedDBRuntime, sql: &str, alias: &str) -> Value {
         .result
         .records
         .first()
-        .unwrap_or_else(|| panic!("no records for `{sql}`"));
+        .unwrap_or_else(|| panic!("{sql}"));
     record
         .get(alias)
-        .unwrap_or_else(|| panic!("no `{alias}` field in {record:?}"))
+        .unwrap_or_else(|| panic!("{alias} {record:?}"))
         .clone()
 }
 
@@ -24,7 +24,7 @@ fn select_texts(rt: &RedDBRuntime, sql: &str, alias: &str) -> Vec<String> {
         .iter()
         .map(|record| match record.get(alias) {
             Some(Value::Text(value)) => value.to_string(),
-            other => panic!("expected text field `{alias}`, got {other:?} in {record:?}"),
+            other => panic!("{alias} {other:?} {record:?}"),
         })
         .collect()
 }
@@ -188,10 +188,7 @@ fn cross_model_numeric_comparison_and_index_order_are_equivalent() {
         "SELECT body.name AS name FROM issue1782_docs WHERE body.n BETWEEN 9 AND 11",
     ] {
         let ops = explain_ops(&rt, sql);
-        assert!(
-            ops.contains("index_seek"),
-            "same-family numeric predicate should plan through an index for `{sql}`; ops={ops}"
-        );
+        assert!(ops.contains("index_seek"));
     }
 
     for sql in [
@@ -200,24 +197,20 @@ fn cross_model_numeric_comparison_and_index_order_are_equivalent() {
         "SELECT body.name AS name FROM issue1782_docs WHERE body.n = 10.0",
     ] {
         let ops = explain_ops(&rt, sql);
-        assert!(
-            ops.contains("table_scan") && !ops.contains("index_seek"),
-            "cross-family numeric equality must retain its scan fallback for `{sql}`; ops={ops}"
-        );
+        assert!(ops.contains("table_scan") && !ops.contains("index_seek"));
     }
 }
 
 #[test]
 fn document_index_keeps_mixed_numeric_matches() {
     let rt = runtime();
-    rt.execute_query("CREATE DOCUMENT mixed_numbers")
-        .expect("create collection");
+    rt.execute_query("CREATE DOCUMENT mixed_numbers").expect("");
     rt.execute_query(
         r#"INSERT INTO mixed_numbers DOCUMENT VALUES
         ({"name":"integer","n":10}),
         ({"name":"text","n":"10"}), ({"name":"other","n":11})"#,
     )
-    .expect("insert mixed numeric representations");
+    .expect("");
 
     let mut before = select_texts(
         &rt,
@@ -227,7 +220,7 @@ fn document_index_keeps_mixed_numeric_matches() {
     before.sort();
     assert_eq!(before, vec!["integer", "text"]);
     rt.execute_query("CREATE INDEX mixed_numbers_n ON mixed_numbers (body.n)")
-        .expect("index document numbers");
+        .expect("");
     let mut names = select_texts(
         &rt,
         "SELECT body.name AS name FROM mixed_numbers WHERE body.n = 10",
@@ -241,7 +234,7 @@ fn document_index_keeps_mixed_numeric_matches() {
                 "SELECT body.name AS name FROM mixed_numbers WHERE body.n = $1",
                 &[value],
             )
-            .expect("parameterized comparison");
+            .expect("");
         assert_eq!(page.result.records.len(), before.len());
     }
 }

@@ -115,11 +115,11 @@ mod tests {
             .records
             .iter()
             .map(|row| {
-                let id = row.get("rid").expect("rid").plain_text();
+                let id = row.get("rid").expect("").plain_text();
                 let value = row
                     .get(value)
                     .map_or("none".to_string(), |value| value.plain_text());
-                (id.parse().expect("a number"), value)
+                (id.parse().expect(""), value)
             })
             .collect();
         rows.sort();
@@ -131,7 +131,7 @@ mod tests {
             .patch_entity(PatchEntityInput {
                 collection: table.to_string(),
                 id: EntityId::new(id),
-                payload: crate::json::from_str(payload).expect("payload"),
+                payload: crate::json::from_str(payload).expect(""),
                 operations: Vec::new(),
             })
             .map(|_| ())
@@ -150,7 +150,7 @@ mod tests {
 
     #[test]
     fn calls_by_row_id_keep_append_only_rows_and_ledgers() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         for sql in [
             "CREATE TABLE entries (id BIGINT, v TEXT) APPEND ONLY",
             "INSERT INTO entries (id, v) VALUES (1, 'old'), (2, 'old'), (3, 'old')",
@@ -166,7 +166,7 @@ mod tests {
             ("sealed", "actor", "BlockchainCollectionImmutable"),
         ] {
             let before = rows(&runtime, table, value);
-            assert!(before.len() >= 3, "{before:?}");
+            assert!(before.len() >= 3);
             for &(id, _) in &before {
                 let fields = format!(r#"{{"fields": {{"{value}": "x"}}}}"#);
                 for answer in [
@@ -175,21 +175,19 @@ mod tests {
                     remove(&runtime, table, id),
                 ] {
                     let error = answer.expect_err("the call must be refused");
-                    assert!(error.contains(refusal), "{table} {id}: {error}");
+                    assert!(error.contains(refusal));
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
-            assert_eq!(rows(&runtime, table, value), before, "{table}");
+            assert_eq!(rows(&runtime, table, value), before);
         }
-        let chain = runtime
-            .verify_chain_for_collection("sealed")
-            .expect("a ledger");
-        assert!(chain.ok && chain.checked == 4, "{chain:?}");
+        let chain = runtime.verify_chain_for_collection("sealed").expect("");
+        assert!(chain.ok && chain.checked == 4);
     }
 
     #[test]
     fn calls_by_row_id_still_change_other_tables() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         for sql in [
             "CREATE TABLE plain (id BIGINT, v TEXT)",
             "INSERT INTO plain (id, v) VALUES (1, 'old')",
@@ -197,7 +195,7 @@ mod tests {
             runtime.execute_query(sql).expect(sql);
         }
         let id = rows(&runtime, "plain", "v")[0].0;
-        patch(&runtime, "plain", id, r#"{"fields": {"v": "x"}}"#).expect("change");
+        patch(&runtime, "plain", id, r#"{"fields": {"v": "x"}}"#).expect("");
         assert_eq!(rows(&runtime, "plain", "v"), [(id, "x".to_string())]);
         assert_eq!(remove(&runtime, "plain", id), Ok(true));
         assert!(rows(&runtime, "plain", "v").is_empty());
@@ -205,7 +203,7 @@ mod tests {
 
     #[test]
     fn derived_fields_still_reach_an_append_only_table() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         for sql in [
             "CREATE TABLE entries (id BIGINT, v TEXT) APPEND ONLY",
             "INSERT INTO entries (id, v) VALUES (1, 'old')",
@@ -216,10 +214,10 @@ mod tests {
         let changed = runtime.patch_derived_fields(PatchEntityInput {
             collection: "entries".to_string(),
             id: EntityId::new(id),
-            payload: crate::json::from_str(r#"{"fields": {"v": "x"}}"#).expect("payload"),
+            payload: crate::json::from_str(r#"{"fields": {"v": "x"}}"#).expect(""),
             operations: Vec::new(),
         });
-        assert!(changed.is_ok(), "{:?}", changed.err());
+        assert!(changed.is_ok());
         assert_eq!(rows(&runtime, "entries", "v"), [(id, "x".to_string())]);
     }
 }

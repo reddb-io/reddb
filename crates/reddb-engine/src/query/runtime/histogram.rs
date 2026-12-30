@@ -873,7 +873,7 @@ mod tests {
         );
 
         let too_many: Vec<f64> = (1..=HISTOGRAM_BUCKETS_MAX + 1)
-            .map(|n| f64::from(u32::try_from(n).expect("invariant: bound index fits u32")))
+            .map(|n| f64::from(u32::try_from(n).expect("")))
             .collect();
         assert_eq!(
             ExplicitBucketHistogram::new(too_many),
@@ -883,18 +883,15 @@ mod tests {
             })
         );
 
-        let neg_zero = ExplicitBucketHistogram::new(vec![-0.0, 1.0])
-            .expect("invariant: -0.0 and 1.0 are valid ascending bounds");
-        let pos_zero = ExplicitBucketHistogram::new(vec![0.0, 1.0])
-            .expect("invariant: 0.0 and 1.0 are valid ascending bounds");
+        let neg_zero = ExplicitBucketHistogram::new(vec![-0.0, 1.0]).expect("");
+        let pos_zero = ExplicitBucketHistogram::new(vec![0.0, 1.0]).expect("");
         assert_eq!(neg_zero.bounds()[0].to_bits(), 0.0f64.to_bits());
         assert_eq!(neg_zero, pos_zero);
     }
 
     #[test]
     fn observe_uses_inclusive_le_semantics_overflow_and_rejects_non_finite() {
-        let mut hist =
-            ExplicitBucketHistogram::new(vec![0.0, 10.0, 50.0]).expect("invariant: valid bounds");
+        let mut hist = ExplicitBucketHistogram::new(vec![0.0, 10.0, 50.0]).expect("");
 
         assert_eq!(
             hist.observe(f64::NAN),
@@ -912,8 +909,7 @@ mod tests {
         assert_eq!(hist.mean(), None);
 
         for value in [-5.0, -0.0, 10.0, 10.5, 50.0, 50.1, 250.0] {
-            hist.observe(value)
-                .expect("invariant: finite observation succeeds");
+            hist.observe(value).expect("");
         }
         assert_eq!(hist.bucket_counts(), &[2, 1, 2, 2]);
         assert_eq!(hist.total_count(), 7);
@@ -933,70 +929,62 @@ mod tests {
         let region_b_samples = [12.0, 45.0, 50.0, 75.0, 99.0, 100.0, 150.0, 420.0, 600.0];
         let region_c_samples = [1.0, 500.0];
 
-        let mut reference =
-            ExplicitBucketHistogram::new(bounds.clone()).expect("invariant: valid bounds");
-        let mut a = ExplicitBucketHistogram::new(bounds.clone()).expect("invariant: valid bounds");
-        let mut b = ExplicitBucketHistogram::new(bounds.clone()).expect("invariant: valid bounds");
-        let mut c = ExplicitBucketHistogram::new(bounds).expect("invariant: valid bounds");
+        let mut reference = ExplicitBucketHistogram::new(bounds.clone()).expect("");
+        let mut a = ExplicitBucketHistogram::new(bounds.clone()).expect("");
+        let mut b = ExplicitBucketHistogram::new(bounds.clone()).expect("");
+        let mut c = ExplicitBucketHistogram::new(bounds).expect("");
 
         for v in region_a_samples {
-            a.observe(v).expect("invariant: finite sample");
-            reference.observe(v).expect("invariant: finite sample");
+            a.observe(v).expect("");
+            reference.observe(v).expect("");
         }
         for v in region_b_samples {
-            b.observe(v).expect("invariant: finite sample");
-            reference.observe(v).expect("invariant: finite sample");
+            b.observe(v).expect("");
+            reference.observe(v).expect("");
         }
         for v in region_c_samples {
-            c.observe(v).expect("invariant: finite sample");
-            reference.observe(v).expect("invariant: finite sample");
+            c.observe(v).expect("");
+            reference.observe(v).expect("");
         }
         let mut ab = a.clone();
-        ab.merge(&b).expect("invariant: compatible schemas");
+        ab.merge(&b).expect("");
         let mut ba = b.clone();
-        ba.merge(&a).expect("invariant: compatible schemas");
+        ba.merge(&a).expect("");
         assert_eq!(ab, ba);
         let mut ab_c = ab.clone();
-        ab_c.merge(&c).expect("invariant: compatible schemas");
+        ab_c.merge(&c).expect("");
 
         let mut bc = b.clone();
-        bc.merge(&c).expect("invariant: compatible schemas");
+        bc.merge(&c).expect("");
         let mut a_bc = a.clone();
-        a_bc.merge(&bc).expect("invariant: compatible schemas");
+        a_bc.merge(&bc).expect("");
 
         assert_eq!(ab_c, a_bc);
         assert_eq!(ab_c, reference);
         assert_eq!(ab_c.mean(), reference.mean());
         for q in [0.0, 0.5, 0.95, 0.99, 1.0] {
             assert_eq!(
-                ab_c.quantile(q).expect("invariant: valid quantile"),
-                reference.quantile(q).expect("invariant: valid quantile")
+                ab_c.quantile(q).expect(""),
+                reference.quantile(q).expect("")
             );
         }
-        let empty =
-            ExplicitBucketHistogram::new(latency_bounds()).expect("invariant: valid bounds");
+        let empty = ExplicitBucketHistogram::new(latency_bounds()).expect("");
         let mut empty_plus_a = empty.clone();
-        empty_plus_a
-            .merge(&a)
-            .expect("invariant: compatible empty merge");
+        empty_plus_a.merge(&a).expect("");
         assert_eq!(empty_plus_a, a);
 
         let mut a_plus_empty = a.clone();
-        a_plus_empty
-            .merge(&empty)
-            .expect("invariant: compatible empty merge");
+        a_plus_empty.merge(&empty).expect("");
         assert_eq!(a_plus_empty, a);
     }
 
     #[test]
     fn merge_fails_closed_on_incompatible_schemas() {
-        let mut left =
-            ExplicitBucketHistogram::new(vec![10.0, 50.0, 100.0]).expect("invariant: valid bounds");
-        left.observe(25.0).expect("invariant: finite sample");
+        let mut left = ExplicitBucketHistogram::new(vec![10.0, 50.0, 100.0]).expect("");
+        left.observe(25.0).expect("");
         let snapshot = left.clone();
 
-        let wrong_len =
-            ExplicitBucketHistogram::new(vec![10.0, 50.0]).expect("invariant: valid bounds");
+        let wrong_len = ExplicitBucketHistogram::new(vec![10.0, 50.0]).expect("");
         assert_eq!(
             left.merge(&wrong_len),
             Err(HistogramError::IncompatibleSchema {
@@ -1007,11 +995,8 @@ mod tests {
         );
         assert_eq!(left, snapshot);
 
-        let mut shifted_edge =
-            ExplicitBucketHistogram::new(vec![10.0, 55.0, 100.0]).expect("invariant: valid bounds");
-        shifted_edge
-            .observe(25.0)
-            .expect("invariant: finite sample");
+        let mut shifted_edge = ExplicitBucketHistogram::new(vec![10.0, 55.0, 100.0]).expect("");
+        shifted_edge.observe(25.0).expect("");
         assert_eq!(
             left.merge(&shifted_edge),
             Err(HistogramError::IncompatibleSchema {
@@ -1025,8 +1010,7 @@ mod tests {
 
     #[test]
     fn quantile_accuracy_empty_and_invalid_inputs() {
-        let empty =
-            ExplicitBucketHistogram::new(latency_bounds()).expect("invariant: valid bounds");
+        let empty = ExplicitBucketHistogram::new(latency_bounds()).expect("");
         assert_eq!(empty.quantile(0.5), Ok(None));
         assert!(matches!(
             empty.quantile(f64::NAN),
@@ -1041,55 +1025,39 @@ mod tests {
             Err(HistogramError::InvalidQuantile { quantile: 1.01 })
         );
 
-        let mut hist =
-            ExplicitBucketHistogram::new(latency_bounds()).expect("invariant: valid bounds");
+        let mut hist = ExplicitBucketHistogram::new(latency_bounds()).expect("");
         for _ in 0..25 {
-            hist.observe(5.0).expect("invariant: finite sample");
-            hist.observe(30.0).expect("invariant: finite sample");
-            hist.observe(75.0).expect("invariant: finite sample");
-            hist.observe(300.0).expect("invariant: finite sample");
+            hist.observe(5.0).expect("");
+            hist.observe(30.0).expect("");
+            hist.observe(75.0).expect("");
+            hist.observe(300.0).expect("");
         }
 
-        let p50 = hist
-            .quantile(0.50)
-            .expect("invariant: valid quantile")
-            .expect("invariant: non-empty histogram yields p50");
-        let p95 = hist
-            .quantile(0.95)
-            .expect("invariant: valid quantile")
-            .expect("invariant: non-empty histogram yields p95");
-        let p99 = hist
-            .quantile(0.99)
-            .expect("invariant: valid quantile")
-            .expect("invariant: non-empty histogram yields p99");
+        let p50 = hist.quantile(0.50).expect("").expect("");
+        let p95 = hist.quantile(0.95).expect("").expect("");
+        let p99 = hist.quantile(0.99).expect("").expect("");
 
-        assert!((p50 - 50.0).abs() < 1e-12, "expected p50=50.0, got {p50}");
-        assert!((p95 - 420.0).abs() < 1e-12, "expected p95=420.0, got {p95}");
-        assert!((p99 - 484.0).abs() < 1e-12, "expected p99=484.0, got {p99}");
-        let mut overflow_only =
-            ExplicitBucketHistogram::new(vec![10.0, 50.0]).expect("invariant: valid bounds");
-        overflow_only
-            .observe(100.0)
-            .expect("invariant: finite sample");
+        assert!((p50 - 50.0).abs() < 1e-12);
+        assert!((p95 - 420.0).abs() < 1e-12);
+        assert!((p99 - 484.0).abs() < 1e-12);
+        let mut overflow_only = ExplicitBucketHistogram::new(vec![10.0, 50.0]).expect("");
+        overflow_only.observe(100.0).expect("");
         assert_eq!(overflow_only.quantile(0.5), Ok(Some(50.0)));
     }
 
     #[test]
     fn binary_rhb1_roundtrip_and_negative_decode_cases() {
-        let empty =
-            ExplicitBucketHistogram::new(latency_bounds()).expect("invariant: valid bounds");
-        let decoded_empty = ExplicitBucketHistogram::decode_binary(&empty.encode_binary())
-            .expect("invariant: empty RHB1 round-trips");
+        let empty = ExplicitBucketHistogram::new(latency_bounds()).expect("");
+        let decoded_empty =
+            ExplicitBucketHistogram::decode_binary(&empty.encode_binary()).expect("");
         assert_eq!(decoded_empty, empty);
 
-        let mut hist =
-            ExplicitBucketHistogram::new(latency_bounds()).expect("invariant: valid bounds");
+        let mut hist = ExplicitBucketHistogram::new(latency_bounds()).expect("");
         for value in [2.5, 10.0, 49.0, 120.0, 900.0] {
-            hist.observe(value).expect("invariant: finite sample");
+            hist.observe(value).expect("");
         }
         let encoded = hist.encode_binary();
-        let decoded = ExplicitBucketHistogram::decode_binary(&encoded)
-            .expect("invariant: populated RHB1 round-trips");
+        let decoded = ExplicitBucketHistogram::decode_binary(&encoded).expect("");
         assert_eq!(decoded, hist);
 
         let mut bad_magic = encoded.clone();
@@ -1150,8 +1118,7 @@ mod tests {
         );
 
         let mut too_many = encoded;
-        let over_limit = u32::try_from(HISTOGRAM_BUCKETS_MAX + 1)
-            .expect("invariant: HISTOGRAM_BUCKETS_MAX + 1 fits u32");
+        let over_limit = u32::try_from(HISTOGRAM_BUCKETS_MAX + 1).expect("");
         too_many[6..10].copy_from_slice(&over_limit.to_le_bytes());
         assert_eq!(
             ExplicitBucketHistogram::decode_binary(&too_many),
@@ -1164,14 +1131,13 @@ mod tests {
 
     #[test]
     fn regional_aggregate_merge_all_missing_returns_none_never_zero() {
-        let mut all_missing =
-            RegionalAggregateMerge::with_bounds(latency_bounds()).expect("invariant: valid bounds");
+        let mut all_missing = RegionalAggregateMerge::with_bounds(latency_bounds()).expect("");
         all_missing
             .add_missing("us-east-1", "wan partition")
-            .expect("invariant: unique region");
+            .expect("");
         all_missing
             .add_missing("eu-west-1", "region timeout")
-            .expect("invariant: unique region");
+            .expect("");
 
         assert!(!all_missing.is_complete());
         assert!(all_missing.present_regions().is_empty());
@@ -1201,24 +1167,18 @@ mod tests {
     #[test]
     fn regional_aggregate_merge_combines_present_and_reports_missing() {
         let bounds = latency_bounds();
-        let mut us = ExplicitBucketHistogram::new(bounds.clone()).expect("invariant: valid bounds");
-        us.observe(100.0).expect("invariant: finite sample");
+        let mut us = ExplicitBucketHistogram::new(bounds.clone()).expect("");
+        us.observe(100.0).expect("");
 
-        let mut eu = ExplicitBucketHistogram::new(bounds.clone()).expect("invariant: valid bounds");
+        let mut eu = ExplicitBucketHistogram::new(bounds.clone()).expect("");
         for _ in 0..9 {
-            eu.observe(10.0).expect("invariant: finite sample");
+            eu.observe(10.0).expect("");
         }
 
         let mut fleet = RegionalAggregateMerge::new();
-        fleet
-            .add_present("us-east-1", us)
-            .expect("invariant: first present region sets schema");
-        fleet
-            .add_missing("ap-south-1", "disconnected")
-            .expect("invariant: missing region recorded");
-        fleet
-            .add_present("eu-west-1", eu)
-            .expect("invariant: compatible region merged");
+        fleet.add_present("us-east-1", us).expect("");
+        fleet.add_missing("ap-south-1", "disconnected").expect("");
+        fleet.add_present("eu-west-1", eu).expect("");
 
         assert!(!fleet.is_complete());
         assert_eq!(fleet.present_regions(), &["us-east-1", "eu-west-1"]);
@@ -1231,29 +1191,20 @@ mod tests {
         );
         assert_eq!(fleet.entries().len(), 3);
         assert_eq!(fleet.fleet_total_count(), Some(10));
-        let mean = fleet
-            .fleet_mean()
-            .expect("invariant: present non-empty regions yield fleet mean");
-        assert!((mean - 19.0).abs() < 1e-12, "expected 19.0, got {mean}");
+        let mean = fleet.fleet_mean().expect("");
+        assert!((mean - 19.0).abs() < 1e-12);
         let expected_p50 = 50.0 / 9.0;
-        let p50 = fleet
-            .fleet_quantile(0.5)
-            .expect("invariant: valid quantile")
-            .expect("invariant: non-empty fleet yields p50");
-        assert!(
-            (p50 - expected_p50).abs() < 1e-12,
-            "expected p50={expected_p50}, got {p50}"
-        );
+        let p50 = fleet.fleet_quantile(0.5).expect("").expect("");
+        assert!((p50 - expected_p50).abs() < 1e-12);
 
-        let dup_hist = ExplicitBucketHistogram::new(bounds).expect("invariant: valid bounds");
+        let dup_hist = ExplicitBucketHistogram::new(bounds).expect("");
         assert_eq!(
             fleet.add_present("us-east-1", dup_hist),
             Err(HistogramError::DuplicateRegion {
                 region_id: "us-east-1".to_string(),
             })
         );
-        let incompatible =
-            ExplicitBucketHistogram::new(vec![10.0, 20.0]).expect("invariant: valid bounds");
+        let incompatible = ExplicitBucketHistogram::new(vec![10.0, 20.0]).expect("");
         assert_eq!(
             fleet.add_present("sa-east-1", incompatible),
             Err(HistogramError::IncompatibleSchema {

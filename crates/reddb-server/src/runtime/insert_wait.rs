@@ -212,7 +212,7 @@ mod tests {
             Ok(()),
             insert(&["ada"], 2, "ON CONFLICT (email) DO NOTHING"),
         )
-        .expect("DO NOTHING");
+        .expect("");
         assert_eq!(skipped.affected_rows, 0);
         assert_eq!(writers(&runtime), ["ada:1"]);
 
@@ -226,7 +226,7 @@ mod tests {
                 "ON CONFLICT (email) DO UPDATE SET writer = EXCLUDED.writer",
             ),
         )
-        .expect("DO UPDATE");
+        .expect("");
         assert_eq!(updated.affected_rows, 1);
         assert_eq!(writers(&runtime), ["ada:2"]);
 
@@ -234,7 +234,7 @@ mod tests {
         let error = after_writer_1(&runtime, Ok(()), insert(&["ada"], 2, ""))
             .expect_err("a duplicate")
             .to_string();
-        assert!(!error.contains("serialization conflict"), "{error}");
+        assert!(!error.contains("serialization conflict"));
         assert_eq!(writers(&runtime), ["ada:1"]);
     }
 
@@ -259,7 +259,7 @@ mod tests {
             Err(RedDBError::Internal("writer 1 fails".into())),
             insert(&["ada"], 2, ""),
         )
-        .expect("the key is free");
+        .expect("");
         assert_eq!(stored.affected_rows, 1);
         assert_eq!(writers(&runtime), ["ada:2"]);
     }
@@ -300,12 +300,12 @@ mod tests {
         let started = Instant::now();
         let error = start(&runtime, insert(&["ada"], 2, ""))
             .recv_timeout(limit + LONG)
-            .expect("the INSERT ended")
+            .expect("")
             .expect_err("the other statement never committed");
         assert!(error.to_string().contains("serialization conflict"));
         assert!(started.elapsed() >= limit);
         commit.send(()).unwrap();
-        writer.join().expect("writer 1").expect("writer 1 commits");
+        writer.join().expect("").expect("");
         assert_eq!(writers(&runtime), ["ada:1"]);
     }
 }

@@ -379,7 +379,7 @@ mod tests {
             pipe.ingest_one(line_at(t, LogSeverity::Info, "m"));
         }
         let all = pipe.tail_since(0);
-        assert_eq!(all.len(), 100, "only the last 100 lines should remain");
+        assert_eq!(all.len(), 100);
         assert_eq!(all[0].ts_ns, 150);
         assert_eq!(all.last().unwrap().ts_ns, 249);
     }

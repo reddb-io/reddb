@@ -3425,14 +3425,14 @@ mod hydration_tests {
             "SELECT value FROM latency WHERE tags.host = 'a'",
         ] {
             let rows = runtime.exec(query);
-            assert_eq!(rows.result.records.len(), 2, "cluster={cluster} {query}");
+            assert_eq!(rows.result.records.len(), 2);
         }
         runtime.exec(
             r#"INSERT INTO latency (metric,value,tags,timestamp)
                    VALUES ('net',3,{"host":"a"},1796601602000000000)"#,
         );
         let rows = runtime.exec("SELECT value FROM latency WHERE tags.host = 'a'");
-        assert_eq!(rows.result.records.len(), 3, "cluster={cluster}");
+        assert_eq!(rows.result.records.len(), 3);
     }
 
     #[test]
@@ -3502,7 +3502,7 @@ mod hydration_tests {
         ));
         store
             .insert_auto(TIMESERIES_SERIES_COLLECTION, series)
-            .expect("series metadata");
+            .expect("");
         let point = UnifiedEntity::new(
             crate::storage::EntityId::new(2),
             crate::storage::EntityKind::TimeSeriesPoint(Box::new(
@@ -3522,7 +3522,7 @@ mod hydration_tests {
         let hydrated = hydrate_timeseries_entity_ref(&store, &point);
         assert!(matches!(hydrated, std::borrow::Cow::Owned(_)));
         let EntityData::TimeSeries(data) = &hydrated.data else {
-            panic!("point")
+            panic!()
         };
         assert_eq!(data.tags, tags);
         assert!(matches!(
@@ -3530,7 +3530,7 @@ mod hydration_tests {
             std::borrow::Cow::Borrowed(_)
         ));
         let EntityData::TimeSeries(original) = &point.data else {
-            panic!("point")
+            panic!()
         };
         assert!(original.tags.is_empty());
     }
@@ -3632,7 +3632,7 @@ mod hydration_tests {
         let read = |point| {
             let hydrated = hydrate_timeseries_entity_ref(&store, point);
             let EntityData::TimeSeries(data) = &hydrated.data else {
-                panic!("point")
+                panic!()
             };
             data.tags.clone()
         };
@@ -3676,7 +3676,7 @@ mod hydration_tests {
 
     #[test]
     fn multi_row_insert_reuses_interleaved_tags_and_distinguishes_metrics_and_types() {
-        let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.exec("CREATE TIMESERIES latency");
         let before = INSERT_SERIES_HITS.with(std::cell::Cell::get);
         let result = runtime.exec(
@@ -3691,23 +3691,16 @@ mod hydration_tests {
         assert_eq!(result.affected_rows, 6);
         assert_eq!(INSERT_SERIES_HITS.with(std::cell::Cell::get) - before, 2);
         assert_eq!(posted_ids(&runtime), [0, 1, 2]);
-        let manager = runtime
-            .db()
-            .store()
-            .get_collection("latency")
-            .expect("point collection");
+        let manager = runtime.db().store().get_collection("latency").expect("");
         let mut points = Vec::new();
         manager
             .try_for_each_entity(usize::MAX, |entity| {
                 if let EntityData::TimeSeries(point) = &entity.data {
-                    points.push((
-                        point.timestamp_ns,
-                        point.series_id.expect("interned series"),
-                    ));
+                    points.push((point.timestamp_ns, point.series_id.expect("")));
                 }
                 true
             })
-            .expect("read points");
+            .expect("");
         points.sort_unstable();
         assert_eq!(
             points,
@@ -3728,8 +3721,8 @@ mod hydration_tests {
         let mut batch = TimeseriesInsertBatch::default();
         let prepared = batch
             .prepare(vec![("tags".into(), Value::text(r#"{"host":"a"}"#))])
-            .expect("valid tags")
-            .expect("cacheable tags");
+            .expect("")
+            .expect("");
         let mut intern = || {
             intern_timeseries_insert(
                 &store,
@@ -3738,14 +3731,13 @@ mod hydration_tests {
                 &prepared.tags,
                 Some(&mut prepared.key),
             )
-            .expect("intern series")
+            .expect("")
         };
         assert_eq!(intern(), 0);
         remove_timeseries_series_dictionary(&store, "cpu");
         remove_timeseries_tag_index(&store, "cpu");
         assert_eq!(
-            intern_timeseries_series(&store, "cpu", "load", &HashMap::new())
-                .expect("replace series"),
+            intern_timeseries_series(&store, "cpu", "load", &HashMap::new()).expect(""),
             0
         );
         assert_eq!(intern(), 1);
@@ -3753,7 +3745,7 @@ mod hydration_tests {
 
     #[test]
     fn invalid_tags_after_batch_hit_leave_no_points() {
-        let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.exec("CREATE TIMESERIES latency");
         let error = runtime.exec_err(
             r#"INSERT INTO latency (metric,value,tags,timestamp) VALUES
@@ -3761,12 +3753,9 @@ mod hydration_tests {
                    ('cpu',2,'{"host":"a"}',2000),
                    ('cpu',3,'bad',3000)"#,
         );
-        assert!(
-            error
-                .to_string()
-                .contains("timeseries tags must be valid JSON"),
-            "{error}"
-        );
+        assert!(error
+            .to_string()
+            .contains("timeseries tags must be valid JSON"));
         let rows = runtime.exec("SELECT value FROM latency");
         assert!(rows.result.records.is_empty());
     }
@@ -3810,7 +3799,7 @@ mod hydration_tests {
         };
 
         let _override_guard = ts_clock_count_override_lock();
-        let dir = tempfile::tempdir().expect("ts clock dir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("ts-clock-sql.rdb");
         let opts = crate::RedDBOptions::persistent(&path)
             .with_memory_budget(64 * 1024 * 1024)
@@ -3856,7 +3845,7 @@ mod hydration_tests {
                 .sum()
         };
         {
-            let rt = RedDBRuntime::with_options(opts.clone()).expect("open runtime");
+            let rt = RedDBRuntime::with_options(opts.clone()).expect("");
             rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             rt.exec("CREATE HYPERTABLE sensor_clock TIME_COLUMN ts CHUNK_INTERVAL '1s'");
 
@@ -3871,25 +3860,17 @@ mod hydration_tests {
                 ));
             }
 
-            let sealed = rt.seal_hypertable_chunks("sensor_clock").expect("seal");
+            let sealed = rt.seal_hypertable_chunks("sensor_clock").expect("");
             assert_eq!(sealed, 2);
-            assert!(
-                rt.db()
-                    .hypertables()
-                    .sql_projection("sensor_clock")
-                    .is_some(),
-                "expected active SqlProjection after sealing all chunks"
-            );
+            assert!(rt
+                .db()
+                .hypertables()
+                .sql_projection("sensor_clock")
+                .is_some());
             let proof_bytes = rt.db().hypertables().clock_proof_bytes_in_use();
-            assert!(
-                proof_bytes > 0,
-                "expected nonzero derived clock proof bytes after sealing jittered chunks"
-            );
+            assert!(proof_bytes > 0);
             rt.refresh_memory_accounting();
-            assert!(
-                rt.memory_accounting().used_bytes(MemoryPool::IndexMemory) >= proof_bytes,
-                "clock proof side data must be charged into MemoryPool::IndexMemory"
-            );
+            assert!(rt.memory_accounting().used_bytes(MemoryPool::IndexMemory) >= proof_bytes);
 
             let before = ts_clock_count_stats_snapshot();
             let windows = [
@@ -3906,16 +3887,12 @@ mod hydration_tests {
                 ));
                 assert_eq!(
                     res.result.records[0].get("n"),
-                    Some(&Value::Integer(oracle_count(lo, hi))),
-                    "COUNT(*) mismatch for [{lo}, {hi}]"
+                    Some(&Value::Integer(oracle_count(lo, hi)))
                 );
             }
 
             let after_clock = ts_clock_count_stats_snapshot();
-            assert!(
-                after_clock.resolved_total > before.resolved_total,
-                "expected One-Bit Clock proof to resolve SQL COUNT(*) without LZ4 decode: before={before:?} after={after_clock:?}"
-            );
+            assert!(after_clock.resolved_total > before.resolved_total);
             let (sum_lo, sum_hi) = (BASE_NS + 10 * PERIOD_NS, BASE_NS + 90 * PERIOD_NS - 1);
             let sum_res = rt
                 .exec(&format!(
@@ -3928,11 +3905,11 @@ mod hydration_tests {
             let actual_sum = match sum_res.result.records[0].get("s") {
                 Some(Value::Float(f)) => *f,
                 Some(Value::Integer(i)) => *i as f64,
-                other => panic!("unexpected SUM value: {other:?}"),
+                other => panic!("{other:?}"),
             };
             assert!(
                 (actual_sum - oracle_sum(sum_lo, sum_hi)).abs() < 1e-9,
-                "SUM mismatch: actual={actual_sum} expected={}",
+                "{actual_sum} {}",
                 oracle_sum(sum_lo, sum_hi)
             );
             {
@@ -3952,10 +3929,7 @@ mod hydration_tests {
                     )))
                 );
                 let snap_post = ts_clock_count_stats_snapshot();
-                assert_eq!(
-                    snap_post.resolved_total, snap_pre.resolved_total,
-                    "rollback switch must bypass One-Bit Clock resolution"
-                );
+                assert_eq!(snap_post.resolved_total, snap_pre.resolved_total);
             }
             let evict_before = ts_clock_count_stats_snapshot();
             let freed = rt.db().hypertables().evict_clock_proofs();
@@ -3963,13 +3937,11 @@ mod hydration_tests {
             assert_eq!(rt.db().hypertables().clock_proof_bytes_in_use(), 0);
             let evict_after = ts_clock_count_stats_snapshot();
             assert!(evict_after.proofs_evicted_total >= evict_before.proofs_evicted_total + 2);
-            assert!(
-                rt.db()
-                    .hypertables()
-                    .sql_projection("sensor_clock")
-                    .is_some(),
-                "evicting derived clock proofs must keep SqlProjection intact"
-            );
+            assert!(rt
+                .db()
+                .hypertables()
+                .sql_projection("sensor_clock")
+                .is_some());
             let res_after_evict = rt.exec(&format!(
                 "SELECT COUNT(*) AS n FROM sensor_clock WHERE ts >= {} AND ts <= {}",
                 BASE_NS + 10 * PERIOD_NS,
@@ -3983,10 +3955,10 @@ mod hydration_tests {
                 )))
             );
 
-            rt.checkpoint().expect("checkpoint sealed hypertable");
+            rt.checkpoint().expect("");
         }
         {
-            let reopened = RedDBRuntime::with_options(opts).expect("reopen sealed hypertable");
+            let reopened = RedDBRuntime::with_options(opts).expect("");
             reopened.exec("SET CONFIG runtime.result_cache.enabled = false");
             let lo = BASE_NS + 25 * PERIOD_NS;
             let hi = BASE_NS + CHUNK_NS + 75 * PERIOD_NS - 1;
@@ -4009,10 +3981,7 @@ mod hydration_tests {
                 Some(&Value::Integer(expected))
             );
             let after_q2 = ts_clock_count_stats_snapshot();
-            assert!(
-                after_q2.resolved_total > before_q2.resolved_total,
-                "expected reopened sealed blocks to resolve COUNT(*) via One-Bit Clock proof on warm query: before={before_q2:?} after={after_q2:?}"
-            );
+            assert!(after_q2.resolved_total > before_q2.resolved_total);
         }
     }
 
@@ -4022,15 +3991,15 @@ mod hydration_tests {
             .name("b51-hypertable-e2e".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(b51_checkpoint_tail_chunk_multi_device_clock_proof_group_by_and_top_k_body)
-            .expect("spawn b51 test thread")
+            .expect("")
             .join()
-            .expect("b51 test thread panicked");
+            .expect("");
     }
 
     fn b51_checkpoint_tail_chunk_multi_device_clock_proof_group_by_and_top_k_body() {
         use crate::storage::timeseries::chunk::ts_clock_count_stats_snapshot;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b51-hypertable.rdb");
         let opts = crate::RedDBOptions::persistent(&path)
             .with_bounded_disk_residency(true)
@@ -4084,16 +4053,10 @@ mod hydration_tests {
                 res_sealed.result.records[0].get("n"),
                 Some(&Value::Integer(expected_sealed))
             );
-            let scan = m_sealed.count_scan.expect("observed count scan");
+            let scan = m_sealed.count_scan.expect("");
             assert_eq!(scan.matched, expected_sealed as u64);
             if expect_zero_row_scan {
-                assert_eq!(
-                    scan.resident + scan.decoded,
-                    0,
-                    "sealed-prefix COUNT(*) must visit zero row entities, visited resident={} decoded={}",
-                    scan.resident,
-                    scan.decoded
-                );
+                assert_eq!(scan.resident + scan.decoded, 0);
             }
             let res_tail = rt.exec(&format!(
                 "SELECT COUNT(*) AS n FROM bench_ts WHERE ts >= {tail_lo} AND ts <= {tail_hi}"
@@ -4127,12 +4090,9 @@ mod hydration_tests {
                     let actual_avg = match rec.get("avg_v") {
                         Some(Value::Float(f)) => *f,
                         Some(Value::Integer(i)) => *i as f64,
-                        other => panic!("unexpected avg_v: {other:?}"),
+                        other => panic!("{other:?}"),
                     };
-                    assert!(
-                        (actual_avg - expected_avg).abs() < 1e-9,
-                        "avg mismatch for {dev_name}: actual={actual_avg} expected={expected_avg}"
-                    );
+                    assert!((actual_avg - expected_avg).abs() < 1e-9);
                 }
             }
             let max_ts = BASE_NS + (CHUNKS - 1) * CHUNK_NS + (TICKS_PER_CHUNK - 1) * PERIOD_NS;
@@ -4160,7 +4120,7 @@ mod hydration_tests {
             }
         };
         {
-            let rt = RedDBRuntime::with_options(opts.clone()).expect("open phase 1");
+            let rt = RedDBRuntime::with_options(opts.clone()).expect("");
             rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             rt.exec("CREATE HYPERTABLE bench_ts TIME_COLUMN ts CHUNK_INTERVAL '10s'");
             for batch in all_rows.chunks(50) {
@@ -4175,18 +4135,11 @@ mod hydration_tests {
             }
 
             let before_ckpt = ts_clock_count_stats_snapshot();
-            rt.checkpoint().expect("checkpoint seals 9 non-tail chunks");
+            rt.checkpoint().expect("");
             let after_ckpt = ts_clock_count_stats_snapshot();
             assert_eq!(rt.columnar_chunk_count("bench_ts"), 9);
-            assert!(
-                after_ckpt.proofs_built_total >= before_ckpt.proofs_built_total + 9,
-                "expected 9 multi-device clock proofs built during checkpoint seal: before={before_ckpt:?} after={after_ckpt:?}"
-            );
-            let proj = rt
-                .db()
-                .hypertables()
-                .sql_projection("bench_ts")
-                .expect("sealed-prefix SqlProjection must publish despite open tail chunk");
+            assert!(after_ckpt.proofs_built_total >= before_ckpt.proofs_built_total + 9);
+            let proj = rt.db().hypertables().sql_projection("bench_ts").expect("");
             assert_eq!(proj.blocks.len(), 9);
             assert_eq!(
                 proj.unsealed_windows,
@@ -4196,40 +4149,25 @@ mod hydration_tests {
             let before_q = ts_clock_count_stats_snapshot();
             check_queries(&rt, true, sealed_expected);
             let after_q = ts_clock_count_stats_snapshot();
-            assert!(
-                after_q.resolved_total > before_q.resolved_total,
-                "expected multi-device clock proofs to resolve COUNT(*) on live checkpointed runtime: before={before_q:?} after={after_q:?}"
-            );
+            assert!(after_q.resolved_total > before_q.resolved_total);
         }
         {
             let (rt, boot_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
-                RedDBRuntime::with_options(opts.clone()).expect("cold reopen phase 2")
+                RedDBRuntime::with_options(opts.clone()).expect("")
             });
-            assert_eq!(
-                boot_metrics.projection_rows_checked, 0,
-                "cold reopen must certify sealed-prefix ProjectionSeal without rescanning primary rows"
-            );
+            assert_eq!(boot_metrics.projection_rows_checked, 0);
             rt.exec("SET CONFIG runtime.result_cache.enabled = false");
-            assert!(
-                rt.db().hypertables().sql_projection("bench_ts").is_some(),
-                "sealed-prefix SqlProjection must survive cold reopen"
-            );
+            assert!(rt.db().hypertables().sql_projection("bench_ts").is_some());
 
             let before_cold = ts_clock_count_stats_snapshot();
             check_queries(&rt, true, sealed_expected);
             let after_cold = ts_clock_count_stats_snapshot();
-            assert!(
-                after_cold.proofs_built_total > before_cold.proofs_built_total,
-                "cold reopen query #1 must lazily learn multi-device clock proofs: before={before_cold:?} after={after_cold:?}"
-            );
+            assert!(after_cold.proofs_built_total > before_cold.proofs_built_total);
 
             let before_warm = ts_clock_count_stats_snapshot();
             check_queries(&rt, true, sealed_expected);
             let after_warm = ts_clock_count_stats_snapshot();
-            assert!(
-                after_warm.resolved_total > before_warm.resolved_total,
-                "cold reopen query #2 must resolve COUNT(*) via multi-device clock proof: before={before_warm:?} after={after_warm:?}"
-            );
+            assert!(after_warm.resolved_total > before_warm.resolved_total);
             let late_ts = BASE_NS + 2 * CHUNK_NS + 5 * PERIOD_NS;
             rt.exec(&format!(
                 "INSERT INTO bench_ts (ts, device_id, val) VALUES ({late_ts}, 'dev_00', 42.0)"
@@ -4241,10 +4179,10 @@ mod hydration_tests {
                 res_late.result.records[0].get("n"),
                 Some(&Value::Integer(sealed_expected + 1))
             );
-            rt.checkpoint().expect("checkpoint with stale sealed chunk");
+            rt.checkpoint().expect("");
         }
         {
-            let rt = RedDBRuntime::with_options(opts).expect("reopen phase 3");
+            let rt = RedDBRuntime::with_options(opts).expect("");
             rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             let res_reopen = rt.exec(&format!(
                 "SELECT COUNT(*) AS n FROM bench_ts WHERE ts >= {sealed_lo} AND ts <= {sealed_hi}"
@@ -4291,8 +4229,7 @@ mod hydration_tests {
             let (result, metrics) = reddb_engine::storage::scan_metrics::capture(|| rt.exec(&sql));
             assert_eq!(
                 result.result.records[0].get("n"),
-                Some(&Value::Integer(expected)),
-                "{sql}"
+                Some(&Value::Integer(expected))
             );
             metrics.count_scan.unwrap_or_default()
         };
@@ -4301,11 +4238,7 @@ mod hydration_tests {
         check(&window, 2299);
         let edges = format!("ts >= {} AND ts <= {}", time(100) + 1, time(2400) - 1);
         let scan = check(&edges, 2299);
-        assert!(
-            scan.decoded > 0 && scan.decoded <= 2 * TS_BLOCK_ROWS as u64,
-            "decoded {} rows",
-            scan.decoded
-        );
+        assert!(scan.decoded > 0 && scan.decoded <= 2 * TS_BLOCK_ROWS as u64);
         check(&format!("{window} AND meter = 0"), 1149);
         check(&format!("{window} AND ts != {}", time(500)), 2298);
         check(&format!("ts < {} OR ts >= {}", time(10), time(2490)), 20);
@@ -4351,17 +4284,15 @@ mod hydration_tests {
             .with_auto_checkpoint(0);
         {
             let rt = RedDBRuntime::with_options(opts.clone()).unwrap();
-            rt.execute_query("CREATE HYPERTABLE samples TIME_COLUMN ts CHUNK_INTERVAL '1h'")
-                .unwrap();
+            rt.exec("CREATE HYPERTABLE samples TIME_COLUMN ts CHUNK_INTERVAL '1h'");
             for start in (0..2048).step_by(256) {
                 let values = (start..start + 256)
                     .map(|i| format!("({}, {}, {i})", i / 2, i % 2))
                     .collect::<Vec<_>>()
                     .join(",");
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "INSERT INTO samples (ts, park, value) VALUES {values}"
-                ))
-                .unwrap();
+                ));
             }
             rt.seal_hypertable_chunks("samples").unwrap();
             rt.checkpoint().unwrap();
@@ -4376,10 +4307,9 @@ mod hydration_tests {
         assert_eq!(boot.projection_rows_checked, 2048);
         let before = telemetry_snapshot();
         let result = rt
-            .execute_query(
+            .exec(
                 "SELECT * FROM samples WHERE ts >= 1004 AND park = 1 AND ts < 1024 ORDER BY ts DESC LIMIT 64",
             )
-            .unwrap()
             .result;
         let after = telemetry_snapshot();
         let ids = result
@@ -4401,9 +4331,9 @@ mod hydration_tests {
 
     #[test]
     fn a_checkpoint_reads_the_rows_once_for_all_finished_blocks() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let opts = RedDBOptions::persistent(dir.path().join("blocks.rdb"));
-        let rt = RedDBRuntime::with_options(opts).expect("open");
+        let rt = RedDBRuntime::with_options(opts).expect("");
         for sql in [
             "SET CONFIG runtime.result_cache.enabled = false",
             "CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '10s'",
@@ -4416,19 +4346,19 @@ mod hydration_tests {
             let rows = rows.collect::<Vec<_>>().join(",");
             rt.exec(&format!("INSERT INTO cpu (ts, value) VALUES {rows}"));
             let before = reads();
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().expect("");
             assert_eq!(reads() - before, 1);
             assert_eq!(rt.columnar_chunk_count("cpu"), finished);
             let projection = rt.db().hypertables().sql_projection("cpu");
-            assert_eq!(projection.expect("projection").blocks.len(), finished);
-            rt.checkpoint().expect("checkpoint without a change");
+            assert_eq!(projection.expect("").blocks.len(), finished);
+            rt.checkpoint().expect("");
             assert_eq!(reads() - before, 1);
         }
     }
 
     #[test]
     fn time_blocks_are_complete_with_a_full_buffer_and_a_wrong_counter() {
-        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        let rt = RedDBRuntime::in_memory().expect("");
         rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '10s'");
         for i in 0..8u64 {
             for block in 0..6u64 {
@@ -4437,7 +4367,7 @@ mod hydration_tests {
             }
         }
         let db = rt.db();
-        let manager = db.store().get_collection("cpu").expect("rows");
+        let manager = db.store().get_collection("cpu").expect("");
         let expected: Vec<Vec<(u64, f64)>> = (0..6u64)
             .map(|block| {
                 (0..8u64)
@@ -4465,12 +4395,9 @@ mod hydration_tests {
                 |_| {},
                 |_, points| Ok(points),
             )
-            .expect("build");
+            .expect("");
             assert_eq!(blocks, expected);
-            assert!(
-                expected_reads.contains(&reads),
-                "{buffer_points} {wrong_counter}: {reads}"
-            );
+            assert!(expected_reads.contains(&reads));
         }
     }
 
@@ -4479,17 +4406,14 @@ mod hydration_tests {
         use hypertable_block_cache::lookup_cached_fence;
         use reddb_engine::storage::scan_metrics::capture;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let opts = RedDBOptions::persistent(dir.path().join("bounded-window.rdb"))
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0);
         let name = "bounded_history";
         let _original = {
-            let rt = RedDBRuntime::with_options(opts.clone()).expect("create database");
-            rt.execute_query(
-                "CREATE HYPERTABLE bounded_history TIME_COLUMN ts CHUNK_INTERVAL '1h'",
-            )
-            .expect("create hypertable");
+            let rt = RedDBRuntime::with_options(opts.clone()).expect("");
+            rt.exec("CREATE HYPERTABLE bounded_history TIME_COLUMN ts CHUNK_INTERVAL '1h'");
             for start in (0..4096).step_by(256) {
                 let values = (start..start + 256)
                     .map(|id| {
@@ -4498,36 +4422,35 @@ mod hydration_tests {
                     })
                     .collect::<Vec<_>>()
                     .join(",");
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "INSERT INTO bounded_history (ts, park, value) VALUES {values}"
-                ))
-                .expect("insert history");
+                ));
             }
-            rt.seal_hypertable_chunks(name).expect("seal");
-            rt.checkpoint().expect("checkpoint");
+            rt.seal_hypertable_chunks(name).expect("");
+            rt.checkpoint().expect("");
             rt.db()
                 .store()
                 .get_collection(name)
-                .expect("table")
+                .expect("")
                 .backing_source()
                 .as_ref()
                 .map(Arc::downgrade)
         };
-        let rt = RedDBRuntime::with_options(opts.with_memory_budget(768 << 20)).expect("reopen");
+        let rt = RedDBRuntime::with_options(opts.with_memory_budget(768 << 20)).expect("");
         let db = rt.db();
         let registry = db.hypertables();
-        let manager = db.store().get_collection(name).expect("table");
-        let spec = registry.get(name).expect("spec");
-        let contract = db.collection_contract_arc(name).expect("contract");
+        let manager = db.store().get_collection(name).expect("");
+        let spec = registry.get(name).expect("");
+        let contract = db.collection_contract_arc(name).expect("");
         let chunks = registry.show_chunks(name);
-        let mut stale = registry.projection_seal(name).expect("saved seal");
+        let mut stale = registry.projection_seal(name).expect("");
         stale.digest[0] ^= 1;
         registry.remember_projection_seal(name, stale);
         let cached = || {
             manager
                 .try_with_pinned_backing(|view| Ok(lookup_cached_fence(name, "ts", view)))
-                .expect("inspect backing")
-                .expect("paged table")
+                .expect("")
+                .expect("")
         };
         assert!(cached().is_none());
         rt.refresh_memory_accounting();
@@ -4535,7 +4458,7 @@ mod hydration_tests {
             rt.memory_budget().resolved_bytes - rt.memory_accounting().admission_committed_bytes();
         let pressure = rt
             .try_reserve_query_buffer((free - 128 * 1024) as usize)
-            .expect("leave room for bounds");
+            .expect("");
         assert!(rt.try_reserve_query_buffer(manager.count() * 128).is_none());
         let verify =
             |phase| verified_projection(&rt, registry, &spec, &chunks, &manager, &contract, phase);
@@ -4545,22 +4468,22 @@ mod hydration_tests {
         assert!(projection.is_none());
         assert_eq!(scan.projection_rows_checked, 0);
         assert_eq!(registry.projection_seal(name), Some(stale));
-        let fence = cached().expect("bounds learned before the first query");
+        let fence = cached().expect("");
         assert_eq!(fence.total_rows, 4096);
         assert_eq!(fence.blocks.len(), 16);
         assert_eq!(fence.blocks[0].max_ts, 2046);
         drop(pressure);
-        let rows = rt.execute_query(
+        let rows = rt.exec(
             "SELECT * FROM bounded_history WHERE ts >= 2045 AND park = 1 AND ts < 2047 ORDER BY ts DESC LIMIT 64",
-        ).expect("first filtered window").result.records;
+        ).result.records;
         let ids = rows
             .iter()
-            .map(|row| field_as_u64(row.get("value").expect("value")).expect("integer"))
+            .map(|row| field_as_u64(row.get("value").expect("")).expect(""))
             .collect::<Vec<_>>();
         assert_eq!(ids.len(), 3);
         assert_eq!(ids[2], 4091);
         assert!(ids[..2].contains(&1) && ids[..2].contains(&4093));
-        assert!(Arc::ptr_eq(&fence, &cached().expect("still cached")));
+        assert!(Arc::ptr_eq(&fence, &cached().expect("")));
     }
 
     #[test]
@@ -4575,13 +4498,11 @@ mod hydration_tests {
         let name = "short_history";
         {
             let rt = RedDBRuntime::with_options(opts.clone()).unwrap();
-            rt.execute_query("CREATE HYPERTABLE short_history TIME_COLUMN ts CHUNK_INTERVAL '10s'")
-                .unwrap();
-            rt.execute_query(&format!(
+            rt.exec("CREATE HYPERTABLE short_history TIME_COLUMN ts CHUNK_INTERVAL '10s'");
+            rt.exec(&format!(
                 "INSERT INTO short_history (ts, value, payload) VALUES (1,1,''),(2,2,''),(3,3,''),(4,4,''),(10000000005,42,'{}')",
                 overflow_payload()
-            ))
-            .unwrap();
+            ));
             rt.checkpoint().unwrap();
             assert_eq!(rt.columnar_chunk_count(name), 1);
         }
@@ -4641,10 +4562,9 @@ mod hydration_tests {
             .unwrap();
         assert!(projection.is_none());
         let result = rt
-            .execute_query(
+            .exec(
                 "SELECT value FROM short_history WHERE ts = 10000000005 ORDER BY ts DESC LIMIT 10",
             )
-            .unwrap()
             .result;
         assert_eq!(result.records.len(), expected.len());
         assert_eq!(result.records[0].get("value"), expected.first());
@@ -4660,10 +4580,8 @@ mod hydration_tests {
         opts.bounded_disk_residency = true;
         {
             let rt = RedDBRuntime::with_options(opts.clone()).unwrap();
-            rt.execute_query("CREATE HYPERTABLE cold TIME_COLUMN ts CHUNK_INTERVAL '1h'")
-                .unwrap();
-            rt.execute_query("INSERT INTO cold (ts, value) VALUES (5,1),(2,2),(7,3),(1,4)")
-                .unwrap();
+            rt.exec("CREATE HYPERTABLE cold TIME_COLUMN ts CHUNK_INTERVAL '1h'");
+            rt.exec("INSERT INTO cold (ts, value) VALUES (5,1),(2,2),(7,3),(1,4)");
             rt.seal_hypertable_chunks("cold").unwrap();
             rt.checkpoint().unwrap();
             let db = rt.db();
@@ -4676,9 +4594,7 @@ mod hydration_tests {
         assert_eq!(boot.projection_rows_checked, 4);
         let manager = rt.db().store().get_collection("cold").unwrap();
         let fence = manager
-            .try_with_pinned_backing(|view| {
-                Ok(lookup_cached_fence("cold", "ts", view).expect("already learned on reopen"))
-            })
+            .try_with_pinned_backing(|view| Ok(lookup_cached_fence("cold", "ts", view).expect("")))
             .unwrap()
             .unwrap();
         assert_eq!(fence.total_rows, 4);
@@ -4704,8 +4620,7 @@ mod hydration_tests {
         let mut opts = RedDBOptions::persistent(dir.path().join("exact.rdb"));
         opts.bounded_disk_residency = true;
         let rt = RedDBRuntime::with_options(opts.clone()).unwrap();
-        rt.execute_query("CREATE HYPERTABLE exact_ns TIME_COLUMN ts_ns CHUNK_INTERVAL '1h'")
-            .unwrap();
+        rt.exec("CREATE HYPERTABLE exact_ns TIME_COLUMN ts_ns CHUNK_INTERVAL '1h'");
         let base = 1_799_944_463_820_000_000i64;
         let overflow = overflow_payload();
         for start in (0..1025).step_by(205) {
@@ -4717,10 +4632,9 @@ mod hydration_tests {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO exact_ns (ts_ns, value, payload) VALUES {rows}"
-            ))
-            .unwrap();
+            ));
         }
         rt.checkpoint().unwrap();
         drop(rt);
@@ -4752,9 +4666,9 @@ mod hydration_tests {
                 Ok(())
             })
             .unwrap()
-            .expect("disk backing");
+            .expect("");
         let sql = format!("SELECT value FROM exact_ns WHERE ts_ns >= {} AND ts_ns < {} ORDER BY ts_ns DESC LIMIT 10", base+1, base+2);
-        let result = rt.execute_query(&sql).unwrap().result;
+        let result = rt.exec(&sql).result;
         let mut ids = result
             .records
             .iter()
@@ -4767,10 +4681,10 @@ mod hydration_tests {
     #[test]
     fn the_first_sum_finds_the_value_types_of_an_older_seal() {
         use reddb_engine::storage::scan_metrics::capture;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let opts = RedDBOptions::persistent(dir.path().join("older.rdb"));
         let open = || {
-            let rt = RedDBRuntime::with_options(opts.clone()).expect("open");
+            let rt = RedDBRuntime::with_options(opts.clone()).expect("");
             rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             rt
         };
@@ -4786,7 +4700,7 @@ mod hydration_tests {
             for ((table, _, sum), types) in tables.iter().zip(expected) {
                 let db = rt.db();
                 let projection = db.hypertables().sql_projection(table);
-                assert_eq!(projection.expect("projection").value_types, types);
+                assert_eq!(projection.expect("").value_types, types);
                 let sum = match (types, sum) {
                     (None, Value::Integer(sum)) => Value::Float(*sum as f64),
                     (_, sum) => sum.clone(),
@@ -4794,7 +4708,7 @@ mod hydration_tests {
                 for filter in ["", " WHERE ts >= 1"] {
                     let sql = format!("SELECT SUM(value) AS s FROM {table}{filter}");
                     let result = rt.exec(&sql).result;
-                    assert_eq!(result.records[0].get("s"), Some(&sum), "{types:?}: {sql}");
+                    assert_eq!(result.records[0].get("s"), Some(&sum));
                 }
             }
         };
@@ -4803,10 +4717,10 @@ mod hydration_tests {
             let find = || {
                 let db = rt.db();
                 let projection = db.hypertables().sql_projection(table);
-                projection.expect("projection").value_types
+                projection.expect("").value_types
             };
             while find().is_none() {
-                assert!(std::time::Instant::now() < deadline, "{table}: not found");
+                assert!(std::time::Instant::now() < deadline);
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         };
@@ -4823,25 +4737,22 @@ mod hydration_tests {
                 ] {
                     rt.exec(&sql);
                 }
-                assert_eq!(rt.seal_hypertable_chunks(table).expect("seal"), 1);
+                assert_eq!(rt.seal_hypertable_chunks(table).expect(""), 1);
             }
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().expect("");
             check(&rt, known);
             let db = rt.db();
             for (table, ..) in &tables {
-                let mut seal = db.hypertables().projection_seal(table).expect("seal");
+                let mut seal = db.hypertables().projection_seal(table).expect("");
                 seal.value_types = None;
                 db.hypertables().remember_projection_seal(table, seal);
             }
-            db.persist_metadata().expect("metadata");
+            db.persist_metadata().expect("");
         }
         {
             let (rt, boot) = capture(&open);
-            assert_eq!(
-                boot.projection_rows_checked, 0,
-                "the start compares no rows"
-            );
-            let (_, checkpoint) = capture(|| rt.checkpoint().expect("checkpoint"));
+            assert_eq!(boot.projection_rows_checked, 0);
+            let (_, checkpoint) = capture(|| rt.checkpoint().expect(""));
             assert_eq!(checkpoint.projection_rows_checked, 0);
             for (table, ..) in &tables {
                 rt.exec(&format!("SELECT COUNT(*) AS n FROM {table}"));
@@ -4883,11 +4794,11 @@ mod hydration_tests {
             ),
         ];
         for (name, statements, checkpoint, same_base) in changes {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let opts = RedDBOptions::persistent(dir.path().join("changed.rdb"))
                 .with_columnar_projection_size_floor_rows(1);
             let open = || {
-                let rt = RedDBRuntime::with_options(opts.clone()).expect("open");
+                let rt = RedDBRuntime::with_options(opts.clone()).expect("");
                 run(&rt, "SET CONFIG runtime.result_cache.enabled = false");
                 rt
             };
@@ -4898,18 +4809,18 @@ mod hydration_tests {
                     &rt,
                     "INSERT INTO m (ts, value) VALUES (1,10),(2,20),(3600000000001,30)",
                 );
-                assert_eq!(rt.seal_hypertable_chunks("m").expect("seal"), 2, "{name}");
-                rt.checkpoint().expect("checkpoint");
+                assert_eq!(rt.seal_hypertable_chunks("m").expect(""), 2);
+                rt.checkpoint().expect("");
                 let db = rt.db();
-                let mut seal = db.hypertables().projection_seal("m").expect("seal");
+                let mut seal = db.hypertables().projection_seal("m").expect("");
                 seal.value_types = None;
                 db.hypertables().remember_projection_seal("m", seal);
-                db.persist_metadata().expect("metadata");
+                db.persist_metadata().expect("");
             }
             let check = |rt: &RedDBRuntime, when: &str| {
                 let ask = |filter| {
                     let answer = run(rt, &format!("SELECT SUM(value) AS s FROM m{filter}"));
-                    answer.result.records[0].get("s").cloned().expect("sum")
+                    answer.result.records[0].get("s").cloned().expect("")
                 };
                 let rows = ask(" WHERE value >= 0");
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -4918,10 +4829,9 @@ mod hydration_tests {
                     if blocks == rows {
                         break;
                     }
-                    assert_eq!(field_as_f64(&blocks), field_as_f64(&rows), "{name}, {when}");
+                    assert_eq!(field_as_f64(&blocks), field_as_f64(&rows));
                     assert!(
-                        matches!(blocks, Value::Float(_)) && std::time::Instant::now() < deadline,
-                        "{name}, {when}: {blocks:?} instead of {rows:?}"
+                        matches!(blocks, Value::Float(_)) && std::time::Instant::now() < deadline
                     );
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
@@ -4929,24 +4839,24 @@ mod hydration_tests {
             {
                 let rt = open();
                 let db = rt.db();
-                let old = db.hypertables().sql_projection("m").expect("projection");
-                assert_eq!(old.value_types, None, "{name}");
+                let old = db.hypertables().sql_projection("m").expect("");
+                assert_eq!(old.value_types, None);
                 let running = std::sync::atomic::AtomicBool::new(false);
                 let read = || rt.sealed_value_types("m", &old, &running);
-                let types = read().expect("types");
-                assert_eq!(types, SealedValueTypes::Integers, "{name}");
+                let types = read().expect("");
+                assert_eq!(types, SealedValueTypes::Integers);
                 for sql in statements {
                     run(&rt, sql);
                 }
                 if checkpoint {
-                    rt.seal_hypertable_chunks("m").expect("seal");
-                    rt.checkpoint().expect("checkpoint");
+                    rt.seal_hypertable_chunks("m").expect("");
+                    rt.checkpoint().expect("");
                 }
-                assert_eq!(read().is_some(), same_base, "{name}");
+                assert_eq!(read().is_some(), same_base);
                 db.hypertables().remember_value_types("m", &old, types);
-                db.persist_metadata().expect("metadata");
+                db.persist_metadata().expect("");
                 check(&rt, "after the change");
-                rt.checkpoint().expect("checkpoint");
+                rt.checkpoint().expect("");
                 check(&rt, "after a checkpoint");
             }
             check(&open(), "after a restart");
@@ -4955,16 +4865,16 @@ mod hydration_tests {
 
     fn b78_parse_json_scalar(rt: &RedDBRuntime, sql: &str) -> crate::serde_json::Value {
         let res = rt.execute_query(sql).expect(sql);
-        let val = res.result.records[0].get("j").expect("scalar column `j`");
+        let val = res.result.records[0].get("j").expect("");
         match val {
-            Value::Text(s) => crate::serde_json::from_str(s.as_ref()).expect("valid JSON scalar"),
-            other => panic!("expected JSON text scalar for `{sql}`, got {other:?}"),
+            Value::Text(s) => crate::serde_json::from_str(s.as_ref()).expect(""),
+            other => panic!("{sql} {other:?}"),
         }
     }
 
     #[test]
     fn b78_default_off_reference_mode_has_zero_slots_and_zero_shadow() {
-        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        let rt = RedDBRuntime::in_memory().expect("");
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec("CREATE TABLE ts_ref (series INT, ts BIGINT, val BIGINT, user_id BIGINT)");
         const BASE: u64 = 1_797_721_200_000_000_000;
@@ -5010,7 +4920,7 @@ mod hydration_tests {
 
     #[test]
     fn b78_admission_3_of_8_recency_2_and_explore_and_pairs_controls() {
-        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        let rt = RedDBRuntime::in_memory().expect("");
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'opt_in'");
         rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.slots = 2");
@@ -5038,11 +4948,7 @@ mod hydration_tests {
                         "SELECT TS_ADAPTIVE_WINDOW('ts_adm', 'ts', 'series', {s}, 'val', {lo}, {hi}) AS j"
                     ),
                 );
-                assert_eq!(
-                    out["served"].as_str(),
-                    Some("raw"),
-                    "pairs control must not admit"
-                );
+                assert_eq!(out["served"].as_str(), Some("raw"));
             }
         }
         let pair_stats = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
@@ -5061,17 +4967,9 @@ mod hydration_tests {
                     ),
                 );
                 if s <= 1 && step >= 2 {
-                    assert_eq!(
-                        out["served"].as_str(),
-                        Some("candidate"),
-                        "series {s} step {step}"
-                    );
+                    assert_eq!(out["served"].as_str(), Some("candidate"));
                 } else {
-                    assert_eq!(
-                        out["served"].as_str(),
-                        Some("raw"),
-                        "series {s} step {step}"
-                    );
+                    assert_eq!(out["served"].as_str(), Some("raw"));
                 }
             }
         }
@@ -5088,7 +4986,7 @@ mod hydration_tests {
         const STEP: u64 = 15_000_000_000;
         const WIN: u64 = 5 * MIN;
 
-        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        let rt = RedDBRuntime::in_memory().expect("");
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec("CREATE TIMESERIES ts_native");
         rt.exec("CREATE HYPERTABLE ts_hyper TIME_COLUMN ts CHUNK_INTERVAL '1h'");
@@ -5174,34 +5072,14 @@ mod hydration_tests {
             }
 
             let stats = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
-            assert_eq!(
-                stats["shadow_divergences"].as_u64(),
-                Some(0),
-                "0 divergences in mode={mode}: {stats}"
-            );
+            assert_eq!(stats["shadow_divergences"].as_u64(), Some(0));
             if mode == "shadow" {
-                assert!(
-                    stats["shadow_checks"].as_u64().unwrap() > 0,
-                    "shadow mode must evaluate candidates: {stats}"
-                );
-                assert_eq!(
-                    stats["hits"].as_u64(),
-                    Some(0),
-                    "shadow mode must never serve candidate"
-                );
+                assert!(stats["shadow_checks"].as_u64().unwrap() > 0);
+                assert_eq!(stats["hits"].as_u64(), Some(0));
             } else {
-                assert!(
-                    stats["hits"].as_u64().unwrap() > 0,
-                    "opt_in mode must serve admitted windows: {stats}"
-                );
-                assert!(
-                    stats["suffix_updates"].as_u64().unwrap() > 0,
-                    "late arrival must trigger suffix append: {stats}"
-                );
-                assert!(
-                    stats["destructive_rebuilds"].as_u64().unwrap() > 0,
-                    "UPDATE/DELETE must trigger targeted minute rebuild: {stats}"
-                );
+                assert!(stats["hits"].as_u64().unwrap() > 0);
+                assert!(stats["suffix_updates"].as_u64().unwrap() > 0);
+                assert!(stats["destructive_rebuilds"].as_u64().unwrap() > 0);
             }
         }
         let final_lo = BASE + 7 * STEP;
@@ -5214,11 +5092,7 @@ mod hydration_tests {
         rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'off'");
         let raw_row = rt.exec(&check_sql).result.records[0].clone();
         for col in ["n", "s", "mn", "mx", "av"] {
-            assert_eq!(
-                opt_in_row.get(col),
-                raw_row.get(col),
-                "opt_in must match raw SQL exactly on `{col}` after late+UPDATE+DELETE"
-            );
+            assert_eq!(opt_in_row.get(col), raw_row.get(col));
         }
     }
 
@@ -5227,7 +5101,7 @@ mod hydration_tests {
         const BASE: u64 = 1_797_721_200_000_000_000;
         const MIN: u64 = 60_000_000_000;
 
-        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        let rt = RedDBRuntime::in_memory().expect("");
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'opt_in'");
         rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.slots = 2");
@@ -5319,7 +5193,7 @@ mod hydration_tests {
         const MIN: u64 = 60_000_000_000;
         const STEP: u64 = 15_000_000_000;
 
-        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        let rt = RedDBRuntime::in_memory().expect("");
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         for p in 4u8..=18u8 {
             let out = b78_parse_json_scalar(
@@ -5327,10 +5201,10 @@ mod hydration_tests {
                 &format!("SELECT TS_HLL_MERGE_EVAL('[1,2,3,4,5]', '[4,5,6,7,8]', {p}) AS j"),
             );
             assert_eq!(out["precision"].as_u64(), Some(p as u64));
-            let reg_hex = out["registers_hex"].as_str().expect("registers_hex");
+            let reg_hex = out["registers_hex"].as_str().expect("");
             assert_eq!(reg_hex.len(), (1usize << p) * 2);
             let mut expected =
-                crate::storage::primitives::HyperLogLog::with_precision(p).expect("hll");
+                crate::storage::primitives::HyperLogLog::with_precision(p).expect("");
             for u in 1u64..=8u64 {
                 expected.add_u64_decimal(u);
             }
@@ -5377,11 +5251,7 @@ mod hydration_tests {
                     "SELECT TS_ADAPTIVE_WINDOW('ts_hll', 'ts', 'series', 0, 'user_id', {lo}, {hi}, 'hll') AS j"
                 ),
             );
-            assert_eq!(
-                out["served"].as_str(),
-                Some("raw"),
-                "sparse control must not admit HLL"
-            );
+            assert_eq!(out["served"].as_str(), Some("raw"));
         }
         let sparse_stats = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
         assert!(sparse_stats["hll_sparse_skips"].as_u64().unwrap() >= 1);
@@ -5400,10 +5270,7 @@ mod hydration_tests {
             );
             assert_eq!(out["served"].as_str(), Some("raw"));
             if step >= 2 {
-                assert_eq!(
-                    out["shadow"], out["value"],
-                    "shadow HLL digest+estimate parity"
-                );
+                assert_eq!(out["shadow"], out["value"]);
             }
         }
         let shadow_stats = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
@@ -5427,10 +5294,7 @@ mod hydration_tests {
                 "SELECT TS_ADAPTIVE_WINDOW('ts_hll', 'ts', 'series', 0, 'user_id', {cand_lo}, {cand_hi}, 'hll') AS j"
             ),
         );
-        assert_eq!(
-            cand["value"], ref_hll["value"],
-            "dense HLL candidate == raw HLL"
-        );
+        assert_eq!(cand["value"], ref_hll["value"]);
     }
 
     #[test]
@@ -5438,7 +5302,7 @@ mod hydration_tests {
     ) {
         use crate::runtime::impl_timeseries::hypertable_block_cache as ht_cache;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b79b_top10.rdb");
         let make_opts = || {
             let mut opts =
@@ -5467,11 +5331,11 @@ mod hydration_tests {
                         Some(Value::Integer(n))
                         | Some(Value::BigInt(n))
                         | Some(Value::Timestamp(n)) => *n,
-                        other => panic!("expected integer ts, got {other:?}"),
+                        other => panic!("{other:?}"),
                     };
                     let val = match r.get("metric_val") {
                         Some(Value::Integer(n)) | Some(Value::BigInt(n)) => *n,
-                        other => panic!("expected integer metric_val, got {other:?}"),
+                        other => panic!("{other:?}"),
                     };
                     (ts, val)
                 })
@@ -5519,7 +5383,7 @@ mod hydration_tests {
             }
         };
         {
-            let rt = RedDBRuntime::with_options(make_opts()).expect("open");
+            let rt = RedDBRuntime::with_options(make_opts()).expect("");
             rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             seed_ht(&rt, "ht_chrono", &chrono_rows);
             seed_ht(&rt, "ht_late", &late_rows);
@@ -5534,15 +5398,13 @@ mod hydration_tests {
                 tie_rows.push((ts, (i % 4) as u32, i as i64));
             }
             seed_ht(&rt, "ht_ties", &tie_rows);
-            rt.checkpoint().expect("checkpoint");
-            assert!(
-                rt.db()
-                    .store()
-                    .get_collection("ht_chrono")
-                    .unwrap()
-                    .has_backing(),
-                "ht_chrono must be backed after checkpoint"
-            );
+            rt.checkpoint().expect("");
+            assert!(rt
+                .db()
+                .store()
+                .get_collection("ht_chrono")
+                .unwrap()
+                .has_backing());
             let before = ht_cache::telemetry_snapshot();
             for dev in 0..16u32 {
                 let res = rt
@@ -5552,18 +5414,9 @@ mod hydration_tests {
                 assert_eq!(extract_pairs(&res), run_oracle(&chrono_rows, dev, 10));
             }
             let after_chrono = ht_cache::telemetry_snapshot();
-            assert!(
-                after_chrono.topk_admitted > before.topk_admitted,
-                "chronological Top-10 must admit block-skipping"
-            );
-            assert!(
-                after_chrono.topk_blocks_skipped > before.topk_blocks_skipped,
-                "chronological Top-10 must skip occluded blocks"
-            );
-            assert!(
-                after_chrono.topk_early_stops > before.topk_early_stops,
-                "chronological Top-10 must prefix early-stop"
-            );
+            assert!(after_chrono.topk_admitted > before.topk_admitted);
+            assert!(after_chrono.topk_blocks_skipped > before.topk_blocks_skipped);
+            assert!(after_chrono.topk_early_stops > before.topk_early_stops);
             for dev in 0..16u32 {
                 let res = rt
                     .exec(&format!(
@@ -5580,10 +5433,7 @@ mod hydration_tests {
                 assert_eq!(extract_pairs(&res), run_oracle(&shuffle_rows, dev, 10));
             }
             let after_shuf = ht_cache::telemetry_snapshot();
-            assert!(
-                after_shuf.topk_auto_disabled > before_shuf.topk_auto_disabled,
-                "uniform shuffle must trigger Top-K auto-disable"
-            );
+            assert!(after_shuf.topk_auto_disabled > before_shuf.topk_auto_disabled);
             let tie_res = rt
                 .exec(
                     "SELECT ts, metric_val FROM ht_ties WHERE device_id = 1 ORDER BY ts DESC, metric_val ASC LIMIT 10",
@@ -5621,9 +5471,9 @@ mod hydration_tests {
             assert_eq!(extract_pairs(&overlay_res), run_oracle(&chrono_rows, 7, 10));
             assert_eq!(extract_pairs(&overlay_res)[0], (overlay_ts, 999_999));
 
-            rt.checkpoint().expect("checkpoint before reopen");
+            rt.checkpoint().expect("");
         }
-        let rt = RedDBRuntime::with_options(make_opts()).expect("reopen");
+        let rt = RedDBRuntime::with_options(make_opts()).expect("");
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         let reopened_res = rt.exec(
             "SELECT ts, metric_val FROM ht_chrono WHERE device_id = 7 ORDER BY ts DESC LIMIT 10",
@@ -5632,25 +5482,23 @@ mod hydration_tests {
             extract_pairs(&reopened_res),
             run_oracle(&chrono_rows, 7, 10)
         );
-        assert!(
-            rt.db()
-                .store()
-                .get_collection("ht_chrono")
-                .unwrap()
-                .backing_is_free(),
-            "hypertable block cache must never hold strong references to backing.source"
-        );
+        assert!(rt
+            .db()
+            .store()
+            .get_collection("ht_chrono")
+            .unwrap()
+            .backing_is_free());
     }
 
     #[test]
     fn b79b_two_device_same_ts_sealed_count_negative_control() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b79b_sealed_neg.rdb");
         let mut opts =
             crate::api::RedDBOptions::persistent(&db_path).with_memory_budget(64 * 1024 * 1024);
         opts.bounded_disk_residency = true;
 
-        let rt = RedDBRuntime::with_options(opts).expect("open");
+        let rt = RedDBRuntime::with_options(opts).expect("");
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec("CREATE HYPERTABLE neg_ht TIME_COLUMN ts CHUNK_INTERVAL '10s'");
         let base = 1_700_000_000_000_000_000i64;
@@ -5660,7 +5508,7 @@ mod hydration_tests {
                 "INSERT INTO neg_ht (ts, device_id, metric_val) VALUES ({ts}, 1, 10), ({ts}, 2, 20)"
             ));
         }
-        rt.checkpoint().expect("checkpoint");
+        rt.checkpoint().expect("");
         let t1 = base + 20 * 1_000_000_000;
         let t2 = base + 40 * 1_000_000_000;
         let res = rt.exec(&format!(
@@ -5673,7 +5521,7 @@ mod hydration_tests {
     fn b79b_hypertable_windowed_group_by_exact_sql_parity_and_selectivity_gate() {
         use crate::runtime::impl_timeseries::hypertable_block_cache as ht_cache;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b79b_agg.rdb");
         let make_opts = || {
             let mut opts =
@@ -5692,7 +5540,7 @@ mod hydration_tests {
                     .map(|r| {
                         let dev = match r.get("device_id") {
                             Some(Value::Integer(n)) => *n,
-                            other => panic!("device_id: {other:?}"),
+                            other => panic!("{other:?}"),
                         };
                         let n = match r.get("n") {
                             Some(Value::Integer(v)) => *v,
@@ -5700,15 +5548,15 @@ mod hydration_tests {
                         };
                         let avg_bits = match r.get("avg_v") {
                             Some(Value::Float(f)) => f.to_bits(),
-                            other => panic!("avg_v: {other:?}"),
+                            other => panic!("{other:?}"),
                         };
                         let min_v = match r.get("min_v") {
                             Some(Value::Integer(v)) => *v,
-                            other => panic!("min_v: {other:?}"),
+                            other => panic!("{other:?}"),
                         };
                         let max_v = match r.get("max_v") {
                             Some(Value::Integer(v)) => *v,
-                            other => panic!("max_v: {other:?}"),
+                            other => panic!("{other:?}"),
                         };
                         (dev, n, avg_bits, min_v, max_v)
                     })
@@ -5762,7 +5610,7 @@ mod hydration_tests {
              FROM ht_agg WHERE ts >= {wide_lo} AND ts <= {wide_hi} GROUP BY device_id"
         );
         {
-            let mut rt = RedDBRuntime::with_options(make_opts()).expect("open");
+            let mut rt = RedDBRuntime::with_options(make_opts()).expect("");
             rt.stop_background_tasks_for_test();
             rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             rt.exec("CREATE HYPERTABLE ht_agg TIME_COLUMN ts CHUNK_INTERVAL '10s'");
@@ -5786,48 +5634,24 @@ mod hydration_tests {
                 "INSERT INTO ht_mixed (ts, device_id, metric_val) VALUES ({t_lo}, 1, 10), ('not-an-int', 1, 20)"
             ));
 
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().expect("");
 
             let expected_narrow = compute_oracle(&rows, t_lo, t_hi);
             let expected_wide = compute_oracle(&rows, wide_lo, wide_hi);
             let t0 = ht_cache::telemetry_snapshot();
             let r1 = rt.exec(&narrow_sql);
             let t1 = ht_cache::telemetry_snapshot();
-            assert_eq!(
-                extract_groups(&r1),
-                expected_narrow,
-                "read #1 exact bit-level parity"
-            );
-            assert!(
-                t1.agg_fences_learned > t0.agg_fences_learned,
-                "first eligible windowed GROUP BY must learn block fence inline"
-            );
+            assert_eq!(extract_groups(&r1), expected_narrow);
+            assert!(t1.agg_fences_learned > t0.agg_fences_learned);
             let r2 = rt.exec(&narrow_sql);
             let t2 = ht_cache::telemetry_snapshot();
-            assert_eq!(
-                extract_groups(&r2),
-                expected_narrow,
-                "read #2 exact bit-level parity"
-            );
-            assert!(
-                t2.agg_fence_admitted > t1.agg_fence_admitted,
-                "second windowed GROUP BY must admit block skipping"
-            );
-            assert!(
-                t2.agg_blocks_skipped > t1.agg_blocks_skipped,
-                "narrow window must skip out-of-window blocks"
-            );
+            assert_eq!(extract_groups(&r2), expected_narrow);
+            assert!(t2.agg_fence_admitted > t1.agg_fence_admitted);
+            assert!(t2.agg_blocks_skipped > t1.agg_blocks_skipped);
             let r_wide = rt.exec(&wide_sql);
             let t3 = ht_cache::telemetry_snapshot();
-            assert_eq!(
-                extract_groups(&r_wide),
-                expected_wide,
-                "wide window exact parity"
-            );
-            assert!(
-                t3.agg_fence_rejected_selectivity > t2.agg_fence_rejected_selectivity,
-                "wide window > 75% blocks must be rejected by pre-committed selectivity gate"
-            );
+            assert_eq!(extract_groups(&r_wide), expected_wide);
+            assert!(t3.agg_fence_rejected_selectivity > t2.agg_fence_rejected_selectivity);
             let overlay_ts = t_lo + 123_456;
             rt.exec(&format!(
                 "INSERT INTO ht_agg (ts, device_id, metric_val) VALUES ({overlay_ts}, 5, 4242)"
@@ -5836,34 +5660,25 @@ mod hydration_tests {
             let expected_narrow_overlay = compute_oracle(&rows, t_lo, t_hi);
             let r_overlay = rt.exec(&narrow_sql);
             let t4 = ht_cache::telemetry_snapshot();
-            assert_eq!(
-                extract_groups(&r_overlay),
-                expected_narrow_overlay,
-                "post-checkpoint overlay write exact bit-level parity"
-            );
-            assert!(
-                t4.agg_fence_admitted > t3.agg_fence_admitted,
-                "post-checkpoint overlay write must still admit block skipping"
-            );
-            rt.checkpoint().expect("checkpoint before reopen");
+            assert_eq!(extract_groups(&r_overlay), expected_narrow_overlay);
+            assert!(t4.agg_fence_admitted > t3.agg_fence_admitted);
+            rt.checkpoint().expect("");
             let mixed = rt.exec("SELECT COUNT(*) AS n FROM ht_mixed");
             assert_eq!(mixed.result.records[0].get("n"), Some(&Value::Integer(2)));
         }
-        let rt = RedDBRuntime::with_options(make_opts()).expect("reopen");
+        let rt = RedDBRuntime::with_options(make_opts()).expect("");
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         let expected_narrow = compute_oracle(&rows, t_lo, t_hi);
         let ro1 = rt.exec(&narrow_sql);
         let ro2 = rt.exec(&narrow_sql);
         assert_eq!(extract_groups(&ro1), expected_narrow);
         assert_eq!(extract_groups(&ro2), expected_narrow);
-        assert!(
-            rt.db()
-                .store()
-                .get_collection("ht_agg")
-                .unwrap()
-                .backing_is_free(),
-            "hypertable block cache must never retain backing.source after queries"
-        );
+        assert!(rt
+            .db()
+            .store()
+            .get_collection("ht_agg")
+            .unwrap()
+            .backing_is_free());
     }
 
     #[test]
@@ -5874,29 +5689,29 @@ mod hydration_tests {
         fn scrape_metric(rt: &RedDBRuntime, name: &str) -> u64 {
             let resp = RedDBServer::new(rt.clone()).handle_metrics();
             assert_eq!(resp.status, 200);
-            let body = String::from_utf8(resp.body.to_vec()).expect("utf8 metrics");
+            let body = String::from_utf8(resp.body.to_vec()).expect("");
             assert!(
                 body.contains(&format!("# HELP {name} "))
-                    && body.contains(&format!("# TYPE {name} counter")),
-                "missing HELP/TYPE header for `{name}` in /metrics"
+                    && body.contains(&format!("# TYPE {name} counter"))
             );
             for line in body.lines() {
                 if let Some(rest) = line.strip_prefix(name) {
                     if let Some(val_str) = rest.strip_prefix(' ') {
-                        return val_str.trim().parse::<u64>().unwrap_or_else(|e| {
-                            panic!("invalid value for `{name}` ({line}): {e}")
-                        });
+                        return val_str
+                            .trim()
+                            .parse::<u64>()
+                            .unwrap_or_else(|e| panic!("{name} {line} {e}"));
                     }
                 }
             }
-            panic!("metric `{name}` not found in /metrics:\n{body}");
+            panic!("{name} {body}");
         }
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b113_ht_metrics.rdb");
         let mut opts = RedDBOptions::persistent(&db_path).with_memory_budget(64 * 1024 * 1024);
         opts.bounded_disk_residency = true;
-        let rt = RedDBRuntime::with_options(opts).expect("open paged runtime");
+        let rt = RedDBRuntime::with_options(opts).expect("");
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec("CREATE HYPERTABLE b113_ht TIME_COLUMN ts CHUNK_INTERVAL '1h'");
 
@@ -5915,7 +5730,7 @@ mod hydration_tests {
                 values.join(", ")
             ));
         }
-        rt.checkpoint().expect("checkpoint paged hypertable");
+        rt.checkpoint().expect("");
 
         let t_lo = base_ts + 1_024 * step_ns;
         let t_hi = base_ts + 1_150 * step_ns;
@@ -5930,10 +5745,7 @@ mod hydration_tests {
         let r1 = rt.exec(&narrow_agg);
         assert_eq!(r1.result.records[0].get("n"), Some(&Value::Integer(127)));
         let after1_rebuilds = scrape_metric(&rt, "reddb_hypertable_projection_rebuilds_total");
-        assert!(
-            after1_rebuilds > before_rebuilds,
-            "first query must increment reddb_hypertable_projection_rebuilds_total (before={before_rebuilds}, after={after1_rebuilds})"
-        );
+        assert!(after1_rebuilds > before_rebuilds);
         let r2 = rt.exec(&narrow_agg);
         assert_eq!(r2.result.records[0].get("n"), Some(&Value::Integer(127)));
         let after2_hits = scrape_metric(&rt, "reddb_hypertable_projection_hits_total");
@@ -5942,17 +5754,8 @@ mod hydration_tests {
 
         let delta_total = after2_total_blocks - before_total_blocks;
         let delta_cand = after2_cand_blocks - before_cand_blocks;
-        assert!(
-            after2_hits > before_hits,
-            "second query must increment reddb_hypertable_projection_hits_total (before={before_hits}, after={after2_hits})"
-        );
-        assert!(
-            delta_total >= 8,
-            "expected >= 8 total zone blocks evaluated on /metrics, got {delta_total}"
-        );
-        assert!(
-            delta_cand > 0 && delta_cand < delta_total,
-            "expected candidate blocks ({delta_cand}) to be strictly less than total zone blocks ({delta_total})"
-        );
+        assert!(after2_hits > before_hits);
+        assert!(delta_total >= 8);
+        assert!(delta_cand > 0 && delta_cand < delta_total);
     }
 }

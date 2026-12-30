@@ -60,8 +60,7 @@ mod tests {
                 BlockPlacement {
                     block_idx: 0,
                     lane: filled as u8,
-                },
-                "partial trailing block, {filled} lanes filled",
+                }
             );
         }
 

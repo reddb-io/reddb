@@ -18,7 +18,7 @@ fn temp_dir(label: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix(&format!("reddb-test-phase1-{label}-"))
         .tempdir()
-        .expect("temp dir")
+        .expect("")
 }
 
 fn census(dir: &Path) -> Vec<PathBuf> {
@@ -49,12 +49,7 @@ fn census(dir: &Path) -> Vec<PathBuf> {
 
 fn assert_no_phase1_sidecars(dir: &Path, after: &str) {
     let found = census(dir);
-    assert!(
-        found.is_empty(),
-        "phase-1 sidecar reappeared after {after}: {found:?}\n\
-         The superblock pair and the internal manifest live inside the .rdb \
-         (ADR 0038 §2); nothing may recreate these files."
-    );
+    assert!(found.is_empty());
 }
 
 #[test]
@@ -65,8 +60,7 @@ fn a_promoted_embedded_store_never_creates_a_phase_one_sidecar() {
     assert_no_phase1_sidecars(dir.path(), "an empty directory");
 
     {
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open runtime");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         assert_no_phase1_sidecars(dir.path(), "store creation");
 
         runtime.exec("CREATE TABLE users (id INT, name TEXT)");
@@ -75,25 +69,20 @@ fn a_promoted_embedded_store_never_creates_a_phase_one_sidecar() {
         runtime.exec("INSERT INTO users (id, name) VALUES (1, 'ada'), (2, 'linus')");
         assert_no_phase1_sidecars(dir.path(), "DML");
 
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
         assert_no_phase1_sidecars(dir.path(), "checkpoint");
     }
     assert_no_phase1_sidecars(dir.path(), "close");
 
     {
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen runtime");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         assert_no_phase1_sidecars(dir.path(), "reopen");
 
         let rows = runtime.exec("SELECT * FROM users");
-        assert_eq!(
-            rows.result.records.len(),
-            2,
-            "the round trip must survive the zoned layout"
-        );
+        assert_eq!(rows.result.records.len(), 2);
 
         runtime.exec("INSERT INTO users (id, name) VALUES (3, 'grace')");
-        runtime.flush().expect("checkpoint after reopen");
+        runtime.flush().expect("");
         assert_no_phase1_sidecars(dir.path(), "DML + checkpoint after reopen");
     }
     assert_no_phase1_sidecars(dir.path(), "final close");
@@ -108,45 +97,43 @@ fn the_promoted_embedded_profile_keeps_everything_in_one_file() {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
         )
-        .expect("open runtime");
+        .expect("");
         runtime.exec("CREATE TABLE t (id INT)");
         runtime.exec("INSERT INTO t (id) VALUES (1)");
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
     }
 
     let mut names: Vec<String> = fs::read_dir(dir.path())
-        .expect("read dir")
-        .map(|entry| entry.expect("entry").file_name().to_string_lossy().into())
+        .expect("")
+        .map(|entry| entry.expect("").file_name().to_string_lossy().into())
         .collect();
     names.sort();
     assert_eq!(names, vec!["data.rdb".to_string()]);
 }
 
 fn populate(path: &Path, rows: usize) -> u32 {
-    let pager = Pager::open_default(path).expect("create store");
-    let mut page = pager
-        .allocate_page(PageType::BTreeLeaf)
-        .expect("allocate page");
+    let pager = Pager::open_default(path).expect("");
+    let mut page = pager.allocate_page(PageType::BTreeLeaf).expect("");
     let page_id = page.page_id();
     for row in 0..rows {
         page.insert_cell(
             format!("key-{row}").as_bytes(),
             format!("value-{row}").as_bytes(),
         )
-        .expect("insert cell");
+        .expect("");
     }
-    pager.write_page(page_id, page).expect("write page");
-    pager.sync().expect("sync");
+    pager.write_page(page_id, page).expect("");
+    pager.sync().expect("");
     drop(pager);
     page_id
 }
 
 fn assert_rows_readable(path: &Path, page_id: u32, rows: usize) {
-    let pager = Pager::open_default(path).expect("open store");
-    let page = pager.read_page(page_id).expect("read data page");
+    let pager = Pager::open_default(path).expect("");
+    let page = pager.read_page(page_id).expect("");
     assert_eq!(usize::from(page.cell_count()), rows);
     for row in 0..rows {
-        let (key, value) = page.read_cell(row).expect("read cell");
+        let (key, value) = page.read_cell(row).expect("");
         assert_eq!(key, format!("key-{row}").as_bytes());
         assert_eq!(value, format!("value-{row}").as_bytes());
     }
@@ -162,14 +149,14 @@ fn migration_never_overwrites_an_existing_rollback_file() {
     let dir = temp_dir("existing_backup");
     let path = dir.path().join("data.rdb");
     populate(&path, 2);
-    revert_to_sidecars(&path).expect("create phase-1 sidecars");
+    revert_to_sidecars(&path).expect("");
     let backup = backup_path_for(&path);
-    fs::write(&backup, b"previous rollback point").expect("write existing backup");
+    fs::write(&backup, b"previous rollback point").expect("");
     let hdr = retired::pager_header_shadow_path_v0(&path);
     let meta = retired::pager_meta_shadow_path_v0(&path);
     let before: Vec<_> = [&path, &hdr, &meta, &backup]
         .iter()
-        .map(|p| fs::read(p).expect("read original file"))
+        .map(|p| fs::read(p).expect(""))
         .collect();
 
     let err = migrate_to_zoned(&path).expect_err("existing backup must block migration");
@@ -178,12 +165,9 @@ fn migration_never_overwrites_an_existing_rollback_file() {
     );
     let after: Vec<_> = [&path, &hdr, &meta, &backup]
         .iter()
-        .map(|p| fs::read(p).expect("read file after refusal"))
+        .map(|p| fs::read(p).expect(""))
         .collect();
-    assert_eq!(
-        before, after,
-        "source and existing backup must be preserved"
-    );
+    assert_eq!(before, after);
 }
 
 #[test]
@@ -191,47 +175,35 @@ fn migrate_and_revert_round_trip_preserves_a_populated_store_byte_for_byte() {
     let dir = temp_dir("round_trip");
     let path = dir.path().join("data.rdb");
     let page_id = populate(&path, 8);
-    revert_to_sidecars(&path).expect("revert to sidecars");
-    assert!(sidecars_present(&path), "revert must write the sidecars");
-    let legacy_bytes = fs::read(&path).expect("read legacy data file");
-    let legacy_hdr =
-        fs::read(retired::pager_header_shadow_path_v0(&path)).expect("read header shadow");
-    let legacy_meta =
-        fs::read(retired::pager_meta_shadow_path_v0(&path)).expect("read meta shadow");
+    revert_to_sidecars(&path).expect("");
+    assert!(sidecars_present(&path));
+    let legacy_bytes = fs::read(&path).expect("");
+    let legacy_hdr = fs::read(retired::pager_header_shadow_path_v0(&path)).expect("");
+    let legacy_meta = fs::read(retired::pager_meta_shadow_path_v0(&path)).expect("");
     match Pager::open_default(&path) {
-        Ok(_) => panic!("a legacy sidecar store must not open"),
+        Ok(_) => panic!(),
         Err(err) => {
             assert!(matches!(err, PagerError::LegacySidecarStore { .. }));
             assert!(err.to_string().contains("migration tool"));
         }
     }
-    let report = migrate_to_zoned(&path).expect("migrate to zoned");
+    let report = migrate_to_zoned(&path).expect("");
     assert!(!report.removed_sidecars.is_empty());
     assert!(!report.header_recovered_from_shadow);
-    assert!(!sidecars_present(&path), "migration must drop the sidecars");
-    assert!(
-        report.backup_path.exists(),
-        "migration must retain a rollback point"
-    );
+    assert!(!sidecars_present(&path));
+    assert!(report.backup_path.exists());
     assert_rows_readable(&path, page_id, 8);
-    revert_to_sidecars(&path).expect("revert again");
+    revert_to_sidecars(&path).expect("");
+    assert_eq!(fs::read(&path).expect(""), legacy_bytes);
     assert_eq!(
-        fs::read(&path).expect("read reverted data file"),
-        legacy_bytes,
-        "the data file must round-trip byte for byte"
-    );
-    assert_eq!(
-        fs::read(retired::pager_header_shadow_path_v0(&path)).expect("read header shadow"),
+        fs::read(retired::pager_header_shadow_path_v0(&path)).expect(""),
         legacy_hdr
     );
     assert_eq!(
-        fs::read(retired::pager_meta_shadow_path_v0(&path)).expect("read meta shadow"),
+        fs::read(retired::pager_meta_shadow_path_v0(&path)).expect(""),
         legacy_meta
     );
-    assert!(
-        !backup_path_for(&path).exists(),
-        "a completed revert consumes the rollback point"
-    );
+    assert!(!backup_path_for(&path).exists());
 }
 
 #[test]
@@ -249,32 +221,26 @@ fn legacy_revert_preserves_guarded_stores_and_their_rollback_files() {
         let path = dir.path().join("data.rdb");
         let page_id = populate(&path, 8);
         let backup = backup_path_for(&path);
-        fs::copy(&path, &backup).expect("retain pre-upgrade backup");
-        let backup_bytes = fs::read(&backup).expect("original backup");
+        fs::copy(&path, &backup).expect("");
+        let backup_bytes = fs::read(&backup).expect("");
         let pager = CorePager::open_owned(
-            StdVfs.open(&path, OpenMode::create_keep()).expect("file"),
+            StdVfs.open(&path, OpenMode::create_keep()).expect(""),
             path.clone(),
             PagerConfig::default(),
             NoWal,
             false,
         )
-        .expect("open native pager");
-        pager
-            .fence_required_capabilities(capability)
-            .expect("publish required reader capability");
+        .expect("");
+        pager.fence_required_capabilities(capability).expect("");
         drop(pager);
-        let source_bytes = fs::read(&path).expect("guarded source");
+        let source_bytes = fs::read(&path).expect("");
 
         let error = revert_to_sidecars(&path).expect_err("legacy revert must refuse guarded files");
         assert!(
-            matches!(error, ZoneMigrationError::Io(ref error) if error.kind() == std::io::ErrorKind::InvalidData),
-            "capability {capability:#x}: {error}"
+            matches!(error, ZoneMigrationError::Io(ref error) if error.kind() == std::io::ErrorKind::InvalidData)
         );
-        assert_eq!(fs::read(&path).expect("source after refusal"), source_bytes);
-        assert_eq!(
-            fs::read(&backup).expect("backup after refusal"),
-            backup_bytes
-        );
+        assert_eq!(fs::read(&path).expect(""), source_bytes);
+        assert_eq!(fs::read(&backup).expect(""), backup_bytes);
         assert_no_phase1_sidecars(dir.path(), "refusing a guarded revert");
         assert_rows_readable(&backup, page_id, 8);
     }
@@ -286,14 +252,14 @@ fn phase1_migration_refuses_unrecovered_dwb_without_modifying_files() {
         let dir = temp_dir("legacy_dwb");
         let path = dir.path().join("data.rdb");
         populate(&path, 2);
-        revert_to_sidecars(&path).expect("create phase-1 sidecars");
+        revert_to_sidecars(&path).expect("");
         let dwb = retired::pager_dwb_shadow_path_v0(&path);
-        fs::write(&dwb, contents).expect("write legacy DWB");
+        fs::write(&dwb, contents).expect("");
         let hdr = retired::pager_header_shadow_path_v0(&path);
         let meta = retired::pager_meta_shadow_path_v0(&path);
         let before: Vec<_> = [&path, &hdr, &meta, &dwb]
             .iter()
-            .map(|p| fs::read(p).expect("read original"))
+            .map(|p| fs::read(p).expect(""))
             .collect();
 
         let err = migrate_to_zoned(&path).expect_err("DWB recovery is not implemented");
@@ -301,9 +267,9 @@ fn phase1_migration_refuses_unrecovered_dwb_without_modifying_files() {
         assert!(!backup_path_for(&path).exists());
         let after: Vec<_> = [&path, &hdr, &meta, &dwb]
             .iter()
-            .map(|p| fs::read(p).expect("read original after refusal"))
+            .map(|p| fs::read(p).expect(""))
             .collect();
-        assert_eq!(before, after, "refusal must preserve every source file");
+        assert_eq!(before, after);
     }
 }
 
@@ -312,21 +278,18 @@ fn phase1_migration_refuses_dwb_after_an_earlier_partial_conversion() {
     let dir = temp_dir("partial_with_dwb");
     let path = dir.path().join("data.rdb");
     populate(&path, 2);
-    revert_to_sidecars(&path).expect("create phase-1 sidecars");
-    migrate_to_zoned(&path).expect("convert phase 1");
+    revert_to_sidecars(&path).expect("");
+    migrate_to_zoned(&path).expect("");
     let dwb = retired::pager_dwb_shadow_path_v0(&path);
-    fs::write(&dwb, b"unrecovered DWB bytes").expect("write legacy DWB");
-    let before_data = fs::read(&path).expect("read data file");
-    let before_backup = fs::read(backup_path_for(&path)).expect("read retained backup");
+    fs::write(&dwb, b"unrecovered DWB bytes").expect("");
+    let before_data = fs::read(&path).expect("");
+    let before_backup = fs::read(backup_path_for(&path)).expect("");
 
     let err = migrate_to_zoned(&path).expect_err("DWB recovery is not implemented");
     assert!(matches!(err, ZoneMigrationError::LegacyDwbUnsupported(_)));
-    assert_eq!(fs::read(&path).expect("read data file"), before_data);
-    assert_eq!(
-        fs::read(backup_path_for(&path)).expect("read backup"),
-        before_backup
-    );
-    assert_eq!(fs::read(&dwb).expect("read DWB"), b"unrecovered DWB bytes");
+    assert_eq!(fs::read(&path).expect(""), before_data);
+    assert_eq!(fs::read(backup_path_for(&path)).expect(""), before_backup);
+    assert_eq!(fs::read(&dwb).expect(""), b"unrecovered DWB bytes");
 }
 
 #[test]
@@ -334,16 +297,13 @@ fn migration_recovers_the_header_from_the_shadow_when_page_zero_is_torn() {
     let dir = temp_dir("torn_page_zero");
     let path = dir.path().join("data.rdb");
     let page_id = populate(&path, 3);
-    revert_to_sidecars(&path).expect("revert to sidecars");
-    let mut torn = fs::read(&path).expect("read data file");
+    revert_to_sidecars(&path).expect("");
+    let mut torn = fs::read(&path).expect("");
     torn[32..36].copy_from_slice(&[0, 0, 0, 0]);
-    fs::write(&path, &torn).expect("write torn page 0");
+    fs::write(&path, &torn).expect("");
 
-    let report = migrate_to_zoned(&path).expect("migrate a torn legacy store");
-    assert!(
-        report.header_recovered_from_shadow,
-        "a torn page 0 must be rebuilt from the header shadow"
-    );
+    let report = migrate_to_zoned(&path).expect("");
+    assert!(report.header_recovered_from_shadow);
     assert_rows_readable(&path, page_id, 3);
 }
 
@@ -354,12 +314,12 @@ fn migrating_a_zoned_store_is_refused_rather_than_discarding_its_superblocks() {
     populate(&path, 2);
 
     match migrate_to_zoned(&path) {
-        Ok(_) => panic!("a zoned store must not be migrated again"),
+        Ok(_) => panic!(),
         Err(err) => assert!(matches!(err, ZoneMigrationError::NotALegacyStore(_))),
     }
-    fs::write(retired::pager_header_shadow_path_v0(&path), [0u8; 16_384]).expect("stray sidecar");
+    fs::write(retired::pager_header_shadow_path_v0(&path), [0u8; 16_384]).expect("");
     match migrate_to_zoned(&path) {
-        Ok(_) => panic!("a zoned store must not be migrated again"),
+        Ok(_) => panic!(),
         Err(err) => {
             assert!(matches!(err, ZoneMigrationError::AlreadyZoned(_)));
             assert!(err

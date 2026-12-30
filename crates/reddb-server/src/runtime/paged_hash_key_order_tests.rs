@@ -10,11 +10,11 @@ fn open(path: &Path) -> RedDBRuntime {
         .with_storage_profile(
             crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
         )
-        .expect("profile");
+        .expect("");
     crate::storage::RedDB::with_disk_residency_for_qualification(|| {
         RedDBRuntime::with_options(options)
     })
-    .expect("runtime")
+    .expect("")
 }
 
 fn as_before<T>(run: impl FnOnce() -> T) -> T {
@@ -53,7 +53,7 @@ fn check(runtime: &RedDBRuntime, last: i64, moment: &str) {
     for id in [-3, -1, 0, 1, last] {
         for filter in [format!("id = {id}"), format!("code = 'customer-{id:06}'")] {
             let sql = format!("SELECT id FROM keyed WHERE {filter}");
-            assert_eq!(run(runtime, &sql), 1, "{moment}: {filter}");
+            assert_eq!(run(runtime, &sql), 1);
         }
         for row in [
             format!("({id}, 'another', 0)"),
@@ -61,23 +61,23 @@ fn check(runtime: &RedDBRuntime, last: i64, moment: &str) {
         ] {
             let sql = format!("INSERT INTO keyed (id, code, amount) VALUES {row}");
             let answer = runtime.execute_query(&sql);
-            assert!(answer.is_err(), "{moment}: a duplicate was stored: {row}");
+            assert!(answer.is_err());
         }
     }
     for id in [-4, last + 1] {
         for filter in [format!("id = {id}"), format!("code = 'customer-{id:06}'")] {
             let sql = format!("SELECT id FROM keyed WHERE {filter}");
-            assert_eq!(run(runtime, &sql), 0, "{moment}: {filter}");
+            assert_eq!(run(runtime, &sql), 0);
         }
     }
     let all = run(runtime, "SELECT id FROM keyed");
-    assert_eq!(all as i64, last + 4, "{moment}");
+    assert_eq!(all as i64, last + 4);
 }
 
 fn check_by_index(runtime: &RedDBRuntime, last: i64, moment: &str) {
     let before = SCANNING_LOOKUPS.get();
     check(runtime, last, moment);
-    assert_eq!(SCANNING_LOOKUPS.get(), before, "{moment}: read the table");
+    assert_eq!(SCANNING_LOOKUPS.get(), before);
 }
 
 fn in_order(
@@ -89,28 +89,26 @@ fn in_order(
     let store = runtime.db().store();
     let published = store
         .published_secondary_identity(table, index)
-        .unwrap_or_else(|| panic!("{table}.{index} is not on disk"));
-    let tree = store
-        .secondary_index(table, index, &published)
-        .expect("tree");
+        .unwrap_or_else(|| panic!("{table} {index}"));
+    let tree = store.secondary_index(table, index, &published).expect("");
     let columns: Vec<String> = (0..values.len()).map(|n| format!("c{n}")).collect();
     let fields: Vec<_> = (columns.iter().cloned())
         .zip(values.iter().cloned())
         .collect();
-    let raw = hash_index_key(&columns, &fields).expect("key");
+    let raw = hash_index_key(&columns, &fields).expect("");
     let hash: [u8; 32] = Sha256::digest(&raw).into();
     let mut ordered = hash;
     put_in_front(order, values.len() > 1, &raw, &mut ordered);
-    let has = |key| tree.any_digest_present_sorted(&[key]).expect("read");
+    let has = |key| tree.any_digest_present_sorted(&[key]).expect("");
     let (has_hash, has_ordered) = (has(hash), has(ordered));
-    assert_ne!(has_hash, has_ordered, "{table}.{index}: {values:?}");
+    assert_ne!(has_hash, has_ordered);
     has_ordered
 }
 
 fn key_index(runtime: &RedDBRuntime, table: &str) -> String {
     let index = (runtime.index_store_ref())
         .find_index_for_column(table, "id")
-        .expect("index on id");
+        .expect("");
     index.hash_lookup_name().into_owned()
 }
 
@@ -134,17 +132,17 @@ fn orders(runtime: &RedDBRuntime) -> (bool, bool) {
 
 #[test]
 fn a_new_table_stores_its_keys_in_order() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("new.rdb");
     let runtime = open(&path);
     create(&runtime);
     fill(&runtime, -3..=300);
     check(&runtime, 300, "in memory");
-    runtime.flush().expect("first checkpoint");
+    runtime.flush().expect("");
     assert_eq!(orders(&runtime), (true, true));
     check(&runtime, 300, "after the first checkpoint");
     fill(&runtime, 301..=600);
-    runtime.flush().expect("second checkpoint");
+    runtime.flush().expect("");
     assert_eq!(orders(&runtime), (true, true));
     drop(runtime);
 
@@ -156,7 +154,7 @@ fn a_new_table_stores_its_keys_in_order() {
     drop(runtime);
     let runtime = open(&path);
     check(&runtime, 700, "after a replay");
-    runtime.flush().expect("third checkpoint");
+    runtime.flush().expect("");
     assert_eq!(orders(&runtime), (true, true));
     drop(runtime);
     check_by_index(&open(&path), 700, "after the last start");
@@ -164,34 +162,34 @@ fn a_new_table_stores_its_keys_in_order() {
 
 #[test]
 fn a_table_that_was_never_saved_gets_the_order_after_a_start() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("log.rdb");
     let runtime = open(&path);
     create(&runtime);
     fill(&runtime, -3..=300);
     drop(runtime);
     let runtime = open(&path);
-    runtime.flush().expect("checkpoint");
+    runtime.flush().expect("");
     assert_eq!(orders(&runtime), (true, true));
     check(&runtime, 300, "after a replay");
 }
 
 #[test]
 fn an_index_of_an_older_program_keeps_its_keys() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("old.rdb");
     as_before(|| {
         let runtime = open(&path);
         create(&runtime);
         fill(&runtime, -3..=300);
-        runtime.flush().expect("old checkpoint");
+        runtime.flush().expect("");
         assert_eq!(orders(&runtime), (false, false));
     });
 
     let runtime = open(&path);
     check(&runtime, 300, "after the upgrade");
     fill(&runtime, 301..=600);
-    runtime.flush().expect("checkpoint");
+    runtime.flush().expect("");
     assert_eq!(orders(&runtime), (false, false));
     check(&runtime, 600, "after a checkpoint");
     run(&runtime, "ALTER TABLE keyed ADD COLUMN note TEXT");
@@ -200,7 +198,7 @@ fn an_index_of_an_older_program_keeps_its_keys() {
         &runtime,
         "CREATE INDEX keyed_amount ON keyed (amount) USING HASH",
     );
-    runtime.flush().expect("checkpoint with another column");
+    runtime.flush().expect("");
     let amount = |runtime: &RedDBRuntime| {
         in_order(
             runtime,
@@ -225,12 +223,12 @@ fn an_index_of_an_older_program_keeps_its_keys() {
 
 #[test]
 fn an_older_program_answers_right_and_builds_its_own_index() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("back.rdb");
     let runtime = open(&path);
     create(&runtime);
     fill(&runtime, -3..=300);
-    runtime.flush().expect("checkpoint");
+    runtime.flush().expect("");
     assert_eq!(orders(&runtime), (true, true));
     drop(runtime);
 
@@ -239,7 +237,7 @@ fn an_older_program_answers_right_and_builds_its_own_index() {
         check(&runtime, 300, "in the older program");
         fill(&runtime, 301..=400);
         check(&runtime, 400, "with rows of the older program");
-        runtime.flush().expect("checkpoint of the older program");
+        runtime.flush().expect("");
         assert_eq!(orders(&runtime), (false, false));
         check(&runtime, 400, "after the checkpoint of the older program");
     });
@@ -247,7 +245,7 @@ fn an_older_program_answers_right_and_builds_its_own_index() {
     let runtime = open(&path);
     check(&runtime, 400, "back in this program");
     fill(&runtime, 401..=500);
-    runtime.flush().expect("checkpoint");
+    runtime.flush().expect("");
     assert_eq!(orders(&runtime), (false, false));
     drop(runtime);
     check_by_index(&open(&path), 500, "after the last start");
@@ -255,7 +253,7 @@ fn an_older_program_answers_right_and_builds_its_own_index() {
 
 #[test]
 fn ids_and_pairs_of_columns_have_an_order_too() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("pairs.rdb");
     let id = |n: u128| {
         let text = format!("{:032x}", (0x0190_u128 << 112) + n);
@@ -278,7 +276,7 @@ fn ids_and_pairs_of_columns_have_an_order_too() {
         &runtime,
         &format!("INSERT INTO ids (id, tenant, name) VALUES {rows}"),
     );
-    runtime.flush().expect("checkpoint");
+    runtime.flush().expect("");
     drop(runtime);
 
     let runtime = open(&path);
@@ -302,13 +300,13 @@ fn ids_and_pairs_of_columns_have_an_order_too() {
         ("tenant = 2 AND name = 'n7'".to_string(), 0),
     ] {
         let sql = format!("SELECT name FROM ids WHERE {filter}");
-        assert_eq!(run(&runtime, &sql), rows, "{filter}");
+        assert_eq!(run(&runtime, &sql), rows);
     }
     for row in [
         format!("('{}', 9, 'x')", id(7)),
         format!("('{}', 1, 'n7')", id(999)),
     ] {
         let sql = format!("INSERT INTO ids (id, tenant, name) VALUES {row}");
-        assert!(runtime.execute_query(&sql).is_err(), "stored twice: {row}");
+        assert!(runtime.execute_query(&sql).is_err());
     }
 }

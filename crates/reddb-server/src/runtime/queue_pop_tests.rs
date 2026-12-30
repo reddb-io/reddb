@@ -66,7 +66,7 @@ fn message_rows(rt: &RedDBRuntime) -> usize {
         }
         true
     })
-    .expect("rows");
+    .expect("");
     count
 }
 
@@ -78,7 +78,7 @@ struct Server {
 
 impl Server {
     fn new(options: RedDBOptions, reads_the_queue: bool, longest_list: usize) -> Self {
-        let rt = RedDBRuntime::with_options(options).expect("runtime");
+        let rt = RedDBRuntime::with_options(options).expect("");
         run(&rt, CREATE);
         run(&rt, "QUEUE GROUP CREATE q g");
         rt.queue_hot_index()
@@ -97,7 +97,7 @@ impl Server {
             let read = rows(&self.rt, 1, sql, &["delivery_id", "payload", "attempts"]);
             read.into_iter()
                 .map(|row| {
-                    let (id, rest) = row.split_once('|').expect("delivery");
+                    let (id, rest) = row.split_once('|').expect("");
                     self.in_work.push(id.to_string());
                     rest.to_string()
                 })
@@ -109,7 +109,7 @@ impl Server {
             }
             Vec::new()
         } else if sql == "CHECKPOINT" {
-            self.rt.checkpoint().expect("checkpoint");
+            self.rt.checkpoint().expect("");
             Vec::new()
         } else {
             payloads(&self.rt, sql)
@@ -121,7 +121,7 @@ impl Server {
 
 #[test]
 fn pop_gives_the_same_messages_as_reading_the_whole_queue() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     for (case, (stored, bounded, longest_list, keys)) in [
         (false, false, 0, false),
         (false, false, 0, true),
@@ -139,7 +139,7 @@ fn pop_gives_the_same_messages_as_reading_the_whole_queue() {
                     return RedDBOptions::in_memory();
                 }
                 let path = directory.path().join(format!("{case}-{seed}-{name}"));
-                std::fs::create_dir(&path).expect("directory");
+                std::fs::create_dir(&path).expect("");
                 persistent(&path).with_bounded_disk_residency(bounded)
             };
             let mut list = Server::new(options("list"), false, longest_list);
@@ -162,49 +162,36 @@ fn pop_gives_the_same_messages_as_reading_the_whole_queue() {
                     _ => format!("QUEUE POP q COUNT {count}"),
                 };
                 let delivery = random.below(1000) as usize;
-                assert_eq!(
-                    list.step(&sql, delivery),
-                    whole.step(&sql, delivery),
-                    "case {case}, seed {seed}, step {step}: {sql}"
-                );
+                assert_eq!(list.step(&sql, delivery), whole.step(&sql, delivery));
             }
             let all = "QUEUE PEEK q COUNT 1000";
-            assert_eq!(
-                list.step(all, 0),
-                whole.step(all, 0),
-                "case {case}, seed {seed}"
-            );
-            assert_eq!(
-                message_rows(&list.rt),
-                message_rows(&whole.rt),
-                "case {case}, seed {seed}"
-            );
+            assert_eq!(list.step(all, 0), whole.step(all, 0));
+            assert_eq!(message_rows(&list.rt), message_rows(&whole.rt));
         }
     }
 }
 
 fn copy(from: &Path, to: &Path) {
-    std::fs::create_dir(to).expect("directory");
-    for entry in std::fs::read_dir(from).expect("files") {
-        let entry = entry.expect("entry");
+    std::fs::create_dir(to).expect("");
+    for entry in std::fs::read_dir(from).expect("") {
+        let entry = entry.expect("");
         let target = to.join(entry.file_name());
-        if entry.file_type().expect("type").is_dir() {
+        if entry.file_type().expect("").is_dir() {
             copy(&entry.path(), &target);
         } else {
-            std::fs::copy(entry.path(), target).expect("copy");
+            std::fs::copy(entry.path(), target).expect("");
         }
     }
 }
 
 #[test]
 fn the_order_survives_kills_between_pops() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     for seed in 1..=3u64 {
         let place = |number: usize| directory.path().join(format!("{seed}-{number}"));
-        std::fs::create_dir(place(0)).expect("directory");
-        let open = |number: usize| {
-            RedDBRuntime::with_options(persistent(&place(number))).expect("runtime")
-        };
+        std::fs::create_dir(place(0)).expect("");
+        let open =
+            |number: usize| RedDBRuntime::with_options(persistent(&place(number))).expect("");
         let mut rt = open(0);
         run(&rt, CREATE);
         run(&rt, "QUEUE GROUP CREATE q g");
@@ -223,26 +210,26 @@ fn the_order_survives_kills_between_pops() {
                 }
                 5 => {
                     let last: Vec<_> = expected.pop_back().into_iter().collect();
-                    assert_eq!(payloads(&rt, "QUEUE RPOP q"), last, "step {step}");
+                    assert_eq!(payloads(&rt, "QUEUE RPOP q"), last);
                 }
                 6 => {
                     let read = "QUEUE READ q GROUP g CONSUMER c COUNT 1";
                     let read = rows(&rt, 1, read, &["delivery_id", "payload"]);
                     let first = expected.pop_front();
-                    assert_eq!(read.len(), usize::from(first.is_some()), "step {step}");
+                    assert_eq!(read.len(), usize::from(first.is_some()));
                     for (row, first) in read.iter().zip(first) {
-                        let (id, payload) = row.split_once('|').expect("delivery");
-                        assert_eq!(payload, first, "step {step}");
+                        let (id, payload) = row.split_once('|').expect("");
+                        assert_eq!(payload, first);
                         run(&rt, &format!("QUEUE ACK q WITH delivery_id = '{id}'"));
                     }
                 }
                 _ => {
                     let first: Vec<_> = expected.drain(..expected.len().min(2)).collect();
-                    assert_eq!(payloads(&rt, "QUEUE POP q COUNT 2"), first, "step {step}");
+                    assert_eq!(payloads(&rt, "QUEUE POP q COUNT 2"), first);
                 }
             }
             if step % 60 == 40 {
-                rt.checkpoint().expect("checkpoint");
+                rt.checkpoint().expect("");
             }
             if step % 25 == 24 {
                 let number = step / 25;
@@ -250,8 +237,7 @@ fn the_order_survives_kills_between_pops() {
                 rt = open(number + 1);
                 assert_eq!(
                     payloads(&rt, "QUEUE PEEK q COUNT 1000"),
-                    Vec::from(expected.clone()),
-                    "seed {seed}, after the kill at step {step}"
+                    Vec::from(expected.clone())
                 );
             }
         }
@@ -262,16 +248,16 @@ fn the_order_survives_kills_between_pops() {
 fn many_consumers_get_every_message_once() {
     const PUSHERS: usize = 4;
     const EACH: usize = 250;
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     for (stored, longest_list) in [(false, 0), (true, 0), (true, 20)] {
         let options = if stored {
             let path = directory.path().join(longest_list.to_string());
-            std::fs::create_dir(&path).expect("directory");
+            std::fs::create_dir(&path).expect("");
             persistent(&path)
         } else {
             RedDBOptions::in_memory()
         };
-        let rt = RedDBRuntime::with_options(options).expect("runtime");
+        let rt = RedDBRuntime::with_options(options).expect("");
         run(&rt, CREATE);
         run(&rt, "QUEUE GROUP CREATE q g");
         rt.queue_hot_index()
@@ -288,7 +274,7 @@ fn many_consumers_get_every_message_once() {
         };
         let keep = |messages: Vec<String>| {
             count.fetch_add(messages.len(), Ordering::Relaxed);
-            taken.lock().expect("taken").extend(messages);
+            taken.lock().expect("").extend(messages);
         };
         let client = |work: &dyn Fn()| {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
@@ -329,7 +315,7 @@ fn many_consumers_get_every_message_once() {
                             let sql = format!("QUEUE READ q GROUP g CONSUMER c{reader} COUNT 2");
                             let read = rows(rt, 30 + reader, &sql, &["delivery_id", "payload"]);
                             for row in read {
-                                let (id, payload) = row.split_once('|').expect("delivery");
+                                let (id, payload) = row.split_once('|').expect("");
                                 let ack = format!("QUEUE ACK q WITH delivery_id = '{id}'");
                                 rows(rt, 30 + reader, &ack, &[]);
                                 keep(vec![payload.to_string()]);
@@ -339,19 +325,14 @@ fn many_consumers_get_every_message_once() {
                 });
             }
         });
-        assert!(!failed.load(Ordering::Relaxed), "a client failed");
-        let mut taken = taken.into_inner().expect("taken");
+        assert!(!failed.load(Ordering::Relaxed));
+        let mut taken = taken.into_inner().expect("");
         taken.sort();
         let mut pushed: Vec<_> = (0..PUSHERS)
             .flat_map(|pusher| (0..EACH).map(move |number| format!("m{pusher}-{number}")))
             .collect();
         pushed.sort();
-        assert!(
-            taken == pushed,
-            "stored {stored}, list {longest_list}: {} taken, {} pushed",
-            taken.len(),
-            pushed.len()
-        );
+        assert!(taken == pushed);
         assert_eq!(message_rows(&rt), 0);
     }
 }
@@ -361,7 +342,7 @@ fn a_read_during_a_pop_does_not_get_the_same_message() {
     let mut wrong = Vec::new();
     for create in ["CREATE QUEUE q", "CREATE QUEUE q FANOUT"] {
         for reads_the_queue in [false, true] {
-            let rt = RedDBRuntime::in_memory().expect("runtime");
+            let rt = RedDBRuntime::in_memory().expect("");
             run(&rt, create);
             run(&rt, "QUEUE GROUP CREATE q g");
             for message in ["one", "two"] {
@@ -375,13 +356,13 @@ fn a_read_during_a_pop_does_not_get_the_same_message() {
                         let sql = "QUEUE READ q GROUP g CONSUMER c COUNT 1";
                         rows(&reader, 2, sql, &["payload"])
                     });
-                    sender.send(read.join().expect("read")).expect("send");
+                    sender.send(read.join().expect("")).expect("");
                 }));
             });
             POP_READS_THE_QUEUE.set(reads_the_queue);
             let popped = payloads(&rt, "QUEUE POP q");
             POP_READS_THE_QUEUE.set(false);
-            let read = receiver.try_recv().expect("the read ran during the pop");
+            let read = receiver.try_recv().expect("");
             let mut both = [popped.clone(), read.clone()].concat();
             both.sort();
             if both != ["one", "two"] {
@@ -389,12 +370,12 @@ fn a_read_during_a_pop_does_not_get_the_same_message() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }
 
 #[test]
 fn a_limited_queue_takes_no_message_too_many() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     run(&rt, "CREATE QUEUE q MAX_SIZE 3");
     for round in 0..3 {
         for message in 0..3 {
@@ -402,11 +383,11 @@ fn a_limited_queue_takes_no_message_too_many() {
         }
         for refused in ["QUEUE PUSH q 'x'", "QUEUE PUSH q BATCH ('x', 'y')"] {
             let error = rt.exec_err(refused);
-            assert!(error.to_string().contains("is full"), "{error}");
+            assert!(error.to_string().contains("is full"));
         }
         assert_eq!(payloads(&rt, "QUEUE POP q COUNT 2").len(), 2);
         let two = rt.execute_query("QUEUE PUSH q BATCH ('x', 'y', 'z')");
-        assert!(two.is_err(), "one waits, so two fit");
+        assert!(two.is_err());
         assert_eq!(payloads(&rt, "QUEUE POP q COUNT 2").len(), 1);
     }
 }

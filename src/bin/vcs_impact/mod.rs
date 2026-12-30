@@ -252,7 +252,7 @@ mod tests {
     #[test]
     fn impact_locates_top_level_source() {
         let sql = r#"SELECT count(*) FROM "public"."réserves" AS r WHERE r.active = true"#;
-        let (end, has_limit, ordered) = query_source(sql).expect("direct source");
+        let (end, has_limit, ordered) = query_source(sql).expect("");
         assert_eq!(
             &sql[..end],
             r#"SELECT count(*) FROM "public"."réserves" AS r"#
@@ -269,10 +269,10 @@ mod tests {
             Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput,
             VcsUseCases,
         };
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("impact.rdb");
-        let runtime = reddb::RedDBRuntime::with_options(reddb::RedDBOptions::persistent(&path))
-            .expect("open fixture");
+        let runtime =
+            reddb::RedDBRuntime::with_options(reddb::RedDBOptions::persistent(&path)).expect("");
         reddb::runtime::mvcc::set_current_connection_id(1);
         let vcs = VcsUseCases::new(&runtime);
         let commit = |message: &str| {
@@ -286,7 +286,7 @@ mod tests {
                 allow_empty: true,
                 ..Default::default()
             })
-            .expect("commit fixture");
+            .expect("");
         };
         for sql in [
             "CREATE TABLE orders (id INT PRIMARY KEY, blocked BOOLEAN)",
@@ -301,18 +301,18 @@ mod tests {
             from: None,
             connection_id: 1,
         })
-        .expect("branch");
+        .expect("");
         vcs.checkout(CheckoutInput {
             connection_id: 1,
             target: CheckoutTarget::Branch("proposed".into()),
             force: false,
         })
-        .expect("checkout fixture branch");
+        .expect("");
         runtime
             .execute_query("UPDATE orders SET blocked = true WHERE id = 1")
-            .expect("change in proposed branch");
+            .expect("");
         commit("block one additional order");
-        runtime.checkpoint().expect("persist fixture");
+        runtime.checkpoint().expect("");
         reddb::runtime::mvcc::clear_current_connection_id();
         drop(runtime);
 
@@ -331,15 +331,14 @@ mod tests {
                 "SELECT id FROM orders WHERE blocked = true",
             ],
         )
-        .expect("compare branches");
-        let json: serde_json::Value = serde_json::from_str(&raw).expect("parse the impact report");
+        .expect("");
+        let json: serde_json::Value = serde_json::from_str(&raw).expect("");
         assert_eq!(json["before_count"], 1);
         assert_eq!(json["after_count"], 2);
         assert_eq!(json["added"], serde_json::json!([{"id": 1}]));
         assert_eq!(json["removed"], serde_json::json!([]));
-        let raw = run(&flags, &["main", "proposed", "SELECT id FROM orders"])
-            .expect("compare an unchanged projection");
-        let json: serde_json::Value = serde_json::from_str(&raw).expect("parse unchanged report");
+        let raw = run(&flags, &["main", "proposed", "SELECT id FROM orders"]).expect("");
+        let json: serde_json::Value = serde_json::from_str(&raw).expect("");
         assert_eq!(json["changed"], false);
         assert_eq!(json["before_columns"], serde_json::json!(["id"]));
     }

@@ -274,7 +274,7 @@ mod tests {
         let cache = EntityCache::new();
         assert!(cache.get(42).is_none());
         cache.insert(42, ("col".into(), make_entity(42)));
-        let got = cache.get(42).expect("should hit");
+        let got = cache.get(42).expect("");
         assert_eq!(got.0, "col");
         let stats = cache.stats();
         assert_eq!(stats.hits, 1);
@@ -292,9 +292,9 @@ mod tests {
         let _ = cache.get(s);
         cache.insert(s * 3, ("c".into(), make_entity(s * 3)));
 
-        assert!(cache.get(s).is_some(), "first key recently used, kept");
-        assert!(cache.get(s * 2).is_none(), "second key was LRU, evicted");
-        assert!(cache.get(s * 3).is_some(), "newest key kept");
+        assert!(cache.get(s).is_some());
+        assert!(cache.get(s * 2).is_none());
+        assert!(cache.get(s * 3).is_some());
         assert!(cache.stats().evictions >= 1);
     }
 

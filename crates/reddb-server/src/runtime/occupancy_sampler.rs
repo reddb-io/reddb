@@ -230,11 +230,7 @@ mod tests {
     fn first_sample_establishes_baseline_only() {
         let sampler = OccupancySampler::new();
         let first = sampler.sample();
-        assert!(
-            !matches!(first.cpu, Occupancy::Measured(_)),
-            "first CPU sample must not be a measured value, got {:?}",
-            first.cpu
-        );
+        assert!(!matches!(first.cpu, Occupancy::Measured(_)));
     }
 
     #[cfg(target_os = "linux")]
@@ -252,18 +248,11 @@ mod tests {
         let second = sampler.sample();
         match second.cpu {
             Occupancy::Measured(ratio) => {
-                assert!(
-                    (0.0..=1.0).contains(&ratio),
-                    "cpu ratio {ratio} must be in 0..=1"
-                );
+                assert!((0.0..=1.0).contains(&ratio));
             }
-            other => panic!("expected a measured CPU ratio on the second sample, got {other:?}"),
+            other => panic!("{other:?}"),
         }
-        assert!(
-            matches!(second.ram, Occupancy::Measured(r) if (0.0..=1.0).contains(&r)),
-            "expected a measured RAM ratio on Linux, got {:?}",
-            second.ram
-        );
+        assert!(matches!(second.ram, Occupancy::Measured(r) if (0.0..=1.0).contains(&r)));
     }
 
     #[cfg(target_os = "linux")]

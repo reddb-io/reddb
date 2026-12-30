@@ -177,11 +177,8 @@ mod tests {
         t.join().unwrap();
 
         let elapsed = fired_at.lock().unwrap().unwrap() - start;
-        assert!(elapsed >= ms(100), "fired too early: {elapsed:?}");
-        assert!(
-            elapsed < ms(400),
-            "fired too late (CI slowness?): {elapsed:?}"
-        );
+        assert!(elapsed >= ms(100));
+        assert!(elapsed < ms(400));
     }
 
     #[test]
@@ -222,7 +219,7 @@ mod tests {
         let t = thread::spawn(move || {
             wheel_clone.run_until_shutdown(move |id| {
                 fired_clone.fetch_add(1, Ordering::SeqCst);
-                assert_eq!(id, "survivor", "cancelled lease must not fire");
+                assert_eq!(id, "survivor");
                 false
             });
         });
@@ -249,12 +246,8 @@ mod tests {
         t.join().unwrap();
 
         let times = fire_times.lock().unwrap();
-        assert_eq!(times.len(), 1, "only one fire expected after reschedule");
-        assert!(
-            times[0] - start >= ms(150),
-            "fired at wrong time: {:?}",
-            times[0] - start
-        );
+        assert_eq!(times.len(), 1);
+        assert!(times[0] - start >= ms(150));
     }
 
     #[test]
@@ -289,11 +282,7 @@ mod tests {
             });
         });
         thread::sleep(ms(50));
-        assert_eq!(
-            fired.load(Ordering::SeqCst),
-            0,
-            "no leases should fire during idle period"
-        );
+        assert_eq!(fired.load(Ordering::SeqCst), 0);
         wheel.shutdown();
     }
 }

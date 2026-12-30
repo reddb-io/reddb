@@ -46,8 +46,8 @@ fn install_mock() {
 fn write_fixture(tag: &str) -> (std::path::PathBuf, String) {
     std::env::set_var("REDDB_AI_VISION_ALLOW_LOCAL_FILES", "1");
     let path = std::env::temp_dir().join(format!("reddb_vision_{}_{tag}.png", std::process::id()));
-    std::fs::write(&path, b"\x89PNG\r\n\x1a\n mock image fixture").expect("write fixture");
-    let path_text = path.to_str().expect("utf8 path").replace('\\', "/");
+    std::fs::write(&path, b"\x89PNG\r\n\x1a\n mock image fixture").expect("");
+    let path_text = path.to_str().expect("").replace('\\', "/");
     let uri = format!("file://{}", path_text.replace('\'', "''"));
     (path, uri)
 }
@@ -59,7 +59,7 @@ fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {
 #[test]
 fn vision_detections_are_written_filterable_and_pending_excluded() {
     install_mock();
-    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("");
 
     rt.exec(
         "CREATE TABLE photos (id INT, photo TEXT, vision_detections JSON) \
@@ -76,61 +76,45 @@ fn vision_detections_are_written_filterable_and_pending_excluded() {
             &rt,
             "SELECT * FROM photos WHERE CONTAINS(vision_detections, 'person') = true"
         ),
-        0,
-        "row must be excluded from vision queries while pending"
+        0
     );
     let mut consumer = CdcEnrichmentConsumer::new(EnrichmentConfig {
         max_attempts: 1,
         ..EnrichmentConfig::default()
     });
-    let stats = consumer.tick(&rt, 1_000).expect("tick");
-    assert!(stats.ingested >= 1, "the committed row must be ingested");
-    assert!(
-        stats.attached >= 1,
-        "vision enrichment must attach: {:?}",
-        consumer.dead_letters()
-    );
-    assert_eq!(
-        consumer.pending_len(),
-        0,
-        "vision work must complete after the tick"
-    );
+    let stats = consumer.tick(&rt, 1_000).expect("");
+    assert!(stats.ingested >= 1);
+    assert!(stats.attached >= 1, "{:?}", consumer.dead_letters());
+    assert_eq!(consumer.pending_len(), 0);
     assert_eq!(
         row_count(
             &rt,
             "SELECT * FROM photos WHERE CONTAINS(vision_detections, 'person') = true"
         ),
-        1,
-        "row must surface once its 'person' detection is attached"
+        1
     );
     assert_eq!(
         row_count(
             &rt,
             "SELECT * FROM photos WHERE CONTAINS(vision_detections, 'car') = true"
         ),
-        1,
-        "row must surface for its 'car' detection too"
+        1
     );
     assert_eq!(
         row_count(
             &rt,
             "SELECT * FROM photos WHERE CONTAINS(vision_detections, 'bicycle') = true"
         ),
-        0,
-        "row must NOT match a component that was not detected"
+        0
     );
-    let again = consumer.tick(&rt, 2_000).expect("second tick");
-    assert_eq!(
-        again.ingested, 0,
-        "derived-field write-back must not re-enqueue vision"
-    );
+    let again = consumer.tick(&rt, 2_000).expect("");
+    assert_eq!(again.ingested, 0);
     assert_eq!(
         row_count(
             &rt,
             "SELECT * FROM photos WHERE CONTAINS(vision_detections, 'person') = true"
         ),
-        1,
-        "re-ticking must not duplicate or drop detections"
+        1
     );
 
     let _ = std::fs::remove_file(&fixture);
@@ -139,7 +123,7 @@ fn vision_detections_are_written_filterable_and_pending_excluded() {
 #[test]
 fn vision_image_embedding_is_queryable_via_vector_search() {
     install_mock();
-    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("");
 
     rt.exec(
         "CREATE TABLE frames (id INT, photo TEXT, vision_detections JSON) \
@@ -156,27 +140,18 @@ fn vision_image_embedding_is_queryable_via_vector_search() {
             &rt,
             "VECTOR SEARCH frames SIMILAR TO [0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25] LIMIT 5",
         ),
-        0,
-        "no image embedding exists while the row is pending"
-    );
+        0);
     let mut consumer = CdcEnrichmentConsumer::new(EnrichmentConfig {
         max_attempts: 1,
         ..EnrichmentConfig::default()
     });
-    let stats = consumer.tick(&rt, 1_000).expect("tick");
-    assert!(
-        stats.attached >= 1,
-        "vision enrichment must attach: {:?}",
-        consumer.dead_letters()
-    );
+    let stats = consumer.tick(&rt, 1_000).expect("");
+    assert!(stats.attached >= 1, "{:?}", consumer.dead_letters());
     let hits = row_count(
         &rt,
         "VECTOR SEARCH frames SIMILAR TO [0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25] LIMIT 5",
     );
-    assert!(
-        hits >= 1,
-        "image embedding must be queryable via VECTOR SEARCH"
-    );
+    assert!(hits >= 1);
 
     let _ = std::fs::remove_file(&fixture);
 }
@@ -184,7 +159,7 @@ fn vision_image_embedding_is_queryable_via_vector_search() {
 #[test]
 fn vision_fetch_failure_retries_then_dead_letters() {
     install_mock();
-    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("");
 
     rt.exec(
         "CREATE TABLE shots (id INT, photo TEXT, vision_detections JSON) \
@@ -196,19 +171,15 @@ fn vision_fetch_failure_retries_then_dead_letters() {
     );
 
     let mut consumer = CdcEnrichmentConsumer::with_defaults();
-    let s0 = consumer.tick(&rt, 0).expect("tick 0");
+    let s0 = consumer.tick(&rt, 0).expect("");
     assert_eq!(s0.ingested, 1);
-    assert_eq!(s0.attached, 0, "fetch must fail, nothing attached");
-    assert_eq!(s0.retried, 1, "first failure retries");
-    assert_eq!(
-        consumer.pending_len(),
-        1,
-        "failed work stays pending across the retry budget"
-    );
+    assert_eq!(s0.attached, 0);
+    assert_eq!(s0.retried, 1);
+    assert_eq!(consumer.pending_len(), 1);
     assert!(consumer.dead_letters().is_empty());
-    let _ = consumer.tick(&rt, 1_000).expect("tick 1");
-    let s2 = consumer.tick(&rt, 10_000).expect("tick 2");
-    assert_eq!(s2.dead_lettered, 1, "exhausting retries dead-letters");
+    let _ = consumer.tick(&rt, 1_000).expect("");
+    let s2 = consumer.tick(&rt, 10_000).expect("");
+    assert_eq!(s2.dead_lettered, 1);
     assert_eq!(consumer.pending_len(), 0);
 
     let dead = consumer.dead_letters();

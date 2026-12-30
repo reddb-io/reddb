@@ -521,10 +521,7 @@ mod tests {
         let reads = table.read_endpoints(BookmarkTarget::new(1, 100));
         assert_eq!(reads[0].frontier_lsn, 999);
         assert!(reads[0].rebootstrapping);
-        assert!(
-            !reads[0].bookmark_eligible,
-            "a rebuilding node must never be bookmark-eligible"
-        );
+        assert!(!reads[0].bookmark_eligible);
     }
 
     #[test]
@@ -544,10 +541,7 @@ mod tests {
         );
         assert_eq!(decision.endpoint.addr, "caught-up:5050");
         assert!(!decision.kind.is_fallback());
-        assert!(
-            waiter.polled_addrs.iter().all(|a| a != "rebuild:5050"),
-            "must never poll a rebuilding node"
-        );
+        assert!(waiter.polled_addrs.iter().all(|a| a != "rebuild:5050"));
     }
 
     #[test]
@@ -567,10 +561,7 @@ mod tests {
         );
         assert_eq!(decision.kind, RouteKind::FallbackPrimary);
         assert_eq!(decision.endpoint.addr, "primary:5050");
-        assert!(
-            waiter.polled_addrs.is_empty(),
-            "no rebuilding node should be polled"
-        );
+        assert!(waiter.polled_addrs.is_empty());
     }
 
     #[test]
@@ -607,7 +598,7 @@ mod tests {
         assert_eq!(decision.kind, RouteKind::EligibleTarget);
         assert_eq!(decision.endpoint.addr, "r-ok:5050");
         assert_eq!(decision.waited, Duration::ZERO);
-        assert!(waiter.polled_addrs.is_empty(), "must not poll on fast path");
+        assert!(waiter.polled_addrs.is_empty());
     }
 
     #[test]

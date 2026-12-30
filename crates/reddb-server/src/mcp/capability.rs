@@ -394,7 +394,7 @@ mod tests {
             "reddb_update",
             "reddb_create_collection",
         ] {
-            assert_eq!(tool_capability(tool), McpCapability::Write, "{tool}");
+            assert_eq!(tool_capability(tool), McpCapability::Write);
         }
         for tool in [
             "reddb_vault_reveal",
@@ -403,7 +403,7 @@ mod tests {
             "reddb_auth_bootstrap",
             "reddb_auth_create_api_key",
         ] {
-            assert_eq!(tool_capability(tool), McpCapability::Admin, "{tool}");
+            assert_eq!(tool_capability(tool), McpCapability::Admin);
         }
     }
 
@@ -415,7 +415,7 @@ mod tests {
             "UNSEAL VAULT app.token",
             "VAULT UNSEAL app.token",
         ] {
-            assert_eq!(statement_capability(sql), McpCapability::Admin, "{sql}");
+            assert_eq!(statement_capability(sql), McpCapability::Admin);
         }
     }
 
@@ -440,7 +440,7 @@ mod tests {
             "INSERT INTO users VALUES (1)",
             "UPDATE users SET a = 1",
         ] {
-            assert_eq!(statement_capability(sql), McpCapability::Write, "{sql}");
+            assert_eq!(statement_capability(sql), McpCapability::Write);
         }
         for sql in [
             "SET SECRET red.secret.ai.openai = 'x'",
@@ -448,7 +448,7 @@ mod tests {
             "GRANT SELECT ON t TO bob",
             "SHOW SECRETS",
         ] {
-            assert_eq!(statement_capability(sql), McpCapability::Admin, "{sql}");
+            assert_eq!(statement_capability(sql), McpCapability::Admin);
         }
     }
 
@@ -516,7 +516,7 @@ mod tests {
             "GRAPH SHORTEST_PATH FROM 'alice' TO 'charlie' ALGORITHM dijkstra",
             "g.V().has('name', 'alice').out('knows')",
         ] {
-            assert_eq!(statement_capability(sql), McpCapability::ReadOnly, "{sql}");
+            assert_eq!(statement_capability(sql), McpCapability::ReadOnly);
         }
     }
 }

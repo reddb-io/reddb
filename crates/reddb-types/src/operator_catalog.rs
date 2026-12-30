@@ -166,8 +166,7 @@ mod tests {
 
     #[test]
     fn resolve_picks_exact_infix_and_prefix_overloads() {
-        let add = resolve("+", OperatorKind::Infix, DataType::Integer, DataType::Float)
-            .expect("int + float overload");
+        let add = resolve("+", OperatorKind::Infix, DataType::Integer, DataType::Float).expect("");
         assert_eq!(add.return_type, DataType::Float);
         assert_eq!(add.kind, OperatorKind::Infix);
 
@@ -177,7 +176,7 @@ mod tests {
             DataType::Nullable,
             DataType::Boolean,
         )
-        .expect("NOT boolean overload");
+        .expect("");
         assert_eq!(not.lhs_type, DataType::Nullable);
         assert_eq!(not.return_type, DataType::Boolean);
     }

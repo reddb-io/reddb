@@ -292,9 +292,7 @@ mod tests {
         assert_eq!(payload["has_scatter"], json!(true));
         assert_eq!(payload["recorded_events"], json!(2));
 
-        let touches = payload["touches"]
-            .as_array()
-            .expect("invariant: touches is a JSON array");
+        let touches = payload["touches"].as_array().expect("");
         assert_eq!(touches.len(), 2);
         assert_eq!(touches[0]["range_id"], json!(7));
         assert_eq!(touches[0]["logical_partition_id"], Value::Null);

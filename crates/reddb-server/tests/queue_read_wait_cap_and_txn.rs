@@ -5,7 +5,7 @@ use runtime_ext::RuntimeTestExt;
 use std::time::{Duration, Instant};
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime boots")
+    RedDBRuntime::in_memory().expect("")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -23,18 +23,9 @@ fn wait_above_default_cap_is_rejected_with_explicit_message() {
     let elapsed = started.elapsed();
 
     let msg = format!("{err}");
-    assert!(
-        msg.contains("queue.max_wait_ms"),
-        "error should name the cap key, got: {msg:?}"
-    );
-    assert!(
-        msg.contains("60000"),
-        "error should name the active cap value, got: {msg:?}"
-    );
-    assert!(
-        elapsed < Duration::from_millis(500),
-        "rejection should be immediate, elapsed={elapsed:?}"
-    );
+    assert!(msg.contains("queue.max_wait_ms"));
+    assert!(msg.contains("60000"));
+    assert!(elapsed < Duration::from_millis(500));
 }
 
 #[test]
@@ -46,14 +37,8 @@ fn wait_above_operator_set_cap_is_rejected_with_active_cap_value() {
 
     let err = rt.exec_err("QUEUE READ qwait_cap_tight GROUP workers CONSUMER c1 COUNT 1 WAIT 1s");
     let msg = format!("{err}");
-    assert!(
-        msg.contains("250"),
-        "error should reflect the operator-set cap (250), got: {msg:?}"
-    );
-    assert!(
-        msg.contains("queue.max_wait_ms"),
-        "error should name the cap key, got: {msg:?}"
-    );
+    assert!(msg.contains("250"));
+    assert!(msg.contains("queue.max_wait_ms"));
     let read = rt.exec("QUEUE READ qwait_cap_tight GROUP workers CONSUMER c1 COUNT 1 WAIT 250ms");
     assert!(read.result.records.is_empty());
 }
@@ -72,13 +57,9 @@ fn wait_inside_explicit_transaction_is_rejected_as_autocommit_only() {
 
     assert!(
         msg.to_lowercase().contains("autocommit")
-            || msg.to_lowercase().contains("explicit transaction"),
-        "error should explain WAIT is autocommit-only, got: {msg:?}"
+            || msg.to_lowercase().contains("explicit transaction")
     );
-    assert!(
-        elapsed < Duration::from_millis(500),
-        "rejection should be immediate, no parking, elapsed={elapsed:?}"
-    );
+    assert!(elapsed < Duration::from_millis(500));
     exec(&rt, "ROLLBACK");
     let read = rt.exec("QUEUE READ qwait_txn GROUP workers CONSUMER c1 COUNT 1 WAIT 100ms");
     assert!(read.result.records.is_empty());

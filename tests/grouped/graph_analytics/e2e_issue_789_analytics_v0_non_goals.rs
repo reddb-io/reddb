@@ -7,7 +7,7 @@ use reddb::RedDBRuntime;
 
 fn err_for(rt: &RedDBRuntime, sql: &str) -> String {
     match rt.execute_query(sql) {
-        Ok(_) => panic!("expected v0 non-goal rejection, got success: {sql}"),
+        Ok(_) => panic!("{sql}"),
         Err(err) => format!("{err}"),
     }
 }
@@ -16,23 +16,16 @@ fn err_for(rt: &RedDBRuntime, sql: &str) -> String {
 fn create_analytics_is_rejected_as_v0_non_goal() {
     let rt = runtime();
     let msg = err_for(&rt, "CREATE ANALYTICS product");
-    assert!(
-        msg.contains("Analytics v0") && msg.contains("CREATE ANALYTICS"),
-        "expected v0 non-goal message naming CREATE ANALYTICS, got: {msg}"
-    );
+    assert!(msg.contains("Analytics v0") && msg.contains("CREATE ANALYTICS"));
 }
 
 #[test]
 fn create_event_is_rejected_as_v0_non_goal() {
     let rt = runtime();
     let msg = err_for(&rt, "CREATE EVENT app_opened");
+    assert!(msg.contains("Analytics v0") && msg.contains("CREATE EVENT"));
     assert!(
-        msg.contains("Analytics v0") && msg.contains("CREATE EVENT"),
-        "expected v0 non-goal message naming CREATE EVENT, got: {msg}"
-    );
-    assert!(
-        msg.to_ascii_uppercase().contains("TABLE") || msg.to_ascii_uppercase().contains("DOCUMENT"),
-        "expected message to point at TABLE/DOCUMENT collections, got: {msg}"
+        msg.to_ascii_uppercase().contains("TABLE") || msg.to_ascii_uppercase().contains("DOCUMENT")
     );
 }
 
@@ -40,40 +33,28 @@ fn create_event_is_rejected_as_v0_non_goal() {
 fn create_cohort_is_rejected_as_v0_non_goal() {
     let rt = runtime();
     let msg = err_for(&rt, "CREATE COHORT power_users");
-    assert!(
-        msg.contains("Analytics v0") && msg.contains("CREATE COHORT"),
-        "expected v0 non-goal message naming CREATE COHORT, got: {msg}"
-    );
+    assert!(msg.contains("Analytics v0") && msg.contains("CREATE COHORT"));
 }
 
 #[test]
 fn create_funnel_is_rejected_as_v0_non_goal() {
     let rt = runtime();
     let msg = err_for(&rt, "CREATE FUNNEL signup_to_activation");
-    assert!(
-        msg.contains("Analytics v0") && msg.contains("CREATE FUNNEL"),
-        "expected v0 non-goal message naming CREATE FUNNEL, got: {msg}"
-    );
+    assert!(msg.contains("Analytics v0") && msg.contains("CREATE FUNNEL"));
 }
 
 #[test]
 fn create_sla_is_rejected_as_v0_non_goal() {
     let rt = runtime();
     let msg = err_for(&rt, "CREATE SLA enterprise_uptime");
-    assert!(
-        msg.contains("Analytics v0") && msg.contains("CREATE SLA"),
-        "expected v0 non-goal message naming CREATE SLA, got: {msg}"
-    );
+    assert!(msg.contains("Analytics v0") && msg.contains("CREATE SLA"));
 }
 
 #[test]
 fn create_adapter_is_rejected_as_v0_non_goal() {
     let rt = runtime();
     let msg = err_for(&rt, "CREATE ADAPTER prometheus");
-    assert!(
-        msg.contains("Analytics v0") && msg.contains("CREATE ADAPTER"),
-        "expected v0 non-goal message naming CREATE ADAPTER, got: {msg}"
-    );
+    assert!(msg.contains("Analytics v0") && msg.contains("CREATE ADAPTER"));
 }
 
 #[test]
@@ -84,14 +65,8 @@ fn insert_into_metric_is_rejected_as_v0_non_goal() {
         "INSERT INTO METRIC infra.database.cpu.usage \
          (ts, value) VALUES (1, 0.5)",
     );
-    assert!(
-        msg.contains("Analytics v0") && msg.contains("INSERT INTO METRIC"),
-        "expected v0 non-goal message naming INSERT INTO METRIC, got: {msg}"
-    );
-    assert!(
-        msg.contains("CREATE METRIC") || msg.contains("red.analytics.metrics"),
-        "expected message to steer to the supported metric path, got: {msg}"
-    );
+    assert!(msg.contains("Analytics v0") && msg.contains("INSERT INTO METRIC"));
+    assert!(msg.contains("CREATE METRIC") || msg.contains("red.analytics.metrics"));
 }
 
 #[test]
@@ -109,8 +84,5 @@ fn supported_v0_metric_path_is_unaffected_by_non_goal_rules() {
 fn unrelated_create_form_still_falls_through_to_generic_error() {
     let rt = runtime();
     let msg = err_for(&rt, "CREATE FROBNICATOR foo");
-    assert!(
-        !msg.contains("Analytics v0"),
-        "unrelated CREATE form should not be tagged Analytics v0, got: {msg}"
-    );
+    assert!(!msg.contains("Analytics v0"));
 }

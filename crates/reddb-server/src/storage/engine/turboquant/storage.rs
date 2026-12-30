@@ -203,16 +203,8 @@ mod tests {
             for i in 0..n {
                 let packed = synth_packed(i, n_byte_groups);
                 let h = storage.append(&packed, i as f32);
-                assert_eq!(
-                    h.block_idx as usize,
-                    i / BLOCK_LANES,
-                    "block placement for vector {i}"
-                );
-                assert_eq!(
-                    h.lane as usize,
-                    i % BLOCK_LANES,
-                    "lane placement for vector {i}"
-                );
+                assert_eq!(h.block_idx as usize, i / BLOCK_LANES);
+                assert_eq!(h.lane as usize, i % BLOCK_LANES);
                 originals.push(packed);
             }
             assert_eq!(storage.n_vectors(), n);
@@ -221,7 +213,7 @@ mod tests {
 
             for i in 0..n {
                 let decoded = storage.decode_lane(i / BLOCK_LANES, i % BLOCK_LANES);
-                assert_eq!(decoded, originals[i], "round-trip for vector {i}, N={n}");
+                assert_eq!(decoded, originals[i]);
             }
         }
     }
@@ -236,16 +228,8 @@ mod tests {
         assert_eq!(storage.n_blocks(), 3);
         for b in 0..storage.n_blocks() {
             let slice = storage.block_codes(b);
-            assert_eq!(
-                slice.len(),
-                n_byte_groups * BLOCK_LANES,
-                "block {b} sized to (n_byte_groups * lanes)"
-            );
-            assert_eq!(
-                (slice.as_ptr() as usize) % SIMD_ALIGN,
-                0,
-                "block {b} aligned to {SIMD_ALIGN}"
-            );
+            assert_eq!(slice.len(), n_byte_groups * BLOCK_LANES);
+            assert_eq!((slice.as_ptr() as usize) % SIMD_ALIGN, 0);
         }
     }
 

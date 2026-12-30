@@ -1413,8 +1413,7 @@ mod tests {
         is_draining: bool,
     ) -> MemberLayoutView {
         let spec = format!("region={region},zone={region}-a,host={node_id}-host");
-        let failure_domains =
-            FailureDomainMap::parse_member_spec(&spec).expect("invariant: valid test domain spec");
+        let failure_domains = FailureDomainMap::parse_member_spec(&spec).expect("");
         MemberLayoutView {
             node_id: node_id.to_owned(),
             is_witness,
@@ -1735,14 +1734,10 @@ mod tests {
         let eu_witness = member_layout("eu-w1", "eu-west", true, true, false);
 
         let killed_members = vec![
-            RegionCapacityView::from_member_layout(&us_owner, 10 * GIB, 100 * GIB)
-                .expect("invariant: us-1 has region"),
-            RegionCapacityView::from_member_layout(&eu_killed, 10 * GIB, 100 * GIB)
-                .expect("invariant: eu-1 has region"),
-            RegionCapacityView::from_member_layout(&eu_draining, 10 * GIB, 100 * GIB)
-                .expect("invariant: eu-2 has region"),
-            RegionCapacityView::from_member_layout(&eu_witness, 0, 100 * GIB)
-                .expect("invariant: eu-w1 has region"),
+            RegionCapacityView::from_member_layout(&us_owner, 10 * GIB, 100 * GIB).expect(""),
+            RegionCapacityView::from_member_layout(&eu_killed, 10 * GIB, 100 * GIB).expect(""),
+            RegionCapacityView::from_member_layout(&eu_draining, 10 * GIB, 100 * GIB).expect(""),
+            RegionCapacityView::from_member_layout(&eu_witness, 0, 100 * GIB).expect(""),
         ];
         let killed_report = advisor.simulate(
             now_ms,
@@ -1758,10 +1753,8 @@ mod tests {
         );
         let eu_active = member_layout("eu-1", "eu-west", true, false, false);
         let overloaded = vec![
-            RegionCapacityView::from_member_layout(&us_owner, 10 * GIB, 100 * GIB)
-                .expect("invariant: us-1 has region"),
-            RegionCapacityView::from_member_layout(&eu_active, 86 * GIB, 100 * GIB)
-                .expect("invariant: eu-1 has region"),
+            RegionCapacityView::from_member_layout(&us_owner, 10 * GIB, 100 * GIB).expect(""),
+            RegionCapacityView::from_member_layout(&eu_active, 86 * GIB, 100 * GIB).expect(""),
         ];
         let overloaded_report = advisor.simulate(
             now_ms,
@@ -1776,10 +1769,8 @@ mod tests {
             AdvisorSkipReason::TargetCapacityExceeded
         );
         let healthy = vec![
-            RegionCapacityView::from_member_layout(&us_owner, 10 * GIB, 100 * GIB)
-                .expect("invariant: us-1 has region"),
-            RegionCapacityView::from_member_layout(&eu_active, 20 * GIB, 100 * GIB)
-                .expect("invariant: eu-1 has region"),
+            RegionCapacityView::from_member_layout(&us_owner, 10 * GIB, 100 * GIB).expect(""),
+            RegionCapacityView::from_member_layout(&eu_active, 20 * GIB, 100 * GIB).expect(""),
         ];
         let recovered = advisor.simulate(now_ms, &[range], &healthy, &collector, &rtt);
         assert_eq!(recovered.recommendations.len(), 1);
@@ -1831,9 +1822,7 @@ mod tests {
             let observed_at_ms = step * 1_000;
             assert!(rtt.observe_passive_rtt_symmetric("us-east", "eu-west", 90.0, observed_at_ms));
         }
-        let stats = rtt
-            .region_pair_stats("us-east", "eu-west")
-            .expect("invariant: passive RTT stats populated");
+        let stats = rtt.region_pair_stats("us-east", "eu-west").expect("");
         assert_eq!(stats.sample_count, MAX_RTT_SAMPLES_PER_PAIR);
         assert_eq!(stats.last_observed_ms, 96_000);
 
@@ -2188,7 +2177,7 @@ mod tests {
         let recs = json_first
             .get("recommendations")
             .and_then(serde_json::Value::as_array)
-            .expect("invariant: advice JSON includes recommendations array");
+            .expect("");
         assert_eq!(recs.len(), 1);
         let first = &recs[0];
         assert_eq!(
@@ -2220,12 +2209,12 @@ mod tests {
         let saving = first
             .get("estimated_latency_saving_ms")
             .and_then(serde_json::Value::as_f64)
-            .expect("invariant: estimated_latency_saving_ms is a number");
+            .expect("");
         assert!((saving - 89.0).abs() < 1e-6);
         let confidence = first
             .get("confidence")
             .and_then(serde_json::Value::as_f64)
-            .expect("invariant: confidence is a number");
+            .expect("");
         assert!(confidence > 0.7 && confidence <= 1.0);
         assert!(first
             .get("reason")

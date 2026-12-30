@@ -450,35 +450,33 @@ mod tests {
         let runtime = RedDBRuntime::with_options(
             crate::RedDBOptions::in_memory().with_memory_budget(1024 * 1024),
         )
-        .expect("bounded runtime");
+        .expect("");
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let runtime = Arc::new(runtime);
         let sender = FrameTx::new(tx, Arc::clone(&runtime));
         sender
             .send_frame(
                 reddb_wire::redwire::build_reply_frame(7, MessageKind::Result, vec![1; 128 * 1024])
-                    .expect("reply fixture"),
+                    .expect(""),
             )
             .await
-            .expect("admitted response");
+            .expect("");
         assert!(
             runtime
                 .memory_accounting()
                 .used_bytes(MemoryPool::QueryBuffers)
-                >= 128 * 1024,
-            "queued encoded responses must remain charged to the runtime budget"
+                >= 128 * 1024
         );
-        let bytes = rx.recv().await.expect("queued response");
+        let bytes = rx.recv().await.expect("");
         let copy = bytes.clone();
         drop(bytes);
         assert!(
             runtime
                 .memory_accounting()
                 .used_bytes(MemoryPool::QueryBuffers)
-                >= copy.len() as u64,
-            "socket ownership and clones must retain admission after dequeue"
+                >= copy.len() as u64
         );
-        let (frame, consumed) = reddb_wire::redwire::decode_frame(&copy).expect("wire bytes");
+        let (frame, consumed) = reddb_wire::redwire::decode_frame(&copy).expect("");
         assert_eq!(consumed, copy.len());
         assert_eq!(frame.correlation_id, 7);
         assert_eq!(frame.payload, vec![1; 128 * 1024]);
@@ -574,7 +572,7 @@ mod tests {
         assert!(rx1.await.is_ok());
         match rx2.try_recv() {
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
-            other => panic!("stream 2 should not be cancelled: {other:?}"),
+            other => panic!("{other:?}"),
         }
         assert_eq!(r.active_count().await, 1);
     }

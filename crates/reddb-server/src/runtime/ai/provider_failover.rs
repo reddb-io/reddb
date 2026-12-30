@@ -135,7 +135,7 @@ mod tests {
         let result = run(&providers, |p| {
             Ok::<_, AttemptError>(format!("answer from {p}"))
         });
-        let ok = result.expect("should succeed");
+        let ok = result.expect("");
         assert_eq!(ok.provider, "groq");
         assert_eq!(ok.response, "answer from groq");
         assert!(ok.prior_errors.is_empty());
@@ -156,7 +156,7 @@ mod tests {
                 Ok(format!("answer from {p}"))
             }
         });
-        let ok = result.expect("should succeed");
+        let ok = result.expect("");
         assert_eq!(ok.provider, "openai");
         assert_eq!(ok.response, "answer from openai");
         assert_eq!(*calls.borrow(), 2);
@@ -172,7 +172,7 @@ mod tests {
             "openai" => Err(AttemptError::Timeout(Duration::from_secs(30))),
             _ => Ok(format!("answer from {p}")),
         });
-        let ok = result.expect("should succeed");
+        let ok = result.expect("");
         assert_eq!(ok.provider, "anthropic");
         assert_eq!(ok.prior_errors.len(), 2);
         assert!(matches!(ok.prior_errors[0].1, AttemptError::Transport(_)));
@@ -204,7 +204,7 @@ mod tests {
             if p == "groq" {
                 Err(AttemptError::NonRetryable("401 unauthorized".into()))
             } else {
-                panic!("must not call sibling providers after non-retryable")
+                panic!()
             }
         });
         let exhausted = result.expect_err("should short-circuit");
@@ -229,7 +229,7 @@ mod tests {
                     body: "bad".into(),
                 }),
                 "openai" => Err(AttemptError::NonRetryable("401".into())),
-                _ => panic!("anthropic must not be called"),
+                _ => panic!(),
             }
         });
         let exhausted = result.expect_err("should fail");
@@ -240,7 +240,7 @@ mod tests {
     #[test]
     fn empty_provider_list_returns_empty_exhausted() {
         let providers: [&str; 0] = [];
-        let result = run::<String, _>(&providers, |_| panic!("must not be called"));
+        let result = run::<String, _>(&providers, |_| panic!());
         let exhausted = result.expect_err("empty list yields exhausted");
         assert!(exhausted.attempts.is_empty());
     }

@@ -1057,7 +1057,7 @@ mod tests {
         };
 
         let QueryExpr::Graph(graph) = traversal.to_query_expr() else {
-            panic!("Gremlin should lower to GraphQuery");
+            panic!();
         };
         assert_eq!(
             graph.pattern.nodes[0].node_label.as_deref(),

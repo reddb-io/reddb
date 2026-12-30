@@ -178,7 +178,7 @@ mod tests {
         }
         for i in 0..n {
             let key = format!("key_{}", i);
-            assert!(cms.estimate(key.as_bytes()) >= 1, "key_{i} underestimated");
+            assert!(cms.estimate(key.as_bytes()) >= 1);
         }
     }
 
@@ -195,10 +195,10 @@ mod tests {
         let hot_est = cms.estimate(b"hot");
         let warm_est = cms.estimate(b"warm");
         let cold_est = cms.estimate(b"cold");
-        assert!(hot_est >= 1000, "hot: {hot_est}");
-        assert!(hot_est < 1100, "hot overestimate too high: {hot_est}");
-        assert!(warm_est >= 100, "warm: {warm_est}");
-        assert!(cold_est >= 10, "cold: {cold_est}");
+        assert!(hot_est >= 1000);
+        assert!(hot_est < 1100);
+        assert!(warm_est >= 100);
+        assert!(cold_est >= 10);
     }
 
     #[test]

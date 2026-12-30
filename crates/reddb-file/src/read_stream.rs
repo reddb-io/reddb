@@ -1096,15 +1096,15 @@ mod tests {
     fn executor_reads_and_prefetches_coalesced_runs_with_exact_byte_parity() {
         let page_size = 4096usize;
         let total_pages = 20u64;
-        let mut tmp = tempfile::NamedTempFile::new().expect("temp file");
+        let mut tmp = tempfile::NamedTempFile::new().expect("");
         for page_id in 0..total_pages {
             let mut page = vec![0u8; page_size];
             for (i, b) in page.iter_mut().enumerate() {
                 *b = ((page_id as usize * 31 + i * 7) & 0xFF) as u8;
             }
-            tmp.write_all(&page).expect("write page");
+            tmp.write_all(&page).expect("");
         }
-        tmp.flush().expect("flush");
+        tmp.flush().expect("");
 
         let cfg = ReadStreamConfig::new(16, 4, page_size);
         let mut planner = ReadStreamPlanner::new(cfg);
@@ -1117,10 +1117,8 @@ mod tests {
 
         let mut exec = ReadStreamExecutor::new();
         exec.prefetch_runs(tmp.as_file(), &runs, page_size)
-            .expect("prefetch runs");
-        let bufs = exec
-            .read_runs(tmp.as_file(), &runs, page_size)
-            .expect("read runs");
+            .expect("");
+        let bufs = exec.read_runs(tmp.as_file(), &runs, page_size).expect("");
         assert_eq!(bufs.len(), runs.len());
 
         for (run, buf) in runs.iter().zip(bufs.iter()) {
@@ -1129,7 +1127,7 @@ mod tests {
                 let slice = &buf[rel * page_size..(rel + 1) * page_size];
                 for (i, &b) in slice.iter().enumerate() {
                     let expected = ((page_id as usize * 31 + i * 7) & 0xFF) as u8;
-                    assert_eq!(b, expected, "mismatch on page {page_id} byte {i}");
+                    assert_eq!(b, expected);
                 }
             }
         }
@@ -1151,7 +1149,7 @@ mod tests {
                 assert_eq!(snap.fadvise_hits, 3);
                 assert_eq!(snap.preadv_hits, 3);
             }
-            None => panic!("expected active backend kind"),
+            None => panic!(),
         }
         let before_hit = planner.current_distance();
         assert!(before_hit > 1);

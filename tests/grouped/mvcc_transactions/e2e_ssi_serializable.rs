@@ -13,15 +13,12 @@ fn int_cell(rt: &RedDBRuntime, sql: &str, column: &str) -> i64 {
     match result.result.records[0].get(column) {
         Some(Value::Integer(value)) => *value,
         Some(Value::UnsignedInteger(value)) => *value as i64,
-        other => panic!("expected integer column {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
 fn assert_serialization_conflict(message: &str) {
-    assert!(
-        message.contains("serialization conflict"),
-        "expected serialization conflict, got {message}"
-    );
+    assert!(message.contains("serialization conflict"));
 }
 
 #[test]

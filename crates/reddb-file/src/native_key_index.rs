@@ -45,10 +45,7 @@ mod tests {
         let mut previous = None;
         for id in [0, 1, 255, 256, u64::MAX] {
             let bytes = encode_candidate(&fingerprint, id);
-            assert_eq!(
-                decode_candidate(&bytes).expect("candidate"),
-                (fingerprint, id)
-            );
+            assert_eq!(decode_candidate(&bytes).expect(""), (fingerprint, id));
             assert!(previous.is_none_or(|previous| previous < bytes));
             previous = Some(bytes);
         }

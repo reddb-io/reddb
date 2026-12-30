@@ -399,11 +399,7 @@ mod tests {
                             break;
                         }
                         let outcome = guard.wait_for(Duration::from_secs(5));
-                        assert_eq!(
-                            outcome,
-                            WaitParkOutcome::Woken,
-                            "waiter {i} lost wakeup for target {target}"
-                        );
+                        assert_eq!(outcome, WaitParkOutcome::Woken);
                     }
                 }
             }));
@@ -417,7 +413,7 @@ mod tests {
             }
         }
         for h in handles {
-            h.join().expect("waiter thread");
+            h.join().expect("");
         }
         assert_eq!(reg.active_waiters(), 0);
         assert_eq!(reg.min_waited_lsn(), u64::MAX);

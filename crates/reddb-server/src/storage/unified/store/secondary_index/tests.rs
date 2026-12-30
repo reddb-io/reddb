@@ -49,19 +49,19 @@ fn register(store: &UnifiedStore, visits: &Arc<AtomicUsize>, fail_at: usize) {
                 fail_at,
             }),
         )
-        .expect("register secondary");
+        .expect("");
 }
 
 fn insert(store: &UnifiedStore, id: u64) {
     let entity = UnifiedEntity::table_row(EntityId::new(id), "rows", id, vec![]);
-    store.insert("rows", entity).expect("insert");
+    store.insert("rows", entity).expect("");
 }
 
 fn postings(tree: &SecondaryIndexRead) -> Vec<(u64, u64)> {
     let mut entries = Vec::new();
     for key in 0..3u64 {
-        let mut cursor = tree.candidates(&key.to_be_bytes()).expect("cursor");
-        while let Some(id) = cursor.next_id().expect("read") {
+        let mut cursor = tree.candidates(&key.to_be_bytes()).expect("");
+        while let Some(id) = cursor.next_id().expect("") {
             entries.push((key, id.raw()));
         }
     }
@@ -207,7 +207,7 @@ fn cold_logged_removal_recovers_before_and_after_catalog_publication() {
             .unwrap();
         std::env::set_var(std::env::var(HOOK).unwrap(), "1");
         store.persist().unwrap();
-        panic!("checkpoint did not reach the selected publication phase");
+        panic!();
     }
     for (hook, code) in [
         ("REDDB_TEST_EXIT_AFTER_SECONDARY_INDEX_BUILD", 196),
@@ -232,12 +232,11 @@ fn cold_logged_removal_recovers_before_and_after_catalog_publication() {
             .env(CHILD, &path)
             .env(HOOK, hook)
             .status().unwrap();
-        assert_eq!(status.code(), Some(code), "{hook}");
+        assert_eq!(status.code(), Some(code));
         let reopened = UnifiedStore::open_with_config(&path, config()).unwrap();
         assert_eq!(
             reopened.try_get_config("app.color").unwrap(),
-            Some(reddb_types::Value::text("blue")),
-            "{hook}"
+            Some(reddb_types::Value::text("blue"))
         );
         assert!(reopened
             .try_get("rows", EntityId::new(3), 65536)
@@ -342,7 +341,7 @@ fn sparse_keyed_checkpoint_reuses_trees_and_replaces_physical_candidates() {
 
 #[test]
 fn secondary_sparse_append_projects_only_new_rows_and_preserves_count() {
-    let directory = tempfile::tempdir().expect("fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("append.rdb");
     let visits = Arc::new(AtomicUsize::new(0));
     let store = UnifiedStore::open_with_config(&path, config()).unwrap();
@@ -414,7 +413,7 @@ fn secondary_sparse_projection_failure_keeps_published_generation() {
 #[test]
 fn secondary_rebuild_larger_than_one_run_merges_its_sorted_runs() {
     const ROWS: u64 = 24_000;
-    let directory = tempfile::tempdir().expect("fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("runs.rdb");
     let visits = Arc::new(AtomicUsize::new(0));
     let expected: Vec<(u64, u64)> = (0..3u64)
@@ -425,56 +424,52 @@ fn secondary_rebuild_larger_than_one_run_merges_its_sorted_runs() {
         })
         .collect();
     {
-        let store = UnifiedStore::open_with_config(&path, config()).expect("open");
-        store.create_collection("rows").expect("collection");
+        let store = UnifiedStore::open_with_config(&path, config()).expect("");
+        store.create_collection("rows").expect("");
         for id in 1..=ROWS {
             insert(&store, id);
             if id % 4_000 == 0 {
-                store.persist().expect("publish rows");
+                store.persist().expect("");
             }
         }
         register(&store, &visits, usize::MAX);
         POSTING_RUNS_SPILLED.with(|spilled| spilled.set(0));
-        store.persist().expect("publish index");
+        store.persist().expect("");
         let runs = POSTING_RUNS_SPILLED.with(|spilled| spilled.get());
-        assert!(runs >= 3, "the rebuild fitted {runs} run(s)");
+        assert!(runs >= 3);
         let index = store
             .secondary_index("rows", "by_remainder", &identity())
-            .expect("index");
+            .expect("");
         assert_eq!(postings(&index), expected);
     }
-    let store = UnifiedStore::open_with_config(&path, config()).expect("reopen");
+    let store = UnifiedStore::open_with_config(&path, config()).expect("");
     register(&store, &visits, usize::MAX);
     let index = store
         .secondary_index("rows", "by_remainder", &identity())
-        .expect("resumed");
+        .expect("");
     assert_eq!(postings(&index), expected);
     drop(index);
     drop(store);
-    let scrub = crate::storage::compact::scrub_paged(&path).expect("offline verification");
-    assert!(
-        scrub.trees.findings.is_empty(),
-        "{:?}",
-        scrub.trees.findings
-    );
-    assert_eq!(scrub.unclassified_pages, 0, "the run trees leaked pages");
+    let scrub = crate::storage::compact::scrub_paged(&path).expect("");
+    assert!(scrub.trees.findings.is_empty());
+    assert_eq!(scrub.unclassified_pages, 0);
 }
 
 #[test]
 fn secondary_cold_reopen_keeps_postings_without_backfill() {
-    let directory = tempfile::tempdir().expect("fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("secondary.rdb");
     let visits = Arc::new(AtomicUsize::new(0));
-    let store = UnifiedStore::open_with_config(&path, config()).expect("open");
-    store.create_collection("rows").expect("collection");
+    let store = UnifiedStore::open_with_config(&path, config()).expect("");
+    store.create_collection("rows").expect("");
     for id in 1..=513 {
         insert(&store, id);
     }
     register(&store, &visits, usize::MAX);
-    store.persist().expect("publish");
+    store.persist().expect("");
     let index = store
         .secondary_index("rows", "by_remainder", &identity())
-        .expect("index");
+        .expect("");
     let expected = postings(&index);
     assert_eq!(expected.len(), 513);
     assert_eq!(visits.load(Ordering::SeqCst), 513);
@@ -482,11 +477,11 @@ fn secondary_cold_reopen_keeps_postings_without_backfill() {
     drop(index);
     drop(store);
     for _ in 0..3 {
-        let store = UnifiedStore::open_with_config(&path, config()).expect("reopen");
+        let store = UnifiedStore::open_with_config(&path, config()).expect("");
         register(&store, &visits, 513);
         let index = store
             .secondary_index("rows", "by_remainder", &identity())
-            .expect("resumed");
+            .expect("");
         assert_eq!(index.root_page_id(), root);
         assert_eq!(postings(&index), expected);
         let mut different = identity();
@@ -494,51 +489,48 @@ fn secondary_cold_reopen_keeps_postings_without_backfill() {
         assert!(store
             .secondary_index("rows", "by_remainder", &different)
             .is_none());
-        store.persist().expect("no-op checkpoint");
+        store.persist().expect("");
         assert_eq!(visits.load(Ordering::SeqCst), 513);
     }
 }
 
 #[test]
 fn secondary_generation_replacement_preserves_pinned_reader_and_invalidates_without_builder() {
-    let directory = tempfile::tempdir().expect("fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("generations.rdb");
     let visits = Arc::new(AtomicUsize::new(0));
-    let store = UnifiedStore::open_with_config(&path, config()).expect("open");
-    store.create_collection("rows").expect("collection");
+    let store = UnifiedStore::open_with_config(&path, config()).expect("");
+    store.create_collection("rows").expect("");
     insert(&store, 1);
     register(&store, &visits, usize::MAX);
-    store.persist().expect("first generation");
+    store.persist().expect("");
     let old = store
         .secondary_index("rows", "by_remainder", &identity())
-        .expect("old");
+        .expect("");
     for id in 2..=8 {
         insert(&store, id);
-        store.persist().expect("new generation");
-        assert_eq!(postings(&old), vec![(1, 1)], "pinned pages were recycled");
+        store.persist().expect("");
+        assert_eq!(postings(&old), vec![(1, 1)]);
         let current = store
             .secondary_index("rows", "by_remainder", &identity())
-            .expect("new");
+            .expect("");
         assert_eq!(postings(&current).len(), id as usize);
     }
     drop(old);
     drop(store);
-    let store = UnifiedStore::open_with_config(&path, config()).expect("reopen");
+    let store = UnifiedStore::open_with_config(&path, config()).expect("");
     insert(&store, 9);
-    store.persist().expect("changed data without projector");
-    assert!(
-        store
-            .secondary_index("rows", "by_remainder", &identity())
-            .is_none(),
-        "old generation cannot be trusted for new data"
-    );
+    store.persist().expect("");
+    assert!(store
+        .secondary_index("rows", "by_remainder", &identity())
+        .is_none());
     register(&store, &visits, usize::MAX);
-    store.persist().expect("prepare missing index");
+    store.persist().expect("");
     assert_eq!(
         postings(
             &store
                 .secondary_index("rows", "by_remainder", &identity())
-                .expect("rebuilt")
+                .expect("")
         )
         .len(),
         9
@@ -547,42 +539,41 @@ fn secondary_generation_replacement_preserves_pinned_reader_and_invalidates_with
 
 #[test]
 fn secondary_failed_build_never_publishes_partial_postings() {
-    let directory = tempfile::tempdir().expect("fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("failed.rdb");
     let visits = Arc::new(AtomicUsize::new(0));
-    let store = UnifiedStore::open_with_config(&path, config()).expect("open");
-    store.create_collection("rows").expect("collection");
+    let store = UnifiedStore::open_with_config(&path, config()).expect("");
+    store.create_collection("rows").expect("");
     for id in 1..=20 {
         insert(&store, id);
     }
     register(&store, &visits, usize::MAX);
-    store.persist().expect("first checkpoint");
+    store.persist().expect("");
     let pinned = store
         .secondary_index("rows", "by_remainder", &identity())
         .unwrap();
     insert(&store, 21);
     register(&store, &visits, 25);
-    assert!(store.persist().is_err(), "injected failure must surface");
+    assert!(store.persist().is_err());
     assert_eq!(
         postings(
             &store
                 .secondary_index("rows", "by_remainder", &identity())
-                .expect("old published index")
+                .expect("")
         )
         .len(),
         20
     );
     drop(pinned);
     drop(store);
-    let store =
-        UnifiedStore::open_with_config(&path, config()).expect("ownership and WAL recovery");
+    let store = UnifiedStore::open_with_config(&path, config()).expect("");
     register(&store, &visits, usize::MAX);
-    store.persist().expect("replacement after recovery");
+    store.persist().expect("");
     assert_eq!(
         postings(
             &store
                 .secondary_index("rows", "by_remainder", &identity())
-                .expect("complete index")
+                .expect("")
         )
         .len(),
         21
@@ -591,27 +582,27 @@ fn secondary_failed_build_never_publishes_partial_postings() {
 
 #[test]
 fn secondary_empty_reopen_drop_and_definition_change_are_not_stale_hits() {
-    let directory = tempfile::tempdir().expect("fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("empty.rdb");
     let visits = Arc::new(AtomicUsize::new(0));
-    let store = UnifiedStore::open_with_config(&path, config()).expect("open");
-    store.create_collection("rows").expect("collection");
+    let store = UnifiedStore::open_with_config(&path, config()).expect("");
+    store.create_collection("rows").expect("");
     register(&store, &visits, usize::MAX);
-    store.persist().expect("empty checkpoint");
+    store.persist().expect("");
     drop(store);
-    let store = UnifiedStore::open_with_config(&path, config()).expect("empty reopen");
+    let store = UnifiedStore::open_with_config(&path, config()).expect("");
     assert!(postings(
         &store
             .secondary_index("rows", "by_remainder", &identity())
-            .expect("prepared empty index")
+            .expect("")
     )
     .is_empty());
     insert(&store, 1);
     register(&store, &visits, usize::MAX);
-    store.persist().expect("populated");
+    store.persist().expect("");
     let old = store
         .secondary_index("rows", "by_remainder", &identity())
-        .expect("old definition");
+        .expect("");
     let mut replacement = identity();
     replacement.definition[1] ^= 1;
     store
@@ -624,11 +615,11 @@ fn secondary_empty_reopen_drop_and_definition_change_are_not_stale_hits() {
                 fail_at: usize::MAX,
             }),
         )
-        .expect("redefinition");
+        .expect("");
     assert!(store
         .secondary_index("rows", "by_remainder", &replacement)
         .is_none());
-    store.persist().expect("publish new definition");
+    store.persist().expect("");
     let indexed_version = store.pager().unwrap().header().unwrap().version;
     assert!(indexed_version >= reddb_file::file_format::PAGE_SECONDARY_INDEX_FILE_VERSION);
     assert!(store
@@ -636,21 +627,16 @@ fn secondary_empty_reopen_drop_and_definition_change_are_not_stale_hits() {
         .is_none());
     assert_eq!(postings(&old), vec![(1, 1)]);
     store.unregister_secondary_index("rows", "by_remainder");
-    store.persist().expect("publish drop");
+    store.persist().expect("");
     assert_eq!(postings(&old), vec![(1, 1)]);
     drop(old);
     drop(store);
-    let store = UnifiedStore::open_with_config(&path, config()).expect("reopen dropped");
+    let store = UnifiedStore::open_with_config(&path, config()).expect("");
     assert!(store
         .secondary_index("rows", "by_remainder", &replacement)
         .is_none());
     assert_eq!(
-        store
-            .pager()
-            .expect("pager")
-            .header()
-            .expect("header")
-            .version,
+        store.pager().expect("").header().expect("").version,
         indexed_version
     );
 }
@@ -659,69 +645,63 @@ fn secondary_empty_reopen_drop_and_definition_change_are_not_stale_hits() {
 fn secondary_crash_before_and_after_catalog_recovers_complete_generations() {
     const CHILD_PATH: &str = "REDDB_SECONDARY_CRASH_TEST_PATH";
     if let Some(path) = std::env::var_os(CHILD_PATH) {
-        let store =
-            UnifiedStore::open_with_config(PathBuf::from(path), config()).expect("child open");
+        let store = UnifiedStore::open_with_config(PathBuf::from(path), config()).expect("");
         let visits = Arc::new(AtomicUsize::new(0));
         register(&store, &visits, usize::MAX);
         insert(&store, 21);
-        store.persist().expect("child reaches crash hook");
-        panic!("crash hook was not reached");
+        store.persist().expect("");
+        panic!();
     }
     for (hook, code) in [
         ("REDDB_TEST_EXIT_AFTER_SECONDARY_INDEX_BUILD", 196),
         ("REDDB_TEST_EXIT_AFTER_UNDO_CATALOG_PUBLICATION", 195),
     ] {
-        let directory = tempfile::tempdir().expect("fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("crash.rdb");
         let visits = Arc::new(AtomicUsize::new(0));
-        let store = UnifiedStore::open_with_config(&path, config()).expect("open");
-        store.create_collection("rows").expect("collection");
+        let store = UnifiedStore::open_with_config(&path, config()).expect("");
+        store.create_collection("rows").expect("");
         for id in 1..=20 {
             insert(&store, id);
         }
         register(&store, &visits, usize::MAX);
-        store.persist().expect("baseline checkpoint");
+        store.persist().expect("");
         drop(store);
-        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        let output = std::process::Command::new(std::env::current_exe().expect(""))
             .args(["--exact", "storage::unified::store::secondary_index::tests::secondary_crash_before_and_after_catalog_recovers_complete_generations", "--nocapture"])
-            .env(CHILD_PATH, &path).env(hook, "1").output().expect("child process");
-        assert_eq!(
-            output.status.code(),
-            Some(code),
-            "{hook}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let store = UnifiedStore::open_with_config(&path, config()).expect("recover");
+            .env(CHILD_PATH, &path).env(hook, "1").output().expect("");
+        assert_eq!(output.status.code(), Some(code));
+        let store = UnifiedStore::open_with_config(&path, config()).expect("");
         if code == 195 {
             assert_eq!(
                 postings(
                     &store
                         .secondary_index("rows", "by_remainder", &identity())
-                        .expect("published crash generation")
+                        .expect("")
                 )
                 .len(),
                 21
             );
         }
         register(&store, &visits, usize::MAX);
-        store.persist().expect("complete recovered generation");
+        store.persist().expect("");
         let mut expected: Vec<_> = (1..=21).map(|id| (id % 3, id)).collect();
         expected.sort_unstable();
         assert_eq!(
             postings(
                 &store
                     .secondary_index("rows", "by_remainder", &identity())
-                    .expect("recovered index")
+                    .expect("")
             ),
             expected
         );
         drop(store);
-        let store = UnifiedStore::open_with_config(&path, config()).expect("idempotent recovery");
+        let store = UnifiedStore::open_with_config(&path, config()).expect("");
         assert_eq!(
             postings(
                 &store
                     .secondary_index("rows", "by_remainder", &identity())
-                    .expect("reopened index")
+                    .expect("")
             ),
             expected
         );
@@ -731,60 +711,54 @@ fn secondary_crash_before_and_after_catalog_recovers_complete_generations() {
 #[test]
 fn secondary_cursor_pins_pages_and_corruption_is_not_an_empty_lookup() {
     use crate::storage::engine::{Page, PageType};
-    let directory = tempfile::tempdir().expect("fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("cursor.rdb");
     let visits = Arc::new(AtomicUsize::new(0));
-    let store = UnifiedStore::open_with_config(&path, config()).expect("open");
-    store.create_collection("rows").expect("collection");
+    let store = UnifiedStore::open_with_config(&path, config()).expect("");
+    store.create_collection("rows").expect("");
     insert(&store, 1);
     register(&store, &visits, usize::MAX);
-    store.persist().expect("initial");
+    store.persist().expect("");
     let old = store
         .secondary_index("rows", "by_remainder", &identity())
-        .expect("index");
-    let mut cursor = old.candidates(&1u64.to_be_bytes()).expect("pinned cursor");
+        .expect("");
+    let mut cursor = old.candidates(&1u64.to_be_bytes()).expect("");
     drop(old);
     for id in 2..=5 {
         insert(&store, id);
-        store.persist().expect("replace");
+        store.persist().expect("");
     }
-    assert_eq!(
-        cursor.next_id().expect("old reader"),
-        Some(EntityId::new(1))
-    );
-    assert_eq!(cursor.next_id().expect("old reader end"), None);
+    assert_eq!(cursor.next_id().expect(""), Some(EntityId::new(1)));
+    assert_eq!(cursor.next_id().expect(""), None);
     drop(cursor);
 
     let current = store
         .secondary_index("rows", "by_remainder", &identity())
-        .expect("current");
+        .expect("");
     assert!(current
         .candidates(&vec![0; SECONDARY_KEY_BYTES_MAX + 1])
         .is_err());
     let root = current.root_page_id();
-    let pager = store.pager().expect("pager");
-    let original = pager.read_page(root).expect("original leaf");
+    let pager = store.pager().expect("");
+    let original = pager.read_page(root).expect("");
     pager
         .write_page(root, Page::new(PageType::Overflow, root))
-        .expect("inject wrong page kind");
+        .expect("");
     let failed = match current.candidates(&1u64.to_be_bytes()) {
         Err(_) => true,
         Ok(mut cursor) => cursor.next_id().is_err(),
     };
-    pager.write_page(root, original).expect("restore fixture");
-    assert!(
-        failed,
-        "unreadable index must not produce a successful empty lookup"
-    );
+    pager.write_page(root, original).expect("");
+    assert!(failed);
 }
 
 #[test]
 fn secondary_constant_live_data_churn_reuses_pages() {
-    let directory = tempfile::tempdir().expect("fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("churn.rdb");
     let visits = Arc::new(AtomicUsize::new(0));
-    let store = UnifiedStore::open_with_config(&path, config()).expect("open");
-    store.create_collection("rows").expect("collection");
+    let store = UnifiedStore::open_with_config(&path, config()).expect("");
+    store.create_collection("rows").expect("");
     register(&store, &visits, usize::MAX);
     let mut warmed_pages = 0;
     for cycle in 0..120 {
@@ -792,50 +766,43 @@ fn secondary_constant_live_data_churn_reuses_pages() {
             if cycle > 0 {
                 assert!(store
                     .delete("rows", EntityId::new((cycle - 1) * 10 + id))
-                    .expect("delete prior row"));
+                    .expect(""));
             }
             insert(&store, cycle * 10 + id);
         }
-        store.persist().expect("churn checkpoint");
+        store.persist().expect("");
         assert_eq!(
             postings(
                 &store
                     .secondary_index("rows", "by_remainder", &identity())
-                    .expect("current generation")
+                    .expect("")
             )
             .len(),
             10
         );
-        let pages = store
-            .pager()
-            .expect("pager")
-            .page_count()
-            .expect("page count");
+        let pages = store.pager().expect("").page_count().expect("");
         if cycle == 19 {
             warmed_pages = pages;
         }
         if cycle >= 20 {
-            assert!(
-                pages <= warmed_pages + 4,
-                "constant live data grew: {warmed_pages} -> {pages} pages at cycle {cycle}"
-            );
+            assert!(pages <= warmed_pages + 4);
         }
     }
 }
 
 #[test]
 fn secondary_rebuild_larger_than_one_run_keeps_every_posting_in_key_order() {
-    let directory = tempfile::tempdir().expect("fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("runs.rdb");
     let visits = Arc::new(AtomicUsize::new(0));
-    let store = UnifiedStore::open_with_config(&path, config()).expect("open");
-    store.create_collection("rows").expect("collection");
+    let store = UnifiedStore::open_with_config(&path, config()).expect("");
+    store.create_collection("rows").expect("");
     let rows = 30_000;
     for id in 1..=rows {
         insert(&store, id);
     }
     register(&store, &visits, usize::MAX);
-    store.persist().expect("checkpoint");
+    store.persist().expect("");
     let expected: Vec<(u64, u64)> = (0..3)
         .flat_map(|key| {
             (1..=rows)
@@ -847,18 +814,18 @@ fn secondary_rebuild_larger_than_one_run_keeps_every_posting_in_key_order() {
         postings(
             &store
                 .secondary_index("rows", "by_remainder", &identity())
-                .expect("published index")
+                .expect("")
         ),
         expected
     );
     drop(store);
-    let store = UnifiedStore::open_with_config(&path, config()).expect("reopen");
+    let store = UnifiedStore::open_with_config(&path, config()).expect("");
     register(&store, &visits, usize::MAX);
     assert_eq!(
         postings(
             &store
                 .secondary_index("rows", "by_remainder", &identity())
-                .expect("reopened index")
+                .expect("")
         ),
         expected
     );

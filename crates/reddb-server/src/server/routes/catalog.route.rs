@@ -149,10 +149,10 @@ mod b164_tests {
     }
 
     fn scenario() {
-        let dir = tempfile::tempdir().expect("temporary directory");
+        let dir = tempfile::tempdir().expect("");
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("b164.rdb")))
-                .expect("runtime");
+                .expect("");
         for statement in [
             "CREATE TABLE b164_open (id INTEGER, note TEXT)",
             "INSERT INTO b164_open (id, note) VALUES (1, 'x')",
@@ -165,16 +165,15 @@ mod b164_tests {
         ] {
             runtime.exec(statement);
         }
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
 
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
             ..AuthConfig::default()
         }));
-        auth.create_user("root", "pw", Role::Admin).expect("admin");
-        auth.create_user("limited", "pw", Role::Write)
-            .expect("user");
+        auth.create_user("root", "pw", Role::Admin).expect("");
+        auth.create_user("limited", "pw", Role::Write).expect("");
         for (user, statements) in [
             (
                 "root",
@@ -187,17 +186,17 @@ mod b164_tests {
             ),
         ] {
             let policy = format!(r#"{{"id":"p_{user}","version":1,"statements":[{statements}]}}"#);
-            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-                .expect("install policy");
+            auth.put_policy(Policy::from_json_str(&policy).expect(""))
+                .expect("");
             auth.attach_policy(
                 PrincipalRef::User(UserId::platform(user)),
                 &format!("p_{user}"),
             )
-            .expect("attach policy");
+            .expect("");
         }
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
         let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
-        let login = |name: &str| auth.authenticate(name, "pw").expect("login").token;
+        let login = |name: &str| auth.authenticate(name, "pw").expect("").token;
         let (root, limited) = (login("root"), login("limited"));
         for (method, path) in [
             ("GET", "/collections"),
@@ -211,12 +210,12 @@ mod b164_tests {
             ("POST", "/mcp"),
         ] {
             let (status, body) = call(&server, Some(&root), method, path);
-            assert_eq!(status, 200, "{path}: {body}");
-            assert!(body.contains("b164_hidden"), "{path}: {body}");
+            assert_eq!(status, 200);
+            assert!(body.contains("b164_hidden"));
             let (status, body) = call(&server, Some(&limited), method, path);
-            assert_eq!(status, 200, "{path}: {body}");
-            assert!(!body.contains("b164_hidden"), "{path}: {body}");
-            assert!(body.contains("b164_open"), "{path}: {body}");
+            assert_eq!(status, 200);
+            assert!(!body.contains("b164_hidden"));
+            assert!(body.contains("b164_open"));
         }
         for path in [
             "/catalog/attention",
@@ -227,32 +226,32 @@ mod b164_tests {
             "/catalog/indexes/attention",
         ] {
             let (status, body) = call(&server, Some(&limited), "GET", path);
-            assert_eq!(status, 200, "{path}: {body}");
-            assert!(!body.contains("b164_hidden"), "{path}: {body}");
+            assert_eq!(status, 200);
+            assert!(!body.contains("b164_hidden"));
         }
         for path in [
             "/physical/metadata",
             "/physical/native-state",
             "/physical/authority",
         ] {
-            assert_eq!(call(&server, Some(&limited), "GET", path).0, 403, "{path}");
-            assert_ne!(call(&server, Some(&root), "GET", path).0, 403, "{path}");
+            assert_eq!(call(&server, Some(&limited), "GET", path).0, 403);
+            assert_ne!(call(&server, Some(&root), "GET", path).0, 403);
         }
         let (healthy, admin_body) = call(&server, Some(&root), "GET", "/health");
-        assert!(admin_body.contains("b164_"), "{admin_body}");
+        assert!(admin_body.contains("b164_"));
         for path in ["/health", "/ready", "/ready/serverless"] {
             let expected = call(&server, Some(&root), "GET", path).0;
             for token in [None, Some(limited.as_str())] {
                 let (status, body) = call(&server, token, "GET", path);
-                assert_eq!(status, expected, "{path}: {body}");
-                assert!(!body.contains("b164_"), "{path}: {body}");
+                assert_eq!(status, expected);
+                assert!(!body.contains("b164_"));
             }
         }
         assert_eq!(healthy, 200);
     }
 
     fn tenant_view_scenario() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.exec("CREATE TABLE b196_src (id INTEGER, org TEXT, note TEXT) TENANT BY (org)");
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
@@ -263,23 +262,23 @@ mod b164_tests {
             Policy::from_json_str(
                 r#"{"id":"all","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
             )
-            .expect("policy"),
+            .expect(""),
         )
-        .expect("install policy");
+        .expect("");
         for (tenant, user) in [("acme", "ann"), ("victim", "vic")] {
             auth.create_user_in_tenant(Some(tenant), user, "pw", Role::Write)
-                .expect("user");
+                .expect("");
             auth.attach_policy(
                 PrincipalRef::User(UserId::from_parts(Some(tenant), user)),
                 "all",
             )
-            .expect("attach policy");
+            .expect("");
         }
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
         let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
         let login = |tenant: &str, name: &str| {
             auth.authenticate_in_tenant(Some(tenant), name, "pw")
-                .expect("login")
+                .expect("")
                 .token
         };
         let (ann, vic) = (login("acme", "ann"), login("victim", "vic"));
@@ -291,7 +290,7 @@ mod b164_tests {
         ] {
             let body = format!(r#"{{"query":"{statement}"}}"#);
             let (status, text) = send(&server, Some(&ann), "POST", "/query", &body);
-            assert_eq!(status, 200, "{statement}: {text}");
+            assert_eq!(status, 200);
         }
         auth.invalidate_visible_collections_cache();
 
@@ -309,10 +308,10 @@ mod b164_tests {
             ("GET", "/collections/b196_http_view/scan", ""),
         ] {
             let (status, text) = send(&server, Some(&ann), method, path, body);
-            assert_eq!(status, 200, "{path} {body}: {text}");
-            assert!(text.contains("MARKACME"), "{path} {body}: {text}");
+            assert_eq!(status, 200);
+            assert!(text.contains("MARKACME"));
             let (_, text) = send(&server, Some(&vic), method, path, body);
-            assert!(!text.contains("MARKACME"), "{path} {body}: {text}");
+            assert!(!text.contains("MARKACME"));
         }
         for (method, path) in [
             ("GET", "/collections"),
@@ -320,11 +319,11 @@ mod b164_tests {
             ("POST", "/mcp"),
         ] {
             let (status, text) = call(&server, Some(&ann), method, path);
-            assert_eq!(status, 200, "{path}: {text}");
-            assert!(text.contains("b196_http_view"), "{path}: {text}");
+            assert_eq!(status, 200);
+            assert!(text.contains("b196_http_view"));
             let (status, text) = call(&server, Some(&vic), method, path);
-            assert_eq!(status, 200, "{path}: {text}");
-            assert!(!text.contains("b196_http_view"), "{path}: {text}");
+            assert_eq!(status, 200);
+            assert!(!text.contains("b196_http_view"));
         }
     }
 
@@ -332,9 +331,9 @@ mod b164_tests {
         std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
             .spawn(scenario)
-            .expect("spawn")
+            .expect("")
             .join()
-            .expect("scenario");
+            .expect("");
     }
 
     #[test]

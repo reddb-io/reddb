@@ -1404,7 +1404,7 @@ mod tests {
     use crate::{RedDBOptions, RedDBRuntime};
 
     fn make_server() -> RedDBServer {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         RedDBServer::new(rt)
     }
 
@@ -1431,16 +1431,16 @@ mod tests {
             let response = server.handle_watch_kv("prices", key, &query);
             assert_eq!(response.status, 200);
             assert_eq!(response.content_type, "text/event-stream");
-            let wire = String::from_utf8(response.to_http_bytes()).expect("UTF-8 response");
-            let (head, body) = wire.split_once("\r\n\r\n").expect("HTTP headers");
+            let wire = String::from_utf8(response.to_http_bytes()).expect("");
+            let (head, body) = wire.split_once("\r\n\r\n").expect("");
             assert!(head.contains("Cache-Control: no-store"));
             assert!(head.contains("Access-Control-Expose-Headers: X-RedDB-Next-LSN"));
             let cursor = head
                 .lines()
                 .find_map(|line| line.strip_prefix("X-RedDB-Next-LSN: "))
-                .expect("cursor")
+                .expect("")
                 .parse::<u64>()
-                .expect("decimal LSN");
+                .expect("");
             (cursor, body.to_owned())
         };
         for key in ["fare42", "fare.*"] {
@@ -1480,7 +1480,7 @@ mod tests {
             let response = server.handle_watch_kv("prices", key, &query);
             assert_eq!(response.status, 500);
             assert_eq!(response.content_type, "application/json");
-            let wire = String::from_utf8(response.to_http_bytes()).expect("UTF-8 response");
+            let wire = String::from_utf8(response.to_http_bytes()).expect("");
             assert!(wire.contains("failed to encode KV watch event"));
             assert!(!wire.contains("event: kv"));
             assert!(!wire.contains("X-RedDB-Next-LSN"));
@@ -1505,8 +1505,7 @@ mod tests {
                 assert_eq!(response.status, 200);
                 assert_eq!(
                     String::from_utf8_lossy(&response.body).contains(r#""key":"fare42""#),
-                    matches,
-                    "{route}/{key}"
+                    matches
                 );
             }
         }
@@ -1514,9 +1513,9 @@ mod tests {
 
     fn kv_response(server: &RedDBServer, collection: &str, key: &str) -> JsonValue {
         let response = server.handle_get_kv(collection, key);
-        assert_eq!(response.status, 200, "{:?}", response.body);
-        crate::json::parse_json(std::str::from_utf8(&response.body).expect("UTF-8 response"))
-            .expect("JSON response")
+        assert_eq!(response.status, 200);
+        crate::json::parse_json(std::str::from_utf8(&response.body).expect(""))
+            .expect("")
             .into()
     }
 
@@ -1564,34 +1563,34 @@ mod tests {
 
     #[test]
     fn a_list_is_stored_whole_or_not_at_all() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let open = || {
             let path = directory.path().join("lists.rdb");
-            RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("runtime")
+            RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("")
         };
         let server = RedDBServer::new(open());
         for (name, make, create, good, bad) in LISTS {
             server.runtime.execute_query(make).expect(make);
             let refused = bulk(&server, name, create, &format!("{good}, {bad}"));
             let text = String::from_utf8_lossy(&refused.body);
-            assert!(refused.status >= 400, "{name}: {text}");
-            assert!(text.contains("bulk item 2 failed"), "{name}: {text}");
-            assert_eq!(how_many(&server.runtime, name), 0, "{name}");
+            assert!(refused.status >= 400);
+            assert!(text.contains("bulk item 2 failed"));
+            assert_eq!(how_many(&server.runtime, name), 0);
 
             let stored = bulk(&server, name, create, good);
             let text = String::from_utf8_lossy(&stored.body);
-            assert_eq!(stored.status, 200, "{name}: {text}");
-            assert!(text.contains(r#""count":2"#), "{name}: {text}");
-            assert_eq!(how_many(&server.runtime, name), 2, "{name}");
+            assert_eq!(stored.status, 200);
+            assert!(text.contains(r#""count":2"#));
+            assert_eq!(how_many(&server.runtime, name), 2);
             let new = format!("new_{name}");
-            assert_eq!(bulk(&server, &new, create, good).status, 200, "{new}");
+            assert_eq!(bulk(&server, &new, create, good).status, 200);
         }
         drop(server);
         let runtime = open();
         for (name, ..) in LISTS {
-            assert_eq!(how_many(&runtime, name), 2, "{name} after a restart");
+            assert_eq!(how_many(&runtime, name), 2);
             let new = format!("new_{name}");
-            assert_eq!(how_many(&runtime, &new), 2, "{new} after a restart");
+            assert_eq!(how_many(&runtime, &new), 2);
         }
     }
 
@@ -1604,11 +1603,11 @@ mod tests {
         for (name, make, create, good, bad) in LISTS {
             run(make);
             run("BEGIN");
-            assert_eq!(bulk(&server, name, create, good).status, 200, "{name}");
+            assert_eq!(bulk(&server, name, create, good).status, 200);
             let refused = bulk(&server, name, create, &format!("{good}, {bad}"));
-            assert!(refused.status >= 400, "{name}");
+            assert!(refused.status >= 400);
             run("COMMIT");
-            assert_eq!(how_many(&server.runtime, name), 2, "{name}");
+            assert_eq!(how_many(&server.runtime, name), 2);
         }
     }
 
@@ -1660,7 +1659,7 @@ mod tests {
         assert!(server
             .entity_use_cases()
             .delete_kv("first", "app:flag")
-            .expect("delete"));
+            .expect(""));
         assert_eq!(server.handle_get_kv("first", "app:flag").status, 404);
         assert_eq!(
             kv_response(&server, "second", "app:flag")
@@ -1676,8 +1675,8 @@ mod tests {
         let server = make_server();
         let db = server.runtime.db();
         let store = db.store();
-        store.create_collection("compact_keys").expect("collection");
-        let manager = store.get_collection("compact_keys").expect("manager");
+        store.create_collection("compact_keys").expect("");
+        let manager = store.get_collection("compact_keys").expect("");
         for (id, key, values, names) in [
             (
                 1,
@@ -1694,9 +1693,9 @@ mod tests {
             let mut field_names = vec!["key".to_string()];
             field_names.extend(names);
             entity.data = EntityData::Row(RowData::with_names(fields, field_names));
-            manager.insert(entity).expect("compact keyed row");
+            manager.insert(entity).expect("");
         }
-        manager.force_seal().expect("seal");
+        manager.force_seal().expect("");
         assert_eq!(
             kv_response(&server, "compact_keys", "present")
                 .get("value")
@@ -1718,10 +1717,9 @@ mod tests {
         assert!(String::from_utf8_lossy(&response.body).contains("does not allow 'kv' reads"));
         server.runtime.exec("KV PUT legacy.'key' = 'value'");
         let db = server.runtime.db();
-        let mut contract = db.collection_contract("legacy").expect("implicit contract");
+        let mut contract = db.collection_contract("legacy").expect("");
         contract.declared_model = crate::catalog::CollectionModel::Document;
-        db.save_collection_contract(contract)
-            .expect("legacy contract");
+        db.save_collection_contract(contract).expect("");
         assert_eq!(
             kv_response(&server, "legacy", "key")
                 .get("value")
@@ -1736,7 +1734,7 @@ mod tests {
         server.runtime.exec("KV PUT versioned.'key' = 'initial'");
         crate::application::VcsUseCases::new(&server.runtime)
             .set_versioned("versioned", true)
-            .expect("versioning");
+            .expect("");
         server.runtime.exec("KV PUT versioned.'key' = 'latest'");
         assert_eq!(
             kv_response(&server, "versioned", "key")
@@ -1758,10 +1756,10 @@ mod tests {
         server.runtime.exec("KV PUT snapshots.seed = 0");
         crate::application::VcsUseCases::new(&server.runtime)
             .set_versioned("snapshots", true)
-            .expect("versioning");
+            .expect("");
         let db = server.runtime.db();
         let store = db.store();
-        let manager = store.get_collection("snapshots").expect("manager");
+        let manager = store.get_collection("snapshots").expect("");
         let tx = server.runtime.snapshot_manager();
         let initial = tx.begin();
         tx.commit(initial);
@@ -1784,8 +1782,8 @@ mod tests {
             ));
             entity.set_xmin(xmin);
             entity.set_xmax(xmax);
-            manager.insert(entity).expect("version");
-            manager.force_seal().expect("seal version");
+            manager.insert(entity).expect("");
+            manager.force_seal().expect("");
         }
         {
             let _snapshot = CurrentSnapshotGuard::install(SnapshotContext {
@@ -1828,7 +1826,7 @@ mod tests {
             "ALTER TABLE net ENABLE ROW LEVEL SECURITY",
         ] {
             let body = format!(r#"{{"query": "{sql}"}}"#);
-            assert_eq!(server.handle_query(body.into_bytes()).status, 200, "{sql}");
+            assert_eq!(server.handle_query(body.into_bytes()).status, 200);
         }
         let body = r#"{"items": [{"label": "a"}, {"label": "b", "links": {"nodes": [{"id": 1}]}}, {"label": "c"}]}"#;
         crate::runtime::mvcc::set_current_auth_identity("clerk".into(), crate::auth::Role::Write);
@@ -1839,10 +1837,10 @@ mod tests {
         );
         crate::runtime::mvcc::clear_current_auth_identity();
         let text = String::from_utf8_lossy(&answer.body);
-        assert!(answer.status >= 400, "{text}");
-        assert!(text.contains("bulk item 1 failed"), "{text}");
+        assert!(answer.status >= 400);
+        assert!(text.contains("bulk item 1 failed"));
         let store = server.runtime.db().store();
-        let stored = store.get_collection("net").expect("graph").count();
+        let stored = store.get_collection("net").expect("").count();
         assert_eq!(stored, 1);
     }
 
@@ -1854,7 +1852,7 @@ mod tests {
     }
 
     fn servers_with_keys(test: impl Fn(&RedDBServer, &str)) {
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         for (name, options, versioned) in [
             ("in memory", RedDBOptions::in_memory(), false),
             ("with a history", RedDBOptions::in_memory(), true),
@@ -1864,12 +1862,12 @@ mod tests {
                 false,
             ),
         ] {
-            let server = RedDBServer::new(RedDBRuntime::with_options(options).expect("runtime"));
+            let server = RedDBServer::new(RedDBRuntime::with_options(options).expect(""));
             server.runtime.exec("CREATE KV keys");
             if versioned {
                 crate::application::VcsUseCases::new(&server.runtime)
                     .set_versioned("keys", true)
-                    .expect("versioning");
+                    .expect("");
             }
             test(&server, name);
         }
@@ -1888,15 +1886,15 @@ mod tests {
                 let (_, id) = server
                     .entity_use_cases()
                     .get_kv("keys", "a")
-                    .expect("read")
-                    .expect("the key");
+                    .expect("")
+                    .expect("");
                 let store = server.runtime.db().store();
-                let metadata = store.get_metadata("keys", id).expect("metadata");
+                let metadata = store.get_metadata("keys", id).expect("");
                 let end = metadata.get("_expires_at").cloned();
-                (tags, end.expect("a lifetime"))
+                (tags, end.expect(""))
             };
             let before = kept();
-            assert_eq!(before.0, ["blue", "red"], "{name}");
+            assert_eq!(before.0, ["blue", "red"]);
             std::thread::sleep(std::time::Duration::from_millis(5));
             let field = |name: &str| {
                 let read = kv_response(server, "keys", "a");
@@ -1905,26 +1903,26 @@ mod tests {
             };
             for value in 1..=2 {
                 let answer = patch_key(server, 0, value);
-                assert_eq!(answer.status, 200, "{name}: {:?}", answer.body);
-                assert_eq!(kept(), before, "{name}");
-                assert_eq!(field("f0"), Some(value as f64), "{name}");
-                assert_eq!(field("x"), Some(1.0), "{name}");
+                assert_eq!(answer.status, 200);
+                assert_eq!(kept(), before);
+                assert_eq!(field("f0"), Some(value as f64));
+                assert_eq!(field("x"), Some(1.0));
             }
             let tried = br#"{"dry_run": true,
                 "operations": [{"op": "set", "path": "/f0", "value": 9}]}"#;
             let tried = server.handle_patch_kv("keys", "a", tried.to_vec());
-            assert_eq!(tried.status, 200, "{name}");
-            assert_eq!(kept(), before, "{name}");
-            assert_eq!(field("f0"), Some(2.0), "{name}");
+            assert_eq!(tried.status, 200);
+            assert_eq!(kept(), before);
+            assert_eq!(field("f0"), Some(2.0));
             let list = "KV PUT keys.b = [1, 2]";
             server.runtime.execute_query(list).expect(list);
             let read = kv_response(server, "keys", "b");
             let change = br#"{"operations": [{"op": "set", "path": "/f0", "value": 9}]}"#;
             let refused = server.handle_patch_kv("keys", "b", change.to_vec());
-            assert_eq!(refused.status, 400, "{name}");
-            assert_eq!(kv_response(server, "keys", "b"), read, "{name}");
+            assert_eq!(refused.status, 400);
+            assert_eq!(kv_response(server, "keys", "b"), read);
             let missing = server.handle_patch_kv("keys", "none", b"{}".to_vec());
-            assert_eq!(missing.status, 404, "{name}");
+            assert_eq!(missing.status, 404);
         });
     }
 
@@ -1948,14 +1946,14 @@ mod tests {
                         .collect();
                     clients
                         .into_iter()
-                        .map(|client| client.join().expect("client"))
+                        .map(|client| client.join().expect(""))
                         .collect()
                 });
                 if answers.iter().any(|status| *status != 200) {
                     wrong.push(format!("round {value}: answers {answers:?}"));
                 }
                 let read = kv_response(server, "keys", "a");
-                let read = read.get("value").expect("value");
+                let read = read.get("value").expect("");
                 for field in 0..CLIENTS {
                     let found = read.get(&format!("f{field}")).and_then(JsonValue::as_f64);
                     if found != Some(value as f64) {
@@ -1963,11 +1961,7 @@ mod tests {
                     }
                 }
             }
-            assert!(
-                wrong.is_empty(),
-                "{name}: {} wrong, {wrong:#?}",
-                wrong.len()
-            );
+            assert!(wrong.is_empty());
         });
     }
 
@@ -1980,7 +1974,7 @@ mod tests {
         let server = make_server();
         let ddl = r#"{"query": "CREATE TABLE articles (id INTEGER, title TEXT)"}"#;
         let r = server.handle_query(ddl.as_bytes().to_vec());
-        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(r.status, 200);
 
         let body = r#"{"items": [{"fields": {"id": 1, "title": "hello"}}, {"fields": {"id": 2, "title": "world"}}]}"#;
         let r = post_bulk_rows(&server, "articles", body);
@@ -2002,7 +1996,7 @@ mod tests {
         read("CREATE TABLE declared (id INTEGER, v TEXT)");
         for table in ["declared", "made_by_insert"] {
             let one = server.handle_create_row(table, br#"{"id": 1, "v": "one"}"#.to_vec());
-            assert_eq!(one.status, 200, "{}", String::from_utf8_lossy(&one.body));
+            assert_eq!(one.status, 200);
 
             for (first, body) in [
                 (2, r#"{"rows": [{"id": 2, "v": "x"}, {"id": 3, "v": "x"}]}"#),
@@ -2013,19 +2007,19 @@ mod tests {
             ] {
                 let many = post_bulk_rows(&server, table, body);
                 let text = String::from_utf8_lossy(&many.body).into_owned();
-                assert_eq!(many.status, 200, "{text}");
-                let parsed = crate::json::parse_json(&text).expect("answer");
+                assert_eq!(many.status, 200);
+                let parsed = crate::json::parse_json(&text).expect("");
                 let ids = parsed.get("ids").and_then(|ids| ids.as_array());
-                assert_eq!(ids.map(|ids| ids.len()), Some(2), "{text}");
+                assert_eq!(ids.map(|ids| ids.len()), Some(2));
                 assert_eq!(parsed.get("affected").and_then(|n| n.as_f64()), Some(2.0));
                 assert_eq!(parsed.get("rids"), parsed.get("ids"));
                 let found = read(&format!(
                     "SELECT v FROM {table} WHERE id >= {first} AND v = 'x'"
                 ));
-                assert!(found.contains(r#""v":"x""#), "{found}");
+                assert!(found.contains(r#""v":"x""#));
             }
             let count = read(&format!("SELECT COUNT(*) AS n FROM {table}"));
-            assert!(count.contains(r#""n":5"#), "{count}");
+            assert!(count.contains(r#""n":5"#));
         }
 
         let nothing = post_bulk_rows(&server, "declared", r#"{"rows": []}"#);
@@ -2046,10 +2040,7 @@ mod tests {
         let r = post_bulk_rows(&server, "docs", body);
         assert_eq!(r.status, 400);
         let text = String::from_utf8_lossy(&r.body);
-        assert!(
-            text.contains("provider"),
-            "expected provider error, got: {text}"
-        );
+        assert!(text.contains("provider"));
     }
 
     #[test]
@@ -2063,10 +2054,7 @@ mod tests {
         let r = post_bulk_rows(&server, "docs", body);
         assert_eq!(r.status, 400);
         let text = String::from_utf8_lossy(&r.body);
-        assert!(
-            text.contains("fields"),
-            "expected fields error, got: {text}"
-        );
+        assert!(text.contains("fields"));
     }
 
     #[test]
@@ -2079,10 +2067,7 @@ mod tests {
         let r = post_bulk_rows(&server, "docs", body);
         assert_eq!(r.status, 400);
         let text = String::from_utf8_lossy(&r.body);
-        assert!(
-            text.contains("fields"),
-            "expected fields error, got: {text}"
-        );
+        assert!(text.contains("fields"));
     }
 
     #[test]
@@ -2122,12 +2107,7 @@ mod tests {
     fn create_table(server: &RedDBServer, ddl: &str) {
         let body = format!(r#"{{"query": "{ddl}"}}"#);
         let r = server.handle_query(body.into_bytes());
-        assert_eq!(
-            r.status,
-            200,
-            "ddl failed: {}",
-            String::from_utf8_lossy(&r.body)
-        );
+        assert_eq!(r.status, 200);
     }
 
     #[test]
@@ -2140,7 +2120,7 @@ mod tests {
             {"fields": {"id": 3, "name": "c"}}
         ]"#;
         let r = post_batch(&server, "events", body, None);
-        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(r.status, 200);
         let parsed = crate::json::parse_json(std::str::from_utf8(&r.body).unwrap()).unwrap();
         assert_eq!(parsed.get("count").and_then(|v| v.as_f64()), Some(3.0));
     }
@@ -2159,16 +2139,13 @@ mod tests {
         }
         body.push(']');
         let r = post_batch(&server, "events", &body, None);
-        assert_eq!(r.status, 413, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(r.status, 413);
         let text = String::from_utf8_lossy(&r.body);
-        assert!(text.contains("BatchTooLarge"), "body={text}");
-        assert!(text.contains("\"code\":\"BatchTooLarge\""), "body={text}");
+        assert!(text.contains("BatchTooLarge"));
+        assert!(text.contains("\"code\":\"BatchTooLarge\""));
         let scan = server.handle_scan("events", &Default::default());
         let scan_text = String::from_utf8_lossy(&scan.body);
-        assert!(
-            !scan_text.contains("\"id\":1"),
-            "oversize batch leaked rows: {scan_text}"
-        );
+        assert!(!scan_text.contains("\"id\":1"));
     }
 
     #[test]
@@ -2181,16 +2158,13 @@ mod tests {
             {"fields": {"id": 3, "name": "c"}}
         ]"#;
         let r = post_batch(&server, "events", body, None);
-        assert_eq!(r.status, 400, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(r.status, 400);
         let text = String::from_utf8_lossy(&r.body);
-        assert!(text.contains("\"row_index\":1"), "body={text}");
-        assert!(text.contains("RowParseFailure"), "body={text}");
+        assert!(text.contains("\"row_index\":1"));
+        assert!(text.contains("RowParseFailure"));
         let scan = server.handle_scan("events", &Default::default());
         let scan_text = String::from_utf8_lossy(&scan.body);
-        assert!(
-            !scan_text.contains("\"id\":1"),
-            "row 0 leaked despite row 1 rejection: {scan_text}"
-        );
+        assert!(!scan_text.contains("\"id\":1"));
     }
 
     #[test]
@@ -2205,11 +2179,7 @@ mod tests {
         let other_body = r#"[{"fields": {"id": 2, "name": "second"}}]"#;
         let r2 = post_batch(&server, "events", other_body, Some("replay-token-1"));
         assert_eq!(r2.status, 200);
-        assert_eq!(
-            String::from_utf8_lossy(&r2.body).to_string(),
-            body1,
-            "replay must return the committed body byte-for-byte"
-        );
+        assert_eq!(String::from_utf8_lossy(&r2.body).to_string(), body1);
         let scan = server.handle_scan("events", &Default::default());
         assert_eq!(scan.status, 200);
         let page = crate::json::parse_json(std::str::from_utf8(&scan.body).unwrap()).unwrap();
@@ -2247,17 +2217,9 @@ mod tests {
             body,
             Some("atomic-failure-token"),
         );
-        assert_eq!(
-            failed.status,
-            400,
-            "{}",
-            String::from_utf8_lossy(&failed.body)
-        );
+        assert_eq!(failed.status, 400);
         let after_failure = server.handle_scan("receipt_failure", &Default::default());
-        assert!(
-            !String::from_utf8_lossy(&after_failure.body).contains("first-attempt"),
-            "a failed WAL batch exposed its data rows"
-        );
+        assert!(!String::from_utf8_lossy(&after_failure.body).contains("first-attempt"));
 
         let retry = post_batch(
             &server,
@@ -2265,20 +2227,15 @@ mod tests {
             body,
             Some("atomic-failure-token"),
         );
-        assert_eq!(
-            retry.status,
-            200,
-            "{}",
-            String::from_utf8_lossy(&retry.body)
-        );
+        assert_eq!(retry.status, 200);
         let after_retry = String::from_utf8_lossy(
             &server
                 .handle_scan("receipt_failure", &Default::default())
                 .body,
         )
         .into_owned();
-        assert!(after_retry.contains("first-attempt"), "{after_retry}");
-        assert!(after_retry.contains("\"total\":1"), "{after_retry}");
+        assert!(after_retry.contains("first-attempt"));
+        assert!(after_retry.contains("\"total\":1"));
     }
 
     #[test]
@@ -2292,23 +2249,19 @@ mod tests {
         );
         let schema =
             r#"{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}"#;
-        reg::register(server.runtime().db().store().as_ref(), "click", schema)
-            .expect("register schema");
+        reg::register(server.runtime().db().store().as_ref(), "click", schema).expect("");
         let body = r#"[
             {"fields": {"event_name": "click", "payload": "{\"url\":\"/a\"}"}},
             {"fields": {"event_name": "click", "payload": "{\"url\":\"/b\",\"extra\":1}"}}
         ]"#;
         let r = post_batch(&server, "events", body, None);
-        assert_eq!(r.status, 400, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(r.status, 400);
         let text = String::from_utf8_lossy(&r.body);
-        assert!(text.contains("RowSchemaRejected"), "body={text}");
-        assert!(text.contains("\"row_index\":1"), "body={text}");
+        assert!(text.contains("RowSchemaRejected"));
+        assert!(text.contains("\"row_index\":1"));
         let scan = server.handle_scan("events", &Default::default());
         let scan_text = String::from_utf8_lossy(&scan.body);
-        assert!(
-            !scan_text.contains("\"url\":\"/a\""),
-            "row 0 leaked despite row 1 schema rejection: {scan_text}"
-        );
+        assert!(!scan_text.contains("\"url\":\"/a\""));
     }
 
     fn text(response: &HttpResponse) -> String {
@@ -2320,8 +2273,8 @@ mod tests {
         for sql in setup {
             server.runtime.execute_query(sql).expect(sql);
         }
-        let page = server.runtime.scan_collection("t", None, 10).expect("scan");
-        let first = page.items.first().expect("an entity");
+        let page = server.runtime.scan_collection("t", None, 10).expect("");
+        let first = page.items.first().expect("");
         (server, first.logical_id().raw())
     }
 
@@ -2332,7 +2285,7 @@ mod tests {
 
     fn entity(server: &RedDBServer, id: u64) -> crate::storage::UnifiedEntity {
         let read = server.runtime.get_collection_entity("t", EntityId::new(id));
-        read.expect("read").expect("the entity")
+        read.expect("").expect("")
     }
 
     fn has_lifetime(server: &RedDBServer, id: u64) -> bool {
@@ -2362,10 +2315,10 @@ mod tests {
             let (server, id) = server_with(&["CREATE DOCUMENT t", &insert]);
             let answer = server.handle_patch_entity("t", id, change.as_bytes().to_vec());
             assert_eq!(answer.status, 200, "{change}: {}", text(&answer));
-            assert!(!has_lifetime(&server, id), "{change}");
+            assert!(!has_lifetime(&server, id));
             let read = read_all(&server);
             for field in [expected, r#""expires_at":5"#, r#""_ttl_ms":7"#] {
-                assert!(read.contains(field), "{change}: no {field} in {read}");
+                assert!(read.contains(field));
             }
         }
     }
@@ -2382,13 +2335,10 @@ mod tests {
             for _ in 0..2 {
                 let answer = server.handle_patch_entity("t", id, change.as_bytes().to_vec());
                 assert_eq!(answer.status, 200, "{change}: {}", text(&answer));
-                assert!(has_lifetime(&server, id), "{change}");
+                assert!(has_lifetime(&server, id));
             }
             let read = read_all(&server);
-            assert!(
-                read.contains(&format!(r#""ttl":{kept}"#)),
-                "{change}: {read}"
-            );
+            assert!(read.contains(&format!(r#""ttl":{kept}"#)));
         }
     }
 
@@ -2404,10 +2354,10 @@ mod tests {
             ),
         ] {
             let refused = server.handle_patch_entity("t", id, change.as_bytes().to_vec());
-            assert_eq!(refused.status, 400, "{change}");
+            assert_eq!(refused.status, 400);
             assert!(text(&refused).contains(reason), "{}", text(&refused));
             let read = read_all(&server);
-            assert!(read.contains(r#""note":"a""#), "{change}: {read}");
+            assert!(read.contains(r#""note":"a""#));
         }
         let change = br#"{"body": {"ttl": "gold"}}"#;
         let accepted = server.handle_patch_entity("t", id, change.to_vec());
@@ -2437,19 +2387,19 @@ mod tests {
                 (answer.status, text(&answer))
             };
             let (status, message) = patch(r#"{"a": 2, "b": 3}"#);
-            assert_eq!(status, 400, "{setup:?}: {message}");
-            assert!(message.contains("'a','b'"), "{setup:?}: {message}");
-            assert!(message.contains("'fields'"), "{setup:?}: {message}");
-            assert!(!message.contains("wholeanswer"), "{setup:?}: {message}");
+            assert_eq!(status, 400);
+            assert!(message.contains("'a','b'"));
+            assert!(message.contains("'fields'"));
+            assert!(!message.contains("wholeanswer"));
             let (status, message) = patch(r#"{"rid": 1, "a": 2, "ttl": "30m"}"#);
-            assert_eq!(status, 400, "{setup:?}: {message}");
-            assert!(message.contains("wholeanswer"), "{setup:?}: {message}");
-            assert!(entity(&server, id).data == before, "{setup:?}");
-            assert!(!has_lifetime(&server, id), "{setup:?}");
+            assert_eq!(status, 400);
+            assert!(message.contains("wholeanswer"));
+            assert!(entity(&server, id).data == before);
+            assert!(!has_lifetime(&server, id));
 
             let (status, message) = patch(r#"{"ttl": "30m"}"#);
-            assert_eq!(status, 200, "{setup:?}: {message}");
-            assert!(has_lifetime(&server, id), "{setup:?}");
+            assert_eq!(status, 200);
+            assert!(has_lifetime(&server, id));
         }
     }
 
@@ -2461,12 +2411,12 @@ mod tests {
             "INSERT INTO t NODE (label, node_type) VALUES ('y', 'N')",
             "INSERT INTO t EDGE (from, to, label, a) VALUES ('x', 'y', 'E', 1)",
         ]);
-        let page = server.runtime.scan_collection("t", None, 10).expect("scan");
+        let page = server.runtime.scan_collection("t", None, 10).expect("");
         let edge = page
             .items
             .iter()
             .find(|item| matches!(item.data, crate::storage::EntityData::Edge(_)))
-            .expect("the edge");
+            .expect("");
         let id = edge.logical_id().raw();
         let refused = server.handle_patch_entity("t", id, br#"{"a": 2}"#.to_vec());
         assert_eq!(refused.status, 400);
@@ -2489,14 +2439,14 @@ mod tests {
             assert_eq!(answer.status, 400, "{refused}: {}", text(&answer));
         }
         assert_eq!(post(r#"{"body": {"id": 1}, "ttl": "30m"}"#).status, 200);
-        let page = server.runtime.scan_collection("t", None, 10).expect("scan");
-        assert_eq!(page.items.len(), 1, "a refused document is not there");
+        let page = server.runtime.scan_collection("t", None, 10).expect("");
+        assert_eq!(page.items.len(), 1);
         let first = page.items[0].logical_id().raw();
         assert!(has_lifetime(&server, first));
         assert_eq!(post(r#"{"id": 2, "ttl": 3, "title": "x"}"#).status, 200);
-        let page = server.runtime.scan_collection("t", None, 10).expect("scan");
+        let page = server.runtime.scan_collection("t", None, 10).expect("");
         let mut ids = page.items.iter().map(|item| item.logical_id().raw());
-        let second = ids.find(|id| *id != first).expect("the second");
+        let second = ids.find(|id| *id != first).expect("");
         assert!(!has_lifetime(&server, second));
         assert!(read_all(&server).contains(r#""ttl":3"#));
         let put =
@@ -2528,7 +2478,7 @@ mod tests {
 
         assert_eq!(put(r#"{"value": 1, "ttl_ms": 1}"#).status, 200);
         std::thread::sleep(std::time::Duration::from_millis(20));
-        assert_eq!(server.handle_get_kv("keys", "a").status, 404, "it is over");
+        assert_eq!(server.handle_get_kv("keys", "a").status, 404);
     }
 
     #[test]
@@ -2537,14 +2487,14 @@ mod tests {
             let create = format!("CREATE TABLE t ({columns})");
             let insert = "INSERT INTO t (id, _ttl) VALUES (1, 1000)";
             let (server, id) = server_with(&[&create, insert]);
-            assert_eq!(has_lifetime(&server, id), !is_column, "{columns}");
+            assert_eq!(has_lifetime(&server, id), !is_column);
             let update = "UPDATE t SET _ttl = 2000 WHERE id = 1";
             server.runtime.execute_query(update).expect(update);
-            assert_eq!(has_lifetime(&server, id), !is_column, "{columns}");
+            assert_eq!(has_lifetime(&server, id), !is_column);
             let read = "SELECT id FROM t WHERE _ttl = 2000";
             let read = server.runtime.execute_query(read).expect(read);
             if is_column {
-                assert_eq!(read.result.records.len(), 1, "the value is stored");
+                assert_eq!(read.result.records.len(), 1);
             }
         }
     }

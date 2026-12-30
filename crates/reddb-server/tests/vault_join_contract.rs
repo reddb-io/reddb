@@ -25,16 +25,16 @@ fn runtime(path: &Path) -> (RedDBRuntime, Arc<AuthStore>) {
     clear_current_tenant();
     let options = RedDBOptions::persistent(path)
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
-        .expect("storage profile");
-    let runtime = RedDBRuntime::with_options(options).expect("runtime");
-    let pager = runtime.db().store().pager().cloned().expect("pager");
+        .expect("");
+    let runtime = RedDBRuntime::with_options(options).expect("");
+    let pager = runtime.db().store().pager().cloned().expect("");
     let auth = Arc::new(
         AuthStore::with_vault_certificate(
             AuthConfig::default(),
             pager,
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
         )
-        .expect("vault"),
+        .expect(""),
     );
     auth.ensure_vault_secret_key();
     runtime.set_auth_store(Arc::clone(&auth));
@@ -55,7 +55,7 @@ fn runtime(path: &Path) -> (RedDBRuntime, Arc<AuthStore>) {
 #[test]
 fn join_projections_preserve_secret_sensitivity_and_computed_values() {
     let _identity = IdentityScope;
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let (runtime, auth) = runtime(&directory.path().join("joins.rdb"));
     let join = "FROM probes p JOIN matches m ON p.token = m.token";
     for expression in [
@@ -71,10 +71,10 @@ fn join_projections_preserve_secret_sensitivity_and_computed_values() {
     ] {
         let sql = format!("SELECT {expression} AS value {join}");
         let result = runtime.execute_query(&sql).expect(&sql);
-        assert_eq!(result.result.records.len(), 1, "{sql}");
-        let value = result.result.records[0].get("value").expect("value");
-        assert!(matches!(value, Value::Secret(_)), "{sql}: {value:?}");
-        assert_eq!(value.to_json().as_str(), Some("***"), "{sql}");
+        assert_eq!(result.result.records.len(), 1);
+        let value = result.result.records[0].get("value").expect("");
+        assert!(matches!(value, Value::Secret(_)));
+        assert_eq!(value.to_json().as_str(), Some("***"));
     }
 
     for (expression, expected) in [
@@ -88,33 +88,33 @@ fn join_projections_preserve_secret_sensitivity_and_computed_values() {
     ] {
         let sql = format!("SELECT {expression} AS value {join}");
         let result = runtime.execute_query(&sql).expect(&sql);
-        let Value::Secret(payload) = result.result.records[0].get("value").expect("value") else {
-            panic!("sensitive output must remain encrypted: {sql}");
+        let Value::Secret(payload) = result.result.records[0].get("value").expect("") else {
+            panic!("{sql}");
         };
-        let nonce: &[u8; 12] = payload[..12].try_into().expect("nonce");
+        let nonce: &[u8; 12] = payload[..12].try_into().expect("");
         let plaintext = reddb_server::crypto::aes256_gcm_decrypt(
-            &auth.vault_secret_key().expect("fixture key"),
+            &auth.vault_secret_key().expect(""),
             nonce,
             b"reddb.secret.value",
             &payload[12..],
         )
-        .expect("encrypted typed output");
-        let (actual, consumed) = Value::from_bytes(&plaintext).expect("typed value");
+        .expect("");
+        let (actual, consumed) = Value::from_bytes(&plaintext).expect("");
         assert_eq!(consumed, plaintext.len());
-        assert_eq!(actual, expected, "{sql}");
+        assert_eq!(actual, expected);
     }
     let sql = format!(
         "WITH sensitive AS (SELECT UPPER(p.token) AS value {join}) SELECT value FROM sensitive"
     );
     let result = runtime.execute_query(&sql).expect(&sql);
-    assert_eq!(result.result.records.len(), 1, "{sql}");
-    let value = result.result.records[0].get("value").expect("value");
-    assert!(matches!(value, Value::Secret(_)), "{sql}: {value:?}");
-    assert_eq!(value.to_json().as_str(), Some("***"), "{sql}");
+    assert_eq!(result.result.records.len(), 1);
+    let value = result.result.records[0].get("value").expect("");
+    assert!(matches!(value, Value::Secret(_)));
+    assert_eq!(value.to_json().as_str(), Some("***"));
 
     let result = runtime
         .execute_query(&format!("SELECT p.id AS value {join}"))
-        .expect("public projection");
+        .expect("");
     assert_eq!(
         result.result.records[0].get("value"),
         Some(&Value::Integer(1))
@@ -124,10 +124,10 @@ fn join_projections_preserve_secret_sensitivity_and_computed_values() {
 #[test]
 fn join_secret_references_do_not_reveal_to_use_only_principals() {
     let _identity = IdentityScope;
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let (runtime, auth) = runtime(&directory.path().join("permissions.rdb"));
     auth.create_user("reader", "synthetic-password", Role::Read)
-        .expect("reader");
+        .expect("");
     auth.put_policy(
         Policy::from_json_str(
             r#"{"id":"use-only","version":1,"statements":[
@@ -135,11 +135,11 @@ fn join_secret_references_do_not_reveal_to_use_only_principals() {
                 {"effect":"allow","actions":["vault:use"],"resources":["vault:app.*","vault:red.vault/*"]}
             ]}"#,
         )
-        .expect("policy"),
+        .expect(""),
     )
-    .expect("store policy");
+    .expect("");
     auth.attach_policy(PrincipalRef::User(UserId::platform("reader")), "use-only")
-        .expect("attach policy");
+        .expect("");
     set_current_auth_identity("reader".into(), Role::Read);
 
     for collection in ["app", "red.vault"] {
@@ -159,14 +159,13 @@ fn join_secret_references_do_not_reveal_to_use_only_principals() {
              WHERE m.token = $secrets.app.token"
         );
         let result = runtime.execute_query(&sql).expect(&sql);
-        assert_eq!(result.result.records.len(), 1, "{sql}");
+        assert_eq!(result.result.records.len(), 1);
         assert_eq!(
             result.result.records[0]
                 .get("value")
-                .expect("value")
+                .expect("")
                 .display_string(),
-            "***",
-            "{sql}"
+            "***"
         );
     }
 }

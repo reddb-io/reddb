@@ -1,7 +1,7 @@
 use super::*;
 
 fn parse(text: &str) -> Value {
-    json::from_str(text).expect("valid example")
+    json::from_str(text).expect("")
 }
 
 #[test]
@@ -38,7 +38,7 @@ fn read_is_a_single_select_anchored_to_verbatim_question_text() {
         "SELECT (SELECT id FROM jobs)",
         "SELECT id FROM jobs;;",
     ] {
-        assert!(read("produção", sql).is_none(), "{sql}");
+        assert!(read("produção", sql).is_none());
     }
 }
 

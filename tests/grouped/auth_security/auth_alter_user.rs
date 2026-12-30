@@ -4,8 +4,8 @@ use reddb_rql::ast::{AlterUserAttribute, QueryExpr};
 use reddb_rql::Parser;
 
 fn parse(sql: &str) -> QueryExpr {
-    let mut p = Parser::new(sql).expect("parser construct");
-    p.parse().expect("parse")
+    let mut p = Parser::new(sql).expect("");
+    p.parse().expect("")
 }
 
 #[test]
@@ -13,7 +13,7 @@ fn alter_user_valid_until_parses() {
     let expr = parse("ALTER USER alice VALID UNTIL '2030-01-01'");
     let stmt = match expr {
         QueryExpr::AlterUser(s) => s,
-        other => panic!("expected AlterUser, got {:?}", other),
+        other => panic!("{:?}", other),
     };
     assert_eq!(stmt.username, "alice");
     assert!(stmt.tenant.is_none());
@@ -28,7 +28,7 @@ fn alter_user_connection_limit_parses() {
     let expr = parse("ALTER USER alice CONNECTION LIMIT 5");
     let stmt = match expr {
         QueryExpr::AlterUser(s) => s,
-        other => panic!("expected AlterUser, got {:?}", other),
+        other => panic!("{:?}", other),
     };
     matches!(stmt.attributes[0], AlterUserAttribute::ConnectionLimit(5));
 }
@@ -38,7 +38,7 @@ fn alter_user_enable_disable_parses() {
     let expr = parse("ALTER USER alice DISABLE");
     let stmt = match expr {
         QueryExpr::AlterUser(s) => s,
-        other => panic!("expected AlterUser, got {:?}", other),
+        other => panic!("{:?}", other),
     };
     matches!(stmt.attributes[0], AlterUserAttribute::Disable);
 }
@@ -48,7 +48,7 @@ fn alter_user_search_path_parses() {
     let expr = parse("ALTER USER alice SET search_path = 'public,acme'");
     let stmt = match expr {
         QueryExpr::AlterUser(s) => s,
-        other => panic!("expected AlterUser, got {:?}", other),
+        other => panic!("{:?}", other),
     };
     matches!(
         stmt.attributes[0],
@@ -61,7 +61,7 @@ fn alter_user_group_membership_parses() {
     let expr = parse("ALTER USER alice ADD GROUP analysts");
     let stmt = match expr {
         QueryExpr::AlterUser(s) => s,
-        other => panic!("expected AlterUser, got {:?}", other),
+        other => panic!("{:?}", other),
     };
     matches!(
         stmt.attributes[0],
@@ -71,7 +71,7 @@ fn alter_user_group_membership_parses() {
     let expr = parse("ALTER USER alice DROP GROUP analysts");
     let stmt = match expr {
         QueryExpr::AlterUser(s) => s,
-        other => panic!("expected AlterUser, got {:?}", other),
+        other => panic!("{:?}", other),
     };
     matches!(
         stmt.attributes[0],
@@ -84,7 +84,7 @@ fn alter_user_tenant_qualified_parses() {
     let expr = parse("ALTER USER acme.alice DISABLE");
     let stmt = match expr {
         QueryExpr::AlterUser(s) => s,
-        other => panic!("expected AlterUser, got {:?}", other),
+        other => panic!("{:?}", other),
     };
     assert_eq!(stmt.tenant.as_deref(), Some("acme"));
     assert_eq!(stmt.username, "alice");
@@ -108,10 +108,7 @@ fn valid_until_blocks_login_after_deadline() {
         .authenticate_with_attrs(None, "alice", "secret")
         .unwrap_err();
     let s = format!("{err}");
-    assert!(
-        s.contains("VALID UNTIL"),
-        "expected VALID UNTIL error, got {s}"
-    );
+    assert!(s.contains("VALID UNTIL"));
 }
 
 #[test]
@@ -131,7 +128,7 @@ fn valid_until_in_future_allows_login() {
 
     let session = store
         .authenticate_with_attrs(None, "alice", "secret")
-        .expect("login should succeed before deadline");
+        .expect("");
     assert!(session.token.starts_with("rs_"));
 }
 
@@ -150,19 +147,16 @@ fn connection_limit_blocks_login_past_quota() {
     store.set_user_attributes(&id, attrs).unwrap();
     let first = store
         .authenticate_with_attrs(None, "alice", "secret")
-        .expect("first login should succeed");
+        .expect("");
     let err = store
         .authenticate_with_attrs(None, "alice", "secret")
         .unwrap_err();
     let s = format!("{err}");
-    assert!(
-        s.contains("CONNECTION LIMIT"),
-        "expected CONNECTION LIMIT error, got {s}"
-    );
+    assert!(s.contains("CONNECTION LIMIT"));
     store.revoke_session(&first.token).unwrap();
     let _second = store
         .authenticate_with_attrs(None, "alice", "secret")
-        .expect("second login should succeed after slot frees");
+        .expect("");
 }
 
 #[test]
@@ -205,15 +199,13 @@ fn connection_limit_admission_is_atomic_and_lease_releases_on_drop() {
     }
     start.wait();
     let admitted = (0..8).filter(|_| rx.recv().unwrap()).count();
-    assert_eq!(admitted, 1, "exactly one concurrent connection may enter");
+    assert_eq!(admitted, 1);
     release.wait();
     for thread in threads {
         thread.join().unwrap();
     }
 
-    let lease = store
-        .acquire_connection_lease(&id)
-        .expect("disconnect must release the slot");
+    let lease = store.acquire_connection_lease(&id).expect("");
     drop(lease);
 }
 
@@ -238,7 +230,7 @@ fn wire_lease_is_not_released_by_session_revocation_or_purge() {
 
     let (session, lease) = store
         .authenticate_connection(None, "alice", "secret")
-        .expect("first wire connection");
+        .expect("");
     store.revoke_session(&session.token).unwrap();
     store.purge_expired_sessions();
     assert!(store
@@ -248,7 +240,7 @@ fn wire_lease_is_not_released_by_session_revocation_or_purge() {
     drop(lease);
     let (_session, replacement) = store
         .authenticate_connection(None, "alice", "secret")
-        .expect("disconnect releases the wire slot");
+        .expect("");
     drop(replacement);
 }
 
@@ -267,12 +259,11 @@ fn set_user_enabled_disables_login() {
     let s = format!("{err}");
     assert!(
         s.to_ascii_lowercase().contains("invalid")
-            || s.to_ascii_lowercase().contains("credentials"),
-        "expected invalid-credentials error, got {s}"
+            || s.to_ascii_lowercase().contains("credentials")
     );
     store.set_user_enabled(&id, true).unwrap();
     let session = store
         .authenticate_with_attrs(None, "alice", "secret")
-        .expect("login after re-enable should succeed");
+        .expect("");
     assert!(session.token.starts_with("rs_"));
 }

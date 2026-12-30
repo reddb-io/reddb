@@ -717,8 +717,7 @@ mod tests {
             41,
         ));
 
-        let plan = plan_manual_strict_recovery(10, 3, &spec, None, Some("c1"), &client)
-            .expect("invariant: intersecting quorum produces recovery plan");
+        let plan = plan_manual_strict_recovery(10, 3, &spec, None, Some("c1"), &client).expect("");
 
         assert_eq!(plan.epoch_seal.range_id, 10);
         assert_eq!(plan.epoch_seal.old_epoch, 3);
@@ -743,8 +742,8 @@ mod tests {
         );
         assert!(plan.evidence.recovery_quorum_satisfied);
         assert_eq!(plan.evidence.highest_discovered_lsn, 42);
-        let plan_b = plan_manual_strict_recovery(10, 3, &spec, None, Some("b1"), &client)
-            .expect("invariant: promoting b1 succeeds");
+        let plan_b =
+            plan_manual_strict_recovery(10, 3, &spec, None, Some("b1"), &client).expect("");
         assert_eq!(plan_b.tail_copy_needed, None);
         assert_eq!(plan_b.epoch_seal.successor_node_id, "b1");
         client.insert_ok(probe(
@@ -756,8 +755,8 @@ mod tests {
             42,
             40,
         ));
-        let plan_b_lag = plan_manual_strict_recovery(10, 3, &spec, None, Some("b1"), &client)
-            .expect("invariant: lagging apply emits catch-up directive");
+        let plan_b_lag =
+            plan_manual_strict_recovery(10, 3, &spec, None, Some("b1"), &client).expect("");
         assert_eq!(
             plan_b_lag.tail_copy_needed,
             Some(TailCopyDirective {
@@ -997,7 +996,7 @@ mod tests {
         ));
         let plan =
             plan_manual_strict_recovery(10, 2, &old_spec, Some(&new_spec), Some("c1"), &partial)
-                .expect("invariant: joint recovery succeeds when both quorums are met");
+                .expect("");
         assert_eq!(plan.epoch_seal.sealed_lsn, 50);
         assert_eq!(plan.epoch_seal.source_node_id, "b1");
         assert_eq!(plan.epoch_seal.successor_node_id, "c1");
@@ -1063,16 +1062,9 @@ mod tests {
         }
 
         fn append_durable_and_apply(&mut self, entry: SimWalRecord) {
-            assert_eq!(
-                entry.lsn,
-                self.durable_lsn + 1,
-                "invariant: simulated WAL remains gap-free"
-            );
-            let op_rec =
-                decode_record(&entry.encoded_op_dedup).expect("invariant: valid encoded dedup");
-            self.dedup
-                .record_applied(op_rec)
-                .expect("invariant: op-dedup applied atomically with WAL");
+            assert_eq!(entry.lsn, self.durable_lsn + 1);
+            let op_rec = decode_record(&entry.encoded_op_dedup).expect("");
+            self.dedup.record_applied(op_rec).expect("");
             self.durable_lsn = entry.lsn;
             self.applied_lsn = entry.lsn;
             self.term = entry.term;
@@ -1116,11 +1108,11 @@ mod tests {
         }
 
         fn node(&self, id: &str) -> &SimNode {
-            self.nodes.get(id).expect("invariant: sim node exists")
+            self.nodes.get(id).expect("")
         }
 
         fn node_mut(&mut self, id: &str) -> &mut SimNode {
-            self.nodes.get_mut(id).expect("invariant: sim node exists")
+            self.nodes.get_mut(id).expect("")
         }
 
         fn replicate_and_evaluate(
@@ -1134,8 +1126,7 @@ mod tests {
         ) -> WriteDurabilityDecision {
             let entry = self.make_wal_entry("a1", op_id, created_at_ms, payload);
             let lsn = entry.lsn;
-            let mut ack = WriteAckProgress::new(spec.clone(), lsn)
-                .expect("invariant: valid progress tracker");
+            let mut ack = WriteAckProgress::new(spec.clone(), lsn).expect("");
             for &target in targets {
                 self.node_mut(target)
                     .append_durable_and_apply(entry.clone());
@@ -1183,8 +1174,7 @@ mod tests {
             let fp = compute_request_fingerprint("ledger", 1, payload);
             let result_digest = *blake3::hash(payload).as_bytes();
             let op_rec = OpDedupRecord {
-                operation_id: OperationId::new(op_id, created_at_ms)
-                    .expect("invariant: valid test op"),
+                operation_id: OperationId::new(op_id, created_at_ms).expect(""),
                 request_fingerprint_blake3: fp,
                 outcome: OpOutcomeSummary {
                     applied_lsn: next_lsn,
@@ -1193,7 +1183,7 @@ mod tests {
                     result_digest_blake3: result_digest,
                 },
             };
-            let encoded_op_dedup = encode_record(&op_rec).expect("invariant: encode op record");
+            let encoded_op_dedup = encode_record(&op_rec).expect("");
             let mut hasher = blake3::Hasher::new();
             hasher.update(&owner.tail_hash());
             hasher.update(&owner.term.to_le_bytes());
@@ -1281,8 +1271,7 @@ mod tests {
             })
         );
         sim.node_mut("b1").reachable_for_recovery = true;
-        let plan = plan_manual_strict_recovery(1, 1, &spec, None, Some("c1"), &sim)
-            .expect("invariant: manual recovery succeeds across intersecting quorum");
+        let plan = plan_manual_strict_recovery(1, 1, &spec, None, Some("c1"), &sim).expect("");
         assert_eq!(plan.epoch_seal.old_epoch, 1);
         assert_eq!(plan.epoch_seal.new_epoch, 2);
         assert_eq!(plan.epoch_seal.sealed_lsn, 2);
@@ -1303,23 +1292,23 @@ mod tests {
             successor.tail_hash(),
             plan.epoch_seal.sealed_tail_hash_blake3
         );
-        let op1_id = OperationId::new("op-1", 10_000).expect("invariant: valid op-1");
+        let op1_id = OperationId::new("op-1", 10_000).expect("");
         let op1_fp = compute_request_fingerprint("ledger", 1, b"credit:+100");
         assert!(matches!(
             successor
                 .dedup
                 .lookup(&op1_id, op1_fp, successor.known_committed_lsn)
-                .expect("invariant: lookup op-1"),
+                .expect(""),
             OpDedupLookup::HitCompleted(outcome) if outcome.applied_lsn == 1
         ));
 
-        let op2_id = OperationId::new("op-2", 10_100).expect("invariant: valid op-2");
+        let op2_id = OperationId::new("op-2", 10_100).expect("");
         let op2_fp = compute_request_fingerprint("ledger", 1, b"debit:-40");
         assert!(matches!(
             successor
                 .dedup
                 .lookup(&op2_id, op2_fp, successor.known_committed_lsn)
-                .expect("invariant: lookup op-2"),
+                .expect(""),
             OpDedupLookup::HitCompleted(outcome) if outcome.applied_lsn == 2
         ));
 
@@ -1328,17 +1317,17 @@ mod tests {
             successor
                 .dedup
                 .lookup(&op2_id, op2_tampered_fp, successor.known_committed_lsn)
-                .expect("invariant: lookup tampered op-2"),
+                .expect(""),
             OpDedupLookup::PayloadMismatch { .. }
         ));
 
-        let op3_id = OperationId::new("op-3", 10_200).expect("invariant: valid op-3");
+        let op3_id = OperationId::new("op-3", 10_200).expect("");
         let op3_fp = compute_request_fingerprint("ledger", 1, b"debit:-25");
         assert_eq!(
             successor
                 .dedup
                 .lookup(&op3_id, op3_fp, successor.known_committed_lsn)
-                .expect("invariant: lookup op-3"),
+                .expect(""),
             OpDedupLookup::Miss
         );
         assert_eq!(successor.wal.len(), 2);

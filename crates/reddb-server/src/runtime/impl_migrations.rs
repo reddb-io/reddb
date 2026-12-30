@@ -8,9 +8,8 @@ use super::execution_context::{
 };
 use super::*;
 use crate::application::migration_collections as mc;
-use crate::application::migration_graph;
-use crate::application::migration_inference;
 use crate::application::vcs::{Author, CreateCommitInput};
+use crate::application::{migration_graph, migration_inference};
 use crate::auth::{Role, UserId};
 use crate::runtime::within_clause::{FieldOverride, ScopeOverride};
 use crate::storage::unified::entity::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
@@ -857,7 +856,7 @@ mod tests {
                 .with_bounded_disk_residency(true)
                 .with_durability_mode(DurabilityMode::Strict),
         )
-        .expect("runtime")
+        .expect("")
     }
 
     #[test]
@@ -877,7 +876,7 @@ mod tests {
 
     #[test]
     fn a_migration_keeps_its_text() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let run = |sql: &str| runtime.exec(sql).result.records;
         run("CREATE TABLE notes (id INT, note TEXT, half FLOAT)");
         run(
@@ -907,19 +906,19 @@ mod tests {
 
     fn expect(runtime: &RedDBRuntime, sql: &str, expected: &str) {
         let message = message(runtime, sql);
-        assert!(message.contains(expected), "{sql}: {message}");
+        assert!(message.contains(expected));
     }
 
     fn status(runtime: &RedDBRuntime, name: &str) -> String {
         let answer = runtime.exec(&format!("EXPLAIN MIGRATION {name}"));
         let status = answer.result.records[0].get("status");
-        status.and_then(val_text).expect("status").to_string()
+        status.and_then(val_text).expect("").to_string()
     }
 
     fn balance(runtime: &RedDBRuntime) -> i64 {
         let answer = runtime.exec("SELECT n FROM accounts WHERE id = 1");
         let balance = answer.result.records[0].get("n");
-        balance.and_then(Value::as_integer).expect("n")
+        balance.and_then(Value::as_integer).expect("")
     }
 
     const PREPARE: [&str; 4] = [
@@ -938,7 +937,7 @@ mod tests {
     #[test]
     fn b322_migrations_on_disk_are_found() {
         for restart in [false, true] {
-            let directory = tempfile::tempdir().expect("fixture");
+            let directory = tempfile::tempdir().expect("");
             let path = directory.path().join("migrations.rdb");
             let mut runtime = open(&path);
             prepare(&runtime);
@@ -947,14 +946,11 @@ mod tests {
                 "CREATE MIGRATION second DEPENDS ON add_ten AS CREATE TABLE second (id INTEGER)",
                 "registered",
             );
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
             let store = runtime.db().store();
             for collection in [mc::MIGRATIONS, mc::MIGRATION_DEPS] {
                 let manager = store.get_collection(collection).expect(collection);
-                assert!(
-                    manager.query_all(|_| true).is_empty(),
-                    "the checkpoint must move the rows to disk for this test"
-                );
+                assert!(manager.query_all(|_| true).is_empty());
             }
             drop(store);
             if restart {
@@ -982,25 +978,23 @@ mod tests {
                 "applied 2 migration(s): applied: second; applied: third",
             );
             assert_eq!(balance(&runtime), 110);
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
             drop(runtime);
             let runtime = open(&path);
             for name in ["add_ten", "second", "third"] {
-                assert_eq!(status(&runtime, name), "applied", "{name}");
+                assert_eq!(status(&runtime, name), "applied");
             }
         }
     }
 
     #[test]
     fn b322_a_name_stored_twice_counts_as_applied() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         prepare(&runtime);
         let store = runtime.db().store();
-        let (_, mut fields) = find_migration(&store, "add_ten")
-            .expect("read")
-            .expect("add_ten");
+        let (_, mut fields) = find_migration(&store, "add_ten").expect("").expect("");
         fields.insert("status".to_string(), Value::text("pending"));
-        insert_meta_row(&store, mc::MIGRATIONS, fields).expect("second row");
+        insert_meta_row(&store, mc::MIGRATIONS, fields).expect("");
         expect(&runtime, "APPLY MIGRATION *", "no pending migrations");
         expect(&runtime, "APPLY MIGRATION add_ten", "already applied");
         assert_eq!(balance(&runtime), 110);
@@ -1011,28 +1005,28 @@ mod tests {
         const CHILD: &str = "REDDB_TEST_MIGRATION_CRASH_PATH";
         const MODE: &str = "REDDB_TEST_MIGRATION_CRASH_MODE";
         let open_as = |path: &std::path::Path, mode: &str| {
-            let (durability, _) = DurabilityMode::parse_spec(mode).expect("mode");
+            let (durability, _) = DurabilityMode::parse_spec(mode).expect("");
             let mut options = RedDBOptions::persistent(path)
                 .with_memory_budget(64 * 1024 * 1024)
                 .with_bounded_disk_residency(true)
                 .with_durability_mode(durability);
             options.wal_lanes = Some(4);
-            RedDBRuntime::with_options(options).expect("runtime")
+            RedDBRuntime::with_options(options).expect("")
         };
         if let Some(path) = std::env::var_os(CHILD) {
-            let mode = std::env::var(MODE).expect("mode");
+            let mode = std::env::var(MODE).expect("");
             let runtime = open_as(std::path::Path::new(&path), &mode);
             prepare(&runtime);
             runtime.exec("CREATE MIGRATION add_thousand AS UPDATE accounts SET n = n + 1000");
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
             expect(&runtime, "APPLY MIGRATION add_thousand", "applied");
             println!("answered");
             std::process::abort();
         }
         for mode in ["strict", "grouped", "async"] {
-            let directory = tempfile::tempdir().expect("fixture");
+            let directory = tempfile::tempdir().expect("");
             let path = directory.path().join("migrations.rdb");
-            let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            let child = std::process::Command::new(std::env::current_exe().expect(""))
                 .args([
                     "--exact",
                     "--nocapture",
@@ -1041,26 +1035,22 @@ mod tests {
                 .env(CHILD, &path)
                 .env(MODE, mode)
                 .output()
-                .expect("child");
-            assert!(
-                String::from_utf8_lossy(&child.stdout).contains("answered"),
-                "{mode}: {}",
-                String::from_utf8_lossy(&child.stderr)
-            );
+                .expect("");
+            assert!(String::from_utf8_lossy(&child.stdout).contains("answered"));
 
             let runtime = open_as(&path, mode);
             for name in ["add_ten", "add_thousand"] {
-                assert_eq!(status(&runtime, name), "applied", "{mode}: {name}");
+                assert_eq!(status(&runtime, name), "applied");
             }
             expect(&runtime, "APPLY MIGRATION *", "no pending migrations");
-            assert_eq!(balance(&runtime), 1110, "{mode}");
+            assert_eq!(balance(&runtime), 1110);
         }
     }
 
     fn rows(runtime: &RedDBRuntime) -> Vec<(i64, i64)> {
         let answer = runtime.exec("SELECT id, n FROM accounts ORDER BY id");
         let field = |record: &crate::storage::query::unified::UnifiedRecord, name: &str| {
-            record.get(name).and_then(Value::as_integer).expect("value")
+            record.get(name).and_then(Value::as_integer).expect("")
         };
         let records = &answer.result.records;
         records
@@ -1071,7 +1061,7 @@ mod tests {
 
     #[test]
     fn b347_rollback_migration_changes_nothing() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         for sql in [
             "CREATE TABLE accounts (id INTEGER, n INTEGER)",
             "ALTER TABLE accounts SET VERSIONED = true",
@@ -1086,7 +1076,7 @@ mod tests {
         }
 
         let error = runtime.exec_err("ROLLBACK MIGRATION add_one").to_string();
-        assert!(error.contains("was not rolled back"), "{error}");
+        assert!(error.contains("was not rolled back"));
         assert_eq!(rows(&runtime), [(1, 111), (2, 500)]);
         assert_eq!(status(&runtime, "add_one"), "applied");
     }

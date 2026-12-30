@@ -426,8 +426,7 @@ mod tests {
     #[test]
     fn parse_public_ttl_duration_string_to_internal_metadata() {
         let payload = object(vec![("ttl", JsonValue::String("1.5s".into()))]);
-        let metadata = parse_top_level_ttl_metadata_entries(&payload)
-            .expect("ttl string should parse into metadata");
+        let metadata = parse_top_level_ttl_metadata_entries(&payload).expect("");
 
         assert_eq!(metadata.len(), 1);
         assert_eq!(metadata[0].0, INTERNAL_TTL_MILLIS_KEY);
@@ -470,10 +469,7 @@ mod tests {
         let err = parse_collection_default_ttl_ms(&payload)
             .expect_err("duplicate collection ttl fields must fail");
 
-        assert!(
-            err.to_string().contains("either 'ttl' or 'ttl_ms'"),
-            "unexpected error: {err}"
-        );
+        assert!(err.to_string().contains("either 'ttl' or 'ttl_ms'"));
     }
 
     #[test]
@@ -483,7 +479,7 @@ mod tests {
             path: vec!["ttl".to_string()],
             value: Some(JsonValue::String("250ms".into())),
         }])
-        .expect("ttl patch operation should normalize");
+        .expect("");
 
         assert_eq!(
             normalized[0].path,

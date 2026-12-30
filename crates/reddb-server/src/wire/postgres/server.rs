@@ -4218,7 +4218,7 @@ mod tests {
         }
         for (sql, code) in cases {
             let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
-            assert_eq!(classify_sqlstate(&error), code, "{sql}: {error}");
+            assert_eq!(classify_sqlstate(&error), code);
         }
     }
 
@@ -4295,8 +4295,8 @@ mod tests {
         ] {
             let error = runtime.execute_query(sql).expect_err(sql);
             let shown = crate::api::client_facing_message(&error);
-            assert!(shown.contains(reason), "{sql}: {shown}");
-            assert_eq!(classify_sqlstate(&error.to_string()), code, "{sql}");
+            assert!(shown.contains(reason));
+            assert_eq!(classify_sqlstate(&error.to_string()), code);
         }
         let savepoint = "query error: savepoint nothing does not exist";
         assert_eq!(classify_sqlstate(savepoint), "3B001");
@@ -4336,11 +4336,7 @@ mod tests {
         write_frontend_frame(&mut pg, b'D', describe_body(b'S', "")).await;
         write_frontend_frame(&mut pg, b'S', Vec::new()).await;
         let description = read_until_ready(&mut pg).await;
-        assert_eq!(
-            description.iter().map(|f| f.0).collect::<Vec<_>>(),
-            b"1tTZ",
-            "{description:?}"
-        );
+        assert_eq!(description.iter().map(|f| f.0).collect::<Vec<_>>(), b"1tTZ");
         write_frontend_frame(
             &mut pg,
             b'B',
@@ -4350,11 +4346,7 @@ mod tests {
         write_frontend_frame(&mut pg, b'E', execute_body("", 0)).await;
         write_frontend_frame(&mut pg, b'S', Vec::new()).await;
         let execution = read_until_ready(&mut pg).await;
-        assert_eq!(
-            execution.iter().map(|f| f.0).collect::<Vec<_>>(),
-            b"2CZ",
-            "{execution:?}"
-        );
+        assert_eq!(execution.iter().map(|f| f.0).collect::<Vec<_>>(), b"2CZ");
         write_frontend_frame(&mut pg, b'X', vec![]).await;
         task.await.unwrap().unwrap();
     }
@@ -4388,13 +4380,13 @@ mod tests {
         ]) {
             return;
         }
-        let dir = tempfile::tempdir().expect("folder");
+        let dir = tempfile::tempdir().expect("");
         let runtime = Arc::new(
             RedDBRuntime::with_options(
                 RedDBOptions::persistent(dir.path().join("data.rdb"))
                     .with_replication(crate::replication::ReplicationConfig::primary()),
             )
-            .expect("runtime"),
+            .expect(""),
         );
         runtime.exec("CREATE TABLE waits (id INTEGER)");
         let (server_io, mut client) = tokio::io::duplex(64 * 1024);
@@ -4438,13 +4430,13 @@ mod tests {
                     .iter()
                     .find(|(tag, _)| *tag == b'E')
                     .and_then(|(_, body)| error_response_field(body, b'M'));
-                assert_eq!(error.is_some(), waits(sql), "{extended} {sql}: {error:?}");
+                assert_eq!(error.is_some(), waits(sql));
                 if let Some(error) = error {
-                    assert!(error.contains("is stored on this server"), "{sql}: {error}");
+                    assert!(error.contains("is stored on this server"));
                 }
                 if sql == "COMMIT" {
-                    let (_, state) = frames.last().expect("ready");
-                    assert_eq!(state, b"I", "the transaction is over");
+                    let (_, state) = frames.last().expect("");
+                    assert_eq!(state, b"I");
                 }
             }
         }
@@ -4456,17 +4448,13 @@ mod tests {
         let frames = read_until_ready(&mut client).await;
         let (tag, body) = &frames[0];
         assert_eq!(*tag, b'E');
-        let error = error_response_field(body, b'M').expect("message");
-        assert!(error.contains("is stored on this server"), "{error}");
+        let error = error_response_field(body, b'M').expect("");
+        assert!(error.contains("is stored on this server"));
 
         let rows = runtime.exec("SELECT id FROM waits");
-        assert_eq!(
-            rows.result.records.len(),
-            4,
-            "two single rows and the copied ones"
-        );
+        assert_eq!(rows.result.records.len(), 4);
         write_frontend_frame(&mut client, b'X', Vec::new()).await;
-        connection.await.expect("task").expect("connection");
+        connection.await.expect("").expect("");
     }
 
     #[tokio::test]
@@ -4500,7 +4488,7 @@ mod tests {
                 if frame.0 == b'Z' {
                     return frames;
                 }
-                assert_ne!(frame.0, b'E', "{sql}: {:?}", frame.1);
+                assert_ne!(frame.0, b'E');
                 frames.push(frame);
             }
         }
@@ -4571,7 +4559,7 @@ mod tests {
         ] {
             write_frontend_frame(&mut first, b'Q', cstring_body(sql)).await;
             let (tag, body) = read_backend_frame(&mut first).await;
-            assert_eq!(tag, b'E', "{sql}");
+            assert_eq!(tag, b'E');
             assert_eq!(error_response_field(&body, b'C'), Some("0A000"));
             assert_eq!(read_backend_frame(&mut first).await.0, b'Z');
         }
@@ -4605,7 +4593,7 @@ mod tests {
 
     #[tokio::test]
     async fn pg_transactions_are_session_scoped_and_report_failed_state() {
-        let rt = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        let rt = Arc::new(RedDBRuntime::in_memory().expect(""));
         rt.exec("CREATE TABLE session_tx (id INT)");
         let sessions = Arc::new(Mutex::new(Sessions::default()));
         let connect = || {
@@ -4626,11 +4614,7 @@ mod tests {
         ) -> Vec<(u8, Vec<u8>)> {
             write_frontend_frame(io, b'Q', cstring_body(sql)).await;
             let frames = read_until_ready(io).await;
-            assert_eq!(
-                frames.last().expect("ready"),
-                &(b'Z', vec![status]),
-                "{sql}"
-            );
+            assert_eq!(frames.last().expect(""), &(b'Z', vec![status]));
             frames
         }
         let (one, mut a) = connect();
@@ -4653,12 +4637,12 @@ mod tests {
         query(&mut a, "RELEASE SAVEPOINT here", b'T').await;
         query(&mut a, "INSERT INTO session_tx (id) VALUES (9)", b'T').await;
         drop(a);
-        one.await.expect("first task").expect("disconnect");
+        one.await.expect("").expect("");
         query(&mut b, "ROLLBACK", b'I').await;
         let remaining = query(&mut b, "SELECT id FROM session_tx", b'I').await;
         assert!(!remaining.iter().any(|(tag, _)| *tag == b'D'));
         drop(b);
-        two.await.expect("second task").expect("disconnect");
+        two.await.expect("").expect("");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4666,7 +4650,7 @@ mod tests {
         use super::super::protocol::{PG_CANCEL_REQUEST, PG_PROTOCOL_V3_2};
         use std::time::Duration;
 
-        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
         runtime.exec("CREATE TABLE cancel_test (id INT)");
         runtime.exec("INSERT INTO cancel_test (id) VALUES (1)");
         let config = Arc::new(PgWireConfig::default());
@@ -4689,10 +4673,7 @@ mod tests {
         assert_eq!(frames[0].0, b'v');
         assert_eq!(&frames[0].1[..4], &PG_PROTOCOL_V3_2.to_be_bytes());
         assert_eq!(&frames[0].1[4..], b"\0\0\0\x01_pq_.extra\0");
-        let (_, key_data) = frames
-            .iter()
-            .find(|(tag, _)| *tag == b'K')
-            .expect("backend key");
+        let (_, key_data) = frames.iter().find(|(tag, _)| *tag == b'K').expect("");
         assert_eq!(key_data.len(), 4 + 32);
         let cancel = |key: Vec<u8>| {
             let (io, mut out) = tokio::io::duplex(512);
@@ -4704,14 +4685,11 @@ mod tests {
                 sessions.clone(),
             ));
             async move {
-                out.write_u32(8 + key.len() as u32).await.expect("length");
-                out.write_u32(PG_CANCEL_REQUEST).await.expect("cancel code");
-                out.write_all(&key).await.expect("key");
-                assert_eq!(
-                    out.read(&mut [0u8]).await.expect("cancel closes silently"),
-                    0
-                );
-                handler.await.expect("cancel task").expect("cancel");
+                out.write_u32(8 + key.len() as u32).await.expect("");
+                out.write_u32(PG_CANCEL_REQUEST).await.expect("");
+                out.write_all(&key).await.expect("");
+                assert_eq!(out.read(&mut [0u8]).await.expect(""), 0);
+                handler.await.expect("").expect("");
             }
         };
         cancel(key_data.clone()).await;
@@ -4723,13 +4701,13 @@ mod tests {
             .index_store_ref()
             .set_mutation_test_hook(Some(Arc::new(move |table, _| {
                 if table == "cancel_test" {
-                    if let Some(sender) = started.lock().expect("hook").take() {
-                        sender.send(()).expect("test awaits mutation");
+                    if let Some(sender) = started.lock().expect("").take() {
+                        sender.send(()).expect("");
                         resume
                             .lock()
-                            .expect("hook")
+                            .expect("")
                             .recv_timeout(Duration::from_secs(10))
-                            .expect("release mutation");
+                            .expect("");
                     }
                 }
             })));
@@ -4741,10 +4719,10 @@ mod tests {
         .await;
         tokio::time::timeout(Duration::from_secs(10), wait)
             .await
-            .expect("query reached engine")
-            .expect("worker");
+            .expect("")
+            .expect("");
         cancel(key_data.clone()).await;
-        release.send(()).expect("resume");
+        release.send(()).expect("");
         let frames = read_until_ready(&mut client).await;
         assert_eq!(frames[0].0, b'E');
         assert_eq!(error_response_field(&frames[0].1, b'C'), Some("57014"));
@@ -4759,7 +4737,7 @@ mod tests {
             .iter()
             .any(|(tag, data)| *tag == b'D' && data.ends_with(b"1")));
         drop(client);
-        server.await.expect("session task").expect("session closed");
+        server.await.expect("").expect("");
     }
 
     async fn assert_pg_password_rejected(auth: Arc<AuthStore>, username: &str, password: &str) {
@@ -4799,7 +4777,7 @@ mod tests {
         let runtime = RedDBRuntime::in_memory().unwrap();
         runtime.configure_execution_admission(1, 0, 100);
         let admission = runtime.execution_admission();
-        let permit = admission.acquire().await.expect("execution permit");
+        let permit = admission.acquire().await.expect("");
         assert_eq!(admission.active(), 1);
 
         let (mut server_io, mut client_io) = tokio::io::duplex(64);
@@ -4992,7 +4970,7 @@ mod tests {
         assert_eq!(tag, b'E');
         assert_eq!(error_response_field(&body, b'C'), Some("53400"));
         server.await.unwrap();
-        assert_eq!(auth.password_verification_count(), hashes, "no Argon2");
+        assert_eq!(auth.password_verification_count(), hashes);
     }
 
     #[tokio::test]
@@ -5032,9 +5010,7 @@ mod tests {
             },
         )
         .unwrap();
-        let _held = auth
-            .acquire_connection_lease(&id)
-            .expect("occupy the only connection slot");
+        let _held = auth.acquire_connection_lease(&id).expect("");
 
         assert_pg_password_rejected(auth, "alice", "secret").await;
     }
@@ -5046,11 +5022,11 @@ mod tests {
             require_auth: true,
             ..crate::auth::AuthConfig::default()
         }));
-        let runtime = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
+        let runtime = crate::runtime::RedDBRuntime::in_memory().expect("");
         runtime.exec("CREATE TABLE b172 (id INT, note TEXT)");
         runtime.exec("INSERT INTO b172 (id, note) VALUES (1, 'canary')");
         auth.create_user("alice", "secret", crate::auth::Role::Write)
-            .expect("user");
+            .expect("");
         auth.put_policy(
             crate::auth::policies::Policy::from_json_str(
                 r#"{"id":"net","version":1,"statements":[
@@ -5058,14 +5034,14 @@ mod tests {
                 {"effect":"deny","actions":["select"],"resources":["table:b172"],
                  "condition":{"source_ip":["127.0.0.2"]}}]}"#,
             )
-            .expect("policy"),
+            .expect(""),
         )
-        .expect("install policy");
+        .expect("");
         auth.attach_policy(
             crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform("alice")),
             "net",
         )
-        .expect("attach policy");
+        .expect("");
         runtime.set_auth_store(Arc::clone(&auth));
         let runtime = Arc::new(runtime);
         for (peer, allowed) in [
@@ -5074,7 +5050,7 @@ mod tests {
             (None, false),
             (Some("127.0.0.1"), true),
         ] {
-            let peer = peer.map(|ip| ip.parse().expect("ip"));
+            let peer = peer.map(|ip| ip.parse().expect(""));
             let config = Arc::new(PgWireConfig::default());
             let (server_io, mut client) = tokio::io::duplex(64 * 1024);
             let rt = Arc::clone(&runtime);
@@ -5094,7 +5070,7 @@ mod tests {
                 .await
                 .iter()
                 .any(|(_, body)| body.windows(6).any(|part| part == b"canary"));
-            assert_eq!(seen, allowed, "{peer:?}");
+            assert_eq!(seen, allowed);
             write_frontend_frame(&mut client, b'X', Vec::new()).await;
             server.await.unwrap();
         }
@@ -5107,7 +5083,7 @@ mod tests {
             require_auth: true,
             ..AuthConfig::default()
         }));
-        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
         runtime.set_auth_store(Arc::clone(&auth));
         runtime.exec("CREATE TABLE kept (id INT)");
         let cases = crate::auth::store::LOGIN_ENDINGS
@@ -5130,19 +5106,19 @@ mod tests {
                 for sql in ["BEGIN", "INSERT INTO kept (id) VALUES (1)"] {
                     write_frontend_frame(&mut client, b'Q', cstring_body(sql)).await;
                     let replies = read_until_ready(&mut client).await;
-                    assert!(replies.iter().all(|(tag, _)| *tag != b'E'), "{sql}");
+                    assert!(replies.iter().all(|(tag, _)| *tag != b'E'));
                 }
             }
             end_login(&auth);
             let refused = read_backend_frame(&mut client);
             let (tag, body) = tokio::time::timeout(std::time::Duration::from_secs(30), refused)
                 .await
-                .unwrap_or_else(|_| panic!("{ending}: the connection stays open"));
-            assert_eq!(tag, b'E', "{ending}");
+                .unwrap_or_else(|_| panic!("{ending}"));
+            assert_eq!(tag, b'E');
             assert!(String::from_utf8_lossy(&body).contains("57P01"));
             server.await.unwrap();
             let kept = runtime.exec("SELECT id FROM kept");
-            assert!(kept.result.records.is_empty(), "{ending}");
+            assert!(kept.result.records.is_empty());
         }
     }
 
@@ -5210,7 +5186,7 @@ mod tests {
             require_auth: true,
             ..AuthConfig::default()
         }));
-        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
         for sql in [
             "CREATE TABLE shown (id INTEGER PRIMARY KEY, shown_note TEXT, denied_note TEXT)",
             "CREATE INDEX shown_index ON shown (shown_note) USING HASH",
@@ -5232,14 +5208,14 @@ mod tests {
                 {"effect":"allow","actions":["select"],"resources":["table:shown"]},
                 {"effect":"deny","actions":["select"],"resources":["column:shown.denied_note"]}]}"#,
             )
-            .expect("policy"),
+            .expect(""),
         )
-        .expect("install policy");
+        .expect("");
         auth.attach_policy(
             crate::auth::store::PrincipalRef::User(UserId::platform("reader")),
             "one-table",
         )
-        .expect("attach policy");
+        .expect("");
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
         runtime.set_auth_store(Arc::clone(&auth));
 
@@ -5267,13 +5243,13 @@ mod tests {
                     let seen = read_as_text(&mut client, &sql, extended, &[]).await;
                     let case = format!("{user}, extended: {extended}, {view}: {seen:?}");
                     let seen = seen.unwrap_or_else(|| panic!("{case}"));
-                    assert_eq!(seen.contains(name), reads, "{case}");
-                    assert!(!seen.contains("hidden"), "{case}");
-                    assert!(!seen.contains("denied_note"), "{case}");
+                    assert_eq!(seen.contains(name), reads);
+                    assert!(!seen.contains("hidden"));
+                    assert!(!seen.contains("denied_note"));
                 }
                 let sql = "SELECT nspname FROM pg_catalog.pg_namespace";
                 let seen = read_as_text(&mut client, sql, extended, &[]).await;
-                assert!(seen.is_some_and(|seen| seen.contains("red")), "{user}");
+                assert!(seen.is_some_and(|seen| seen.contains("red")));
             }
             for (table, column, there) in [
                 ("shown", "shown_note", reads),
@@ -5281,7 +5257,7 @@ mod tests {
             ] {
                 let seen = read_as_text(&mut client, HAS_COLUMN, true, &[table, column]).await;
                 let count = if there { "1" } else { "0" };
-                assert_eq!(seen.as_deref(), Some(count), "{user}: {table}.{column}");
+                assert_eq!(seen.as_deref(), Some(count));
             }
             write_frontend_frame(&mut client, b'X', Vec::new()).await;
             server.await.unwrap();
@@ -5339,7 +5315,7 @@ mod tests {
             write_frontend_frame(&mut client, b'X', vec![]).await;
         })
         .await
-        .expect("buffered replies must reach a client waiting for them");
+        .expect("");
         server.await.unwrap().unwrap();
     }
 
@@ -5435,7 +5411,7 @@ mod tests {
 
     #[tokio::test]
     async fn extended_names_follow_postgres_lifetimes() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
         let (server_io, mut client) = tokio::io::duplex(8192);
         let server = tokio::spawn(handle_connection(
             server_io,
@@ -5527,12 +5503,12 @@ mod tests {
             assert_eq!(error_response_field(&frames[0].1, b'C'), Some("26000"));
         }
         write_frontend_frame(&mut client, b'X', vec![]).await;
-        server.await.expect("server task").expect("connection");
+        server.await.expect("").expect("");
     }
 
     #[tokio::test]
     async fn extended_portal_resumes_at_exact_limit_without_replaying_rows() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
         let (server_io, mut client) = tokio::io::duplex(8192);
         let server = tokio::spawn(handle_connection(
             server_io,
@@ -5597,12 +5573,12 @@ mod tests {
             assert_eq!(error_response_field(&frames[0].1, b'C'), Some("34000"));
         }
         write_frontend_frame(&mut client, b'X', vec![]).await;
-        server.await.expect("server task").expect("connection");
+        server.await.expect("").expect("");
     }
 
     #[tokio::test]
     async fn extended_parameter_projection_describes_only_on_request() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
         let (server_io, mut client) = tokio::io::duplex(8192);
         let server = tokio::spawn(handle_connection(
             server_io,
@@ -5660,7 +5636,7 @@ mod tests {
             vec![Some(42i32.to_be_bytes().to_vec())]
         );
         write_frontend_frame(&mut client, b'X', vec![]).await;
-        server.await.expect("server task").expect("connection");
+        server.await.expect("").expect("");
     }
 
     #[tokio::test]
@@ -5727,7 +5703,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_bind_does_not_execute_the_previous_unnamed_portal() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
         runtime.exec("CREATE TABLE bind_rows (n INT)");
         let (server_io, mut client) = tokio::io::duplex(64 * 1024);
         let server_runtime = Arc::clone(&runtime);
@@ -5740,7 +5716,7 @@ mod tests {
                 Arc::new(Mutex::new(Sessions::default())),
             )
             .await
-            .expect("serve PostgreSQL session");
+            .expect("");
         });
         write_startup(&mut client).await;
         read_until_ready(&mut client).await;
@@ -5794,11 +5770,11 @@ mod tests {
 
         let result = runtime.exec("SELECT n FROM bind_rows");
         let [row] = result.result.records.as_slice() else {
-            panic!("the valid bind must insert exactly one row");
+            panic!();
         };
         assert_eq!(row.get("n"), Some(&Value::Integer(17)));
         write_frontend_frame(&mut client, b'X', Vec::new()).await;
-        server.await.expect("join PostgreSQL session");
+        server.await.expect("");
     }
 
     async fn open_session(runtime: &Arc<RedDBRuntime>) -> tokio::io::DuplexStream {
@@ -5836,7 +5812,7 @@ mod tests {
     }
 
     fn session_runtime(statements: &[&str]) -> Arc<RedDBRuntime> {
-        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
         change(&runtime, statements);
         runtime
     }
@@ -5892,7 +5868,7 @@ mod tests {
             for _ in 0..2 {
                 let (tags, answer) =
                     exchange(&mut client, run_statement("read", &[Some(b"1")])).await;
-                assert_eq!(tags, "2DCZ", "{statement}: {answer:?}");
+                assert_eq!(tags, "2DCZ");
                 assert_eq!(
                     decode_data_row(&answer[1].1),
                     [Some(b"1".to_vec()), Some(b"ada".to_vec())]
@@ -5901,13 +5877,12 @@ mod tests {
             let id = (round + 10).to_string();
             let (tags, answer) =
                 exchange(&mut client, run_statement("write", &[Some(id.as_bytes())])).await;
-            assert_eq!(tags, "2CZ", "{statement}: {answer:?}");
+            assert_eq!(tags, "2CZ");
             write_frontend_frame(&mut client, b'Q', cstring_body("EXECUTE by_sql")).await;
             let answer = read_until_ready(&mut client).await;
             assert_eq!(
                 answer.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
-                b"TDCZ",
-                "{statement}: {answer:?}"
+                b"TDCZ"
             );
         }
         let count = runtime.exec("SELECT COUNT(*) AS n FROM people");
@@ -5950,10 +5925,10 @@ mod tests {
             );
         };
         let (tags, answer) = exchange(&mut client, run_statement("gone", &[Some(b"1")])).await;
-        assert_eq!(tags, "EZ", "{answer:?}");
+        assert_eq!(tags, "EZ");
         refused(&answer);
         let (tags, answer) = exchange(&mut client, run_statement("untold", &[])).await;
-        assert_eq!(tags, "2TDCZ", "{answer:?}");
+        assert_eq!(tags, "2TDCZ");
         assert_eq!(
             decode_row_description(&answer[1].1)
                 .into_iter()
@@ -5962,7 +5937,7 @@ mod tests {
             ["id", "name", "age"]
         );
         let (tags, answer) = exchange(&mut client, run_statement("read", &[])).await;
-        assert_eq!(tags, "2DCZ", "{answer:?}");
+        assert_eq!(tags, "2DCZ");
         change(
             &runtime,
             &[
@@ -5972,7 +5947,7 @@ mod tests {
             ],
         );
         let (tags, answer) = exchange(&mut client, run_statement("read", &[])).await;
-        assert_eq!(tags, "EZ", "{answer:?}");
+        assert_eq!(tags, "EZ");
         refused(&answer);
     }
 
@@ -6007,11 +5982,8 @@ mod tests {
                     frames.insert(0, parse);
                     let (tags, answer) = exchange(&mut client, frames).await;
                     let expected = if target == b'S' { "1tT2DCZ" } else { "12TDCZ" };
-                    assert_eq!(tags, expected, "{statement}: {answer:?}");
-                    let columns = answer
-                        .iter()
-                        .find(|(tag, _)| *tag == b'T')
-                        .expect("columns");
+                    assert_eq!(tags, expected);
+                    let columns = answer.iter().find(|(tag, _)| *tag == b'T').expect("");
                     assert_eq!(
                         decode_row_description(&columns.1)
                             .into_iter()
@@ -6019,15 +5991,14 @@ mod tests {
                             .collect::<Vec<_>>(),
                         ["id", "name", "note"]
                     );
-                    let row = answer.iter().find(|(tag, _)| *tag == b'D').expect("row");
+                    let row = answer.iter().find(|(tag, _)| *tag == b'D').expect("");
                     assert_eq!(
                         decode_data_row(&row.1),
                         [
                             Some(id.as_bytes().to_vec()),
                             Some(name.as_bytes().to_vec()),
                             None
-                        ],
-                        "{statement}"
+                        ]
                     );
                 }
             }
@@ -6055,7 +6026,7 @@ mod tests {
             run_statement("put", &[Some(b"first"), Some(b"second")]),
         )
         .await;
-        assert_eq!(tags, "2CZ", "{answer:?}");
+        assert_eq!(tags, "2CZ");
         let rows = runtime.exec("SELECT a, b FROM pairs");
         assert_eq!(rows.result.records[0].get("b"), Some(&Value::text("first")));
         assert_eq!(
@@ -6089,7 +6060,7 @@ mod tests {
                 ];
                 frames.extend(run_statement("", params));
                 let (tags, answer) = exchange(&mut client, frames).await;
-                assert_eq!(tags, "1tT2DCZ", "{statement}: {answer:?}");
+                assert_eq!(tags, "1tT2DCZ");
                 assert_eq!(
                     decode_row_description(&answer[2].1)
                         .into_iter()
@@ -6097,7 +6068,7 @@ mod tests {
                         .collect::<Vec<_>>(),
                     ["id", "org", "val"]
                 );
-                assert_eq!(decode_data_row(&answer[4].1), row, "{statement}");
+                assert_eq!(decode_data_row(&answer[4].1), row);
             }
         }
     }
@@ -6127,18 +6098,16 @@ mod tests {
         assert_eq!(tags, "12TDsZ");
         change(&runtime, &["CREATE TABLE another (id INT)"]);
         let (tags, answer) = exchange(&mut client, vec![(b'E', execute_body("cursor", 0))]).await;
-        assert_eq!(tags, "DDCZ", "{answer:?}");
+        assert_eq!(tags, "DDCZ");
         assert_eq!(decode_data_row(&answer[1].1), [Some(b"3".to_vec())]);
     }
 
     #[test]
     fn prepared_pg_utility_statements_preserve_ddl_and_transactions() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let registry = PreparedRegistry::new();
         let execute = |sql: &str, params: Vec<ParamValue>| {
-            let prepared = registry
-                .prepare(&runtime, sql)
-                .expect("prepare utility or DML");
+            let prepared = registry.prepare(&runtime, sql).expect("");
             execute_pg_query_result(&runtime, None, &registry, prepared.id, sql, &params)
                 .unwrap_or_else(|error| panic!("{sql}: {error}"))
         };
@@ -6304,7 +6273,7 @@ mod tests {
 
         write_startup_params(&mut client_io, &[("user", "alice")]).await;
         let (tag, body) = read_backend_frame(&mut client_io).await;
-        assert_eq!(tag, b'E', "expected an ErrorResponse, not a challenge");
+        assert_eq!(tag, b'E');
         assert_eq!(error_response_field(&body, b'C'), Some("28000"));
         let mut eof = [0u8; 1];
         assert_eq!(client_io.read(&mut eof).await.unwrap(), 0);
@@ -6323,7 +6292,7 @@ mod tests {
             ("SELECT '$1'", None),
             ("SELECT $1 + $2", None),
         ] {
-            assert_eq!(pg_scalar_select_param_index(sql), index, "{sql}");
+            assert_eq!(pg_scalar_select_param_index(sql), index);
         }
     }
 
@@ -6372,13 +6341,10 @@ mod tests {
             let sql = format!("{set} CONFIG probe.key{number} = 'value{number}'");
             write_frontend_frame(&mut pg, b'Q', cstring_body(&sql)).await;
             let frames = read_until_ready(&mut pg).await;
-            assert_eq!(frames[0], (b'C', b"SET ".to_vec()), "{sql}");
+            assert_eq!(frames[0], (b'C', b"SET ".to_vec()));
             let stored = runtime.exec("SHOW CONFIG probe");
             let stored = format!("{:?}", stored.result.records);
-            assert!(
-                stored.contains(&format!("value{number}")),
-                "{sql}: {stored}"
-            );
+            assert!(stored.contains(&format!("value{number}")));
         }
         for sql in [
             "SET CONFIG probe.key",
@@ -6387,7 +6353,7 @@ mod tests {
         ] {
             write_frontend_frame(&mut pg, b'Q', cstring_body(sql)).await;
             let frames = read_until_ready(&mut pg).await;
-            assert_eq!(frames[0].0, b'E', "{sql}");
+            assert_eq!(frames[0].0, b'E');
         }
         write_frontend_frame(&mut pg, b'X', Vec::new()).await;
         task.await.unwrap().unwrap();
@@ -6451,7 +6417,7 @@ mod tests {
                         _ => None,
                     })
                     .unwrap_or_default();
-                assert_eq!(answer, expected, "{sql}, prepared: {prepared}");
+                assert_eq!(answer, expected);
             }
         }
         write_frontend_frame(&mut pg, b'X', Vec::new()).await;
@@ -6827,17 +6793,10 @@ mod tests {
         write_frontend_frame(&mut client, b'Q', query).await;
         let frames = read_until_ready(&mut client).await;
         let data_rows: Vec<_> = frames.iter().filter(|(tag, _)| *tag == b'D').collect();
-        assert_eq!(
-            data_rows.len(),
-            500,
-            "all 500 buffered DataRows must arrive"
-        );
-        assert!(
-            frames
-                .iter()
-                .any(|(tag, body)| *tag == b'C' && body == b"SELECT 500\0"),
-            "CommandComplete must report SELECT 500"
-        );
+        assert_eq!(data_rows.len(), 500);
+        assert!(frames
+            .iter()
+            .any(|(tag, body)| *tag == b'C' && body == b"SELECT 500\0"));
         write_frontend_frame(&mut client, b'X', Vec::new()).await;
         server.await.unwrap().unwrap();
     }
@@ -6875,49 +6834,33 @@ mod tests {
                 .transaction_gate()
                 .snapshot()
                 .active,
-            1,
-            "open PGWire BEGIN transaction must hold its transaction-grain permit"
+            1
         );
 
         write_frontend_frame(&mut client, b'Q', b"SELECT 2\0".to_vec()).await;
         let in_tx_frames = read_until_ready(&mut client).await;
-        assert!(
-            in_tx_frames.iter().any(|(tag, _)| *tag == b'D'),
-            "statement inside open transaction must reuse permit without deadlock"
-        );
+        assert!(in_tx_frames.iter().any(|(tag, _)| *tag == b'D'));
 
         write_frontend_frame(&mut client, b'Q', b"COMMIT\0".to_vec()).await;
         let _ = read_until_ready(&mut client).await;
         let txn_after_commit = runtime.execution_admission().transaction_gate().snapshot();
-        assert_eq!(
-            txn_after_commit.active, 0,
-            "COMMIT must immediately release the transaction permit"
-        );
-        assert_eq!(
-            txn_after_commit.admitted_total, 2,
-            "BEGIN..SELECT..COMMIT must consume exactly one transaction admission permit"
-        );
+        assert_eq!(txn_after_commit.active, 0);
+        assert_eq!(txn_after_commit.admitted_total, 2);
         let held = runtime
             .execution_admission()
             .transaction_gate()
             .acquire()
             .await
-            .expect("saturate single slot");
+            .expect("");
         write_frontend_frame(&mut client, b'Q', b"SELECT 3\0".to_vec()).await;
         let sat_frames = read_until_ready(&mut client).await;
         let err_body = sat_frames
             .iter()
             .find(|(tag, _)| *tag == b'E')
             .map(|(_, body)| String::from_utf8_lossy(body).into_owned())
-            .expect("saturated PGWire query must emit ErrorResponse");
-        assert!(
-            err_body.contains("53000"),
-            "expected SQLSTATE 53000: {err_body}"
-        );
-        assert!(
-            err_body.contains("transaction_queue_full"),
-            "expected transaction_queue_full: {err_body}"
-        );
+            .expect("");
+        assert!(err_body.contains("53000"));
+        assert!(err_body.contains("transaction_queue_full"));
         assert_eq!(
             runtime
                 .execution_admission()
@@ -6929,10 +6872,7 @@ mod tests {
         runtime.set_execution_admission_gate_disabled(true);
         write_frontend_frame(&mut client, b'Q', b"SELECT 4\0".to_vec()).await;
         let bypass_frames = read_until_ready(&mut client).await;
-        assert!(
-            bypass_frames.iter().any(|(tag, _)| *tag == b'D'),
-            "rollback switch must bypass saturated transaction gate on PGWire"
-        );
+        assert!(bypass_frames.iter().any(|(tag, _)| *tag == b'D'));
 
         drop(held);
         write_frontend_frame(&mut client, b'X', Vec::new()).await;
@@ -6941,7 +6881,7 @@ mod tests {
 
     #[tokio::test]
     async fn b118a_pgwire_default_transaction_read_only_enforces_25006_and_isolates_rw_sibling() {
-        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
         runtime.exec("CREATE TABLE pg_b118a (id INTEGER PRIMARY KEY, name TEXT)");
         runtime.exec("INSERT INTO pg_b118a (id, name) VALUES (1, 'seed')");
         let (ro_server_io, mut ro_client) = tokio::io::duplex(64 * 1024);
@@ -6962,10 +6902,7 @@ mod tests {
         let has_ro_param = startup_frames.iter().any(|(tag, body)| {
             *tag == b'S' && body.as_slice() == b"default_transaction_read_only\0on\0"
         });
-        assert!(
-            has_ro_param,
-            "startup ParameterStatus must advertise default_transaction_read_only=on"
-        );
+        assert!(has_ro_param);
         for show_sql in [
             "SHOW default_transaction_read_only",
             "SHOW transaction_read_only",
@@ -6976,8 +6913,8 @@ mod tests {
                 .iter()
                 .find(|(tag, _)| *tag == b'D')
                 .map(|(_, body)| decode_data_row(body))
-                .unwrap_or_else(|| panic!("expected DataRow for `{show_sql}`"));
-            assert_eq!(row, vec![Some(b"on".to_vec())], "for `{show_sql}`");
+                .unwrap_or_else(|| panic!("{show_sql}"));
+            assert_eq!(row, vec![Some(b"on".to_vec())]);
         }
         for ok_sql in [
             "SELECT id, name FROM pg_b118a WHERE id = 1",
@@ -6987,10 +6924,7 @@ mod tests {
         ] {
             write_frontend_frame(&mut ro_client, b'Q', cstring_body(ok_sql)).await;
             let frames = read_until_ready(&mut ro_client).await;
-            assert!(
-                !frames.iter().any(|(tag, _)| *tag == b'E'),
-                "read-only PGWire session must allow `{ok_sql}`: {frames:?}"
-            );
+            assert!(!frames.iter().any(|(tag, _)| *tag == b'E'));
         }
         write_frontend_frame(
             &mut ro_client,
@@ -7007,10 +6941,7 @@ mod tests {
         write_frontend_frame(&mut ro_client, b'E', execute_body("", 0)).await;
         write_frontend_frame(&mut ro_client, b'S', Vec::new()).await;
         let ext_sel_frames = read_until_ready(&mut ro_client).await;
-        assert!(
-            ext_sel_frames.iter().any(|(tag, _)| *tag == b'D'),
-            "extended query SELECT must succeed on read-only PGWire session"
-        );
+        assert!(ext_sel_frames.iter().any(|(tag, _)| *tag == b'D'));
         assert!(!ext_sel_frames.iter().any(|(tag, _)| *tag == b'E'));
         for blocked_sql in [
             "INSERT INTO pg_b118a (id, name) VALUES (2, 'blocked')",
@@ -7031,13 +6962,8 @@ mod tests {
                 .iter()
                 .find(|(tag, _)| *tag == b'E')
                 .map(|(_, body)| body.as_slice())
-                .unwrap_or_else(|| panic!("expected ErrorResponse for `{blocked_sql}`"));
-            assert_eq!(
-                error_response_field(err_body, b'C'),
-                Some("25006"),
-                "expected SQLSTATE 25006 for `{blocked_sql}`, got {:?}",
-                String::from_utf8_lossy(err_body)
-            );
+                .unwrap_or_else(|| panic!("{blocked_sql}"));
+            assert_eq!(error_response_field(err_body, b'C'), Some("25006"));
         }
         write_frontend_frame(
             &mut ro_client,
@@ -7060,7 +6986,7 @@ mod tests {
             .iter()
             .find(|(tag, _)| *tag == b'E')
             .map(|(_, body)| body.as_slice())
-            .expect("writes must stay blocked after RESET default_transaction_read_only");
+            .expect("");
         assert_eq!(error_response_field(after_reset_err, b'C'), Some("25006"));
         write_frontend_frame(
             &mut ro_client,
@@ -7085,7 +7011,7 @@ mod tests {
             .iter()
             .find(|(tag, _)| *tag == b'E')
             .map(|(_, body)| body.as_slice())
-            .expect("extended query INSERT must fail on read-only session");
+            .expect("");
         assert_eq!(error_response_field(ext_err, b'C'), Some("25006"));
         let (rw_server_io, mut rw_client) = tokio::io::duplex(64 * 1024);
         let rw_rt = Arc::clone(&runtime);
@@ -7132,7 +7058,7 @@ mod tests {
             .iter()
             .find(|(tag, _)| *tag == b'E')
             .map(|(_, body)| body.as_slice())
-            .expect("SET default_transaction_read_only=on must block writes");
+            .expect("");
         assert_eq!(error_response_field(temp_err, b'C'), Some("25006"));
 
         write_frontend_frame(
@@ -7190,14 +7116,11 @@ mod tests {
             }
             write_startup_params(&mut client, &params).await;
             let (tag, body) = read_backend_frame(&mut client).await;
-            assert_eq!(tag, b'R', "password challenge expected: {body:?}");
+            assert_eq!(tag, b'R');
             assert_eq!(i32::from_be_bytes(body[..4].try_into().unwrap()), 3);
             write_frontend_frame(&mut client, b'p', cstring_body("secret")).await;
             let startup = read_until_ready(&mut client).await;
-            assert!(
-                !startup.iter().any(|(tag, _)| *tag == b'E'),
-                "replication startup failed: {startup:?}"
-            );
+            assert!(!startup.iter().any(|(tag, _)| *tag == b'E'));
             if read_only {
                 assert!(startup.iter().any(|(tag, body)| {
                     *tag == b'S' && body.as_slice() == b"default_transaction_read_only\0on\0"
@@ -7211,13 +7134,13 @@ mod tests {
             read_until_ready(client).await
         }
 
-        let directory = tempfile::tempdir().expect("primary directory");
+        let directory = tempfile::tempdir().expect("");
         let runtime = Arc::new(
             RedDBRuntime::with_options(
                 RedDBOptions::persistent(directory.path().join("primary.rdb"))
                     .with_replication(ReplicationConfig::primary()),
             )
-            .expect("persistent primary"),
+            .expect(""),
         );
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
@@ -7225,19 +7148,19 @@ mod tests {
             ..AuthConfig::default()
         }));
         auth.create_user("slot_admin", "secret", Role::Admin)
-            .expect("create user");
+            .expect("");
         auth.put_policy(
             Policy::from_json_str(
                 r#"{"id":"b126_replication","version":1,"statements":[{"effect":"allow","actions":["cluster:replication:stream"],"resources":["cluster:replication"]}]}"#,
             )
-            .expect("parse replication policy"),
+            .expect(""),
         )
-        .expect("put policy");
+        .expect("");
         auth.attach_policy(
             PrincipalRef::User(UserId::platform("slot_admin")),
             "b126_replication",
         )
-        .expect("attach policy");
+        .expect("");
         runtime.set_auth_store(auth);
 
         let (mut rw, rw_server) = connect(&runtime, false).await;
@@ -7246,10 +7169,7 @@ mod tests {
             "CREATE_REPLICATION_SLOT b126_existing LOGICAL pgoutput NOEXPORT_SNAPSHOT",
         )
         .await;
-        assert!(
-            create_existing.iter().any(|(tag, _)| *tag == b'C'),
-            "read-write slot create must succeed: {create_existing:?}"
-        );
+        assert!(create_existing.iter().any(|(tag, _)| *tag == b'C'));
 
         let (mut ro, ro_server) = connect(&runtime, true).await;
         let identify = query(&mut ro, "IDENTIFY_SYSTEM").await;
@@ -7275,10 +7195,7 @@ mod tests {
             "CREATE_REPLICATION_SLOT b126_new LOGICAL pgoutput NOEXPORT_SNAPSHOT",
         )
         .await;
-        assert!(
-            create_after.iter().any(|(tag, _)| *tag == b'C'),
-            "read-only CREATE must leave the slot absent: {create_after:?}"
-        );
+        assert!(create_after.iter().any(|(tag, _)| *tag == b'C'));
         let drop_after = query(&mut rw, "DROP_REPLICATION_SLOT b126_existing").await;
         let create_txn = query(
             &mut rw,
@@ -7288,10 +7205,7 @@ mod tests {
         assert!(create_txn.iter().any(|(tag, _)| *tag == b'C'));
         let begin_read_only =
             query(&mut rw, "BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ").await;
-        assert!(
-            begin_read_only.iter().any(|(tag, _)| *tag == b'C'),
-            "begin read-only synchronization transaction: {begin_read_only:?}"
-        );
+        assert!(begin_read_only.iter().any(|(tag, _)| *tag == b'C'));
         let drop_in_txn = query(&mut rw, "DROP_REPLICATION_SLOT b126_txn").await;
         let txn_drop_code = drop_in_txn
             .iter()
@@ -7316,37 +7230,19 @@ mod tests {
         let rollback_regular = query(&mut rw, "ROLLBACK").await;
         assert!(rollback_regular.iter().any(|(tag, _)| *tag == b'C'));
         let drop_regular_after = query(&mut rw, "DROP_REPLICATION_SLOT b126_regular").await;
-        assert_eq!(
-            txn_drop_code,
-            Some("25006"),
-            "read-only synchronization transaction must reject slot DROP: drop={drop_in_txn:?}, rw_drop_after={drop_txn_after:?}"
-        );
+        assert_eq!(txn_drop_code, Some("25006"));
         assert_eq!(
             observed,
-            vec![Some("25006".to_string()), Some("25006".to_string())],
-            "read-only replication slot CREATE and DROP must both fail; rw_drop_after={drop_after:?}"
+            vec![Some("25006".to_string()), Some("25006".to_string())]
         );
-        assert_eq!(
-            regular_drop_code,
-            Some("25006"),
-            "ordinary read-only transaction must reject slot DROP: {drop_regular:?}"
-        );
-        assert!(
-            drop_after.iter().any(|(tag, _)| *tag == b'C'),
-            "read-only DROP must leave the slot present: {drop_after:?}"
-        );
-        assert!(
-            drop_txn_after.iter().any(|(tag, _)| *tag == b'C'),
-            "read-only transaction DROP must leave the slot present: {drop_txn_after:?}"
-        );
-        assert!(
-            drop_regular_after.iter().any(|(tag, _)| *tag == b'C'),
-            "ordinary read-only transaction DROP must leave the slot present: {drop_regular_after:?}"
-        );
+        assert_eq!(regular_drop_code, Some("25006"));
+        assert!(drop_after.iter().any(|(tag, _)| *tag == b'C'));
+        assert!(drop_txn_after.iter().any(|(tag, _)| *tag == b'C'));
+        assert!(drop_regular_after.iter().any(|(tag, _)| *tag == b'C'));
 
         write_frontend_frame(&mut ro, b'X', Vec::new()).await;
         write_frontend_frame(&mut rw, b'X', Vec::new()).await;
-        ro_server.await.expect("ro join").expect("ro close");
-        rw_server.await.expect("rw join").expect("rw close");
+        ro_server.await.expect("").expect("");
+        rw_server.await.expect("").expect("");
     }
 }

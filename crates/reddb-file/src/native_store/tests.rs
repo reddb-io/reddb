@@ -34,8 +34,8 @@ fn native_store_magic_matcher_is_canonical() {
 fn native_entity_record_frame_round_trips_payloads() {
     let encoded = encode_native_entity_record_frame(b"entity", Some(b"metadata"));
     let decoded = decode_native_entity_record_frame(&encoded)
-        .expect("decode frame")
-        .expect("entity record frame");
+        .expect("")
+        .expect("");
 
     assert_eq!(decoded.entity, b"entity");
     assert_eq!(decoded.metadata, b"metadata");
@@ -45,13 +45,13 @@ fn native_entity_record_frame_round_trips_payloads() {
 fn native_entity_record_frame_handles_empty_metadata_and_legacy_payloads() {
     let encoded = encode_native_entity_record_frame(b"entity", None);
     let decoded = decode_native_entity_record_frame(&encoded)
-        .expect("decode frame")
-        .expect("entity record frame");
+        .expect("")
+        .expect("");
 
     assert_eq!(decoded.entity, b"entity");
     assert_eq!(decoded.metadata, b"");
     assert!(decode_native_entity_record_frame(b"legacy-entity")
-        .expect("decode legacy")
+        .expect("")
         .is_none());
 }
 
@@ -74,11 +74,11 @@ fn native_metadata_overflow_headers_round_trip() {
             next_overflow_page_id: 42,
         },
     )
-    .expect("encode page1 header");
+    .expect("");
     assert_eq!(
         decode_native_metadata_overflow_header(&page1)
-            .expect("decode page1 header")
-            .expect("overflow header"),
+            .expect("")
+            .expect(""),
         NativeMetadataOverflowHeader {
             format_version: 9,
             total_payload_bytes: 1024,
@@ -86,7 +86,7 @@ fn native_metadata_overflow_headers_round_trip() {
         }
     );
     assert!(decode_native_metadata_overflow_header(b"RDM2payload")
-        .expect("decode non-overflow")
+        .expect("")
         .is_none());
 
     let mut continuation = [0u8; METADATA_OVERFLOW_CONTINUATION_HEADER_BYTES];
@@ -97,10 +97,9 @@ fn native_metadata_overflow_headers_round_trip() {
             chunk_bytes: 2048,
         },
     )
-    .expect("encode continuation header");
+    .expect("");
     assert_eq!(
-        decode_native_metadata_overflow_continuation_header(&continuation)
-            .expect("decode continuation header"),
+        decode_native_metadata_overflow_continuation_header(&continuation).expect(""),
         NativeMetadataOverflowContinuationHeader {
             next_overflow_page_id: 77,
             chunk_bytes: 2048,
@@ -121,15 +120,15 @@ fn native_paged_metadata_header_round_trips_and_skips_legacy_payloads() {
 
     assert_eq!(
         decode_native_paged_metadata_header(&bytes)
-            .expect("decode header")
-            .expect("metadata header"),
+            .expect("")
+            .expect(""),
         NativePagedMetadataHeader {
             format_version: 9,
             collection_count: 200,
         }
     );
     assert!(decode_native_paged_metadata_header(&123u32.to_le_bytes())
-        .expect("decode legacy")
+        .expect("")
         .is_none());
 
     assert!(decode_native_paged_metadata_header(b"RDM2").is_err());
@@ -153,17 +152,17 @@ fn catalog_epoch_is_decoded_without_following_roots() {
         encode_native_paged_collection_root(&mut bytes, "rows", 42);
         let roots_end = bytes.len();
         assert_eq!(
-            decode_native_paged_catalog_ownership_epoch(&bytes).expect("legacy catalog"),
+            decode_native_paged_catalog_ownership_epoch(&bytes).expect(""),
             None
         );
         bytes.extend_from_slice(&1_u32.to_le_bytes());
         encode_native_paged_cross_ref(&mut bytes, 10, 20, 3, "rows");
-        encode_native_paged_retired_trees(&mut bytes, &[43]).expect("retired roots");
-        encode_native_paged_deferred_pages(&mut bytes, &[44, 45]).expect("deferred pages");
+        encode_native_paged_retired_trees(&mut bytes, &[43]).expect("");
+        encode_native_paged_deferred_pages(&mut bytes, &[44, 45]).expect("");
         let epoch_start = bytes.len();
-        encode_native_paged_ownership_epoch(&mut bytes, 67).expect("epoch");
+        encode_native_paged_ownership_epoch(&mut bytes, 67).expect("");
         assert_eq!(
-            decode_native_paged_catalog_ownership_epoch(&bytes).expect("epoch without pages"),
+            decode_native_paged_catalog_ownership_epoch(&bytes).expect(""),
             Some(67)
         );
         for end in roots_end + 1..roots_end + 4 {
@@ -185,11 +184,11 @@ fn native_len_prefixed_string_and_bytes_round_trip() {
 
     let mut pos = 0;
     assert_eq!(
-        decode_native_len_prefixed_string(&bytes, &mut pos).expect("decode string"),
+        decode_native_len_prefixed_string(&bytes, &mut pos).expect(""),
         "collection"
     );
     assert_eq!(
-        decode_native_len_prefixed_bytes(&bytes, &mut pos).expect("decode bytes"),
+        decode_native_len_prefixed_bytes(&bytes, &mut pos).expect(""),
         b"\0payload"
     );
     assert_eq!(pos, bytes.len());
@@ -197,7 +196,7 @@ fn native_len_prefixed_string_and_bytes_round_trip() {
     let mut truncated = bytes.clone();
     truncated.pop();
     let mut pos = 0;
-    decode_native_len_prefixed_string(&truncated, &mut pos).expect("decode first string");
+    decode_native_len_prefixed_string(&truncated, &mut pos).expect("");
     assert!(decode_native_len_prefixed_bytes(&truncated, &mut pos).is_err());
 }
 
@@ -208,7 +207,7 @@ fn native_paged_collection_root_round_trips() {
 
     let mut pos = 0;
     assert_eq!(
-        decode_native_paged_collection_root(&bytes, &mut pos).expect("decode root"),
+        decode_native_paged_collection_root(&bytes, &mut pos).expect(""),
         NativePagedCollectionRoot {
             collection: "events".to_string(),
             root_page: 42,
@@ -229,7 +228,7 @@ fn native_paged_cross_ref_round_trips() {
 
     let mut pos = 0;
     assert_eq!(
-        decode_native_paged_cross_ref(&bytes, &mut pos).expect("decode cross-ref"),
+        decode_native_paged_cross_ref(&bytes, &mut pos).expect(""),
         NativePagedCrossRef {
             source_id: 10,
             target_id: 20,
@@ -309,10 +308,7 @@ fn native_collection_roots_page_holds_the_first_roots_that_fit() {
         .collect();
     let bytes = encode_native_collection_roots_page(&roots);
     assert!(bytes.len() <= NATIVE_STORE_PAGE_CAPACITY);
-    assert!(
-        bytes.len() + 28 > NATIVE_STORE_PAGE_CAPACITY,
-        "page not used"
-    );
+    assert!(bytes.len() + 28 > NATIVE_STORE_PAGE_CAPACITY);
     let entries = native_collection_roots_page_entries(&roots);
     let listed = decode_native_collection_roots_page(&bytes).unwrap();
     assert_eq!(listed.len(), entries);
@@ -413,10 +409,7 @@ fn zstd_compact_snapshot_roundtrips_and_rejects_tampered_length() {
     }
     let expected = raw.clone();
     let mut framed = compress_native_store_snapshot_if_smaller(raw, COMPACT_SNAPSHOT_VERSION);
-    assert!(
-        framed.len() < expected.len() / 4,
-        "repetitive compact snapshot must compress dramatically"
-    );
+    assert!(framed.len() < expected.len() / 4);
     append_native_store_crc32_footer(&mut framed);
 
     let ver = decode_native_store_header(&framed).unwrap();
@@ -455,10 +448,7 @@ fn zstd_compact_snapshot_roundtrips_and_rejects_tampered_length() {
     for &n in &samples {
         writer.write(&mut encoded, &reddb_types::Value::BigInt(n));
     }
-    assert!(
-        encoded.len() < samples.len() * 9,
-        "small BigInts must use compact varint encoding"
-    );
+    assert!(encoded.len() < samples.len() * 9);
     let mut pos = 0;
     let mut budget = crate::native_value::DecodeBudget::new(4096);
     let mut reader =

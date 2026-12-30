@@ -2029,15 +2029,15 @@ mod tests {
     #[tokio::test]
     async fn a_waiting_statement_lends_its_slot() {
         let gate = ExecutionAdmission::new(2, 4);
-        let first = gate.try_acquire_classified(false).expect("slot");
+        let first = gate.try_acquire_classified(false).expect("");
         assert!(gate.try_acquire_classified(false).is_none());
         let peer = gate.clone();
         let mut queued = std::pin::pin!(peer.acquire());
         assert!(poll_once(queued.as_mut()).is_none());
         let lent = gate.lend_slot();
-        let second = poll_once(queued.as_mut()).expect("lent").expect("slot");
+        let second = poll_once(queued.as_mut()).expect("").expect("");
         let lent_too = gate.lend_slot();
-        let third = gate.try_acquire_classified(false).expect("lent again");
+        let third = gate.try_acquire_classified(false).expect("");
         assert!(gate.try_acquire_classified(false).is_none());
         assert_eq!(gate.effective_analytics_max(), 1);
         drop((lent, lent_too, second, third));
@@ -2125,7 +2125,7 @@ mod tests {
         let _first = gate
             .submit(false, &Handle::current(), move |_slot| {
                 first.send(std::thread::current().id()).unwrap();
-                panic!("test job unwind");
+                panic!();
             })
             .unwrap();
         let (second, ry) = oneshot::channel();
@@ -2155,7 +2155,7 @@ mod tests {
             gate.submit(false, &Handle::current(), |_| {}),
             Err(ExecutionAdmissionError::QueueFull)
         ));
-        let fast = gate.try_acquire_classified(true).expect("probe reserve");
+        let fast = gate.try_acquire_classified(true).expect("");
         assert_eq!((gate.active(), gate.queued()), (2, 1));
         drop(busy);
         rx.await.unwrap();
@@ -2192,7 +2192,7 @@ mod tests {
     #[tokio::test]
     async fn waiter_acquires_after_active_permit_releases() {
         let admission = ExecutionAdmission::new(1, 2);
-        let first = admission.acquire().await.expect("first execution slot");
+        let first = admission.acquire().await.expect("");
         assert_eq!(admission.active(), 1);
 
         let mut waiter = std::pin::pin!(admission.acquire());
@@ -2203,7 +2203,7 @@ mod tests {
         assert_eq!(admission.queued(), 1);
 
         drop(first);
-        let second = waiter.await.expect("queued execution slot");
+        let second = waiter.await.expect("");
         assert_eq!(admission.queued(), 0);
         assert_eq!(admission.active(), 1);
         drop(second);
@@ -2213,7 +2213,7 @@ mod tests {
     #[tokio::test]
     async fn queue_capacity_is_hard_bounded() {
         let admission = ExecutionAdmission::new(1, 1);
-        let active = admission.acquire().await.expect("active slot");
+        let active = admission.acquire().await.expect("");
 
         let mut waiter = Box::pin(admission.acquire());
         assert!(waiter
@@ -2234,7 +2234,7 @@ mod tests {
     #[tokio::test]
     async fn cancellation_releases_queue_accounting() {
         let admission = ExecutionAdmission::new(1, 1);
-        let active = admission.acquire().await.expect("active slot");
+        let active = admission.acquire().await.expect("");
         let waiter_admission = admission.clone();
         let (registered, ready) = oneshot::channel();
         let waiter = tokio::spawn(async move {
@@ -2272,7 +2272,7 @@ mod tests {
             let active_high_water = Arc::clone(&active_high_water);
             tasks.push(tokio::spawn(async move {
                 barrier.wait().await;
-                let _permit = admission.acquire_latency().await.expect("execution slot");
+                let _permit = admission.acquire_latency().await.expect("");
                 let now = active.fetch_add(1, Ordering::AcqRel) + 1;
                 active_high_water.fetch_max(now, Ordering::Relaxed);
                 pair.wait().await;
@@ -2282,7 +2282,7 @@ mod tests {
 
         barrier.wait().await;
         for task in tasks {
-            task.await.expect("worker task");
+            task.await.expect("");
         }
         assert_eq!(active_high_water.load(Ordering::Relaxed), 2);
         assert_eq!(admission.active(), 0);
@@ -2292,8 +2292,8 @@ mod tests {
     #[tokio::test]
     async fn bulk_waiters_share_fifo_order_without_occupying_latency_reserve() {
         let admission = ExecutionAdmission::new(3, 3);
-        let first = admission.acquire().await.expect("first bulk slot");
-        let second = admission.acquire().await.expect("second bulk slot");
+        let first = admission.acquire().await.expect("");
+        let second = admission.acquire().await.expect("");
         assert_eq!(admission.active(), 2);
         let peer = admission.clone();
         let mut earlier = std::pin::pin!(peer.acquire());
@@ -2303,10 +2303,7 @@ mod tests {
         assert!(later.as_mut().poll(&mut cx).is_pending());
         assert_eq!(admission.queued(), 2);
 
-        let latency = admission
-            .acquire_latency()
-            .await
-            .expect("reserved latency slot");
+        let latency = admission.acquire_latency().await.expect("");
         assert_eq!(admission.active(), 3);
         drop(latency);
         assert_eq!(admission.active(), 2);
@@ -2314,10 +2311,10 @@ mod tests {
 
         drop(first);
         assert!(later.as_mut().poll(&mut cx).is_pending());
-        let third = earlier.await.expect("third bulk slot");
+        let third = earlier.await.expect("");
         assert_eq!(peer.queued(), 1);
         drop(second);
-        let fourth = later.await.expect("fourth bulk slot");
+        let fourth = later.await.expect("");
         assert_eq!(admission.queued(), 0);
         drop(third);
         drop(fourth);
@@ -2327,8 +2324,8 @@ mod tests {
     #[tokio::test]
     async fn transaction_gate_enforces_fifo_and_reserves_admin_bypass_under_saturation() {
         let gate = TransactionAdmissionGate::new(2, 2, 2);
-        let t1 = gate.acquire().await.expect("txn 1");
-        let t2 = gate.acquire().await.expect("txn 2");
+        let t1 = gate.acquire().await.expect("");
+        let t2 = gate.acquire().await.expect("");
         assert!(!t1.is_admin_bypass());
 
         let g3 = gate.clone();
@@ -2343,12 +2340,8 @@ mod tests {
             ExecutionAdmissionError::QueueFull
         );
         assert_eq!(gate.snapshot().rejected_total, 1);
-        let admin1 = gate
-            .try_acquire_admin_bypass()
-            .expect("admin bypass slot 1 must succeed under tenant saturation");
-        let admin2 = gate
-            .try_acquire_admin_bypass()
-            .expect("admin bypass slot 2 must succeed");
+        let admin1 = gate.try_acquire_admin_bypass().expect("");
+        let admin2 = gate.try_acquire_admin_bypass().expect("");
         assert!(admin1.is_admin_bypass());
         assert!(gate.try_acquire_admin_bypass().is_none());
         assert_eq!(gate.snapshot().admin_active, 2);
@@ -2357,10 +2350,10 @@ mod tests {
         assert_eq!(gate.snapshot().admin_active, 0);
         drop(t1);
         assert!(t4_fut.as_mut().poll(&mut cx).is_pending());
-        let t3 = t3_fut.await.expect("txn 3 wakes first");
+        let t3 = t3_fut.await.expect("");
         assert!(t3.wait() >= Duration::ZERO);
         drop(t2);
-        let t4 = t4_fut.await.expect("txn 4 wakes second");
+        let t4 = t4_fut.await.expect("");
         drop(t3);
         drop(t4);
 
@@ -2377,7 +2370,7 @@ mod tests {
             let g = gate.clone();
             let row = Arc::clone(&shared_row_lock);
             tasks.push(tokio::spawn(async move {
-                let _txn_permit = g.acquire().await.expect("admitted txn");
+                let _txn_permit = g.acquire().await.expect("");
                 let mut guard = row.lock().await;
                 *guard += 1;
                 tokio::task::yield_now().await;
@@ -2386,7 +2379,7 @@ mod tests {
             }));
         }
         for t in tasks {
-            t.await.expect("txn task");
+            t.await.expect("");
         }
         assert_eq!(*shared_row_lock.lock().await, 128);
         let snap = gate.snapshot();
@@ -2420,7 +2413,7 @@ mod tests {
                         true
                     }
                     Err(ExecutionAdmissionError::QueueFull) => false,
-                    Err(other) => panic!("unexpected pre-auth error: {other:?}"),
+                    Err(other) => panic!("{other:?}"),
                 }
             }));
         }
@@ -2428,7 +2421,7 @@ mod tests {
         let mut admitted = 0usize;
         let mut shed = 0usize;
         for t in tasks {
-            if t.await.expect("pre-auth task") {
+            if t.await.expect("") {
                 admitted += 1;
             } else {
                 shed += 1;
@@ -2436,10 +2429,7 @@ mod tests {
         }
         assert!(peak_active.load(Ordering::SeqCst) <= 4);
         assert!(admitted >= 4);
-        assert!(
-            shed > 0,
-            "64-way storm over 4+8 gate must shed excess arrivals"
-        );
+        assert!(shed > 0);
         let snap = pre_auth.snapshot();
         assert_eq!((snap.active, snap.queued), (0, 0));
         assert_eq!(snap.shed_total as usize, shed);
@@ -2449,16 +2439,10 @@ mod tests {
     #[tokio::test]
     async fn gate_rollback_switch_parser_and_live_bypass() {
         for truthy in ["1", "true", "TRUE", "yes", "On", "  1 "] {
-            assert!(
-                parse_gate_disabled_flag(truthy),
-                "{truthy:?} must parse as disabled"
-            );
+            assert!(parse_gate_disabled_flag(truthy));
         }
         for falsy in ["", "0", "false", "no", "off", "random"] {
-            assert!(
-                !parse_gate_disabled_flag(falsy),
-                "{falsy:?} must keep gate enabled"
-            );
+            assert!(!parse_gate_disabled_flag(falsy));
         }
 
         let admission = ExecutionAdmission::new(2, 2);
@@ -2469,14 +2453,14 @@ mod tests {
             .transaction_gate()
             .acquire_if_enabled()
             .await
-            .expect("first txn")
-            .expect("enabled permit");
+            .expect("")
+            .expect("");
         let held_pre = admission
             .pre_auth()
             .acquire_if_enabled()
             .await
-            .expect("first pre-auth")
-            .expect("enabled pre-auth permit");
+            .expect("")
+            .expect("");
         assert_eq!(
             admission
                 .transaction_gate()
@@ -2503,13 +2487,13 @@ mod tests {
             .transaction_gate()
             .acquire_if_enabled()
             .await
-            .expect("bypassed txn")
+            .expect("")
             .is_none());
         assert!(admission
             .pre_auth()
             .acquire_if_enabled()
             .await
-            .expect("bypassed pre-auth")
+            .expect("")
             .is_none());
 
         let mut bypassed_metrics = String::new();
@@ -2529,8 +2513,8 @@ mod tests {
         let txn = TransactionAdmissionGate::with_disabled(1, 4, 1, false);
         let pre = PreAuthAdmission::with_disabled(1, 4, false);
 
-        let t1 = txn.acquire().await.expect("t1");
-        let p1 = pre.acquire().await.expect("p1");
+        let t1 = txn.acquire().await.expect("");
+        let p1 = pre.acquire().await.expect("");
 
         let mut cx = Context::from_waker(Waker::noop());
         {
@@ -2550,8 +2534,8 @@ mod tests {
         drop(t1);
         drop(p1);
 
-        let t2 = txn.try_acquire().expect("re-acquire txn after cancel");
-        let p2 = pre.try_acquire().expect("re-acquire pre-auth after cancel");
+        let t2 = txn.try_acquire().expect("");
+        let p2 = pre.try_acquire().expect("");
         drop(t2);
         drop(p2);
         assert_eq!((txn.snapshot().active, txn.snapshot().queued), (0, 0));
@@ -2567,11 +2551,11 @@ mod tests {
         );
         assert!(!gate.analytics_reserve_policy().is_enabled());
         assert_eq!(gate.effective_analytics_max(), 3);
-        let a1 = gate.try_acquire_classified(false).expect("a1");
-        let a2 = gate.try_acquire_classified(false).expect("a2");
-        let a3 = gate.try_acquire_classified(false).expect("a3");
+        let a1 = gate.try_acquire_classified(false).expect("");
+        let a2 = gate.try_acquire_classified(false).expect("");
+        let a3 = gate.try_acquire_classified(false).expect("");
         assert!(gate.try_acquire_classified(false).is_none());
-        let o1 = gate.try_acquire_classified(true).expect("o1 reserved slot");
+        let o1 = gate.try_acquire_classified(true).expect("");
         assert!(o1.is_latency());
         assert!(!a1.is_latency());
         assert!(gate.try_acquire_classified(true).is_none());
@@ -2621,9 +2605,8 @@ mod tests {
             ),
         ] {
             let gate = ExecutionAdmission::new(4, 16);
-            gate.set_analytics_reserve_policy(policy)
-                .expect("valid policy");
-            assert_eq!(gate.effective_analytics_max(), 2, "{label}");
+            gate.set_analytics_reserve_policy(policy).expect("");
+            assert_eq!(gate.effective_analytics_max(), 2);
 
             let analytics_active = Arc::new(AtomicUsize::new(0));
             let analytics_peak = Arc::new(AtomicUsize::new(0));
@@ -2638,15 +2621,12 @@ mod tests {
                 let notify = Arc::clone(&release_scans);
                 scan_handles.push(tokio::spawn(async move {
                     let before = Instant::now();
-                    let permit = g.acquire_classified(false).await.expect("analytics permit");
+                    let permit = g.acquire_classified(false).await.expect("");
                     assert!(!permit.is_latency());
                     assert!(permit.scheduled_at() >= before);
                     let now_active = cur.fetch_add(1, Ordering::AcqRel) + 1;
                     peak.fetch_max(now_active, Ordering::AcqRel);
-                    assert!(
-                        now_active <= 2,
-                        "{label}: analytics cap exceeded ({now_active})"
-                    );
+                    assert!(now_active <= 2);
                     if i < 2 {
                         barrier.wait().await;
                         notify.notified().await;
@@ -2666,19 +2646,15 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             let mid = gate.metrics_snapshot();
-            assert_eq!(mid.analytics.active, 2, "{label}");
-            assert_eq!(mid.analytics.queued, 6, "{label}");
-            let o1 = gate
-                .try_acquire_classified(true)
-                .expect("OLTP slot 1 must be immediately available");
-            let o2 = gate
-                .try_acquire_classified(true)
-                .expect("OLTP slot 2 must be immediately available");
-            assert_eq!(gate.metrics_snapshot().oltp.active, 2, "{label}");
+            assert_eq!(mid.analytics.active, 2);
+            assert_eq!(mid.analytics.queued, 6);
+            let o1 = gate.try_acquire_classified(true).expect("");
+            let o2 = gate.try_acquire_classified(true).expect("");
+            assert_eq!(gate.metrics_snapshot().oltp.active, 2);
             let g_oltp3 = gate.clone();
             let oltp3_task = tokio::spawn(async move {
                 let t0 = Instant::now();
-                let p = g_oltp3.acquire_latency().await.expect("oltp3");
+                let p = g_oltp3.acquire_latency().await.expect("");
                 assert!(p.scheduled_at() >= t0);
                 p
             });
@@ -2692,22 +2668,22 @@ mod tests {
             drop(o1);
             let o3 = tokio::time::timeout(Duration::from_millis(200), oltp3_task)
                 .await
-                .expect("oltp3 must not starve behind queued analytics")
-                .expect("oltp3 join");
+                .expect("")
+                .expect("");
             drop((o2, o3));
             release_scans.notify_waiters();
             for h in scan_handles {
-                h.await.expect("scan join");
+                h.await.expect("");
             }
-            assert_eq!(analytics_peak.load(Ordering::Acquire), 2, "{label}");
+            assert_eq!(analytics_peak.load(Ordering::Acquire), 2);
 
             let end = gate.metrics_snapshot();
             assert_eq!((end.analytics.active, end.analytics.queued), (0, 0));
             assert_eq!((end.oltp.active, end.oltp.queued), (0, 0));
-            assert_eq!(end.analytics.admitted_total, 8, "{label}");
-            assert_eq!(end.analytics.queued_total, 6, "{label}");
-            assert_eq!(end.oltp.admitted_total, 3, "{label}");
-            assert!(end.analytics.wait_us_max > 0, "{label}");
+            assert_eq!(end.analytics.admitted_total, 8);
+            assert_eq!(end.analytics.queued_total, 6);
+            assert_eq!(end.oltp.admitted_total, 3);
+            assert!(end.analytics.wait_us_max > 0);
 
             let mut metrics = String::new();
             gate.render_gate_metrics(&mut metrics);
@@ -2720,17 +2696,16 @@ mod tests {
     #[tokio::test]
     async fn b84b_cancellation_drop_and_live_reconfigure_never_leak_permits() {
         let gate = ExecutionAdmission::new(4, 4);
-        let a1 = gate.try_acquire_classified(false).expect("a1");
-        let a2 = gate.try_acquire_classified(false).expect("a2");
-        let a3 = gate.try_acquire_classified(false).expect("a3");
-        gate.set_analytics_max_concurrency(1)
-            .expect("live tighten while 3 active must succeed gracefully");
+        let a1 = gate.try_acquire_classified(false).expect("");
+        let a2 = gate.try_acquire_classified(false).expect("");
+        let a3 = gate.try_acquire_classified(false).expect("");
+        gate.set_analytics_max_concurrency(1).expect("");
         assert_eq!(gate.effective_analytics_max(), 1);
         assert!(gate.try_acquire_classified(false).is_none());
         drop(a3);
         assert!(gate.try_acquire_classified(false).is_none());
-        let o1 = gate.try_acquire_classified(true).expect("o1");
-        let o2 = gate.try_acquire_classified(true).expect("o2");
+        let o1 = gate.try_acquire_classified(true).expect("");
+        let o2 = gate.try_acquire_classified(true).expect("");
         drop((o1, o2));
         let mut cx = Context::from_waker(Waker::noop());
         {
@@ -2749,17 +2724,16 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        gate.set_analytics_max_concurrency(3)
-            .expect("live loosen wakes waiter");
+        gate.set_analytics_max_concurrency(3).expect("");
         let a4 = tokio::time::timeout(Duration::from_millis(200), wake_task)
             .await
-            .expect("waiter must wake immediately on live loosen")
-            .expect("join")
-            .expect("permit");
+            .expect("")
+            .expect("")
+            .expect("");
         drop((a1, a2, a4));
         let tiny = ExecutionAdmission::new(2, 0);
-        tiny.set_analytics_max_concurrency(1).expect("cap=1");
-        let hold = tiny.try_acquire_classified(false).expect("hold");
+        tiny.set_analytics_max_concurrency(1).expect("");
+        let hold = tiny.try_acquire_classified(false).expect("");
         let err = tiny
             .acquire_classified(false)
             .await
@@ -2823,17 +2797,16 @@ mod tests {
 
     #[test]
     fn b84b_set_config_persists_and_reloads_analytics_reserve_on_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b84b-admission-config.rdb");
         let opts = crate::RedDBOptions::persistent(path.clone());
 
         {
-            let rt = crate::RedDBRuntime::with_options(opts.clone()).expect("open 1");
+            let rt = crate::RedDBRuntime::with_options(opts.clone()).expect("");
             let admission = rt.execution_admission();
             assert_eq!(
                 admission.analytics_reserve_policy(),
-                AnalyticsReservePolicy::disabled(),
-                "B-84b reserve must be strictly OFF by default"
+                AnalyticsReservePolicy::disabled()
             );
             let active_max = admission.active_max();
             rt.exec(&format!(
@@ -2870,10 +2843,10 @@ mod tests {
                 1
             );
 
-            rt.flush().expect("flush");
+            rt.flush().expect("");
         }
         {
-            let rt2 = crate::RedDBRuntime::with_options(opts).expect("open 2");
+            let rt2 = crate::RedDBRuntime::with_options(opts).expect("");
             assert_eq!(
                 rt2.execution_admission().analytics_reserve_policy(),
                 AnalyticsReservePolicy {
@@ -2900,7 +2873,7 @@ mod tests {
             analytics_max_concurrency: 3,
             oltp_reserved_slots: 2,
         })
-        .expect("set reserve policy");
+        .expect("");
         assert_eq!(gate.effective_analytics_max(), 3);
         let live_total = Arc::new(AtomicUsize::new(0));
         let max_total = Arc::new(AtomicUsize::new(0));
@@ -2942,7 +2915,7 @@ mod tests {
             }));
         }
         for w in workers {
-            w.join().expect("b105 admission worker");
+            w.join().expect("");
         }
 
         assert!(max_total.load(Ordering::Acquire) <= 8);
@@ -2957,13 +2930,10 @@ mod tests {
             snap.analytics.admitted_total,
             analytics_ok.load(Ordering::Acquire)
         );
-        let a1 = gate.try_acquire_classified(false).expect("a1");
-        let a2 = gate.try_acquire_classified(false).expect("a2");
-        let a3 = gate.try_acquire_classified(false).expect("a3");
-        assert!(
-            gate.try_acquire_classified(false).is_none(),
-            "analytics cap=3 must reject 4th immediate analytics acquire"
-        );
+        let a1 = gate.try_acquire_classified(false).expect("");
+        let a2 = gate.try_acquire_classified(false).expect("");
+        let a3 = gate.try_acquire_classified(false).expect("");
+        assert!(gate.try_acquire_classified(false).is_none());
 
         let g_wait = gate.clone();
         let queued_analytics = tokio::spawn(async move { g_wait.acquire_classified(false).await });
@@ -2974,19 +2944,16 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(gate.queued(), 1);
-        let o1 = gate
-            .try_acquire_classified(true)
-            .expect("OLTP must bypass analytics-only queue");
+        let o1 = gate.try_acquire_classified(true).expect("");
         assert_eq!(gate.active(), 4);
         assert_eq!(gate.queued(), 1);
         drop(o1);
-        gate.set_analytics_max_concurrency(4)
-            .expect("expand analytics cap live");
+        gate.set_analytics_max_concurrency(4).expect("");
         let a4 = tokio::time::timeout(Duration::from_secs(2), queued_analytics)
             .await
-            .expect("queued analytics woke on live cap expansion")
-            .expect("task join")
-            .expect("permit ok");
+            .expect("")
+            .expect("")
+            .expect("");
         assert_eq!(gate.queued(), 0);
         assert_eq!(gate.active(), 4);
         drop((a1, a2, a3, a4));

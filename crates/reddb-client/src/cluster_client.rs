@@ -632,7 +632,7 @@ mod tests {
         assert_eq!(client.target_owner_for("kv", b"k1").unwrap(), dead_addr);
         let ok = client
             .query_for_key("kv", b"k1", "INSERT INTO kv VALUES (1)", Some("quorum"))
-            .expect("failover retry should succeed");
+            .expect("");
         assert_eq!(ok["ok"], SerdeValue::Bool(true));
         assert!(topo_polls.load(Ordering::SeqCst) >= 2);
         let err = client

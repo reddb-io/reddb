@@ -145,7 +145,7 @@ mod tests {
     #[test]
     fn moved_payload_round_trips_owner_epoch_version_and_slot() {
         let encoded = encode_moved_redirect(&payload());
-        let decoded = decode_moved_redirect(&encoded).expect("decode MOVED");
+        let decoded = decode_moved_redirect(&encoded).expect("");
 
         assert_eq!(decoded, payload());
     }
@@ -156,9 +156,6 @@ mod tests {
 
         assert_eq!(frame.kind, MessageKind::MovedRedirect);
         assert_eq!(frame.correlation_id, 99);
-        assert_eq!(
-            decode_moved_redirect(&frame.payload).expect("decode frame payload"),
-            payload()
-        );
+        assert_eq!(decode_moved_redirect(&frame.payload).expect(""), payload());
     }
 }

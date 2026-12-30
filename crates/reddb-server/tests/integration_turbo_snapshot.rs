@@ -11,7 +11,7 @@ fn db_dir(tag: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix(&format!("reddb-test-turbo-snapshot-{tag}-"))
         .tempdir()
-        .expect("temp dir")
+        .expect("")
 }
 
 fn synth_vector(i: usize) -> Vec<f32> {
@@ -43,27 +43,22 @@ fn snapshot_path_for(dir: &Path, layout: StorageLayout, collection: &str) -> Opt
 fn standard_layout_keeps_turbo_snapshot_inside_database() {
     let dir = db_dir("standard-writes");
     let path = dir.path().join("data.rdb");
-    let snap = snapshot_path_for(dir.path(), StorageLayout::Standard, "turbo_snap")
-        .expect("standard layout produces a snapshot path");
+    let snap = snapshot_path_for(dir.path(), StorageLayout::Standard, "turbo_snap").expect("");
 
     {
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_layout(StorageLayout::Standard),
         )
-        .expect("runtime boots persistent");
+        .expect("");
         rt.exec("CREATE COLLECTION turbo_snap KIND vector.turbo DIM 8 METRIC cosine");
         for i in 0..(BLOCK_LANES + 3) {
             insert_vector(&rt, "turbo_snap", i, &synth_vector(i));
         }
         rt.exec("VECTOR SEARCH turbo_snap SIMILAR TO [1,0,0,0,0,0,0,0] LIMIT 1");
-        rt.checkpoint().expect("checkpoint succeeds");
+        rt.checkpoint().expect("");
     }
 
-    assert!(
-        !snap.exists(),
-        "checkpoint must not publish an external .tv at {}",
-        snap.display()
-    );
+    assert!(!snap.exists());
 }
 
 #[test]
@@ -71,32 +66,25 @@ fn minimal_layout_writes_no_tv_snapshot() {
     let dir = db_dir("minimal-omits");
     let path = dir.path().join("data.rdb");
 
-    let standard_path = snapshot_path_for(dir.path(), StorageLayout::Standard, "turbo_min")
-        .expect("standard layout has a snapshot path");
+    let standard_path =
+        snapshot_path_for(dir.path(), StorageLayout::Standard, "turbo_min").expect("");
     let minimal_path = snapshot_path_for(dir.path(), StorageLayout::Minimal, "turbo_min");
-    assert!(
-        minimal_path.is_none(),
-        "Minimal layout must not advertise a snapshot path"
-    );
+    assert!(minimal_path.is_none());
 
     {
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_layout(StorageLayout::Minimal),
         )
-        .expect("runtime boots persistent");
+        .expect("");
         rt.exec("CREATE COLLECTION turbo_min KIND vector.turbo DIM 8 METRIC cosine");
         for i in 0..(BLOCK_LANES + 1) {
             insert_vector(&rt, "turbo_min", i, &synth_vector(i));
         }
         rt.exec("VECTOR SEARCH turbo_min SIMILAR TO [1,0,0,0,0,0,0,0] LIMIT 1");
-        rt.checkpoint().expect("checkpoint succeeds");
+        rt.checkpoint().expect("");
     }
 
-    assert!(
-        !standard_path.exists(),
-        "Minimal layout must not write a .tv anywhere — found {} on disk",
-        standard_path.display()
-    );
+    assert!(!standard_path.exists());
 }
 
 #[test]
@@ -110,22 +98,22 @@ fn turbo_vectors_recover_without_external_snapshot() {
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_layout(StorageLayout::Standard),
         )
-        .expect("runtime boots persistent");
+        .expect("");
         rt.exec("CREATE COLLECTION turbo_del KIND vector.turbo DIM 8 METRIC cosine");
         for (i, v) in vectors.iter().enumerate() {
             insert_vector(&rt, "turbo_del", i, v);
         }
         rt.exec("VECTOR SEARCH turbo_del SIMILAR TO [1,0,0,0,0,0,0,0] LIMIT 1");
-        rt.checkpoint().expect("checkpoint succeeds");
+        rt.checkpoint().expect("");
     }
 
     let snap = snapshot_path_for(dir.path(), StorageLayout::Standard, "turbo_del").unwrap();
-    assert!(!snap.exists(), "checkpoint must not create a .tv sidecar");
+    assert!(!snap.exists());
 
     let rt = RedDBRuntime::with_options(
         RedDBOptions::persistent(&path).with_layout(StorageLayout::Standard),
     )
-    .expect("runtime reopens persistent");
+    .expect("");
     let query_lit = vectors[n - 1]
         .iter()
         .map(|v| format!("{v}"))
@@ -134,10 +122,7 @@ fn turbo_vectors_recover_without_external_snapshot() {
     let hits = rt.exec(&format!(
         "VECTOR SEARCH turbo_del SIMILAR TO [{query_lit}] LIMIT 3"
     ));
-    assert!(
-        !hits.result.records.is_empty(),
-        "rebuild fallback path must surface the inserted vectors"
-    );
+    assert!(!hits.result.records.is_empty());
 }
 
 #[test]
@@ -151,13 +136,13 @@ fn corrupt_tv_snapshot_is_ignored_on_boot() {
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_layout(StorageLayout::Standard),
         )
-        .expect("runtime boots persistent");
+        .expect("");
         rt.exec("CREATE COLLECTION turbo_corrupt KIND vector.turbo DIM 8 METRIC cosine");
         for (i, v) in vectors.iter().enumerate() {
             insert_vector(&rt, "turbo_corrupt", i, v);
         }
         rt.exec("VECTOR SEARCH turbo_corrupt SIMILAR TO [1,0,0,0,0,0,0,0] LIMIT 1");
-        rt.checkpoint().expect("checkpoint succeeds");
+        rt.checkpoint().expect("");
     }
 
     let snap = snapshot_path_for(dir.path(), StorageLayout::Standard, "turbo_corrupt").unwrap();
@@ -168,7 +153,7 @@ fn corrupt_tv_snapshot_is_ignored_on_boot() {
     let rt = RedDBRuntime::with_options(
         RedDBOptions::persistent(&path).with_layout(StorageLayout::Standard),
     )
-    .expect("runtime reopens persistent after .tv corruption");
+    .expect("");
     let query_lit = vectors[0]
         .iter()
         .map(|v| format!("{v}"))
@@ -177,10 +162,7 @@ fn corrupt_tv_snapshot_is_ignored_on_boot() {
     let hits = rt.exec(&format!(
         "VECTOR SEARCH turbo_corrupt SIMILAR TO [{query_lit}] LIMIT 3"
     ));
-    assert!(
-        !hits.result.records.is_empty(),
-        "boot must succeed and rebuild from extent when .tv is corrupt"
-    );
+    assert!(!hits.result.records.is_empty());
 }
 
 #[test]
@@ -208,7 +190,7 @@ fn stale_snapshot_includes_newer_persisted_vectors_after_restart() {
                 }
                 true
             })
-            .expect("read checkpointed vectors");
+            .expect("");
         std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
         reddb_file::write_turboquant_snapshot(&snapshot, 8, 0x7155_8807_FED4_2913, 0, &vectors)
             .unwrap();

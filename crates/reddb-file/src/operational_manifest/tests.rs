@@ -403,10 +403,7 @@ fn fork_recovery_quarantines_partial_hydration_artifact() {
 
     fork.recover_or_bootstrap(&[]).unwrap();
 
-    assert!(
-        !fork.collection_path_for_test("users").exists(),
-        "shared-by-reference fork recovery must not keep half-hydrated local artifacts"
-    );
+    assert!(!fork.collection_path_for_test("users").exists());
     assert_eq!(read_collection(&parent, "users"), b"complete-parent-copy");
     let forks = parent.list_forks().unwrap();
     assert_eq!(forks.len(), 1);
@@ -473,10 +470,7 @@ fn parent_recovery_retains_dropped_collection_file_referenced_by_live_fork() {
     let completed = parent.recover_or_bootstrap(&[]).unwrap();
 
     assert_eq!(completed, vec!["users".to_string()]);
-    assert!(
-        parent.collection_path_for_test("users").exists(),
-        "live fork source must keep the parent artifact available"
-    );
+    assert!(parent.collection_path_for_test("users").exists());
     let fork = parent.fork_handle("exp");
     fork.hydrate_collection("users").unwrap();
     assert_eq!(read_collection(&fork, "users"), b"as-of-fork");

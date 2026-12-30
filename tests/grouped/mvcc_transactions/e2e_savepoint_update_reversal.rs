@@ -9,7 +9,7 @@ fn rid(rt: &RedDBRuntime, table: &str) -> u64 {
     match result.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(id)) => *id,
         Some(Value::Integer(id)) => *id as u64,
-        other => panic!("expected rid, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -17,7 +17,7 @@ fn label_for(rt: &RedDBRuntime, table: &str, rid: u64) -> String {
     let result = rt.exec(&format!("SELECT label FROM {table} WHERE rid = {rid}"));
     match result.result.records[0].get("label") {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected label, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 

@@ -457,7 +457,7 @@ mod tests {
         let prev = fields.iter().find(|(k, _)| k == COL_PREV_HASH).unwrap();
         match &prev.1 {
             Value::Blob(b) => assert_eq!(&b[..], &[0u8; 32]),
-            _ => panic!("prev_hash must be Blob"),
+            _ => panic!(),
         }
         let height = fields.iter().find(|(k, _)| k == COL_BLOCK_HEIGHT).unwrap();
         assert_eq!(height.1, Value::UnsignedInteger(0));
@@ -503,7 +503,7 @@ mod tests {
         let stored = fields.iter().find(|(k, _)| k == COL_HASH).unwrap();
         match &stored.1 {
             Value::Blob(b) => assert_eq!(&b[..], &hash[..]),
-            _ => panic!("hash must be Blob"),
+            _ => panic!(),
         }
     }
 }

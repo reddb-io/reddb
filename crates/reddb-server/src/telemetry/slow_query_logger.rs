@@ -310,9 +310,9 @@ mod tests {
 
     #[test]
     fn unavailable_log_directory_does_not_panic_or_drop_store_events() {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = tempfile::tempdir().expect("");
         let blocked = directory.path().join("not-a-directory");
-        std::fs::write(&blocked, b"file").expect("unavailable directory fixture");
+        std::fs::write(&blocked, b"file").expect("");
         let logger = SlowQueryLogger::new(SlowQueryOpts {
             log_dir: blocked.join("slow"),
             threshold_ms: 0,
@@ -327,7 +327,7 @@ mod tests {
 
     #[test]
     fn stderr_destination_does_not_create_a_fallback_file() {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = tempfile::tempdir().expect("");
         let fallback = directory.path().join("unused");
         let logger = SlowQueryLogger::for_destination(
             &crate::storage::layout::LogDestination::Stderr,
@@ -336,10 +336,7 @@ mod tests {
             100,
         );
         drop(logger);
-        assert!(
-            !fallback.exists(),
-            "stderr logging created filesystem artifacts"
-        );
+        assert!(!fallback.exists());
     }
 
     fn flush(log: Arc<SlowQueryLogger>) {
@@ -351,7 +348,7 @@ mod tests {
         let body = std::fs::read_to_string(&path).unwrap_or_default();
         body.lines()
             .filter(|l| !l.is_empty())
-            .map(|l| crate::json::from_str::<crate::json::Value>(l).expect("valid JSON"))
+            .map(|l| crate::json::from_str::<crate::json::Value>(l).expect(""))
             .collect()
     }
 
@@ -361,9 +358,9 @@ mod tests {
         let log = logger(&dir, 10, 1);
         let store = super::super::slow_query_store::SlowQueryStore::new(4);
         log.attach_store(Arc::clone(&store));
-        log.record_lazy(QueryKind::Select, 9, || panic!("below threshold"));
+        log.record_lazy(QueryKind::Select, 9, || panic!());
         log.record_lazy(QueryKind::Select, 10, || ("SELECT ?".into(), empty_scope()));
-        log.record_lazy(QueryKind::Select, 11, || panic!("sampled out"));
+        log.record_lazy(QueryKind::Select, 11, || panic!());
         assert_eq!(store.len(), 1);
     }
 
@@ -379,18 +376,14 @@ mod tests {
 
         flush(log);
         let lines = read_log_lines(&dir);
-        assert!(
-            lines.is_empty(),
-            "expected zero writes, got {}",
-            lines.len()
-        );
+        assert!(lines.is_empty());
     }
 
     #[test]
     fn below_threshold_fast_path_does_not_wait_for_writer() {
         let dir = tmp_dir();
         let log = logger(&dir, 1000, 100);
-        let writer_guard = log.writer.lock().expect("writer lock");
+        let writer_guard = log.writer.lock().expect("");
         let worker_log = Arc::clone(&log);
         let (done_tx, done_rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
@@ -403,11 +396,8 @@ mod tests {
 
         let completed_without_writer = done_rx.recv_timeout(Duration::from_secs(1)).is_ok();
         drop(writer_guard);
-        worker.join().expect("below-threshold worker");
-        assert!(
-            completed_without_writer,
-            "below-threshold calls waited for the slow-query writer"
-        );
+        worker.join().expect("");
+        assert!(completed_without_writer);
     }
 
     #[test]
@@ -420,7 +410,7 @@ mod tests {
         flush(log);
 
         let lines = read_log_lines(&dir);
-        assert_eq!(lines.len(), 1, "expected 1 line");
+        assert_eq!(lines.len(), 1);
         let v = &lines[0];
         assert_eq!(v.get("kind").and_then(|x| x.as_str()), Some("select"));
         assert_eq!(v.get("duration_ms").and_then(|x| x.as_i64()), Some(100));
@@ -445,12 +435,12 @@ mod tests {
         let lines = read_log_lines(&dir);
         assert_eq!(lines.len(), 1);
         let v = &lines[0];
-        assert!(v.get("ts_ms").is_some(), "missing ts_ms");
-        assert!(v.get("kind").is_some(), "missing kind");
-        assert!(v.get("duration_ms").is_some(), "missing duration_ms");
-        assert!(v.get("sql").is_some(), "missing sql");
-        assert!(v.get("tenant").is_some(), "missing tenant");
-        assert!(v.get("identity").is_some(), "missing identity");
+        assert!(v.get("ts_ms").is_some());
+        assert!(v.get("kind").is_some());
+        assert!(v.get("duration_ms").is_some());
+        assert!(v.get("sql").is_some());
+        assert!(v.get("tenant").is_some());
+        assert!(v.get("identity").is_some());
     }
 
     #[test]
@@ -484,10 +474,7 @@ mod tests {
 
         let lines = read_log_lines(&dir);
         let emitted = lines.len() as u64;
-        assert!(
-            emitted >= 800 && emitted <= 1200,
-            "sample_pct=10 over {calls} calls emitted {emitted} (expected 800..=1200)"
-        );
+        assert!(emitted >= 800 && emitted <= 1200, "{calls} {emitted}");
     }
 
     #[test]
@@ -514,15 +501,12 @@ mod tests {
             let line = body
                 .lines()
                 .find(|l| !l.is_empty())
-                .unwrap_or_else(|| panic!("{label}: no line emitted"));
-            assert!(
-                !line.contains('\n'),
-                "{label}: embedded newline in JSONL row"
-            );
-            let v: crate::json::Value = crate::json::from_str(line)
-                .unwrap_or_else(|e| panic!("{label}: not valid JSON: {e}\n{line:?}"));
+                .unwrap_or_else(|| panic!("{label}"));
+            assert!(!line.contains('\n'));
+            let v: crate::json::Value =
+                crate::json::from_str(line).unwrap_or_else(|e| panic!("{label} {e} {line:?}"));
             let recovered = v.get("sql").and_then(|x| x.as_str()).unwrap_or("");
-            assert_eq!(recovered, *sql, "{label}: SQL round-trip mismatch");
+            assert_eq!(recovered, *sql);
         }
     }
 
@@ -534,7 +518,7 @@ mod tests {
         log.record(QueryKind::Select, 50, "SELECT 1".into(), &scope);
         flush(log);
         let lines = read_log_lines(&dir);
-        assert_eq!(lines.len(), 1, "duration == threshold should emit");
+        assert_eq!(lines.len(), 1);
     }
 
     #[test]
@@ -546,6 +530,6 @@ mod tests {
         log.record(QueryKind::Select, 49, "SELECT 1".into(), &scope);
         flush(log);
         let lines = read_log_lines(&dir);
-        assert!(lines.is_empty(), "duration < threshold must not emit");
+        assert!(lines.is_empty());
     }
 }

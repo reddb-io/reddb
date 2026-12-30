@@ -538,6 +538,6 @@ async fn ask_embedding_retry_checks_cancellation_before_dispatch() {
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
-    assert!(error.message.contains("query_cancelled"), "{error}");
+    assert!(error.message.contains("query_cancelled"));
     assert_eq!(error.attempt_count, 2);
 }

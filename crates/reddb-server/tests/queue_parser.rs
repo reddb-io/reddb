@@ -102,7 +102,7 @@ use reddb_server::storage::queue::QueueMode;
 
 fn parse_query(input: &str) -> QueryExpr {
     parser::parse(input)
-        .unwrap_or_else(|e| panic!("expected ok for {input:?}, got error: {e}"))
+        .unwrap_or_else(|e| panic!("{input:?} {e}"))
         .query
 }
 
@@ -118,7 +118,7 @@ fn create_queue_with_max_size_and_priority_parses() {
             assert_eq!(cq.max_attempts, 3);
             assert!(cq.dlq.is_none());
         }
-        other => panic!("expected CreateQueue, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -130,7 +130,7 @@ fn create_and_alter_queue_mode_parse() {
             assert_eq!(cq.name, "tasks");
             assert_eq!(cq.mode, QueueMode::Fanout);
         }
-        other => panic!("expected CreateQueue, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 
     let q = parse_query("ALTER QUEUE tasks SET MODE WORK");
@@ -139,7 +139,7 @@ fn create_and_alter_queue_mode_parse() {
             assert_eq!(aq.name, "tasks");
             assert_eq!(aq.mode, Some(QueueMode::Work));
         }
-        other => panic!("expected AlterQueue, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -152,7 +152,7 @@ fn create_queue_with_dlq_and_max_attempts_parses() {
             assert_eq!(cq.dlq.as_deref(), Some("failed"));
             assert_eq!(cq.max_attempts, 5);
         }
-        other => panic!("expected CreateQueue, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -165,7 +165,7 @@ fn create_queue_with_lock_deadline_and_in_flight_cap_parses() {
             assert_eq!(cq.lock_deadline_ms, 45_000);
             assert_eq!(cq.in_flight_cap_per_group, 250);
         }
-        other => panic!("expected CreateQueue, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -186,7 +186,7 @@ fn create_queue_defaults_for_policy_clauses() {
             );
             assert!(cq.dlq.is_none());
         }
-        other => panic!("expected CreateQueue, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -200,7 +200,7 @@ fn alter_queue_set_max_attempts_parses() {
             assert!(aq.mode.is_none());
             assert!(aq.lock_deadline_ms.is_none());
         }
-        other => panic!("expected AlterQueue, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -211,7 +211,7 @@ fn alter_queue_set_lock_deadline_parses() {
         QueryExpr::AlterQueue(aq) => {
             assert_eq!(aq.lock_deadline_ms, Some(60_000));
         }
-        other => panic!("expected AlterQueue, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -222,7 +222,7 @@ fn alter_queue_set_in_flight_cap_parses() {
         QueryExpr::AlterQueue(aq) => {
             assert_eq!(aq.in_flight_cap_per_group, Some(42));
         }
-        other => panic!("expected AlterQueue, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -233,7 +233,7 @@ fn alter_queue_set_dlq_parses() {
         QueryExpr::AlterQueue(aq) => {
             assert_eq!(aq.dlq.as_deref(), Some("failed"));
         }
-        other => panic!("expected AlterQueue, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -242,10 +242,10 @@ fn create_queue_if_not_exists_sets_flag() {
     let q = parse_query("CREATE QUEUE IF NOT EXISTS tasks");
     match q {
         QueryExpr::CreateQueue(cq) => {
-            assert!(cq.if_not_exists, "IF NOT EXISTS flag must be set");
+            assert!(cq.if_not_exists);
             assert_eq!(cq.name, "tasks");
         }
-        other => panic!("expected CreateQueue, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -263,7 +263,7 @@ fn queue_push_string_payload_parses() {
             assert_eq!(side, QueueSide::Right);
             assert_eq!(priority, None);
         }
-        other => panic!("expected QueueCommand::Push, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -274,7 +274,7 @@ fn queue_push_with_priority_modifier_parses() {
         QueryExpr::QueueCommand(QueueCommand::Push { priority, .. }) => {
             assert_eq!(priority, Some(7));
         }
-        other => panic!("expected QueueCommand::Push, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -287,7 +287,7 @@ fn queue_pop_with_count_parses() {
             assert_eq!(count, 5);
             assert_eq!(side, QueueSide::Left);
         }
-        other => panic!("expected QueueCommand::Pop, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -297,13 +297,13 @@ fn queue_lpush_rpop_aliases_set_side() {
         QueryExpr::QueueCommand(QueueCommand::Push { side, .. }) => {
             assert_eq!(side, QueueSide::Left);
         }
-        other => panic!("expected Push, got {other:?}"),
+        other => panic!("{other:?}"),
     }
     match parse_query("QUEUE RPOP tasks") {
         QueryExpr::QueueCommand(QueueCommand::Pop { side, .. }) => {
             assert_eq!(side, QueueSide::Right);
         }
-        other => panic!("expected Pop, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -315,7 +315,7 @@ fn queue_group_create_parses() {
             assert_eq!(queue, "tasks");
             assert_eq!(group, "workers");
         }
-        other => panic!("expected GroupCreate, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -334,7 +334,7 @@ fn queue_claim_full_shape_parses() {
             assert_eq!(consumer, "worker2");
             assert_eq!(min_idle_ms, 60_000);
         }
-        other => panic!("expected Claim, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -346,7 +346,7 @@ fn queue_extend_delivery_lease_parses() {
             assert_eq!(queue, "tasks");
             assert_eq!(delivery_id, "opaque-delivery");
         }
-        other => panic!("expected Extend, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -356,8 +356,8 @@ fn drop_queue_if_exists_parses() {
     match q {
         QueryExpr::DropQueue(dq) => {
             assert_eq!(dq.name, "tasks");
-            assert!(dq.if_exists, "IF EXISTS flag must propagate");
+            assert!(dq.if_exists);
         }
-        other => panic!("expected DropQueue, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }

@@ -962,8 +962,8 @@ mod tests {
         let mut peers = Vec::with_capacity(specs.len());
         let mut domains = BTreeMap::new();
         for (idx, (id, spec)) in specs.iter().enumerate() {
-            let fd = FailureDomainMap::parse_member_spec(spec).expect("valid spec");
-            let port = 57_000 + u16::try_from(idx).expect("port offset");
+            let fd = FailureDomainMap::parse_member_spec(spec).expect("");
+            let port = 57_000 + u16::try_from(idx).expect("");
             peers.push(
                 ClusterPeerInfo::data(*id, format!("http://127.0.0.1:{port}"), "", "")
                     .with_failure_domains(fd.as_map().clone()),
@@ -984,7 +984,7 @@ mod tests {
             cfg = cfg.with_spread_key(level);
         }
         let sup = SupervisorNode::new_data(
-            RedDBRuntime::in_memory().expect("in-memory runtime"),
+            RedDBRuntime::in_memory().expect(""),
             SupervisorConfig::from_failover_profile(
                 specs[0].0,
                 "http://127.0.0.1:57000",
@@ -1009,7 +1009,7 @@ mod tests {
             3,
         );
         let range = RangeOwnership::establish(
-            CollectionId::new("orders").expect("coll"),
+            CollectionId::new("orders").expect(""),
             RangeId::new(1),
             ShardKeyMode::Hash,
             RangeBounds::full(),
@@ -1017,11 +1017,7 @@ mod tests {
             ["node-2", "node-3"].map(node_identity_for_id),
             PlacementMetadata::with_replication_factor(3),
         );
-        coord
-            .catalog
-            .write()
-            .apply_update(range.clone())
-            .expect("place");
+        coord.catalog.write().apply_update(range.clone()).expect("");
         coord.draining_peers.write().insert("node-3".to_owned());
         let replacement = coord.select_evacuation_replacement(&range, "node-3", false);
         assert_eq!(replacement.as_deref(), Some("node-5"));
@@ -1044,7 +1040,7 @@ mod tests {
             3,
         );
         let range = RangeOwnership::establish(
-            CollectionId::new("orders").expect("coll"),
+            CollectionId::new("orders").expect(""),
             RangeId::new(1),
             ShardKeyMode::Hash,
             RangeBounds::full(),
@@ -1052,20 +1048,20 @@ mod tests {
             ["node-1", "node-2"].map(node_identity_for_id),
             PlacementMetadata::with_replication_factor(3),
         );
-        coord.catalog.write().apply_update(range).expect("place");
+        coord.catalog.write().apply_update(range).expect("");
         let begin_payload = serde_json::to_vec(&ClusterCatalogEvent::BeginDrainMember {
             node_id: "node-3".to_owned(),
         })
-        .expect("serialize");
+        .expect("");
         let err = coord
             .guard_placement_proposal(&begin_payload)
             .await
             .expect_err("3-node RF=3 drain must fail closed");
-        assert!(err.contains("below required RF 3"), "unexpected err: {err}");
+        assert!(err.contains("below required RF 3"));
         let peer4 = ClusterPeerInfo::data("node-4", "http://127.0.0.1:57004", "", "")
             .with_failure_domains(
                 FailureDomainMap::parse_member_spec("zone=z2,host=h4,disk=d4")
-                    .expect("fd4")
+                    .expect("")
                     .into_map(),
             );
         coord.apply_catalog_event(ClusterCatalogEvent::JoinMember { peer: peer4 });
@@ -1073,34 +1069,28 @@ mod tests {
             .guard_placement_proposal(&begin_payload)
             .await
             .expect_err("wrong-zone replacement must still reject drain");
-        assert!(
-            err.contains("distinct \"zone\" domains"),
-            "unexpected err: {err}"
-        );
+        assert!(err.contains("distinct \"zone\" domains"));
         let peer5 = ClusterPeerInfo::data("node-5", "http://127.0.0.1:57005", "", "")
             .with_failure_domains(
                 FailureDomainMap::parse_member_spec("zone=z3,host=h5,disk=d5")
-                    .expect("fd5")
+                    .expect("")
                     .into_map(),
             );
         coord.apply_catalog_event(ClusterCatalogEvent::JoinMember { peer: peer5 });
         assert!(coord
             .guard_placement_proposal(&begin_payload)
             .await
-            .expect("valid drain guard")
+            .expect("")
             .is_some());
         let remove_payload = serde_json::to_vec(&ClusterCatalogEvent::RemoveMember {
             node_id: "node-3".to_owned(),
         })
-        .expect("serialize");
+        .expect("");
         let err = coord
             .guard_placement_proposal(&remove_payload)
             .await
             .expect_err("non-draining removal must fail closed");
-        assert!(
-            err.contains("must be marked draining"),
-            "unexpected err: {err}"
-        );
+        assert!(err.contains("must be marked draining"));
         coord.apply_catalog_event(ClusterCatalogEvent::BeginDrainMember {
             node_id: "node-3".to_owned(),
         });
@@ -1108,7 +1098,7 @@ mod tests {
             .guard_placement_proposal(&remove_payload)
             .await
             .expect_err("removal with owned range must fail closed");
-        assert!(err.contains("still owns"), "unexpected err: {err}");
+        assert!(err.contains("still owns"));
         let force_blank = serde_json::to_vec(&ClusterCatalogEvent::ForceRemoveMember {
             node_id: "node-3".to_owned(),
             operator: "ops:admin".to_owned(),
@@ -1116,14 +1106,11 @@ mod tests {
             promoted_ranges: Vec::new(),
             replica_drops: Vec::new(),
         })
-        .expect("serialize");
+        .expect("");
         let err = coord
             .guard_placement_proposal(&force_blank)
             .await
             .expect_err("blank force reason must fail closed");
-        assert!(
-            err.contains("explicit operator reason"),
-            "unexpected err: {err}"
-        );
+        assert!(err.contains("explicit operator reason"));
     }
 }

@@ -12,16 +12,8 @@ fn select_acquires_intent_shared_locks() {
     let before = rt.lock_manager().stats();
     let _ = rt.execute_query("SELECT * FROM orders").unwrap();
     let after = rt.lock_manager().stats();
-    assert!(
-        after.requests >= before.requests + 2,
-        "expected ≥ 2 lock requests, got delta = {}",
-        after.requests - before.requests,
-    );
-    assert!(
-        after.granted >= before.granted + 2,
-        "expected ≥ 2 granted, got delta = {}",
-        after.granted - before.granted,
-    );
+    assert!(after.requests >= before.requests + 2);
+    assert!(after.granted >= before.granted + 2);
 }
 
 #[test]
@@ -34,10 +26,7 @@ fn disabling_concurrency_locking_skips_acquires() {
     let _ = rt.execute_query("SELECT * FROM t").unwrap();
     let after = rt.lock_manager().stats();
 
-    assert_eq!(
-        after.requests, before.requests,
-        "lock requests should not increase when locking disabled",
-    );
+    assert_eq!(after.requests, before.requests);
 }
 
 #[test]

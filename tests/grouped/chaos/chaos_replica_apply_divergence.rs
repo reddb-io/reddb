@@ -37,9 +37,9 @@ fn replica_applier_fails_closed_on_lsn_collision_diff_payload() {
             lsn, expected, got, ..
         } => {
             assert_eq!(lsn, 7);
-            assert_ne!(expected, got, "hashes must differ");
+            assert_ne!(expected, got);
         }
-        other => panic!("expected Divergence, got {other:?}"),
+        other => panic!("{other:?}"),
     }
     assert_eq!(
         applier

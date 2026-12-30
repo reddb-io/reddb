@@ -43,7 +43,7 @@ fn e2e_multimodel_sql_fixture_persistent_reopen() {
     let rt = checkpoint_and_reopen(&path, rt);
     let after = logical_snapshot(&rt);
 
-    assert_eq!(after, before, "logical snapshot should survive reopen");
+    assert_eq!(after, before);
     assert_end_to_end_query_behavior(&rt);
 }
 
@@ -60,6 +60,6 @@ fn e2e_multimodel_api_fixture_persistent_reopen() {
     let rt = checkpoint_and_reopen(&path, rt);
     let after = logical_snapshot(&rt);
 
-    assert_eq!(after, before, "logical snapshot should survive reopen");
+    assert_eq!(after, before);
     assert_end_to_end_query_behavior(&rt);
 }

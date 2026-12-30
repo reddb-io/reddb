@@ -1856,7 +1856,7 @@ mod tests {
     fn parse_table(sql: &str) -> TableQuery {
         let parsed = crate::parser::parse(sql).unwrap().query;
         let QueryExpr::Table(table) = parsed else {
-            panic!("expected table query");
+            panic!();
         };
         table
     }
@@ -1889,7 +1889,7 @@ mod tests {
             "SELECT value FROM a UNION ALL SELECT value FROM b LATEST ON timestamp PARTITION BY metric",
             "SELECT value FROM a LATEST ON timestamp PARTITION BY metric UNION ALL SELECT value FROM b",
         ] {
-            assert!(crate::parser::parse(sql).is_err(), "{sql}");
+            assert!(crate::parser::parse(sql).is_err());
         }
     }
 
@@ -1913,7 +1913,7 @@ mod tests {
             "SELECT USER",
             "SELECT user, CURRENT_ROLE",
         ] {
-            assert!(!reads_a_field(sql), "{sql}");
+            assert!(!reads_a_field(sql));
         }
         for sql in [
             "SELECT CURRENT_USER FROM t",
@@ -1927,7 +1927,7 @@ mod tests {
             "SELECT user LIMIT 10",
             "SELECT COUNT(user)",
         ] {
-            assert!(reads_a_field(sql), "{sql}");
+            assert!(reads_a_field(sql));
         }
         for sql in [
             "SELECT * FROM (SELECT user) AS s",
@@ -1935,17 +1935,17 @@ mod tests {
             "SELECT user EXCEPT SELECT user INTERSECT SELECT user",
         ] {
             let parsed = format!("{:?}", crate::parser::parse(sql).expect(sql).query);
-            assert!(!parsed.contains("CURRENT_USER"), "{sql}: {parsed}");
+            assert!(!parsed.contains("CURRENT_USER"));
         }
         let table = parse_table("SELECT user");
         let [SelectItem::Expr { expr, alias }] = table.select_items.as_slice() else {
-            panic!("one expression");
+            panic!();
         };
         assert_eq!(alias.as_deref(), Some("user"));
         assert!(matches!(expr, Expr::FunctionCall { name, .. } if name == "CURRENT_USER"));
         assert_eq!(
             table.columns,
-            [select_item_to_projection(&table.select_items[0]).expect("projection")]
+            [select_item_to_projection(&table.select_items[0]).expect("")]
         );
     }
 
@@ -2015,7 +2015,7 @@ mod tests {
             "CAST",
             "CASE",
         ] {
-            assert!(is_scalar_function(name), "{name}");
+            assert!(is_scalar_function(name));
         }
         assert!(!is_scalar_function("NOT_A_FUNCTION"));
 
@@ -2038,7 +2038,7 @@ mod tests {
             "HISTOGRAM_STATE",
             "HISTOGRAM_MERGE",
         ] {
-            assert!(is_aggregate_function(name), "{name}");
+            assert!(is_aggregate_function(name));
         }
         assert!(!is_aggregate_function("LOWER"));
 
@@ -2079,7 +2079,7 @@ mod tests {
             "day",
             "days",
         ] {
-            assert!(is_duration_unit(unit), "{unit}");
+            assert!(is_duration_unit(unit));
         }
         assert!(!is_duration_unit("fortnight"));
     }
@@ -2298,7 +2298,7 @@ mod tests {
                 .iter()
                 .map(|order| {
                     let FieldRef::TableColumn { table, column } = &order.field else {
-                        panic!("expected table field");
+                        panic!();
                     };
                     (table.as_str(), column.as_str())
                 })
@@ -2406,11 +2406,11 @@ mod tests {
             operator, right, ..
         }) = query.source
         else {
-            panic!("expected SQL set operation");
+            panic!();
         };
         assert_eq!(operator, SqlSetOperator::Union { all: false });
         let QueryExpr::Table(right) = right.as_ref() else {
-            panic!("expected the right SELECT operand");
+            panic!();
         };
         assert!(matches!(
             right.source,
@@ -2481,7 +2481,7 @@ mod tests {
             .unwrap()
             .query;
         let QueryExpr::Table(table) = parsed else {
-            panic!("expected table query");
+            panic!();
         };
         assert_eq!(table.table, "__subq_u");
         assert_eq!(table.alias.as_deref(), Some("u"));
@@ -2492,7 +2492,7 @@ mod tests {
             .unwrap()
             .query;
         let QueryExpr::Table(table) = parsed else {
-            panic!("expected table query");
+            panic!();
         };
         assert_eq!(table.table, "__subq_u");
         assert_eq!(table.alias.as_deref(), Some("u"));
@@ -2516,7 +2516,7 @@ mod tests {
                 assert_eq!(args, &vec!["g".to_string()]);
                 assert!(named_args.is_empty());
             }
-            other => panic!("expected louvain TVF source, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         let table = parse_table("SELECT * FROM louvain(g, resolution => 0.5)");
         match table.source {
@@ -2531,14 +2531,14 @@ mod tests {
                 assert_eq!(named_args[0].0, "resolution");
                 assert!((named_args[0].1 - 0.5).abs() < f64::EPSILON);
             }
-            other => panic!("expected louvain TVF source, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         let table = parse_table("SELECT * FROM louvain(g, resolution => 2)");
         match table.source {
             Some(TableSource::Function { ref named_args, .. }) => {
                 assert!((named_args[0].1 - 2.0).abs() < f64::EPSILON);
             }
-            other => panic!("expected louvain TVF source, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -2559,7 +2559,7 @@ mod tests {
                 assert!(matches!(**nodes, QueryExpr::Table(_)));
                 assert!(matches!(**edges, QueryExpr::Table(_)));
             }
-            other => panic!("expected inline graph TVF source, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -2579,7 +2579,7 @@ mod tests {
                 assert_eq!(named_args[0].0, "resolution");
                 assert!((named_args[0].1 - 0.5).abs() < f64::EPSILON);
             }
-            other => panic!("expected inline graph TVF source, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -2623,7 +2623,7 @@ mod tests {
                 assert_eq!(named_args[1].0, "dst");
                 assert!((named_args[1].1 - 4.0).abs() < f64::EPSILON);
             }
-            other => panic!("expected shortest_path TVF source, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         let table =
             parse_table("SELECT * FROM shortest_path(g, src => 1, dst => 4, max_hops => 3)");
@@ -2633,7 +2633,7 @@ mod tests {
                 assert_eq!(named_args[2].0, "max_hops");
                 assert!((named_args[2].1 - 3.0).abs() < f64::EPSILON);
             }
-            other => panic!("expected shortest_path TVF source, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -2651,7 +2651,7 @@ mod tests {
                     assert_eq!(args, &vec!["g".to_string()]);
                     assert!(named_args.is_empty());
                 }
-                other => panic!("expected {name} TVF source, got {other:?}"),
+                other => panic!("{name} {other:?}"),
             }
         }
         let table =
@@ -2664,7 +2664,7 @@ mod tests {
                 assert_eq!(named_args[1].0, "tolerance");
                 assert!((named_args[1].1 - 0.0001).abs() < f64::EPSILON);
             }
-            other => panic!("expected eigenvector TVF source, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         let table =
             parse_table("SELECT * FROM pagerank(g, damping => 0.85, max_iterations => 100)");
@@ -2681,7 +2681,7 @@ mod tests {
                 assert_eq!(named_args[1].0, "max_iterations");
                 assert!((named_args[1].1 - 100.0).abs() < f64::EPSILON);
             }
-            other => panic!("expected pagerank TVF source, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -2697,7 +2697,7 @@ mod tests {
         let q = parse_table(
             "SELECT user_id, ts FROM events SESSIONIZE BY user_id GAP 30 m ORDER BY ts",
         );
-        let s = q.sessionize.expect("sessionize present");
+        let s = q.sessionize.expect("");
         assert_eq!(s.actor_col.as_deref(), Some("user_id"));
         assert_eq!(s.gap_ms, Some(30 * 60_000));
         assert_eq!(s.order_col.as_deref(), Some("ts"));
@@ -2706,7 +2706,7 @@ mod tests {
     #[test]
     fn test_parse_sessionize_omits_optional_order_by() {
         let q = parse_table("SELECT * FROM events SESSIONIZE BY user_id GAP 5 s");
-        let s = q.sessionize.expect("sessionize present");
+        let s = q.sessionize.expect("");
         assert_eq!(s.actor_col.as_deref(), Some("user_id"));
         assert_eq!(s.gap_ms, Some(5_000));
         assert!(s.order_col.is_none());
@@ -2715,7 +2715,7 @@ mod tests {
     #[test]
     fn test_parse_sessionize_bare_defers_to_descriptor() {
         let q = parse_table("SELECT * FROM events SESSIONIZE");
-        let s = q.sessionize.expect("sessionize present");
+        let s = q.sessionize.expect("");
         assert!(s.actor_col.is_none());
         assert!(s.gap_ms.is_none());
         assert!(s.order_col.is_none());
@@ -2728,10 +2728,10 @@ mod tests {
              SESSIONIZE BY user_id GAP 1 m \
              WHERE user_id = 'u1' LIMIT 10",
         );
-        let s = q.sessionize.expect("sessionize present");
+        let s = q.sessionize.expect("");
         assert_eq!(s.actor_col.as_deref(), Some("user_id"));
         assert_eq!(s.gap_ms, Some(60_000));
-        assert!(q.where_expr.is_some(), "WHERE still parsed");
+        assert!(q.where_expr.is_some());
         assert_eq!(q.limit, Some(10));
     }
 
@@ -2747,7 +2747,7 @@ mod tests {
             "SELECT id, user_id, ts, session_id FROM events \
              SESSIONIZE BY user_id GAP 30 s ORDER BY ts",
         );
-        let s = q.sessionize.expect("sessionize present");
+        let s = q.sessionize.expect("");
         assert_eq!(s.actor_col.as_deref(), Some("user_id"));
         assert_eq!(s.gap_ms, Some(30_000));
     }

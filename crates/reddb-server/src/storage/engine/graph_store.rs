@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use super::page::{Page, PageType, PAGE_SIZE};
 
@@ -758,7 +757,7 @@ mod tests {
         let id = store
             .registry
             .lookup(label_registry::Namespace::Node, "host")
-            .expect("legacy enum name should be interned");
+            .expect("");
         let fetched = store.get_node("h1").unwrap();
         assert_eq!(fetched.label_id, id);
         assert_eq!(fetched.node_type, "host");
@@ -769,13 +768,13 @@ mod tests {
         use crate::{RedDBOptions, RedDBRuntime};
         use reddb_types::Value;
 
-        let dir = tempfile::tempdir().expect("fixture");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("custom.rdb");
         let open = || {
             let runtime = RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
             )
-            .expect("open graph");
+            .expect("");
             runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
             runtime
         };
@@ -786,7 +785,7 @@ mod tests {
                      RETURN n.label AS who, n.type AS kind, m.node_type AS peer",
                 )
                 .result;
-            assert_eq!(result.len(), 1, "expected only the person as source");
+            assert_eq!(result.len(), 1);
             let row = &result.records[0];
             assert_eq!(row.get("who"), Some(&Value::text("alice")));
             assert_eq!(row.get("kind"), Some(&Value::text("person")));
@@ -803,7 +802,7 @@ mod tests {
             rt.exec(sql);
         }
         check(&rt);
-        rt.checkpoint().expect("checkpoint");
+        rt.checkpoint().expect("");
         drop(rt);
         check(&open());
     }
@@ -819,53 +818,46 @@ mod tests {
                 1,
             ),
         ] {
-            let id = store.intern_node_label(category).expect("intern category");
+            let id = store.intern_node_label(category).expect("");
             assert_eq!(id.as_u32(), expected_id);
-            store
-                .add_node_with_label("a", "Alice", category)
-                .expect("node");
+            store.add_node_with_label("a", "Alice", category).expect("");
             let check = |graph: &GraphStore| {
-                let by_id = graph.get_node("a").expect("point read");
+                let by_id = graph.get_node("a").expect("");
                 assert_eq!(by_id.label_id, id);
                 assert_eq!(by_id.label, "Alice");
                 assert_eq!(by_id.node_type, category);
-                assert_eq!(graph.iter_nodes().next().expect("scan").node_type, category);
+                assert_eq!(graph.iter_nodes().next().expect("").node_type, category);
                 assert_eq!(graph.nodes_with_category(category)[0].node_type, category);
                 assert_eq!(graph.nodes_by_label("Alice")[0].node_type, category);
                 assert_eq!(graph.stats().nodes_by_label.get(category), Some(&1));
             };
             check(&store);
-            check(&GraphStore::deserialize(&store.serialize()).expect("restore registry"));
+            check(&GraphStore::deserialize(&store.serialize()).expect(""));
         }
     }
 
     #[test]
     fn b177_unresolved_and_edge_ids_keep_placeholders_on_reopen() {
         let store = GraphStore::new();
-        store
-            .add_node_with_label("a", "Alice", "person")
-            .expect("node");
+        store.add_node_with_label("a", "Alice", "person").expect("");
         let mut frame =
-            reddb_file::decode_graph_store_frame(&store.serialize(), PAGE_SIZE).expect("v2 frame");
+            reddb_file::decode_graph_store_frame(&store.serialize(), PAGE_SIZE).expect("");
         let registry = LabelRegistry::with_legacy_seed();
         for edge in [false, true] {
             if edge {
-                let id = registry.intern(Namespace::Edge, "calls").expect("edge");
+                let id = registry.intern(Namespace::Edge, "calls").expect("");
                 assert_eq!(id.as_u32(), FIRST_USER_LABEL_ID);
             }
-            frame.registry_bytes = Some(registry.encode().expect("registry"));
-            let bytes = reddb_file::encode_graph_store_frame(&frame).expect("frame");
-            let restored = GraphStore::deserialize(&bytes).expect("reopen");
+            frame.registry_bytes = Some(registry.encode().expect(""));
+            let bytes = reddb_file::encode_graph_store_frame(&frame).expect("");
+            let restored = GraphStore::deserialize(&bytes).expect("");
             let expected = format!("label_{FIRST_USER_LABEL_ID}");
-            let node = restored.get_node("a").expect("point read");
+            let node = restored.get_node("a").expect("");
             assert_eq!(node.node_type, expected);
-            assert_eq!(
-                restored.iter_nodes().next().expect("scan").node_type,
-                expected
-            );
+            assert_eq!(restored.iter_nodes().next().expect("").node_type, expected);
             assert_eq!(
                 StoredNode::decode(&node.encode(), 0, 0)
-                    .expect("raw record")
+                    .expect("")
                     .node_type,
                 expected
             );
@@ -887,18 +879,16 @@ mod tests {
             "certificate",
         ];
         for name in names {
-            store
-                .add_node_with_label(name, "display", name)
-                .expect("reserved node");
+            store.add_node_with_label(name, "display", name).expect("");
         }
-        let restored = GraphStore::deserialize(&store.serialize()).expect("reopen");
+        let restored = GraphStore::deserialize(&store.serialize()).expect("");
         for (disc, name) in (0u8..).zip(names) {
-            let node = restored.get_node(name).expect("reserved category");
+            let node = restored.get_node(name).expect("");
             assert_eq!(node.label_id, LabelRegistry::legacy_node_label_id(disc));
             assert_eq!(node.node_type, name);
             assert_eq!(
                 StoredNode::decode(&node.encode(), 0, 0)
-                    .expect("raw record")
+                    .expect("")
                     .node_type,
                 name
             );
@@ -975,7 +965,7 @@ mod tests {
         })
         .unwrap();
 
-        let store = GraphStore::deserialize(&bytes).expect("v1 blob deserializes");
+        let store = GraphStore::deserialize(&bytes).expect("");
         let node = store.get_node("n1").unwrap();
         assert_eq!(node.node_type, "host");
         assert_eq!(node.label_id, LabelId::new(1));
@@ -991,8 +981,8 @@ mod tests {
         bytes[4..8].copy_from_slice(&999u32.to_le_bytes());
         match GraphStore::deserialize(&bytes) {
             Err(GraphStoreError::InvalidData(msg)) => assert!(msg.contains("unsupported")),
-            Err(other) => panic!("unexpected error: {:?}", other),
-            Ok(_) => panic!("expected error for unknown version"),
+            Err(other) => panic!("{:?}", other),
+            Ok(_) => panic!(),
         }
     }
 }

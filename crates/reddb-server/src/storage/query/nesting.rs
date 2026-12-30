@@ -347,7 +347,7 @@ mod tests {
             .query
         {
             QueryExpr::CreateView(view) => view,
-            other => panic!("not a view: {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -366,10 +366,7 @@ mod tests {
             let error = check_versions(&query)
                 .and_then(|()| check_views(&query.query, &views))
                 .err();
-            assert!(
-                error.iter().all(|e| e.contains("AS OF works only")),
-                "{sql}: {error:?}"
-            );
+            assert!(error.iter().all(|e| e.contains("AS OF works only")));
             error.is_some()
         };
         for sql in [
@@ -388,7 +385,7 @@ mod tests {
             "SELECT id FROM old",
             "DELETE FROM t WHERE id IN (SELECT id FROM old)",
         ] {
-            assert!(refused(sql), "{sql}");
+            assert!(refused(sql));
         }
         for sql in [
             "SELECT id FROM t AS OF TAG 'v1'",
@@ -398,7 +395,7 @@ mod tests {
             "EXPLAIN SELECT id FROM t AS OF TAG 'v1'",
             "SELECT id FROM now",
         ] {
-            assert!(!refused(sql), "{sql}");
+            assert!(!refused(sql));
         }
         assert!(check_new_view(&view("w", "SELECT id FROM t AS OF TAG 'v1'"), &views).is_err());
     }
@@ -436,7 +433,7 @@ mod tests {
             check(&format!("SELECT * FROM v{last}"), &views)
                 .unwrap_or_else(|error| panic!("{body}: {error}"));
             let error = check(&format!("SELECT * FROM v{}", last + 1), &views).expect_err(body);
-            assert!(error.contains("nests more than 32 levels"), "{error}");
+            assert!(error.contains("nests more than 32 levels"));
         }
     }
 
@@ -454,7 +451,7 @@ mod tests {
         let below = format!("SELECT * FROM v{}", MAX_NESTED_LEVELS - 1);
         assert!(check_new_view(&view("w", &below), &views).is_ok());
         let error = check_new_view(&view("w", "SELECT * FROM v32"), &views).expect_err("too deep");
-        assert!(error.contains("nests more than 32 levels"), "{error}");
+        assert!(error.contains("nests more than 32 levels"));
     }
 
     #[test]
@@ -472,14 +469,14 @@ mod tests {
         ] {
             let one = views(&[("a", &body.replace("{p}", "a"))]);
             let error = check("SELECT * FROM a", &one).expect_err(body);
-            assert_eq!(error, "view `a` reads itself (a -> a)", "{body}");
+            assert_eq!(error, "view `a` reads itself (a -> a)");
 
             let two = views(&[
                 ("a", &body.replace("{p}", "b")),
                 ("b", &body.replace("{p}", "a")),
             ]);
             let error = check("SELECT * FROM a", &two).expect_err(body);
-            assert_eq!(error, "view `a` reads itself (a -> b -> a)", "{body}");
+            assert_eq!(error, "view `a` reads itself (a -> b -> a)");
         }
     }
 
@@ -488,7 +485,7 @@ mod tests {
         let existing = views(&[("a", "SELECT * FROM t"), ("b", "SELECT * FROM a")]);
         for body in ["SELECT * FROM a", "SELECT * FROM b"] {
             let error = check_new_view(&view("a", body), &existing).expect_err(body);
-            assert!(error.contains("view `a` reads itself"), "{error}");
+            assert!(error.contains("view `a` reads itself"));
         }
         assert!(check_new_view(&view("a", "SELECT * FROM u"), &existing).is_ok());
     }
@@ -521,7 +518,7 @@ mod tests {
             "DELETE FROM t USING a WHERE t.id = a.id",
             "EXPLAIN SELECT * FROM a",
         ] {
-            assert!(check(sql, &cycle).is_err(), "{sql}");
+            assert!(check(sql, &cycle).is_err());
         }
         assert!(check("INSERT INTO a (id) VALUES (1)", &cycle).is_ok());
     }
@@ -532,7 +529,7 @@ mod tests {
         let views = chain(MAX_NESTED_LEVELS, body);
         assert!(check("SELECT * FROM v11", &views).is_ok());
         let error = check("SELECT * FROM v32", &views).expect_err("4 billion tables");
-        assert!(error.contains("more than 4096 tables"), "{error}");
+        assert!(error.contains("more than 4096 tables"));
     }
 
     #[test]
@@ -551,7 +548,7 @@ mod tests {
             check(&format!("SELECT * FROM v{last}"), &views)
                 .unwrap_or_else(|error| panic!("{body}: {error}"));
             let error = check(&format!("SELECT * FROM v{}", last + 1), &views).expect_err(&body);
-            assert!(error.contains("chains more than 256 joins"), "{error}");
+            assert!(error.contains("chains more than 256 joins"));
         }
     }
 
@@ -585,11 +582,11 @@ mod tests {
         let body = "SELECT * FROM {p}";
         assert!(check_with_parts(&with_chain(MAX_NESTED_LEVELS, body)).is_ok());
         let error = check_with_parts(&with_chain(MAX_NESTED_LEVELS + 1, body)).expect_err("deep");
-        assert!(error.contains("nests more than 32 levels"), "{error}");
+        assert!(error.contains("nests more than 32 levels"));
 
         let doubling = "SELECT l.id FROM {p} l JOIN {p} r ON l.id = r.id";
         let error = check_with_parts(&with_chain(30, doubling)).expect_err("wide");
-        assert!(error.contains("more than 4096 tables"), "{error}");
+        assert!(error.contains("more than 4096 tables"));
     }
 
     #[test]

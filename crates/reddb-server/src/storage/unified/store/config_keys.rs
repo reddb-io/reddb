@@ -468,9 +468,9 @@ pub(crate) mod tests {
         entity.ensure_table_logical_id();
         store
             .get_collection("red.config")
-            .expect("red.config")
+            .expect("")
             .insert(entity)
-            .expect("inject pre-migration config row");
+            .expect("");
         id
     }
 
@@ -497,13 +497,10 @@ pub(crate) mod tests {
 
     fn insert_persisted_legacy_config(store: &UnifiedStore, key: &str, value: Value) {
         ALLOW_LEGACY_CONFIG_KEYS.with(|allow| {
-            assert!(
-                !allow.replace(true),
-                "legacy config test bypass cannot nest"
-            );
+            assert!(!allow.replace(true));
             let result = store.insert_auto("red.config", config_entity(key, value));
             allow.set(false);
-            result.expect("insert legacy config through the durable write path");
+            result.expect("");
         });
     }
 
@@ -544,9 +541,7 @@ pub(crate) mod tests {
         entity.xmin = 400 + version as u64;
         entity.xmax = if tombstone { 500 + version as u64 } else { 0 };
         entity.ensure_table_logical_id();
-        manager
-            .insert(entity)
-            .expect("inject pre-migration config history row");
+        manager.insert(entity).expect("");
         store
             .set_metadata(
                 "red.config",
@@ -556,7 +551,7 @@ pub(crate) mod tests {
                     MetadataValue::String(format!("{key}:{version}")),
                 )])),
             )
-            .expect("attach config history metadata");
+            .expect("");
         id
     }
 
@@ -564,7 +559,7 @@ pub(crate) mod tests {
         let mut keys = Vec::new();
         store
             .get_collection("red.config")
-            .expect("red.config")
+            .expect("")
             .try_for_each_entity(usize::MAX, |entity| {
                 if let Some(key) = entity
                     .data
@@ -576,7 +571,7 @@ pub(crate) mod tests {
                 }
                 true
             })
-            .expect("scan every persisted config key");
+            .expect("");
         keys.sort();
         keys
     }
@@ -598,9 +593,7 @@ pub(crate) mod tests {
             Value::UnsignedInteger(64),
         );
 
-        let migrated = store
-            .normalize_red_config_keys()
-            .expect("normalize legacy config keys");
+        let migrated = store.normalize_red_config_keys().expect("");
 
         assert_eq!(migrated, 3);
         assert_eq!(
@@ -613,8 +606,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             store.get_config("auth.require_auth"),
-            Some(Value::Boolean(false)),
-            "an existing canonical value must win a migration collision"
+            Some(Value::Boolean(false))
         );
         assert_eq!(
             store.get_config("cache.blob.l1_bytes_max"),
@@ -643,7 +635,7 @@ pub(crate) mod tests {
 
         let source_rows: Vec<(UnifiedEntity, Option<Metadata>)> = store
             .get_collection("red.config")
-            .expect("red.config")
+            .expect("")
             .query_all(|entity| {
                 matches!(
                     entity.data.as_row().and_then(|row| row.get_field("key")),
@@ -662,23 +654,19 @@ pub(crate) mod tests {
 
         let migrated_rows: Vec<UnifiedEntity> = store
             .get_collection("red.config")
-            .expect("red.config")
+            .expect("")
             .query_all(|entity| {
                 matches!(
                     entity.data.as_row().and_then(|row| row.get_field("key")),
                     Some(Value::Text(key)) if key.as_ref() == "ai.default.model"
                 )
             });
-        assert_eq!(
-            migrated_rows.len(),
-            3,
-            "every historical row from the newest legacy source group must survive"
-        );
+        assert_eq!(migrated_rows.len(), 3);
         assert_eq!(store.legacy_red_config_key_count().unwrap(), 0);
 
         for (source, source_metadata) in source_rows {
-            let source_row = source.data.as_row().expect("source row");
-            let source_version = source_row.get_field("version").expect("source version");
+            let source_row = source.data.as_row().expect("");
+            let source_version = source_row.get_field("version").expect("");
             let migrated = migrated_rows
                 .iter()
                 .find(|entity| {
@@ -688,8 +676,8 @@ pub(crate) mod tests {
                         .and_then(|row| row.get_field("version"))
                         == Some(source_version)
                 })
-                .expect("matching migrated version");
-            let migrated_row = migrated.data.as_row().expect("migrated row");
+                .expect("");
+            let migrated_row = migrated.data.as_row().expect("");
             for field in ["value", "version", "tombstone", "tags"] {
                 assert_eq!(migrated_row.get_field(field), source_row.get_field(field));
             }
@@ -726,7 +714,7 @@ pub(crate) mod tests {
         assert_eq!(store.legacy_red_config_key_count().unwrap(), 1);
         assert!(store
             .get_collection("red.config")
-            .expect("red.config")
+            .expect("")
             .query_all(|entity| {
                 matches!(
                     entity.data.as_row().and_then(|row| row.get_field("key")),
@@ -772,11 +760,7 @@ pub(crate) mod tests {
         assert!(stored.iter().all(|key| !key.starts_with("red.")));
         for legacy in REPORTED_DATABASE_KEYS {
             let canonical = canonical_key(legacy).unwrap_or(legacy);
-            assert_eq!(
-                store.get_config(canonical),
-                Some(Value::text(*legacy)),
-                "value lost while migrating {legacy} to {canonical}"
-            );
+            assert_eq!(store.get_config(canonical), Some(Value::text(*legacy)));
         }
     }
 
@@ -785,7 +769,7 @@ pub(crate) mod tests {
         let store = UnifiedStore::new();
         store
             .try_set_config_tree("red", &crate::json!(true))
-            .expect("the exact user key `red` has no redundant dotted prefix");
+            .expect("");
         let error = store
             .try_set_config_tree("red.auth.require_auth", &crate::json!(true))
             .expect_err("legacy write must be rejected");
@@ -802,7 +786,7 @@ pub(crate) mod tests {
         store.get_or_create_collection("red.config");
         let tree: crate::serde_json::Value =
             crate::serde_json::from_str(r#"{"allowed":true,"red":{"auth":{"enabled":true}}}"#)
-                .expect("nested config fixture");
+                .expect("");
         let error = store
             .try_set_config_tree("", &tree)
             .expect_err("a nested legacy root must reject the complete config tree");
@@ -810,11 +794,7 @@ pub(crate) mod tests {
         assert!(error
             .to_string()
             .contains("omit the redundant `red.` prefix"));
-        assert_eq!(
-            store.get_config("allowed"),
-            None,
-            "all flattened keys must be validated before the first write"
-        );
+        assert_eq!(store.get_config("allowed"), None);
         assert!(stored_config_keys(&store).is_empty());
     }
 
@@ -892,10 +872,7 @@ pub(crate) mod tests {
         assert!(error
             .to_string()
             .contains("omit the redundant `red.` prefix"));
-        assert!(
-            store.get_collection("publication.must.not.exist").is_none(),
-            "validation must finish before an earlier row in the publication mutates the store"
-        );
+        assert!(store.get_collection("publication.must.not.exist").is_none());
         assert!(stored_config_keys(&store).is_empty());
     }
 
@@ -907,10 +884,8 @@ pub(crate) mod tests {
                 "red.config",
                 config_entity("auth.enabled", Value::Boolean(false)),
             )
-            .expect("insert canonical config row");
-        let original = store
-            .get("red.config", original_id)
-            .expect("canonical config row");
+            .expect("");
+        let original = store.get("red.config", original_id).expect("");
         let mut old_version = original.clone();
         old_version.set_xmax(77);
         let mut new_version = config_entity("red.auth.enabled", Value::Boolean(true));
@@ -925,14 +900,7 @@ pub(crate) mod tests {
         assert!(error
             .to_string()
             .contains("omit the redundant `red.` prefix"));
-        assert_eq!(
-            store
-                .get("red.config", original_id)
-                .expect("original row remains")
-                .xmax,
-            0,
-            "validation must happen before the old version is retired"
-        );
+        assert_eq!(store.get("red.config", original_id).expect("").xmax, 0);
         assert_eq!(stored_config_keys(&store), vec!["auth.enabled".to_string()]);
     }
 
@@ -961,7 +929,7 @@ pub(crate) mod tests {
             *table = Arc::from(OLD_CONFIG);
         }
         crate::storage::unified::store::secret_guard::with_plaintext_allowed(|| {
-            store.insert_auto(OLD_CONFIG, row).expect("old setting")
+            store.insert_auto(OLD_CONFIG, row).expect("")
         });
     }
 
@@ -993,10 +961,10 @@ pub(crate) mod tests {
             ("tenant_tables.made.column", Value::Null),
             ("tenant_tables.ten.column", Value::text("tenant_id")),
         ] {
-            assert_eq!(store.get_config(key), Some(value), "{key}");
+            assert_eq!(store.get_config(key), Some(value));
         }
-        let old = store.get_collection(OLD_CONFIG).expect("old").count();
-        assert_eq!(old, 10, "every other old row stays");
+        let old = store.get_collection(OLD_CONFIG).expect("").count();
+        assert_eq!(old, 10);
         assert!(store.access_rules_to_move().unwrap().is_empty());
     }
 
@@ -1022,12 +990,12 @@ pub(crate) mod tests {
             ("tenant_tables.made.column", Value::Null),
             ("rls.enabled.ten", Value::Boolean(true)),
         ] {
-            assert_eq!(store.get_config(key), Some(value), "{key}");
+            assert_eq!(store.get_config(key), Some(value));
         }
         let left = store
             .get_collection(OLD_CONFIG)
             .map_or(0, |old| old.count());
-        assert_eq!(left, 0, "the old rows are gone");
+        assert_eq!(left, 0);
         assert!(!store.old_config_to_move());
     }
 
@@ -1035,25 +1003,25 @@ pub(crate) mod tests {
     fn old_config_moves_once_with_and_without_an_empty_red_config() {
         for empty_red_config in [false, true] {
             for checkpoint in [false, true] {
-                let directory = tempfile::tempdir().expect("fixture");
+                let directory = tempfile::tempdir().expect("");
                 let path = directory.path().join("old.rdb");
                 {
-                    let store = UnifiedStore::open(&path).expect("old store");
+                    let store = UnifiedStore::open(&path).expect("");
                     if empty_red_config {
-                        store.create_collection("red.config").expect("empty");
+                        store.create_collection("red.config").expect("");
                     }
                     insert_old_config(&store);
                     assert!(store.old_config_to_move());
                     if checkpoint {
-                        store.persist().expect("checkpoint");
+                        store.persist().expect("");
                     }
                 }
                 {
-                    let store = UnifiedStore::open(&path).expect("first start");
+                    let store = UnifiedStore::open(&path).expect("");
                     assert_old_config_moved_once(&store);
                     store.set_config_tree("my", &crate::json!({ "setting": "third" }));
                 }
-                let store = UnifiedStore::open(&path).expect("second start");
+                let store = UnifiedStore::open(&path).expect("");
                 assert_eq!(store.get_config("my.setting"), Some(Value::text("third")));
                 assert_eq!(store.normalize_red_config_keys().unwrap(), 0);
             }
@@ -1063,27 +1031,27 @@ pub(crate) mod tests {
     #[test]
     fn a_completed_bootstrap_moves_only_with_a_vault() {
         use crate::auth::store::AuthStore;
-        let directory = tempfile::tempdir().expect("fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("old.rdb");
         {
-            let store = UnifiedStore::open(&path).expect("old store");
+            let store = UnifiedStore::open(&path).expect("");
             insert_old_config(&store);
-            let pager = store.pager().expect("paged").clone();
+            let pager = store.pager().expect("").clone();
             let auth = AuthStore::with_vault_passphrase(Default::default(), pager, "local-test")
-                .expect("vault");
+                .expect("");
             auth.create_user("root", "local-root", crate::auth::Role::Admin)
-                .expect("administrator");
-            store.persist().expect("checkpoint");
+                .expect("");
+            store.persist().expect("");
         }
-        let store = UnifiedStore::open(&path).expect("first start");
+        let store = UnifiedStore::open(&path).expect("");
         assert_eq!(
             store.get_config("system.bootstrap.completed"),
             Some(Value::Boolean(true))
         );
         assert_eq!(store.get_config("system.pid"), None);
-        let pager = store.pager().expect("paged").clone();
-        let auth = AuthStore::with_vault_passphrase(Default::default(), pager, "local-test")
-            .expect("vault");
+        let pager = store.pager().expect("").clone();
+        let auth =
+            AuthStore::with_vault_passphrase(Default::default(), pager, "local-test").expect("");
         assert!(!auth.needs_bootstrap());
     }
 
@@ -1109,31 +1077,27 @@ pub(crate) mod tests {
                 .map_or(0, |at| at + 1)
         };
         for checkpoint in [true, false] {
-            let directory = tempfile::tempdir().expect("fixture");
+            let directory = tempfile::tempdir().expect("");
             let path = directory.path().join("old.rdb");
             let wal = reddb_file::layout::unified_wal_path(&path);
             {
-                let store = UnifiedStore::open(&path).expect("old store");
+                let store = UnifiedStore::open(&path).expect("");
                 insert_old_config(&store);
                 if newer_rows {
                     insert_newer_config(&store);
                 }
                 if checkpoint {
-                    store.persist().expect("checkpoint");
+                    store.persist().expect("");
                 }
             }
-            let old_data = std::fs::read(&path).expect("data");
-            let old_log = std::fs::read(&wal).expect("log");
-            let store = UnifiedStore::open(&path).expect("move");
+            let old_data = std::fs::read(&path).expect("");
+            let old_log = std::fs::read(&wal).expect("");
+            let store = UnifiedStore::open(&path).expect("");
             assert_moved_once(&store);
-            let new_data = std::fs::read(&path).expect("data");
-            let new_log = std::fs::read(&wal).expect("log");
+            let new_data = std::fs::read(&path).expect("");
+            let new_log = std::fs::read(&wal).expect("");
             let changed = |(at, byte): (usize, &u8)| old_log.get(at).unwrap_or(&0) != byte;
-            let first_new = new_log
-                .iter()
-                .enumerate()
-                .position(changed)
-                .expect("written");
+            let first_new = new_log.iter().enumerate().position(changed).expect("");
             let (old_end, end) = (used(&old_log), (used(&new_log) + 16).min(new_log.len()));
             let appended = first_new >= old_end;
             let start = if appended { first_new.max(8) } else { 8 };
@@ -1141,13 +1105,10 @@ pub(crate) mod tests {
                 "checkpoint {checkpoint}: old log {old_end} bytes, new log {end}, appended {appended}, data file changed {}",
                 old_data != new_data
             );
-            assert!(
-                new_log[start..end]
-                    .windows(10)
-                    .any(|part| part == b"red.config"),
-                "the move is in the log"
-            );
-            assert!(checkpoint || appended, "settings only in the replaced log");
+            assert!(new_log[start..end]
+                .windows(10)
+                .any(|part| part == b"red.config"));
+            assert!(checkpoint || appended);
             let mut cuts: Vec<usize> = (start..end).step_by(((end - start) / 150).max(1)).collect();
             cuts.push(end);
             if !appended {
@@ -1157,29 +1118,29 @@ pub(crate) mod tests {
             for data in [&old_data, &new_data] {
                 for &cut in &cuts {
                     for reserve in [0, new_log.len() - cut] {
-                        let copy = tempfile::tempdir().expect("copy");
+                        let copy = tempfile::tempdir().expect("");
                         let killed = copy.path().join("old.rdb");
                         let killed_wal = reddb_file::layout::unified_wal_path(&killed);
-                        std::fs::create_dir_all(killed_wal.parent().unwrap()).expect("folder");
-                        std::fs::write(&killed, data).expect("data");
+                        std::fs::create_dir_all(killed_wal.parent().unwrap()).expect("");
+                        std::fs::write(&killed, data).expect("");
                         let mut log = new_log[..cut].to_vec();
                         log.resize(cut + reserve, 0);
-                        std::fs::write(&killed_wal, &log).expect("log");
+                        std::fs::write(&killed_wal, &log).expect("");
                         let place = format!("checkpoint {checkpoint}, byte {cut}, {reserve} zeros");
                         let config = UnifiedStoreConfig::default();
                         if let Ok(seen) = UnifiedStore::open_read_only_with_config(&killed, config)
                         {
                             if !seen.access_rules_to_move().unwrap().is_empty() {
                                 before_the_move += 1;
-                                let old = seen.get_collection(OLD_CONFIG).expect("old").count();
-                                assert_eq!(old, 12, "all or nothing, {place}");
+                                let old = seen.get_collection(OLD_CONFIG).expect("").count();
+                                assert_eq!(old, 12);
                             } else {
                                 after_the_move += 1;
                                 assert_moved_once(&seen);
                             }
                         }
                         let again = UnifiedStore::open(&killed)
-                            .unwrap_or_else(|error| panic!("start after a kill, {place}: {error}"));
+                            .unwrap_or_else(|error| panic!("{place} {error}"));
                         assert_moved_once(&again);
                     }
                 }
@@ -1201,12 +1162,12 @@ pub(crate) mod tests {
                 .test_fail_deferred_wal_append
                 .store(true, std::sync::atomic::Ordering::Release);
             let error = store.normalize_red_config_keys().expect_err("failed move");
-            assert!(error.to_string().contains("was not opened"), "{error}");
+            assert!(error.to_string().contains("was not opened"));
             assert_eq!(store.get_config("tenant_tables.ten.column"), None);
             assert_eq!(store.old_config_to_move(), !newer_row);
             assert_eq!(store.access_rules_to_move().unwrap().len(), 3);
             assert_eq!(store.get_collection(OLD_CONFIG).unwrap().count(), 12);
-            store.normalize_red_config_keys().expect("next start");
+            store.normalize_red_config_keys().expect("");
             if newer_row {
                 assert!(store.access_rules_to_move().unwrap().is_empty());
                 assert_eq!(
@@ -1233,10 +1194,10 @@ pub(crate) mod tests {
         assert_access_rules_moved_once(&store);
         let unread = store.unread_old_settings().unwrap();
         for key in ["my.setting", "system.pid", "tenant_tables.ten.column"] {
-            assert!(!unread.contains(&key.to_string()), "{key}: {unread:?}");
+            assert!(!unread.contains(&key.to_string()));
         }
         for key in ["backup.enabled", "cdc.enabled", "rls.enabled.ten"] {
-            assert!(unread.contains(&key.to_string()), "{key}: {unread:?}");
+            assert!(unread.contains(&key.to_string()));
         }
         assert_eq!(unread[0], "rls.enabled.ten");
         assert_eq!(store.normalize_red_config_keys().unwrap(), 0);
@@ -1245,26 +1206,25 @@ pub(crate) mod tests {
 
     #[test]
     fn a_moved_access_rule_can_be_switched_off_for_good() {
-        let directory = tempfile::tempdir().expect("fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("old.rdb");
         {
-            let store = UnifiedStore::open(&path).expect("old store");
+            let store = UnifiedStore::open(&path).expect("");
             insert_old_config(&store);
             insert_newer_config(&store);
         }
         {
-            let store = UnifiedStore::open(&path).expect("first start");
+            let store = UnifiedStore::open(&path).expect("");
             assert_access_rules_moved_once(&store);
             store
                 .try_set_config_tree("tenant_tables.ten.column", &crate::json!(null))
-                .expect("switch off");
+                .expect("");
         }
         for start in ["second", "third"] {
-            let store = UnifiedStore::open(&path).expect("start");
+            let store = UnifiedStore::open(&path).expect("");
             assert_eq!(
                 store.get_config("tenant_tables.ten.column"),
-                Some(Value::Null),
-                "{start} start"
+                Some(Value::Null)
             );
             assert!(store.access_rules_to_move().unwrap().is_empty());
             assert_eq!(store.get_collection(OLD_CONFIG).unwrap().count(), 10);
@@ -1283,12 +1243,12 @@ pub(crate) mod tests {
                 if let Some(prefix) = newer {
                     insert_raw_config(&store, &format!("{prefix}{name}"), Value::Null);
                 }
-                store.normalize_red_config_keys().expect("start");
+                store.normalize_red_config_keys().expect("");
                 let (value, left) = match newer {
                     None => (Value::text("tenant_id"), 1),
                     Some(_) => (Value::Null, 2),
                 };
-                assert_eq!(store.get_config(name), Some(value), "{old:?}, {newer:?}");
+                assert_eq!(store.get_config(name), Some(value));
                 assert_eq!(store.get_collection(OLD_CONFIG).unwrap().count(), left);
                 assert_eq!(stored_config_keys(&store), ["other", name]);
             }
@@ -1297,13 +1257,13 @@ pub(crate) mod tests {
 
     #[test]
     fn a_read_only_server_refuses_access_rules_that_did_not_move() {
-        let directory = tempfile::tempdir().expect("fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("old.rdb");
         {
-            let store = UnifiedStore::open(&path).expect("old store");
+            let store = UnifiedStore::open(&path).expect("");
             insert_old_config(&store);
             insert_newer_config(&store);
-            store.persist().expect("checkpoint");
+            store.persist().expect("");
         }
         let refusal = || {
             let mut options = crate::RedDBOptions::persistent(&path).with_read_only(true);
@@ -1315,13 +1275,13 @@ pub(crate) mod tests {
             error.map_or(String::new(), |error| error.to_string())
         };
         {
-            let store = UnifiedStore::open(&path).expect("first start");
+            let store = UnifiedStore::open(&path).expect("");
             assert_access_rules_moved_once(&store);
             insert_old_setting(&store, "rls.enabled.new", Value::Boolean(true));
-            store.persist().expect("checkpoint");
+            store.persist().expect("");
         }
         assert!(refusal().contains("can't move them"), "{}", refusal());
-        drop(UnifiedStore::open(&path).expect("next start"));
+        drop(UnifiedStore::open(&path).expect(""));
         assert!(!refusal().contains("can't move them"), "{}", refusal());
     }
 
@@ -1340,23 +1300,23 @@ pub(crate) mod tests {
 
     #[test]
     fn normalization_survives_a_persistent_reopen() {
-        let directory = tempfile::tempdir().expect("config migration fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("legacy.rdb");
         {
-            let store = UnifiedStore::open(&path).expect("open legacy store");
+            let store = UnifiedStore::open(&path).expect("");
             insert_raw_config(
                 &store,
                 "red.config.ai.providers.openai.models.inference",
                 Value::text("gpt-5"),
             );
             insert_raw_config(&store, "red.cdc.enabled", Value::Boolean(false));
-            store.persist().expect("persist legacy keys");
+            store.persist().expect("");
             assert_eq!(store.legacy_red_config_key_count().unwrap(), 2);
             assert_eq!(store.normalize_red_config_keys().unwrap(), 2);
-            store.persist().expect("persist canonical keys");
+            store.persist().expect("");
         }
 
-        let reopened = UnifiedStore::open(&path).expect("reopen normalized store");
+        let reopened = UnifiedStore::open(&path).expect("");
         assert_eq!(reopened.legacy_red_config_key_count().unwrap(), 0);
         assert_eq!(
             reopened.get_config("ai.providers.openai.models.inference"),
@@ -1370,15 +1330,15 @@ pub(crate) mod tests {
 
     #[test]
     fn writable_store_open_normalizes_legacy_keys_before_returning() {
-        let directory = tempfile::tempdir().expect("writable config migration fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("legacy-writable-open.rdb");
         {
-            let store = UnifiedStore::open(&path).expect("create legacy store");
+            let store = UnifiedStore::open(&path).expect("");
             insert_raw_config(&store, "red.auth.require_auth", Value::Boolean(true));
-            store.persist().expect("persist legacy writable fixture");
+            store.persist().expect("");
         }
 
-        let reopened = UnifiedStore::open(&path).expect("writable open migrates config keys");
+        let reopened = UnifiedStore::open(&path).expect("");
         assert_eq!(reopened.legacy_red_config_key_count().unwrap(), 0);
         assert_eq!(
             reopened.get_config("auth.require_auth"),
@@ -1388,50 +1348,47 @@ pub(crate) mod tests {
 
     #[test]
     fn read_only_store_open_refuses_legacy_keys_without_mutating_the_database() {
-        let directory = tempfile::tempdir().expect("read-only config migration fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("legacy-read-only-open.rdb");
         {
-            let store = UnifiedStore::open(&path).expect("create legacy store");
+            let store = UnifiedStore::open(&path).expect("");
             insert_raw_config(&store, "red.auth.require_auth", Value::Boolean(true));
-            store.persist().expect("persist legacy read-only fixture");
+            store.persist().expect("");
         }
-        let before = std::fs::read(&path).expect("read legacy source before read-only open");
+        let before = std::fs::read(&path).expect("");
 
         let error = match UnifiedStore::open_read_only_with_config(
             &path,
             crate::storage::unified::UnifiedStoreConfig::default(),
         ) {
-            Ok(_) => panic!("read-only open must refuse an unapplied config-key migration"),
+            Ok(_) => panic!(),
             Err(error) => error,
         };
 
         assert!(error
             .to_string()
             .contains("open the database once in writable mode"));
-        assert_eq!(
-            std::fs::read(&path).expect("read legacy source after rejected read-only open"),
-            before
-        );
+        assert_eq!(std::fs::read(&path).expect(""), before);
     }
 
     #[test]
     fn runtime_boot_normalizes_legacy_keys_before_config_consumers_run() {
-        let directory = tempfile::tempdir().expect("runtime config migration fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("legacy-runtime.rdb");
         {
-            let store = UnifiedStore::open(&path).expect("open legacy store");
+            let store = UnifiedStore::open(&path).expect("");
             insert_raw_config(&store, "red.auth.require_auth", Value::Boolean(false));
             insert_raw_config(
                 &store,
                 "red.config.ai.inference.provider",
                 Value::text("openai"),
             );
-            store.persist().expect("persist legacy runtime fixture");
+            store.persist().expect("");
         }
 
         {
             let runtime = crate::RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path))
-                .expect("runtime boots and migrates legacy config");
+                .expect("");
             let store = runtime.db().store();
             assert_eq!(store.legacy_red_config_key_count().unwrap(), 0);
             assert_eq!(
@@ -1445,7 +1402,7 @@ pub(crate) mod tests {
             assert!(store.get_config("red.auth.require_auth").is_none());
         }
 
-        let reopened = UnifiedStore::open(&path).expect("reopen runtime-migrated store");
+        let reopened = UnifiedStore::open(&path).expect("");
         assert_eq!(reopened.legacy_red_config_key_count().unwrap(), 0);
         assert_eq!(
             reopened.get_config("auth.require_auth"),
@@ -1455,13 +1412,12 @@ pub(crate) mod tests {
 
     #[test]
     fn bounded_runtime_boot_normalization_survives_a_second_cold_reopen() {
-        let directory = tempfile::tempdir().expect("bounded config migration fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("legacy-bounded-runtime.rdb");
         {
             let mut config = UnifiedStoreConfig::default();
             config.resident_memory_bytes_max = Some(64 * 1024 * 1024);
-            let store =
-                UnifiedStore::open_with_config(&path, config).expect("open legacy bounded store");
+            let store = UnifiedStore::open_with_config(&path, config).expect("");
             for key in REPORTED_DATABASE_KEYS {
                 insert_persisted_legacy_config(&store, key, Value::text(*key));
             }
@@ -1469,7 +1425,7 @@ pub(crate) mod tests {
                 stored_config_keys(&store).len(),
                 REPORTED_DATABASE_KEYS.len()
             );
-            store.persist().expect("persist legacy bounded fixture");
+            store.persist().expect("");
             assert_eq!(
                 stored_config_keys(&store).len(),
                 REPORTED_DATABASE_KEYS.len()
@@ -1478,71 +1434,55 @@ pub(crate) mod tests {
 
         let options = || crate::RedDBOptions::persistent(&path).with_bounded_disk_residency(true);
         let expected_provider = {
-            let runtime = crate::RedDBRuntime::with_options(options())
-                .expect("bounded runtime boots and migrates every legacy config key");
+            let runtime = crate::RedDBRuntime::with_options(options()).expect("");
             let store = runtime.db().store();
             assert_eq!(store.legacy_red_config_key_count().unwrap(), 0);
             assert!(stored_config_keys(&store).len() >= REPORTED_DATABASE_KEYS.len());
             for legacy in REPORTED_DATABASE_KEYS {
                 let canonical = canonical_key(legacy).unwrap_or(legacy);
-                assert!(
-                    store.get_config(canonical).is_some(),
-                    "first bounded boot lost {legacy} as {canonical}"
-                );
+                assert!(store.get_config(canonical).is_some());
             }
-            store
-                .get_config("ai.inference.provider")
-                .expect("migrated provider remains configured")
+            store.get_config("ai.inference.provider").expect("")
         };
 
         for reopen in 1..=2 {
             let runtime = crate::RedDBRuntime::with_options(options())
-                .unwrap_or_else(|error| panic!("bounded cold reopen {reopen}: {error}"));
+                .unwrap_or_else(|error| panic!("{reopen} {error}"));
             let store = runtime.db().store();
             assert_eq!(store.legacy_red_config_key_count().unwrap(), 0);
-            assert!(
-                stored_config_keys(&store).len() >= REPORTED_DATABASE_KEYS.len(),
-                "cold reopen {reopen} lost migrated config rows"
-            );
+            assert!(stored_config_keys(&store).len() >= REPORTED_DATABASE_KEYS.len());
             for legacy in REPORTED_DATABASE_KEYS {
                 let canonical = canonical_key(legacy).unwrap_or(legacy);
-                assert!(
-                    store.get_config(canonical).is_some(),
-                    "cold reopen {reopen} lost {legacy} as {canonical}"
-                );
+                assert!(store.get_config(canonical).is_some());
             }
             assert_eq!(
                 store.get_config("ai.inference.provider"),
-                Some(expected_provider.clone()),
-                "cold reopen {reopen} changed the migrated provider"
+                Some(expected_provider.clone())
             );
         }
     }
 
     #[test]
     fn read_only_runtime_refuses_legacy_keys_without_mutating_the_database() {
-        let directory = tempfile::tempdir().expect("read-only config migration fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("legacy-read-only.rdb");
         {
-            let store = UnifiedStore::open(&path).expect("open legacy store");
+            let store = UnifiedStore::open(&path).expect("");
             insert_raw_config(&store, "red.auth.require_auth", Value::Boolean(true));
-            store.persist().expect("persist legacy read-only fixture");
+            store.persist().expect("");
         }
-        let before = std::fs::read(&path).expect("read legacy runtime source before open");
+        let before = std::fs::read(&path).expect("");
 
         let error = match crate::RedDBRuntime::with_options(
             crate::RedDBOptions::persistent(&path).with_read_only(true),
         ) {
-            Ok(_) => panic!("read-only runtime must not boot with an unapplied migration"),
+            Ok(_) => panic!(),
             Err(error) => error,
         };
         assert!(error
             .to_string()
             .contains("open the database once in writable mode"));
 
-        assert_eq!(
-            std::fs::read(&path).expect("read legacy runtime source after rejected open"),
-            before
-        );
+        assert_eq!(std::fs::read(&path).expect(""), before);
     }
 }

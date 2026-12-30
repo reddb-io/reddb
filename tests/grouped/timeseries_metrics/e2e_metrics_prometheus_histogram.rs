@@ -58,7 +58,7 @@ fn ingest_histogram_fixture(rt: &RedDBRuntime) {
         ],
     };
     let (status, body) = post_remote_write(rt.clone(), "sre", &request);
-    assert_eq!(status, 204, "remote_write fixture should ingest: {body}");
+    assert_eq!(status, 204);
 }
 
 fn prom_query(rt: &RedDBRuntime, promql: &str, time: &str) -> (u16, JsonValue) {
@@ -68,9 +68,7 @@ fn prom_query(rt: &RedDBRuntime, promql: &str, time: &str) -> (u16, JsonValue) {
         encode_query_value(time)
     );
     let (status, body) = get(rt.clone(), &path);
-    let json = serde_json::from_str(&body).unwrap_or_else(|err| {
-        panic!("Prometheus response should be JSON, status={status}, err={err}, body={body}")
-    });
+    let json = serde_json::from_str(&body).unwrap_or_else(|err| panic!("{status} {err} {body}"));
     (status, json)
 }
 
@@ -80,23 +78,21 @@ fn query_range(rt: &RedDBRuntime, promql: &str) -> (u16, JsonValue) {
         encode_query_value(promql)
     );
     let (status, body) = get(rt.clone(), &path);
-    let json = serde_json::from_str(&body).unwrap_or_else(|err| {
-        panic!("Prometheus range response should be JSON, status={status}, err={err}, body={body}")
-    });
+    let json = serde_json::from_str(&body).unwrap_or_else(|err| panic!("{status} {err} {body}"));
     (status, json)
 }
 
 fn first_vector_value(response: &JsonValue) -> f64 {
     response["data"]["result"][0]["value"][1]
         .as_str()
-        .expect("value string")
+        .expect("")
         .parse::<f64>()
-        .expect("value f64")
+        .expect("")
 }
 
 #[test]
 fn classic_histogram_ingests_buckets_sum_count_and_preserves_tags() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     ingest_histogram_fixture(&rt);
 
     let selected = exec(
@@ -105,8 +101,8 @@ fn classic_histogram_ingests_buckets_sum_count_and_preserves_tags() {
     );
     assert_eq!(selected.result.records.len(), 10);
     let tags: reddb::json::Value = match selected.result.records[0].get("tags") {
-        Some(Value::Json(bytes)) => reddb::json::from_slice(bytes).expect("tags json"),
-        other => panic!("expected JSON tags, got {other:?}"),
+        Some(Value::Json(bytes)) => reddb::json::from_slice(bytes).expect(""),
+        other => panic!("{other:?}"),
     };
     assert_eq!(
         tags.get("service").and_then(reddb::json::Value::as_str),
@@ -129,7 +125,7 @@ fn classic_histogram_ingests_buckets_sum_count_and_preserves_tags() {
 
 #[test]
 fn histogram_quantile_returns_expected_p50_p95_p99_and_range_matrix() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     ingest_histogram_fixture(&rt);
 
     for (quantile, expected) in [("0.50", 0.5), ("0.95", 1.75), ("0.99", 2.35)] {
@@ -137,20 +133,17 @@ fn histogram_quantile_returns_expected_p50_p95_p99_and_range_matrix() {
             "histogram_quantile({quantile}, rate(http_request_duration_seconds_bucket[10s]))"
         );
         let (status, response) = prom_query(&rt, &promql, "1704067210");
-        assert_eq!(status, 200, "response={response}");
+        assert_eq!(status, 200);
         assert_eq!(response["data"]["resultType"], "vector");
         let actual = first_vector_value(&response);
-        assert!(
-            (actual - expected).abs() < 0.000_001,
-            "quantile={quantile} response={response}"
-        );
+        assert!((actual - expected).abs() < 0.000_001);
     }
 
     let (status, response) = query_range(
         &rt,
         "histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[10s]))",
     );
-    assert_eq!(status, 200, "response={response}");
+    assert_eq!(status, 200);
     assert_eq!(response["data"]["resultType"], "matrix");
     assert_eq!(response["data"]["result"][0]["values"][0][1], "1.75");
 }

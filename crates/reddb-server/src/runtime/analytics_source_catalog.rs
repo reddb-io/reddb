@@ -384,7 +384,7 @@ mod tests {
                 }
             }
         }
-        assert!(failures.is_empty(), "{failures:#?}");
+        assert!(failures.is_empty());
     }
 
     #[test]
@@ -393,10 +393,7 @@ mod tests {
         rt.exec("CREATE TABLE visits (id INT PRIMARY KEY, ts INT, visit_kind TEXT, actor_id TEXT)");
         for prefix in ["/*", "/* outer /* inner */ "] {
             let err = rt.exec_err(&format!("{prefix}{CREATE}"));
-            assert!(
-                err.to_string().contains("Unterminated block comment"),
-                "{err}"
-            );
+            assert!(err.to_string().contains("Unterminated block comment"));
         }
         assert!(parse_create_statement("-- note").unwrap().is_none());
         assert!(list(&rt.db().store()).is_empty());
@@ -428,8 +425,7 @@ mod tests {
                 let sql = format!("{prefix}{statement}");
                 assert_eq!(
                     parse_create_statement(&sql).map_err(|e| e.to_string()),
-                    parse_create_statement_full(statement).map_err(|e| e.to_string()),
-                    "{sql:?}"
+                    parse_create_statement_full(statement).map_err(|e| e.to_string())
                 );
             }
         }
@@ -479,11 +475,10 @@ mod tests {
             ("sHoW RaNkInGs;", "name", "recent"),
         ] {
             let result = rt.exec(sql);
-            assert_eq!(result.result.records.len(), 1, "{sql}");
+            assert_eq!(result.result.records.len(), 1);
             assert_eq!(
                 result.result.records[0].get(column),
-                Some(&Value::text(expected)),
-                "{sql}"
+                Some(&Value::text(expected))
             );
         }
 
@@ -500,11 +495,11 @@ mod tests {
                 .iter()
                 .map(|row| match row.get("name") {
                     Some(Value::Text(name)) => name.as_ref(),
-                    other => panic!("unexpected source name: {other:?}"),
+                    other => panic!("{other:?}"),
                 })
                 .collect();
             names.sort_unstable();
-            assert_eq!(names, expected, "{sql}");
+            assert_eq!(names, expected);
         }
     }
 
@@ -525,7 +520,7 @@ mod tests {
             let rt = open();
             assert_sources(&rt, &["clicks"]);
             let err = rt.exec_err(CREATE);
-            assert!(err.to_string().contains("already exists"), "{err}");
+            assert!(err.to_string().contains("already exists"));
             rt.exec(&CREATE.replace("clicks", "views"));
             assert_sources(&rt, &["clicks", "views"]);
             rt.checkpoint().unwrap();
@@ -576,7 +571,7 @@ mod tests {
                 rt.execute_query("SELECT name FROM red.analytics.sources")
             })
             .unwrap_err();
-            assert!(err.to_string().contains("active tenant"), "{err}");
+            assert!(err.to_string().contains("active tenant"));
             for (tenant, source) in [("alpha", "clicks"), ("beta", "purchases")] {
                 with_snapshot_bundle(&reader(Some(tenant)), || assert_sources(rt, &[source]));
             }

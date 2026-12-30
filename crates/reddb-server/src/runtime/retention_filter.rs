@@ -173,7 +173,7 @@ mod tests {
         assert!(
             deadline >= before_ms.saturating_add(3_600_000)
                 && deadline <= after_ms.saturating_add(3_600_000),
-            "expected authoritative millisecond deadline in [{}, {}], got {deadline}",
+            "{} {} {deadline}",
             before_ms.saturating_add(3_600_000),
             after_ms.saturating_add(3_600_000)
         );
@@ -256,7 +256,7 @@ mod tests {
             record_with_created_at(now - 120_000),
         ];
         apply(&mut records, Some(&contract));
-        assert_eq!(records.len(), 1, "exactly the fresh row should survive");
+        assert_eq!(records.len(), 1);
     }
 
     #[test]

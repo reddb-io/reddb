@@ -9,7 +9,7 @@ fn numeric(value: &Value) -> f64 {
         Value::Integer(n) => *n as f64,
         Value::UnsignedInteger(n) => *n as f64,
         Value::Float(n) => *n,
-        other => panic!("expected numeric value, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -19,10 +19,7 @@ fn first_numeric_for(record: &UnifiedRecord, candidates: &[&str]) -> f64 {
             return numeric(v);
         }
     }
-    panic!(
-        "expected one of {candidates:?} to be present as numeric in {record:?}",
-        candidates = candidates
-    );
+    panic!("{candidates:?} {record:?}", candidates = candidates);
 }
 
 fn seed_documents(rt: &RedDBRuntime, collection: &str) {
@@ -71,17 +68,10 @@ fn sql_count_star_as_count_returns_stable_count_column_name() {
     seed_documents(&rt, "issue555_count_alias");
 
     let page = rt.exec("SELECT COUNT(*) AS count FROM issue555_count_alias");
-    assert_eq!(
-        page.result.columns,
-        vec!["count".to_string()],
-        "COUNT(*) AS count must surface a column named exactly `count`; got {:?}",
-        page.result.columns
-    );
+    assert_eq!(page.result.columns, vec!["count".to_string()]);
     assert_eq!(page.result.records.len(), 1);
     let record = &page.result.records[0];
-    let value = record
-        .get("count")
-        .expect("record must have a field named `count`");
+    let value = record.get("count").expect("");
     assert_eq!(numeric(value), 5.0);
 }
 
@@ -93,7 +83,7 @@ fn sql_sum_over_document_collection() {
     let page = rt.exec("SELECT SUM(body.score) AS total FROM issue555_sum");
     assert_eq!(page.result.records.len(), 1);
     let record = &page.result.records[0];
-    let total = numeric(record.get("total").expect("total column"));
+    let total = numeric(record.get("total").expect(""));
     assert_eq!(total, 150.0);
 }
 
@@ -105,7 +95,7 @@ fn sql_avg_over_document_collection() {
     let page = rt.exec("SELECT AVG(body.score) AS avg_score FROM issue555_avg");
     assert_eq!(page.result.records.len(), 1);
     let record = &page.result.records[0];
-    let avg = numeric(record.get("avg_score").expect("avg_score column"));
+    let avg = numeric(record.get("avg_score").expect(""));
     assert_eq!(avg, 30.0);
 }
 
@@ -117,7 +107,7 @@ fn sql_min_over_document_collection() {
     let page = rt.exec("SELECT MIN(body.score) AS lowest FROM issue555_min");
     assert_eq!(page.result.records.len(), 1);
     let record = &page.result.records[0];
-    let min = numeric(record.get("lowest").expect("lowest column"));
+    let min = numeric(record.get("lowest").expect(""));
     assert_eq!(min, 10.0);
 }
 
@@ -129,7 +119,7 @@ fn sql_max_over_document_collection() {
     let page = rt.exec("SELECT MAX(body.score) AS max_score FROM issue555_max");
     assert_eq!(page.result.records.len(), 1);
     let record = &page.result.records[0];
-    let max = numeric(record.get("max_score").expect("max_score column"));
+    let max = numeric(record.get("max_score").expect(""));
     assert_eq!(max, 50.0);
 }
 
@@ -154,12 +144,12 @@ fn sql_group_by_body_field_with_count_alias() {
                     Some(Value::Text(s)) => Some(s.to_string()),
                     _ => None,
                 })
-                .unwrap_or_else(|| panic!("expected grouping key text value in {rec:?}"));
+                .unwrap_or_else(|| panic!("{rec:?}"));
             let count = match rec.get("count") {
                 Some(Value::Integer(n)) => *n as u64,
                 Some(Value::UnsignedInteger(n)) => *n,
                 Some(Value::Float(n)) => *n as u64,
-                other => panic!("expected `count` column, got {other:?} in {rec:?}"),
+                other => panic!("{other:?} {rec:?}"),
             };
             (level, count)
         })

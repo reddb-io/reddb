@@ -394,18 +394,16 @@ mod tests {
     fn runtime_ledger_emit_persists_row_with_every_schema_column() {
         let store = Arc::new(UnifiedStore::new());
         let ledger = RuntimeLedger::new(store.clone());
-        let id = ledger.emit(&anon_ctx(), sample_event()).expect("emit ok");
-        assert!(!id.0.is_empty(), "row id must be populated");
+        let id = ledger.emit(&anon_ctx(), sample_event()).expect("");
+        assert!(!id.0.is_empty());
 
-        let manager = store
-            .get_collection(CONTROL_EVENTS_COLLECTION)
-            .expect("table exists");
+        let manager = store.get_collection(CONTROL_EVENTS_COLLECTION).expect("");
         let rows = manager.query_all(|_| true);
         assert_eq!(rows.len(), 1);
 
         match &rows[0].data {
             EntityData::Row(row) => {
-                let named = row.named.as_ref().expect("named columns present");
+                let named = row.named.as_ref().expect("");
                 for col in [
                     "id",
                     "ts",
@@ -422,7 +420,7 @@ mod tests {
                     "trace_id",
                     "fields_json",
                 ] {
-                    assert!(named.contains_key(col), "missing schema column {col}");
+                    assert!(named.contains_key(col));
                 }
                 assert_eq!(named["kind"], Value::text("policy.create"));
                 assert_eq!(named["outcome"], Value::text("allowed"));
@@ -432,7 +430,7 @@ mod tests {
                 assert_eq!(named["resource"], Value::text("policy:test"));
                 assert_eq!(named["matched_policy_id"], Value::text("p-abc"));
             }
-            other => panic!("expected Row, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -472,7 +470,7 @@ mod tests {
                 assert_eq!(hex.len(), 64);
                 assert_eq!(hex, blake3::hash(b"hunter2").to_hex().to_string(),);
             }
-            other => panic!("expected Hashed, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 

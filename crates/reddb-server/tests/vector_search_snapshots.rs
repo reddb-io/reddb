@@ -106,7 +106,7 @@ snap_redacted!(
 
 fn parse_query(input: &str) -> QueryExpr {
     parser::parse(input)
-        .unwrap_or_else(|e| panic!("expected ok for {input:?}, got error: {e}"))
+        .unwrap_or_else(|e| panic!("{input:?} {e}"))
         .query
 }
 
@@ -130,7 +130,7 @@ fn happy_search_similar_vector_minimal() {
             assert_eq!(min_score, 0.0);
             assert!(provider.is_none());
         }
-        other => panic!("expected SearchCommand::Similar, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -152,7 +152,7 @@ fn happy_search_similar_vector_full_clauses() {
             assert!((min_score - 0.75).abs() < 1e-4);
             assert_eq!(provider.as_deref(), Some("openai"));
         }
-        other => panic!("expected SearchCommand::Similar, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -172,7 +172,7 @@ fn happy_search_similar_text_semantic() {
             assert_eq!(collection, "cves");
             assert_eq!(limit, 5);
         }
-        other => panic!("expected SearchCommand::Similar, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -194,7 +194,7 @@ fn happy_search_hybrid_vector_and_text() {
             assert_eq!(collection, "svc");
             assert_eq!(limit, 30);
         }
-        other => panic!("expected SearchCommand::Hybrid, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -214,10 +214,10 @@ fn happy_vector_search_full_clauses() {
             assert!(v.include_metadata);
             match v.query_vector {
                 VectorSource::Literal(values) => assert_eq!(values.len(), 3),
-                other => panic!("expected Literal vector source, got {other:?}"),
+                other => panic!("{other:?}"),
             }
         }
-        other => panic!("expected QueryExpr::Vector, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -230,10 +230,10 @@ fn happy_vector_search_text_source() {
             assert_eq!(v.k, 5);
             match v.query_vector {
                 VectorSource::Text(t) => assert_eq!(t, "remote code execution"),
-                other => panic!("expected Text source, got {other:?}"),
+                other => panic!("{other:?}"),
             }
         }
-        other => panic!("expected QueryExpr::Vector, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -247,7 +247,7 @@ fn happy_hybrid_from_fusion_rerank() {
             assert_eq!(h.limit, Some(10));
             assert!(matches!(h.fusion, FusionStrategy::Rerank { .. }));
         }
-        other => panic!("expected QueryExpr::Hybrid, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -258,9 +258,9 @@ fn happy_hybrid_from_fusion_rrf_with_k() {
     match q {
         QueryExpr::Hybrid(h) => match h.fusion {
             FusionStrategy::RRF { k } => assert_eq!(k, 30),
-            other => panic!("expected RRF fusion, got {other:?}"),
+            other => panic!("{other:?}"),
         },
-        other => panic!("expected QueryExpr::Hybrid, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -269,12 +269,12 @@ fn happy_insert_auto_embed_default_provider() {
     let q = parse_query("INSERT INTO docs (id, body) VALUES (1, 'hello') WITH AUTO EMBED (body)");
     match q {
         QueryExpr::Insert(i) => {
-            let cfg = i.auto_embed.as_ref().expect("auto_embed must be set");
+            let cfg = i.auto_embed.as_ref().expect("");
             assert_eq!(cfg.fields, vec!["body".to_string()]);
             assert_eq!(cfg.provider, "");
             assert!(cfg.model.is_none());
         }
-        other => panic!("expected QueryExpr::Insert, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -286,11 +286,11 @@ fn happy_insert_auto_embed_with_provider_and_model() {
     );
     match q {
         QueryExpr::Insert(i) => {
-            let cfg = i.auto_embed.as_ref().expect("auto_embed must be set");
+            let cfg = i.auto_embed.as_ref().expect("");
             assert_eq!(cfg.fields, vec!["body".to_string()]);
             assert_eq!(cfg.provider, "ollama");
             assert_eq!(cfg.model.as_deref(), Some("nomic-embed-text"));
         }
-        other => panic!("expected QueryExpr::Insert, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }

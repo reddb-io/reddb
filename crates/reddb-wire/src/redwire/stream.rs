@@ -485,8 +485,8 @@ mod tests {
 
     #[test]
     fn output_open_stream_contract_parses_opts() {
-        let req = parse_open_stream(br#"{"sql":"SELECT 1","opts":{"resume_after_rid":42}}"#)
-            .expect("parse open stream");
+        let req =
+            parse_open_stream(br#"{"sql":"SELECT 1","opts":{"resume_after_rid":42}}"#).expect("");
         assert_eq!(req.sql, "SELECT 1");
         assert!(!req.opts_raw.is_empty());
     }

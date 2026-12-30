@@ -46,7 +46,7 @@ fn open_runtime(path: &Path, paged: bool) -> RedDBRuntime {
     let options = RedDBOptions::persistent(path)
         .with_memory_budget(128 * 1024 * 1024)
         .with_bounded_disk_residency(paged);
-    let runtime = RedDBRuntime::with_options(options).expect("open runtime");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
     runtime
 }
@@ -59,12 +59,12 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
 
 fn deny_scan_and_count(runtime: &RedDBRuntime, table: &str) {
     let store = runtime.db().store();
-    let manager = store.get_collection(table).expect("collection exists");
-    let root = manager.backing_root_page().expect("backing root page");
-    let count = manager.backing_count_at_root(root).expect("backing count");
+    let manager = store.get_collection(table).expect("");
+    let root = manager.backing_root_page().expect("");
+    let count = manager.backing_count_at_root(root).expect("");
     let inner = manager.backing_source().unwrap_or_else(|| {
         Arc::new(PagedCollection::new(Arc::new(BTree::with_root(
-            Arc::clone(store.pager().expect("pager")),
+            Arc::clone(store.pager().expect("")),
             root,
         ))))
     });
@@ -85,13 +85,11 @@ fn query_text_col(runtime: &RedDBRuntime, sql: &str, column: &str) -> Vec<String
         .result
         .records
         .iter()
-        .map(
-            |record| match record.get(column).expect("projected column") {
-                Value::Text(s) => s.to_string(),
-                Value::Integer(n) => n.to_string(),
-                other => format!("{other:?}"),
-            },
-        )
+        .map(|record| match record.get(column).expect("") {
+            Value::Text(s) => s.to_string(),
+            Value::Integer(n) => n.to_string(),
+            other => format!("{other:?}"),
+        })
         .collect();
     values.sort();
     values
@@ -105,12 +103,10 @@ fn query_ordered_i64_col(runtime: &RedDBRuntime, sql: &str, column: &str) -> Vec
         .result
         .records
         .iter()
-        .map(
-            |record| match record.get(column).expect("projected column") {
-                Value::Integer(n) => *n,
-                other => panic!("expected integer in {column}, got {other:?}"),
-            },
-        )
+        .map(|record| match record.get(column).expect("") {
+            Value::Integer(n) => *n,
+            other => panic!("{column} {other:?}"),
+        })
         .collect()
 }
 
@@ -231,14 +227,10 @@ fn verify_all_five_patterns(runtime: &RedDBRuntime, paged: bool, label: &str) {
         &p1_sql.replace("{t}", "turn_items"),
         "turn_item_id",
     );
-    assert_eq!(actual_p1, expected_p1, "{label}: pattern 1 parity");
-    assert_eq!(actual_p1.len(), 3, "{label}: pattern 1 expected 3 rows");
+    assert_eq!(actual_p1, expected_p1);
+    assert_eq!(actual_p1.len(), 3);
     if paged {
-        assert!(
-            PAGED_POINT_FETCHES.get() <= 25,
-            "{label}: pattern 1 fetched {} rows (must use rare type=5, not hot thread=2,000)",
-            PAGED_POINT_FETCHES.get()
-        );
+        assert!(PAGED_POINT_FETCHES.get() <= 25);
     }
     let run_list = (10..30)
         .map(|r| format!("'run-{r}'"))
@@ -261,14 +253,10 @@ fn verify_all_five_patterns(runtime: &RedDBRuntime, paged: bool, label: &str) {
         &p2_sql.replace("{t}", "turn_items"),
         "turn_item_id",
     );
-    assert_eq!(actual_p2, expected_p2, "{label}: pattern 2 parity");
-    assert!(!actual_p2.is_empty(), "{label}: pattern 2 non-empty");
+    assert_eq!(actual_p2, expected_p2);
+    assert!(!actual_p2.is_empty());
     if paged {
-        assert!(
-            PAGED_POINT_FETCHES.get() <= 260,
-            "{label}: pattern 2 fetched {} rows (must use run_id IN, not hot thread=2,000 or type=3,000)",
-            PAGED_POINT_FETCHES.get()
-        );
+        assert!(PAGED_POINT_FETCHES.get() <= 260);
     }
     let p3_sql = "SELECT turn_item_id FROM {t}
                   WHERE node_id IN ('node-123') AND thread_id = 'thread-hot'";
@@ -283,14 +271,10 @@ fn verify_all_five_patterns(runtime: &RedDBRuntime, paged: bool, label: &str) {
         &p3_sql.replace("{t}", "turn_items"),
         "turn_item_id",
     );
-    assert_eq!(actual_p3, expected_p3, "{label}: pattern 3 parity");
+    assert_eq!(actual_p3, expected_p3);
     assert_eq!(actual_p3, vec!["item-123"]);
     if paged {
-        assert!(
-            PAGED_POINT_FETCHES.get() <= 6,
-            "{label}: pattern 3 fetched {} rows (must use node_id=1, not hot thread=2,000)",
-            PAGED_POINT_FETCHES.get()
-        );
+        assert!(PAGED_POINT_FETCHES.get() <= 6);
     }
     let p4_sql = "SELECT event_id FROM {t}
                   WHERE aggregate_kind = 'thread' AND stream_id = 'stream-42'
@@ -303,14 +287,10 @@ fn verify_all_five_patterns(runtime: &RedDBRuntime, paged: bool, label: &str) {
         &p4_sql.replace("{t}", "orchestration_events"),
         "event_id",
     );
-    assert_eq!(actual_p4, expected_p4, "{label}: pattern 4 parity");
+    assert_eq!(actual_p4, expected_p4);
     assert_eq!(actual_p4.len(), 1);
     if paged {
-        assert!(
-            PAGED_POINT_FETCHES.get() <= 25,
-            "{label}: pattern 4 fetched {} rows (must use stream_id=5, not aggregate_kind=5,000)",
-            PAGED_POINT_FETCHES.get()
-        );
+        assert!(PAGED_POINT_FETCHES.get() <= 25);
     }
     let p5_sql = "SELECT turn_item_id FROM {t}
                   WHERE thread_id = 'thread-hot' AND turn_item_id = 'item-777'
@@ -326,14 +306,10 @@ fn verify_all_five_patterns(runtime: &RedDBRuntime, paged: bool, label: &str) {
         &p5_sql.replace("{t}", "turn_items"),
         "turn_item_id",
     );
-    assert_eq!(actual_p5, expected_p5, "{label}: pattern 5 parity");
+    assert_eq!(actual_p5, expected_p5);
     assert_eq!(actual_p5, vec!["item-777"]);
     if paged {
-        assert!(
-            PAGED_POINT_FETCHES.get() <= 6,
-            "{label}: pattern 5 fetched {} rows (must use PK turn_item_id=1, not hot thread=2,000)",
-            PAGED_POINT_FETCHES.get()
-        );
+        assert!(PAGED_POINT_FETCHES.get() <= 6);
     }
     let p6_sql = "SELECT turn_item_id FROM {t}
                   WHERE status = 'running' AND node_id = 'node-121'";
@@ -348,13 +324,9 @@ fn verify_all_five_patterns(runtime: &RedDBRuntime, paged: bool, label: &str) {
         &p6_sql.replace("{t}", "turn_items"),
         "turn_item_id",
     );
-    assert_eq!(actual_p6, expected_p6, "{label}: pattern 6a parity");
+    assert_eq!(actual_p6, expected_p6);
     if paged {
-        assert!(
-            PAGED_POINT_FETCHES.get() <= 6,
-            "{label}: pattern 6a fetched {} rows (must skip unindexed status and use node_id)",
-            PAGED_POINT_FETCHES.get()
-        );
+        assert!(PAGED_POINT_FETCHES.get() <= 6);
     }
 
     let p6b_sql = "SELECT turn_item_id FROM {t}
@@ -370,13 +342,9 @@ fn verify_all_five_patterns(runtime: &RedDBRuntime, paged: bool, label: &str) {
         &p6b_sql.replace("{t}", "turn_items"),
         "turn_item_id",
     );
-    assert_eq!(actual_p6b, expected_p6b, "{label}: pattern 6b parity");
+    assert_eq!(actual_p6b, expected_p6b);
     if paged {
-        assert!(
-            PAGED_POINT_FETCHES.get() <= 30,
-            "{label}: pattern 6b fetched {} rows (must use IN inside AND)",
-            PAGED_POINT_FETCHES.get()
-        );
+        assert!(PAGED_POINT_FETCHES.get() <= 30);
     }
 }
 
@@ -393,13 +361,13 @@ fn skewed_multi_predicate_btree_resident_and_paged_without_and_with_analyze() {
     ];
 
     for paged in [false, true] {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("skewed_btree.rdb");
         {
             let seed = open_runtime(&path, paged);
             seed_skewed_tables(&seed, &index_ddl);
             if paged {
-                seed.checkpoint().expect("checkpoint paged btree");
+                seed.checkpoint().expect("");
             } else {
                 verify_all_five_patterns(&seed, false, "btree-resident-no-analyze");
                 run(&seed, "ANALYZE turn_items");
@@ -437,13 +405,13 @@ fn skewed_multi_predicate_hash_resident_and_paged_without_and_with_analyze() {
     ];
 
     for paged in [false, true] {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("skewed_hash.rdb");
         {
             let seed = open_runtime(&path, paged);
             seed_skewed_tables(&seed, &index_ddl);
             if paged {
-                seed.checkpoint().expect("checkpoint paged hash");
+                seed.checkpoint().expect("");
             } else {
                 verify_all_five_patterns(&seed, false, "hash-resident-no-analyze");
                 run(&seed, "ANALYZE turn_items");
@@ -480,12 +448,12 @@ fn mixed_pk_hash_and_btree_prefers_unique_pk_and_selective_hash() {
         "CREATE INDEX idx_z_stream ON orchestration_events (stream_id) USING HASH",
     ];
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("mixed_pk_btree_hash.rdb");
     {
         let seed = open_runtime(&path, true);
         seed_skewed_tables(&seed, &index_ddl);
-        seed.checkpoint().expect("checkpoint mixed");
+        seed.checkpoint().expect("");
     }
     {
         let runtime = open_runtime(&path, true);
@@ -505,7 +473,7 @@ fn mixed_pk_hash_and_btree_prefers_unique_pk_and_selective_hash() {
 
 #[test]
 fn resident_three_way_and_btree_preserves_all_conjuncts() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("resident_three_way.rdb");
     let runtime = open_runtime(&path, false);
 
@@ -549,6 +517,6 @@ fn resident_three_way_and_btree_preserves_all_conjuncts() {
         let sql = format!("SELECT id FROM {{t}} WHERE {condition} ORDER BY id");
         let expected = query_ordered_i64_col(&runtime, &sql.replace("{t}", "plain_items"), "id");
         let actual = query_ordered_i64_col(&runtime, &sql.replace("{t}", "items"), "id");
-        assert_eq!(actual, expected, "3-way AND parity failed for: {condition}");
+        assert_eq!(actual, expected);
     }
 }

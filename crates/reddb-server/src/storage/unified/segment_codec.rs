@@ -667,7 +667,7 @@ mod tests {
             let codecs = select_codecs(ty, sem);
             let encoded = encode_bytes(&codecs, raw).unwrap();
             let decoded = decode_bytes(&encoded).unwrap();
-            assert_eq!(decoded, *raw, "lossless round-trip failed for {sem:?}");
+            assert_eq!(decoded, *raw);
         }
     }
 
@@ -692,11 +692,9 @@ mod tests {
         ] {
             let encoded = encode_bytes(&select_codecs(ty, sem), raw).unwrap();
             let bytes = decode_bytes(&encoded).unwrap();
-            let words = decode_bytes_to_u64(&encoded)
-                .unwrap()
-                .expect("numeric inner codec must take the typed path");
+            let words = decode_bytes_to_u64(&encoded).unwrap().expect("");
             let from_words: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            assert_eq!(from_words, bytes, "typed/byte mismatch for {sem:?}");
+            assert_eq!(from_words, bytes);
             assert_eq!(words.len() * 8, bytes.len());
         }
         for (sem, ty, raw) in [
@@ -704,10 +702,7 @@ mod tests {
             (ColumnSemantics::Generic, 4u8, &strings),
         ] {
             let encoded = encode_bytes(&select_codecs(ty, sem), raw).unwrap();
-            assert!(
-                decode_bytes_to_u64(&encoded).unwrap().is_none(),
-                "non-numeric inner codec must decline the typed path for {sem:?}"
-            );
+            assert!(decode_bytes_to_u64(&encoded).unwrap().is_none());
         }
     }
 
@@ -719,43 +714,23 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         let enc = encode_bytes(&select_codecs(2, ColumnSemantics::Timestamp), &ts).unwrap();
-        assert!(
-            enc.len() < ts.len() / 4,
-            "timestamp codec ratio too weak: {} -> {}",
-            ts.len(),
-            enc.len()
-        );
+        assert!(enc.len() < ts.len() / 4);
         let gauge = f64_stream(
             &(0..4000)
                 .map(|i| 95.0 + (i % 5) as f64 * 0.1)
                 .collect::<Vec<_>>(),
         );
         let enc = encode_bytes(&select_codecs(3, ColumnSemantics::Gauge), &gauge).unwrap();
-        assert!(
-            enc.len() < gauge.len() / 2,
-            "gauge codec ratio too weak: {} -> {}",
-            gauge.len(),
-            enc.len()
-        );
+        assert!(enc.len() < gauge.len() / 2);
         let counter = u64_stream(&(0..4000).map(|i| (i * 3) as u64).collect::<Vec<_>>());
         let enc = encode_bytes(&select_codecs(2, ColumnSemantics::Counter), &counter).unwrap();
-        assert!(
-            enc.len() < counter.len() / 4,
-            "counter codec ratio too weak: {} -> {}",
-            counter.len(),
-            enc.len()
-        );
+        assert!(enc.len() < counter.len() / 4);
         let labels: Vec<&str> = (0..4000)
             .map(|i| ["us-east-1", "eu-west-1", "apac-south-1"][i % 3])
             .collect();
         let strings = str_stream(&labels);
         let enc =
             encode_bytes(&select_codecs(4, ColumnSemantics::LowCardinality), &strings).unwrap();
-        assert!(
-            enc.len() < strings.len() / 2,
-            "low-cardinality codec ratio too weak: {} -> {}",
-            strings.len(),
-            enc.len()
-        );
+        assert!(enc.len() < strings.len() / 2);
     }
 }

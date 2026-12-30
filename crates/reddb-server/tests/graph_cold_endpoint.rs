@@ -12,17 +12,17 @@ fn open(path: &std::path::Path) -> RedDBRuntime {
             .with_bounded_disk_residency(true)
             .with_memory_budget(1024 * 1024 * 1024),
     )
-    .expect("open")
+    .expect("")
 }
 
 fn open_primary(path: &std::path::Path) -> RedDBRuntime {
     RedDBRuntime::with_options(
         RedDBOptions::persistent(path)
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-            .expect("profile")
+            .expect("")
             .with_replication(ReplicationConfig::primary()),
     )
-    .expect("open primary")
+    .expect("")
 }
 
 fn edge(runtime: &RedDBRuntime, from: &str, to: &str) -> Result<(), String> {
@@ -35,7 +35,7 @@ fn edge(runtime: &RedDBRuntime, from: &str, to: &str) -> Result<(), String> {
 }
 
 fn connect(runtime: &RedDBRuntime, from: usize) {
-    edge(runtime, &format!("n_{from}"), &format!("n_{}", from + 1)).expect("edge");
+    edge(runtime, &format!("n_{from}"), &format!("n_{}", from + 1)).expect("");
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
@@ -51,7 +51,7 @@ fn restart_with(
     path: &std::path::Path,
     open: fn(&std::path::Path) -> RedDBRuntime,
 ) -> RedDBRuntime {
-    runtime.graceful_shutdown(false).expect("shutdown");
+    runtime.graceful_shutdown(false).expect("");
     drop(runtime);
     open(path)
 }
@@ -84,7 +84,7 @@ fn an_edge_finds_by_label_a_node_that_is_only_on_disk() {
     connect(&runtime, 10);
     assert_eq!(reached(&runtime, 10), 2);
 
-    runtime.checkpoint().expect("checkpoint");
+    runtime.checkpoint().expect("");
     connect(&runtime, 20);
     assert_eq!(reached(&runtime, 20), 2);
     assert_eq!(reached(&runtime, 10), 2);
@@ -92,7 +92,7 @@ fn an_edge_finds_by_label_a_node_that_is_only_on_disk() {
     let runtime = restart(runtime, &path);
     connect(&runtime, 30);
     for from in [10, 20, 30] {
-        assert_eq!(reached(&runtime, from), 2, "from n_{from}");
+        assert_eq!(reached(&runtime, from), 2);
     }
 }
 
@@ -122,18 +122,18 @@ fn label_gives_the_same_answer(open: fn(&std::path::Path) -> RedDBRuntime) {
     );
 
     let check = |runtime: &RedDBRuntime, when: &str| {
-        assert_eq!(edge(runtime, "once", "hub"), Ok(()), "{when}");
+        assert_eq!(edge(runtime, "once", "hub"), Ok(()));
         for (label, expected) in [
             ("gone", "no graph node with label 'gone'"),
             ("never", "no graph node with label 'never'"),
             ("twice", "ambiguous label 'twice' matches 2 nodes"),
         ] {
             let error = edge(runtime, label, "hub").expect_err(when);
-            assert!(error.contains(expected), "{when}: {error}");
+            assert!(error.contains(expected));
         }
     };
     check(&runtime, "in memory");
-    runtime.checkpoint().expect("checkpoint");
+    runtime.checkpoint().expect("");
     check(&runtime, "after a checkpoint");
     runtime = restart_with(runtime, &path, open);
     check(&runtime, "after a restart");
@@ -142,7 +142,7 @@ fn label_gives_the_same_answer(open: fn(&std::path::Path) -> RedDBRuntime) {
         "INSERT INTO g NODE (label, node_type) VALUES ('new', 'S')",
     );
     assert_eq!(edge(&runtime, "once", "new"), Ok(()));
-    runtime.checkpoint().expect("checkpoint");
+    runtime.checkpoint().expect("");
     runtime = restart_with(runtime, &path, open);
     assert_eq!(edge(&runtime, "new", "once"), Ok(()));
     check(&runtime, "after a second restart");
@@ -162,7 +162,7 @@ fn a_node_in_memory_does_not_hide_one_with_the_same_label_in_the_file() {
         "INSERT INTO g NODE (label, node_type) VALUES ('a', 'S')",
     );
     let error = edge(&runtime, "a", "hub").expect_err("two nodes");
-    assert!(error.contains("matches 2 nodes"), "{error}");
+    assert!(error.contains("matches 2 nodes"));
 }
 
 #[test]
@@ -184,7 +184,7 @@ fn a_transaction_finds_nodes_of_the_file_and_its_own() {
     run(&runtime, "ROLLBACK");
     assert_eq!(reached(&runtime, 1), 1);
     let error = edge(&runtime, "n_2", "hub").expect_err("rolled back");
-    assert!(error.contains("no graph node"), "{error}");
+    assert!(error.contains("no graph node"));
 
     run(&runtime, "BEGIN");
     run(&runtime, add);
@@ -214,7 +214,7 @@ fn an_edge_does_not_find_a_node_that_another_transaction_has_open() {
     assert_eq!(edge(&runtime, "open", "hub"), Ok(()));
     on(1);
     let error = edge(&runtime, "open", "hub").expect_err("not committed");
-    assert!(error.contains("no graph node"), "{error}");
+    assert!(error.contains("no graph node"));
     on(2);
     run(&runtime, "COMMIT");
     on(1);

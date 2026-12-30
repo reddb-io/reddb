@@ -25,7 +25,7 @@ fn rows(runtime: &RedDBRuntime, sql: &str) -> Vec<(Option<Value>, Option<Value>)
 
 #[test]
 fn no_statement_with_an_unknown_function_runs() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     run(
         &runtime,
         &[
@@ -62,23 +62,20 @@ fn no_statement_with_an_unknown_function_runs() {
         "CREATE POLICY p ON uf USING (NOT (no_such_function(n) = 1))",
     ] {
         let error = runtime.execute_query(sql).expect_err(sql).to_string();
-        assert!(
-            error.contains("function no_such_function does not exist"),
-            "{sql}: {error}"
-        );
-        assert_eq!(all(&runtime), before, "{sql}");
+        assert!(error.contains("function no_such_function does not exist"));
+        assert_eq!(all(&runtime), before);
     }
     let sql = "DELETE FROM uf WHERE NOT (no_such_function(n) = $1)";
     let error = runtime
         .execute_query_with_params(sql, &[Value::Integer(1)])
         .expect_err(sql);
-    assert!(error.to_string().contains("no_such_function"), "{error}");
+    assert!(error.to_string().contains("no_such_function"));
     assert_eq!(all(&runtime), before);
 }
 
 #[test]
 fn every_function_with_every_wrong_argument_is_an_error_or_has_a_value() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let fill = "INSERT INTO uf (n, s, b) VALUES (1, 'a', TRUE), (2, 'b', FALSE), (3, 'c', TRUE)";
     run(
         &runtime,
@@ -99,7 +96,7 @@ fn every_function_with_every_wrong_argument_is_an_error_or_has_a_value() {
     let names: std::collections::BTreeSet<_> = reddb_rql::known_functions::names()
         .filter(|name| !["EMBED", "MODEL_REGISTER", "RED.LCA"].contains(name))
         .collect();
-    assert!(names.len() > 100, "{}", names.len());
+    assert!(names.len() > 100);
     let mut faults = Vec::new();
     let mut accepted = 0;
     for name in names {
@@ -135,8 +132,8 @@ fn every_function_with_every_wrong_argument_is_an_error_or_has_a_value() {
             }
         }
     }
-    assert!(faults.is_empty(), "{}", faults.join("\n"));
-    assert!(accepted > 50, "{accepted}");
+    assert!(faults.is_empty());
+    assert!(accepted > 50);
 }
 
 const FINDS_NOTHING: &[&str] = &[
@@ -174,16 +171,13 @@ const FINDS_NOTHING: &[&str] = &[
 
 #[test]
 fn a_function_that_finds_nothing_matches_no_row_through_not() {
-    let name = |call: &str| call[..call.find('(').expect("call")].to_string();
+    let name = |call: &str| call[..call.find('(').expect("")].to_string();
     for listed in reddb_rql::known_functions::names() {
         if reddb_rql::known_functions::may_be_null(listed) {
-            assert!(
-                FINDS_NOTHING.iter().any(|call| name(call) == listed),
-                "no call of {listed}"
-            );
+            assert!(FINDS_NOTHING.iter().any(|call| name(call) == listed));
         }
     }
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     run(
         &runtime,
         &[
@@ -228,7 +222,7 @@ fn a_function_that_finds_nothing_matches_no_row_through_not() {
             if call.starts_with("RED.") {
                 let sql = format!("SELECT n FROM uf WHERE {condition}");
                 let found = runtime.execute_query(&sql).expect(&sql);
-                assert!(found.result.records.is_empty(), "{sql}");
+                assert!(found.result.records.is_empty());
                 continue;
             }
             check(format!("DELETE FROM uf WHERE {condition}"));
@@ -240,12 +234,12 @@ fn a_function_that_finds_nothing_matches_no_row_through_not() {
             "DELETE FROM uf USING other WHERE uf.n = other.m AND NOT ({call} = 1)"
         ));
     }
-    assert!(faults.is_empty(), "{}", faults.join("\n"));
+    assert!(faults.is_empty());
 }
 
 #[test]
 fn a_condition_that_cannot_be_evaluated_is_an_error_in_every_place() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     run(
         &runtime,
         &[
@@ -267,8 +261,8 @@ fn a_condition_that_cannot_be_evaluated_is_an_error_in_every_place() {
         "SELECT n FROM uf WHERE NOT (SUBSTR(b, b) = 'x')",
         "SELECT uf.n FROM uf JOIN other ON uf.n = other.n WHERE NOT (SUBSTR(uf.b, uf.b) = 'x')",
     ] {
-        assert!(runtime.execute_query(sql).is_err(), "{sql}");
-        assert_eq!(rows(&runtime, "SELECT n, s FROM uf"), before, "{sql}");
+        assert!(runtime.execute_query(sql).is_err());
+        assert_eq!(rows(&runtime, "SELECT n, s FROM uf"), before);
     }
     run(&runtime, &["DELETE FROM uf WHERE NOT (SUBSTR(s, 1) = 'a')"]);
     assert_eq!(rows(&runtime, "SELECT n, s FROM uf"), before[..1]);
@@ -278,7 +272,7 @@ fn a_condition_that_cannot_be_evaluated_is_an_error_in_every_place() {
 fn a_document_with_another_type_matches_neither_a_condition_nor_its_opposite() {
     let mut faults = Vec::new();
     for (binary, name) in [(true, "name"), (false, "body.name")] {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let fill = "INSERT INTO docs DOCUMENT VALUES ({\"name\": \"a\"}), ({\"name\": \"x\"}), ({\"name\": 5})";
         run(
             &runtime,
@@ -336,7 +330,7 @@ fn a_document_with_another_type_matches_neither_a_condition_nor_its_opposite() {
             }
         }
     }
-    assert!(faults.is_empty(), "{}", faults.join("\n"));
+    assert!(faults.is_empty());
 }
 
 #[test]
@@ -351,11 +345,11 @@ fn a_database_with_an_unknown_function_in_a_stored_policy_opens_and_shows_no_row
 }
 
 fn a_stored_policy_shows_no_row(condition: &str) {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("stored.rdb");
     let open = || RedDBRuntime::with_options(RedDBOptions::persistent(path.clone()));
     {
-        let runtime = open().expect("runtime");
+        let runtime = open().expect("");
         run(
             &runtime,
             &[
@@ -374,17 +368,17 @@ fn a_stored_policy_shows_no_row(condition: &str) {
                     r#"{{"own":"CREATE POLICY own ON notes USING ({condition})"}}"#
                 )),
             )
-            .expect("policy text");
-        runtime.checkpoint().expect("checkpoint");
+            .expect("");
+        runtime.checkpoint().expect("");
     }
-    let runtime = open().expect("the database opens");
+    let runtime = open().expect("");
     let read = |runtime: &RedDBRuntime| {
         set_current_auth_identity("clerk".into(), Role::Write);
         let rows = rows(runtime, "SELECT n, s FROM notes");
         clear_current_auth_identity();
         rows
     };
-    assert!(read(&runtime).is_empty(), "{condition}");
+    assert!(read(&runtime).is_empty());
     run(
         &runtime,
         &[
@@ -398,7 +392,7 @@ fn a_stored_policy_shows_no_row(condition: &str) {
 #[test]
 fn a_check_and_its_opposite_do_the_same_without_a_value() {
     const FAILS: &[&str] = &["SUBSTR(b, b)", "SUBSTR(s)", "CA_STATE(n)", "NO_SUCH(n)"];
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let stores_row = |condition: &str| -> Result<bool, String> {
         let create = format!(
             "CREATE TABLE checked (n INT, x BLOB, p GEOPOINT, b BOOLEAN, s TEXT CHECK ({condition}))"
@@ -436,6 +430,6 @@ fn a_check_and_its_opposite_do_the_same_without_a_value() {
             _ => faults.push(format!("{call}: {answers:?}")),
         }
     }
-    assert!(faults.is_empty(), "{}", faults.join("\n"));
+    assert!(faults.is_empty());
     assert!(accepted > 0);
 }

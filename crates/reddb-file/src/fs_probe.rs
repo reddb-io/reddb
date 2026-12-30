@@ -856,7 +856,7 @@ mod tests {
                 writes += 1;
                 Some(Duration::from_micros(took))
             })
-            .expect("measured");
+            .expect("");
             let fs = FsProfile::from_kind(FsKind::Ext4, "ext4", 4096);
             let tier = StorageHardwareProbe::classify_tier(&fs, false, None, false, fastest);
             (tier, writes)
@@ -934,7 +934,7 @@ mod tests {
 
     #[test]
     fn probes_host_temp_directory_and_nonexistent_child() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let missing = dir.path().join("nested").join("data.rdb");
         let profile = FsProfile::probe_path(&missing);
         assert!(profile.physical_sector_bytes >= 512);
@@ -989,18 +989,15 @@ mod tests {
 
     #[test]
     fn storage_hardware_probe_measures_temp_dir_and_leaves_no_probe_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let probe = StorageHardwareProbe::probe_path(&dir.path().join("db.rdb"), true);
         assert!(probe.hw_queues >= 1);
         assert!(probe.baseline_fsync_us > 0 || probe.tier == StorageTier::Tmpfs);
         let leftovers: Vec<_> = std::fs::read_dir(dir.path())
-            .expect("read_dir")
+            .expect("")
             .filter_map(Result::ok)
             .collect();
-        assert!(
-            leftovers.is_empty(),
-            "probe must clean up temp files, found: {leftovers:?}"
-        );
+        assert!(leftovers.is_empty());
         let second = StorageHardwareProbe::probe_path(&dir.path().join("db.rdb"), true);
         assert_eq!(second.baseline_fsync_us, probe.baseline_fsync_us);
         assert_eq!(second.tier, probe.tier);

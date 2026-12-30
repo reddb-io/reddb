@@ -34,11 +34,7 @@ fn vector_collection_round_trip_on_blocked_layout() {
     assert_eq!(hits.len(), 3);
     assert_eq!(hits[0].entity_id, EntityId::new(1));
     let runner_up = hits[1].entity_id;
-    assert!(
-        runner_up == EntityId::new(3) || runner_up == EntityId::new(5),
-        "runner-up should be an x-axis-aligned vector, got {:?}",
-        runner_up,
-    );
+    assert!(runner_up == EntityId::new(3) || runner_up == EntityId::new(5));
 }
 
 fn registered_scorers() -> Vec<(&'static str, &'static dyn PerBlockScorer)> {
@@ -92,10 +88,7 @@ fn registered_scorers_agree_with_scalar_oracle_on_fixed_blocks() {
                     &mut buf,
                 );
                 for lane in 0..BLOCK_LANES {
-                    assert_eq!(
-                        buf[lane], oracle_buf[lane],
-                        "kernel {name} disagrees with scalar oracle at block {b} lane {lane}",
-                    );
+                    assert_eq!(buf[lane], oracle_buf[lane]);
                 }
             }
         }
@@ -117,7 +110,7 @@ fn scalar_scorer_produces_deterministic_golden_scores() {
     }
     let scores = codec.score_many(&[1.0, 0.0, 0.0, 0.0], &storage, DistanceMetric::Cosine);
     let scores_again = codec.score_many(&[1.0, 0.0, 0.0, 0.0], &storage, DistanceMetric::Cosine);
-    assert_eq!(scores, scores_again, "scalar scorer must be deterministic");
+    assert_eq!(scores, scores_again);
     let valid_lanes: Vec<f32> = (0..dataset.len())
         .map(|lane| scores[0 * BLOCK_LANES + lane])
         .collect();
@@ -127,5 +120,5 @@ fn scalar_scorer_produces_deterministic_golden_scores() {
         .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
         .map(|(i, _)| i)
         .unwrap();
-    assert_eq!(max_lane, 0, "query [1,0,0,0] selects dataset[0] as top hit");
+    assert_eq!(max_lane, 0);
 }

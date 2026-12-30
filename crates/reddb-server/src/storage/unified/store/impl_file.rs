@@ -162,15 +162,14 @@ mod aux_metadata_dump_tests {
 
     #[test]
     fn snapshot_load_preserves_existing_wal_and_restores_future_appends() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("snapshot.rdb");
         let store = UnifiedStore::with_config(UnifiedStoreConfig::default());
         let old =
             UnifiedEntity::table_row(EntityId::new(1), "rows", 1, vec![Value::text("snapshot")]);
-        store.insert_auto("rows", old).expect("snapshot row");
-        let snapshot = store.to_binary_dump_bytes().expect("encode test snapshot");
-        crate::storage::EmbeddedRdbArtifact::create_with_snapshot(&path, &snapshot)
-            .expect("artifact");
+        store.insert_auto("rows", old).expect("");
+        let snapshot = store.to_binary_dump_bytes().expect("");
+        crate::storage::EmbeddedRdbArtifact::create_with_snapshot(&path, &snapshot).expect("");
         let newer = UnifiedEntity::table_row(
             EntityId::new(1),
             "rows",
@@ -180,22 +179,22 @@ mod aux_metadata_dump_tests {
         let action = StoreWalAction::upsert_entity("rows", &newer, None, STORE_VERSION_CURRENT);
         UnifiedStore::with_config(UnifiedStoreConfig::default().with_embedded_wal_path(&path))
             .finish_paged_write([action])
-            .expect("durable update after snapshot");
-        let before = std::fs::read(&path).expect("original artifact bytes");
+            .expect("");
+        let before = std::fs::read(&path).expect("");
         let loaded = UnifiedStore::load_from_bytes_with_config(
             &snapshot,
             UnifiedStoreConfig::default().with_embedded_wal_path(&path),
         )
-        .expect("reconstruct snapshot");
-        assert_eq!(std::fs::read(&path).expect("artifact after load"), before);
+        .expect("");
+        assert_eq!(std::fs::read(&path).expect(""), before);
         assert_eq!(
             loaded.config().embedded_wal_path.as_deref(),
             Some(path.as_path())
         );
 
         let log = || {
-            let open = crate::storage::EmbeddedRdbArtifact::open(&path).expect("open artifact");
-            crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&open).expect("read WAL")
+            let open = crate::storage::EmbeddedRdbArtifact::open(&path).expect("");
+            crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&open).expect("")
         };
         assert_eq!(log().len(), 1);
         loaded
@@ -208,23 +207,21 @@ mod aux_metadata_dump_tests {
                     vec![Value::text("future write")],
                 ),
             )
-            .expect("future writes still append WAL");
+            .expect("");
 
         let payloads = log();
-        assert_eq!(payloads.len(), 2, "the write is one more WAL frame");
-        let recovered = UnifiedStore::load_from_bytes(&snapshot).expect("snapshot");
+        assert_eq!(payloads.len(), 2);
+        let recovered = UnifiedStore::load_from_bytes(&snapshot).expect("");
         for payload in &payloads {
-            recovered
-                .apply_encoded_store_wal_action(payload)
-                .expect("replay");
+            recovered.apply_encoded_store_wal_action(payload).expect("");
         }
         let mut rows: Vec<_> = recovered
             .get_collection("rows")
-            .expect("rows")
+            .expect("")
             .query_all(|_| true)
             .into_iter()
             .map(|entity| {
-                let columns = entity.data.as_row().expect("table row").columns.clone();
+                let columns = entity.data.as_row().expect("").columns.clone();
                 (entity.id, columns)
             })
             .collect();
@@ -241,11 +238,11 @@ mod aux_metadata_dump_tests {
     #[test]
     fn aux_metadata_round_trips_through_binary_dump() {
         let store = UnifiedStore::with_config(UnifiedStoreConfig::default());
-        store.create_collection("k").expect("create collection");
+        store.create_collection("k").expect("");
         store.set_aux_metadata(b"contract-blob".to_vec());
 
-        let bytes = store.to_binary_dump_bytes().expect("encode test snapshot");
-        let reloaded = UnifiedStore::load_from_bytes(&bytes).expect("reload dump");
+        let bytes = store.to_binary_dump_bytes().expect("");
+        let reloaded = UnifiedStore::load_from_bytes(&bytes).expect("");
 
         assert_eq!(reloaded.aux_metadata(), b"contract-blob".to_vec());
     }
@@ -253,8 +250,8 @@ mod aux_metadata_dump_tests {
     #[test]
     fn empty_aux_metadata_round_trips_as_empty() {
         let store = UnifiedStore::with_config(UnifiedStoreConfig::default());
-        let bytes = store.to_binary_dump_bytes().expect("encode test snapshot");
-        let reloaded = UnifiedStore::load_from_bytes(&bytes).expect("reload dump");
+        let bytes = store.to_binary_dump_bytes().expect("");
+        let reloaded = UnifiedStore::load_from_bytes(&bytes).expect("");
 
         assert!(reloaded.aux_metadata().is_empty());
     }
@@ -272,8 +269,8 @@ mod aux_metadata_dump_tests {
                     vec![Value::text("preserved")],
                 ),
             )
-            .expect("config row");
-        let mut legacy = store.to_binary_dump_bytes().expect("encode test snapshot");
+            .expect("");
+        let mut legacy = store.to_binary_dump_bytes().expect("");
         let canonical = b"red.queue.meta";
         let old = b"red_queue_meta";
         let mut replacements = 0;
@@ -283,14 +280,11 @@ mod aux_metadata_dump_tests {
                 replacements += 1;
             }
         }
-        assert!(
-            replacements >= 2,
-            "snapshot carries catalog and entity names"
-        );
+        assert!(replacements >= 2);
         legacy.truncate(legacy.len() - 4);
         reddb_file::append_native_store_crc32_footer(&mut legacy);
 
-        let migrated = UnifiedStore::load_from_bytes(&legacy).expect("legacy snapshot");
+        let migrated = UnifiedStore::load_from_bytes(&legacy).expect("");
         assert_eq!(
             migrated.list_collections(),
             vec!["red.queue.meta".to_string()]
@@ -298,18 +292,13 @@ mod aux_metadata_dump_tests {
         assert_eq!(
             migrated
                 .get("red.queue.meta", EntityId::new(1))
-                .expect("preserved row")
+                .expect("")
                 .kind
                 .collection(),
             "red.queue.meta"
         );
-        let republished = migrated
-            .to_binary_dump_bytes()
-            .expect("republish migrated rows");
-        assert!(
-            republished.windows(old.len()).all(|window| window != old),
-            "new snapshots must not republish legacy identities"
-        );
+        let republished = migrated.to_binary_dump_bytes().expect("");
+        assert!(republished.windows(old.len()).all(|window| window != old));
         assert!(republished
             .windows(canonical.len())
             .any(|window| window == canonical));
@@ -397,9 +386,6 @@ mod aux_metadata_dump_tests {
                 })
                 .sum::<usize>();
 
-        assert!(
-            interned_bytes < inline_bytes,
-            "interned series storage should shrink repeated tags: inline={inline_bytes}, interned={interned_bytes}"
-        );
+        assert!(interned_bytes < inline_bytes);
     }
 }

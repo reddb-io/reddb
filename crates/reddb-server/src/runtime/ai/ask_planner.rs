@@ -1042,7 +1042,7 @@ mod tests {
                 &slice(),
                 &mut budget,
                 &model,
-                &|_, _| panic!("rejected proposals must never execute"),
+                &|_, _| panic!(),
             );
             match outcome {
                 Ok(AgentLoopOutcome::Routed { route, .. }) => match route.routing {
@@ -1050,9 +1050,9 @@ mod tests {
                     PlanRouting::RefuseMutating { rql, .. } => {
                         assert_eq!(rql, "DELETE FROM travelers")
                     }
-                    other => panic!("unexpected route: {other:?}"),
+                    other => panic!("{other:?}"),
                 },
-                Ok(other) => panic!("unexpected outcome: {other:?}"),
+                Ok(other) => panic!("{other:?}"),
                 Err(error) => {
                     assert_eq!(correction, "SELECT 1; SELECT 2");
                     assert!(error.to_string().contains("invalid RQL candidate"));
@@ -1063,10 +1063,10 @@ mod tests {
             let (messages, tools) = &requests[1];
             assert_eq!(tools, &["reddb_final_query"]);
             let Some(crate::ai::AiChatMessage::User(retry)) = messages.last() else {
-                panic!("the correction request ends with a user message")
+                panic!()
             };
-            assert!(retry.contains("SQL: SELECT 1; SELECT 2;"), "{retry}");
-            assert!(retry.contains("Parse error at 1:"), "{retry}");
+            assert!(retry.contains("SQL: SELECT 1; SELECT 2;"));
+            assert!(retry.contains("Parse error at 1:"));
             assert_eq!(budget.executed_count(), executed);
         }
     }
@@ -1115,13 +1115,13 @@ mod tests {
             &model,
             &executor,
         )
-        .expect("native harness");
+        .expect("");
         let AgentLoopOutcome::Routed {
             route,
             observations,
         } = outcome
         else {
-            panic!("expected routed outcome")
+            panic!()
         };
         assert_eq!(observations.len(), 1);
         assert_eq!(
@@ -1169,10 +1169,10 @@ mod tests {
             &model,
             &|_, _| Ok("[]".to_string()),
         )
-        .expect("several tool calls in one reply are not an error");
+        .expect("");
 
         let AgentLoopOutcome::Routed { observations, .. } = outcome else {
-            panic!("expected routed outcome")
+            panic!()
         };
         assert_eq!(observations.len(), 1);
         let requests = model.requests.borrow();
@@ -1205,7 +1205,7 @@ mod tests {
         };
 
         assert!(matches!(
-            parse_native_tool_call(&call).expect("native call"),
+            parse_native_tool_call(&call).expect(""),
             PlannerToolCall::Query {
                 phase: QueryPhase::Explore,
                 ..
@@ -1236,7 +1236,7 @@ mod tests {
                 "{\"intent\":\"factual\",\"query\":null,\"tool\":{\"name\":\"reddb_find_field\",\"arguments\":{\"field\":\"passport_number\"}},\"rationale\":\"discover schema\"}",
             ),
         )
-        .expect("metadata tool plan must route");
+        .expect("");
 
         assert_eq!(
             route.routing,
@@ -1257,7 +1257,7 @@ mod tests {
                 "{\"intent\":\"factual\",\"query\":null,\"tool\":{\"name\":\"reddb_query\",\"arguments\":{\"sql\":\"SELECT * FROM travelers WHERE passport = $1\",\"params\":[\"FDD-1\"],\"purpose\":\"find the traveler\",\"phase\":\"final\"}}}",
             ),
         )
-        .expect("read-only query tool must route");
+        .expect("");
 
         match route.routing {
             PlanRouting::Execute {
@@ -1266,7 +1266,7 @@ mod tests {
                 assert_eq!(params, vec![crate::json::Value::String("FDD-1".into())]);
                 assert_eq!(purpose, "find the traveler");
             }
-            other => panic!("expected final query, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -1279,7 +1279,7 @@ mod tests {
                 "{\"intent\":\"factual\",\"tool\":{\"name\":\"reddb_query\",\"arguments\":{\"sql\":\"DELETE FROM travelers WHERE passport = $1\",\"params\":[\"FDD-1\"],\"purpose\":\"remove a row\",\"phase\":\"explore\"}}}",
             ),
         )
-        .expect("mutating tool calls become structured refusals");
+        .expect("");
 
         assert!(matches!(
             route.routing,
@@ -1322,10 +1322,7 @@ mod tests {
             "{\"intent\":\"factual\",\"tool\":{\"name\":\"reddb_vault_reveal\",\"arguments\":{}}}",
         )
         .expect_err("unknown tool must be rejected");
-        assert!(
-            unknown.to_string().contains("unsupported tool"),
-            "{unknown}"
-        );
+        assert!(unknown.to_string().contains("unsupported tool"));
 
         let ambiguous = plan_and_route(
             "who owns passport FDD-1?",
@@ -1335,7 +1332,7 @@ mod tests {
             ),
         )
         .expect_err("query and tool in one factual plan must be rejected");
-        assert!(ambiguous.to_string().contains("exactly one"), "{ambiguous}");
+        assert!(ambiguous.to_string().contains("exactly one"));
     }
 
     #[test]
@@ -1348,14 +1345,14 @@ mod tests {
         );
         let error =
             parse_plan(&metadata_plan).expect_err("oversized metadata argument must be rejected");
-        assert!(error.to_string().contains("exceeds 256 bytes"), "{error}");
+        assert!(error.to_string().contains("exceeds 256 bytes"));
 
         let query = format!("SELECT '{}' AS payload", "x".repeat(300));
         let query_plan = format!(
             "{{\"intent\":\"factual\",\"tool\":{{\"name\":\"reddb_query\",\
              \"arguments\":{{\"sql\":\"{query}\"}}}}}}"
         );
-        let plan = parse_plan(&query_plan).expect("a normal read query may exceed 256 bytes");
+        let plan = parse_plan(&query_plan).expect("");
         assert_eq!(
             plan.tool,
             Some(PlannerToolCall::Query {
@@ -1398,16 +1395,13 @@ mod tests {
     #[test]
     fn parse_plan_rejects_non_json() {
         let err = parse_plan("the answer is 42").unwrap_err();
-        assert!(
-            err.to_string().contains("no JSON plan object"),
-            "got: {err}"
-        );
+        assert!(err.to_string().contains("no JSON plan object"));
     }
 
     #[test]
     fn parse_plan_rejects_unknown_intent() {
         let err = parse_plan("{\"intent\":\"chitchat\",\"query\":null}").unwrap_err();
-        assert!(err.to_string().contains("unknown intent"), "got: {err}");
+        assert!(err.to_string().contains("unknown intent"));
     }
 
     #[test]
@@ -1425,7 +1419,7 @@ mod tests {
                 assert!(candidate.is_read_only());
                 assert_eq!(candidate.statement_type, "select");
             }
-            other => panic!("expected Execute, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -1456,7 +1450,7 @@ mod tests {
             PlanRouting::RefuseMutating { statement_type, .. } => {
                 assert_eq!(statement_type, "delete")
             }
-            other => panic!("expected RefuseMutating, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -1470,10 +1464,7 @@ mod tests {
             ),
         )
         .unwrap_err();
-        assert!(
-            err.to_string().contains("invalid RQL candidate"),
-            "got: {err}"
-        );
+        assert!(err.to_string().contains("invalid RQL candidate"));
     }
 
     #[test]
@@ -1484,10 +1475,7 @@ mod tests {
             &mock_model("{\"intent\":\"factual\",\"query\":null,\"rationale\":\"x\"}"),
         )
         .unwrap_err();
-        assert!(
-            err.to_string().contains("no query or tool call"),
-            "got: {err}"
-        );
+        assert!(err.to_string().contains("no query or tool call"));
     }
 
     #[test]
@@ -1519,7 +1507,7 @@ mod tests {
                 assert_eq!(intent, AskIntent::Synthesis);
                 assert_eq!(intent.as_str(), "synthesis");
             }
-            other => panic!("expected Unsupported{{synthesis}}, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -1533,18 +1521,14 @@ mod tests {
             ),
         )
         .unwrap();
-        assert_ne!(
-            route.plan.intent,
-            AskIntent::Synthesis,
-            "a calculation must never classify as synthesis (the LLM must not invent numbers)"
-        );
+        assert_ne!(route.plan.intent, AskIntent::Synthesis);
         match route.routing {
             PlanRouting::Execute { candidate, .. } => {
                 assert!(candidate.is_read_only());
                 assert_eq!(candidate.statement_type, "select");
             }
             other => {
-                panic!("a calculation must route to an executable factual candidate, got {other:?}")
+                panic!("{other:?}")
             }
         }
     }
@@ -1568,13 +1552,13 @@ mod tests {
             PlanRouting::Suggest { answer, suggestion } => {
                 assert!(answer.contains("Create a queue"));
                 assert_eq!(suggestion.len(), 3);
-                assert!(suggestion[0].mutating, "CREATE QUEUE is mutating DDL");
-                assert!(suggestion[1].mutating, "EVENTS BACKFILL is mutating");
-                assert!(!suggestion[2].mutating, "the SELECT is read-only");
+                assert!(suggestion[0].mutating);
+                assert!(suggestion[1].mutating);
+                assert!(!suggestion[2].mutating);
                 assert_eq!(suggestion[2].statement_type, "select");
                 assert_eq!(suggestion[0].rationale, "the sink queue");
             }
-            other => panic!("expected Suggest, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -1595,18 +1579,15 @@ mod tests {
         .unwrap();
         match route.routing {
             PlanRouting::Suggest { suggestion, .. } => {
-                assert_eq!(suggestion.len(), 2, "the unparseable statement is dropped");
+                assert_eq!(suggestion.len(), 2);
                 assert_eq!(suggestion[0].statement_type, "select");
                 assert_eq!(suggestion[1].statement_type, "delete");
                 assert!(suggestion[1].mutating);
                 for s in &suggestion {
-                    assert!(
-                        !s.rql.contains("not rql"),
-                        "raw unparseable text must never survive"
-                    );
+                    assert!(!s.rql.contains("not rql"));
                 }
             }
-            other => panic!("expected Suggest, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -1675,15 +1656,9 @@ mod tests {
     #[test]
     fn metadata_calls_and_terminal_query_share_one_step_budget() {
         let mut budget = PlanBudget::new(Some(3), 3);
-        budget
-            .charge(PlanStep::Catalog)
-            .expect("catalog step fits budget");
-        budget
-            .charge(PlanStep::FindField)
-            .expect("field step fits budget");
-        budget
-            .charge(PlanStep::Query)
-            .expect("query step fits budget");
+        budget.charge(PlanStep::Catalog).expect("");
+        budget.charge(PlanStep::FindField).expect("");
+        budget.charge(PlanStep::Query).expect("");
 
         assert_eq!(budget.remaining(), 0);
         assert_eq!(
@@ -1701,7 +1676,7 @@ mod tests {
                 call: PlannerToolCall::Query { rql, .. },
             } = route
             else {
-                panic!("expected a probe");
+                panic!();
             };
             Ok::<_, RedDBError>(rql)
         };
@@ -1738,7 +1713,7 @@ mod tests {
         let PlanRouting::Execute { candidate, .. } =
             route_query_candidate(&final_sql, &[], "answer", QueryPhase::Final).unwrap()
         else {
-            panic!("expected final query");
+            panic!();
         };
         assert_eq!(candidate.rql, final_sql);
     }
@@ -1746,12 +1721,8 @@ mod tests {
     #[test]
     fn exploratory_and_final_queries_are_distinct_budgeted_actions() {
         let mut budget = PlanBudget::new(Some(2), 2);
-        budget
-            .charge(PlanStep::ExploreQuery)
-            .expect("exploration fits budget");
-        budget
-            .charge(PlanStep::Query)
-            .expect("final query fits budget");
+        budget.charge(PlanStep::ExploreQuery).expect("");
+        budget.charge(PlanStep::Query).expect("");
         assert_eq!(
             budget.executed_steps(),
             &[PlanStep::ExploreQuery, PlanStep::Query]
@@ -1773,10 +1744,7 @@ mod tests {
         let prompts_inner = prompts.clone();
         let model = move |prompt: &str| {
             prompts_inner.borrow_mut().push(prompt.to_string());
-            Ok(responses_inner
-                .borrow_mut()
-                .pop_front()
-                .expect("scripted planner response"))
+            Ok(responses_inner.borrow_mut().pop_front().expect(""))
         };
 
         let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -1789,7 +1757,7 @@ mod tests {
 
         let outcome =
             run_bounded_agent_loop("who owns FDD-1?", &slice(), &mut budget, &model, &executor)
-                .expect("bounded loop must reach the terminal query");
+                .expect("");
 
         assert!(matches!(
             outcome,
@@ -1825,12 +1793,7 @@ mod tests {
             ]),
         ));
         let responses_inner = responses.clone();
-        let model = move |_prompt: &str| {
-            Ok(responses_inner
-                .borrow_mut()
-                .pop_front()
-                .expect("scripted planner response"))
-        };
+        let model = move |_prompt: &str| Ok(responses_inner.borrow_mut().pop_front().expect(""));
         let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let calls_inner = calls.clone();
         let executor = move |call: &PlannerToolCall| {
@@ -1841,14 +1804,14 @@ mod tests {
 
         let outcome =
             run_bounded_agent_loop("who owns FDD-1?", &slice(), &mut budget, &model, &executor)
-                .expect("exploration must lead to a final query");
+                .expect("");
 
         let AgentLoopOutcome::Routed {
             route,
             observations,
         } = outcome
         else {
-            panic!("expected routed outcome");
+            panic!();
         };
         assert_eq!(observations.len(), 1);
         assert_eq!(calls.borrow().len(), 1);
@@ -1869,7 +1832,7 @@ mod tests {
                 assert_eq!(params, vec![crate::json::Value::String("FDD-1".into())]);
                 assert_eq!(purpose, "answer who owns the passport");
             }
-            other => panic!("expected final query, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -1897,7 +1860,7 @@ mod tests {
             &model,
             &executor,
         )
-        .expect("bounded loop must return structured exhaustion");
+        .expect("");
 
         assert_eq!(
             outcome,
@@ -1907,8 +1870,8 @@ mod tests {
                 max_steps: 1,
             })
         );
-        assert_eq!(planner_calls.get(), 1, "no extra planner round");
-        assert_eq!(tool_calls.get(), 0, "the final step stays reserved");
+        assert_eq!(planner_calls.get(), 1);
+        assert_eq!(tool_calls.get(), 0);
         assert!(budget.executed_steps().is_empty());
     }
 
@@ -1934,10 +1897,10 @@ mod tests {
     fn grounding_succeeds_on_first_pass_without_refining() {
         let (funnel, calls) = scripted_funnel(vec![true]);
         let outcome = ground_with_refine(&funnel).unwrap();
-        assert_eq!(calls.get(), 1, "no refine when the first pass grounds");
+        assert_eq!(calls.get(), 1);
         match outcome {
             GroundingOutcome::Grounded { refined, .. } => assert!(!refined),
-            other => panic!("expected Grounded, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -1945,10 +1908,10 @@ mod tests {
     fn empty_first_pass_triggers_exactly_one_refine_retrieval() {
         let (funnel, calls) = scripted_funnel(vec![false, true]);
         let outcome = ground_with_refine(&funnel).unwrap();
-        assert_eq!(calls.get(), 2, "exactly one refine re-funnel");
+        assert_eq!(calls.get(), 2);
         match outcome {
             GroundingOutcome::Grounded { refined, .. } => assert!(refined),
-            other => panic!("expected Grounded after refine, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -1956,7 +1919,7 @@ mod tests {
     fn second_grounding_failure_returns_no_matching_sources_not_an_invented_answer() {
         let (funnel, calls) = scripted_funnel(vec![false, false]);
         let outcome = ground_with_refine(&funnel).unwrap();
-        assert_eq!(calls.get(), 2, "exactly one refine retry, then give up");
+        assert_eq!(calls.get(), 2);
         assert_eq!(outcome, GroundingOutcome::NoMatchingSources);
     }
 

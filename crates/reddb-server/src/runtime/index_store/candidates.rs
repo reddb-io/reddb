@@ -557,11 +557,7 @@ mod tests {
     impl HashCandidateAdmission for ReplaceDuringSample {
         fn sample(&self) -> Result<(), HashIndexError> {
             let store = self.store.upgrade().unwrap();
-            let mut indices = store
-                .sorted
-                .indices
-                .try_write()
-                .expect("sample must run outside index read lock");
+            let mut indices = store.sorted.indices.try_write().expect("");
             let mut replacement = SortedColumnIndex::new();
             replacement.insert(
                 CanonicalKey::Signed(CanonicalKeyFamily::Integer, 1),
@@ -572,16 +568,14 @@ mod tests {
         }
         fn reserve(&self, bytes: usize) -> Result<Box<dyn Send + Sync>, HashIndexError> {
             assert_eq!(bytes, std::mem::size_of::<EntityId>());
-            assert!(
-                self.store
-                    .upgrade()
-                    .unwrap()
-                    .sorted
-                    .indices
-                    .try_write()
-                    .is_none(),
-                "freeze the selected generation until copying completes"
-            );
+            assert!(self
+                .store
+                .upgrade()
+                .unwrap()
+                .sorted
+                .indices
+                .try_write()
+                .is_none());
             Ok(Box::new(()))
         }
     }
@@ -743,7 +737,7 @@ mod tests {
             let got = store
                 .intersect_candidates(vec![a.into(), b.into()])
                 .unwrap();
-            assert_eq!(got.as_ref(), expected.as_slice(), "trial {i}");
+            assert_eq!(got.as_ref(), expected.as_slice());
         }
     }
 }

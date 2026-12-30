@@ -659,34 +659,27 @@ mod tests {
     #[test]
     fn missing_epoch_reserves_one_marker_identity_during_load() {
         let store = UnifiedStore::new();
-        store.load_result_cache_epoch().expect("load missing epoch");
-        store
-            .load_result_cache_epoch()
-            .expect("reloading missing epoch is idempotent");
-        assert_eq!(store.ensure_result_cache_epoch().expect("initial epoch"), 1);
-        assert_eq!(
-            store.next_entity_id().raw(),
-            2,
-            "publishing the reserved marker must not allocate a second identity"
-        );
+        store.load_result_cache_epoch().expect("");
+        store.load_result_cache_epoch().expect("");
+        assert_eq!(store.ensure_result_cache_epoch().expect(""), 1);
+        assert_eq!(store.next_entity_id().raw(), 2);
     }
 
     #[test]
     fn missing_epoch_does_not_advance_an_initialized_user_allocator_during_load() {
         let store = UnifiedStore::new();
         store.register_entity_id(EntityId::new(crate::storage::FIRST_USER_ENTITY_ID - 1));
-        store.load_result_cache_epoch().expect("load missing epoch");
+        store.load_result_cache_epoch().expect("");
         assert_eq!(
             store.next_entity_id().raw(),
-            crate::storage::FIRST_USER_ENTITY_ID,
-            "cold boot without a cache marker must not consume a user identity"
+            crate::storage::FIRST_USER_ENTITY_ID
         );
     }
 
     #[test]
     fn pending_publication_only_fences_results_with_matching_dependencies() {
         let store = UnifiedStore::new();
-        assert_eq!(store.ensure_result_cache_epoch().expect("initial epoch"), 1);
+        assert_eq!(store.ensure_result_cache_epoch().expect(""), 1);
         let _publication = store.vault_publication_lock.lock();
         let mut actions = vec![StoreWalAction::DeleteEntityRecord {
             collection: "noise".into(),
@@ -752,20 +745,16 @@ mod tests {
     #[test]
     fn pending_or_failed_epoch_publication_disables_result_cache() {
         let store = UnifiedStore::new();
-        assert_eq!(store.ensure_result_cache_epoch().expect("initial epoch"), 1);
+        assert_eq!(store.ensure_result_cache_epoch().expect(""), 1);
         let _publication = store.vault_publication_lock.lock();
         let mut actions = vec![StoreWalAction::CreateCollection {
             name: "items".into(),
         }];
         let guard = store
             .append_result_cache_epoch_action(&mut actions)
-            .expect("prepare")
-            .expect("guard");
-        assert_eq!(
-            store.result_cache_epoch(),
-            None,
-            "pending data must not use the cache"
-        );
+            .expect("")
+            .expect("");
+        assert_eq!(store.result_cache_epoch(), None);
         guard.commit();
         assert_eq!(store.result_cache_epoch(), Some(2));
         let mut actions = vec![StoreWalAction::CreateCollection {
@@ -773,74 +762,64 @@ mod tests {
         }];
         let guard = store
             .append_result_cache_epoch_action(&mut actions)
-            .expect("prepare")
-            .expect("guard");
+            .expect("")
+            .expect("");
         drop(guard);
-        assert_eq!(
-            store.result_cache_epoch(),
-            None,
-            "an uncertain commit must fence the cache"
-        );
+        assert_eq!(store.result_cache_epoch(), None);
         assert!(store.ensure_result_cache_epoch().is_err());
     }
 
     #[test]
     fn boot_system_telemetry_does_not_advance_data_epoch() {
         let store = UnifiedStore::new();
-        assert_eq!(store.ensure_result_cache_epoch().expect("initial epoch"), 1);
+        assert_eq!(store.ensure_result_cache_epoch().expect(""), 1);
         store.with_non_data_publication(|| {
             store
                 .try_set_config_tree("system", &crate::json!({"pid": 7}))
-                .expect("boot telemetry");
+                .expect("");
         });
         assert_eq!(store.result_cache_epoch(), Some(1));
         store
             .try_set_config_tree("config", &crate::json!({"key": "new"}))
-            .expect("user config");
+            .expect("");
         assert!(store.result_cache_epoch().is_some_and(|epoch| epoch > 1));
     }
 
     #[test]
     fn deferred_transaction_persists_epoch_in_the_same_wal_batch() {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("epoch-transaction.rdb");
         {
-            let store = UnifiedStore::open(&path).expect("store");
-            assert_eq!(store.ensure_result_cache_epoch().expect("initial epoch"), 1);
+            let store = UnifiedStore::open(&path).expect("");
+            assert_eq!(store.ensure_result_cache_epoch().expect(""), 1);
             UnifiedStore::begin_deferred_store_wal_capture();
             store
                 .insert_auto(
                     "items",
                     UnifiedEntity::table_row(EntityId::new(0), "items", 0, vec![Value::Integer(7)]),
                 )
-                .expect("stage row");
+                .expect("");
             let actions = UnifiedStore::take_deferred_store_wal_capture();
-            assert_eq!(
-                store.result_cache_epoch(),
-                Some(1),
-                "uncommitted actions must not advance durable epoch"
-            );
-            store
-                .append_deferred_store_wal_actions(actions)
-                .expect("commit batch");
+            assert_eq!(store.result_cache_epoch(), Some(1));
+            store.append_deferred_store_wal_actions(actions).expect("");
             assert_eq!(store.result_cache_epoch(), Some(2));
         }
-        let store = UnifiedStore::open(&path).expect("reopen");
+        let store = UnifiedStore::open(&path).expect("");
         assert_eq!(store.result_cache_epoch(), Some(2));
-        assert_eq!(store.get_collection("items").expect("items").count(), 1);
+        assert_eq!(store.get_collection("items").expect("").count(), 1);
     }
 
     #[test]
     fn internal_blob_publication_does_not_advance_data_epoch() {
         let store = UnifiedStore::new();
-        assert_eq!(store.ensure_result_cache_epoch().expect("initial epoch"), 1);
+        assert_eq!(store.ensure_result_cache_epoch().expect(""), 1);
         let _publication = store.vault_publication_lock.lock();
         let mut actions = vec![StoreWalAction::CreateCollection {
             name: CACHE_COLLECTION.into(),
         }];
         assert!(store
             .append_result_cache_epoch_action(&mut actions)
-            .expect("prepare")
+            .expect("")
             .is_none());
         assert_eq!(store.result_cache_epoch(), Some(1));
     }

@@ -211,7 +211,7 @@ mod tests {
             },
             5,
         );
-        let parsed: JsonValue = crate::json::from_str(&body).expect("valid problem JSON");
+        let parsed: JsonValue = crate::json::from_str(&body).expect("");
         assert_eq!(
             parsed["error"],
             JsonValue::String("server at capacity".into())
@@ -239,7 +239,7 @@ mod tests {
             },
             5,
         );
-        let parsed: JsonValue = crate::json::from_str(&body).expect("valid problem JSON");
+        let parsed: JsonValue = crate::json::from_str(&body).expect("");
         assert_eq!(parsed["retryable"], JsonValue::Bool(false));
         assert!(parsed.get("retry_after_secs").is_none());
         assert!(parsed.get("retry_after_ms").is_none());
@@ -260,7 +260,7 @@ mod tests {
             },
             2,
         );
-        let parsed: JsonValue = crate::json::from_str(&txn_body).expect("txn JSON");
+        let parsed: JsonValue = crate::json::from_str(&txn_body).expect("");
         assert_eq!(
             parsed["error_code"],
             JsonValue::String("transaction_queue_full".into())
@@ -278,7 +278,7 @@ mod tests {
             },
             1,
         );
-        let parsed_pre: JsonValue = crate::json::from_str(&pre_body).expect("pre-auth JSON");
+        let parsed_pre: JsonValue = crate::json::from_str(&pre_body).expect("");
         assert_eq!(
             parsed_pre["error_code"],
             JsonValue::String("pre_auth_storm_shed".into())

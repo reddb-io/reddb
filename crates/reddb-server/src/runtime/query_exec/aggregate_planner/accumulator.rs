@@ -224,11 +224,7 @@ mod tests {
             (Value::Null, None),
         ];
         for (value, expected) in cases {
-            assert_eq!(
-                aggregate_value_to_f64(&value),
-                expected,
-                "shared aggregate cast changed for {value:?}"
-            );
+            assert_eq!(aggregate_value_to_f64(&value), expected);
         }
     }
 
@@ -264,7 +260,7 @@ mod tests {
             let converted = aggregate_value_to_f64(&value);
             match expected {
                 Expected::Number(expected) => {
-                    assert_eq!(converted, expected, "unexpected cast for {value:?}")
+                    assert_eq!(converted, expected)
                 }
                 Expected::Nan => assert!(converted.is_some_and(f64::is_nan)),
             }

@@ -112,8 +112,8 @@ mod tests {
         assert_eq!(frame.kind, MessageKind::QueueWaitTimeout);
         assert_ne!(frame.kind, MessageKind::QueueEventPush);
         assert_ne!(frame.kind, MessageKind::StreamError);
-        assert_eq!(frame.correlation_id, 99, "echoes the open correlation");
-        assert_eq!(frame.stream_id, 7, "echoes the open stream_id");
+        assert_eq!(frame.correlation_id, 99);
+        assert_eq!(frame.stream_id, 7);
         let body: JsonValue = serde_json::from_slice(&frame.payload).unwrap();
         assert_eq!(body["outcome"], JsonValue::String("timeout".into()));
         assert_eq!(body["queue"], JsonValue::String("jobs".into()));

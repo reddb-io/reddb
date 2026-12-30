@@ -502,8 +502,7 @@ mod tests {
             ("ttl", JsonValue::String("1.5s".into())),
         ]);
 
-        let input = parse_create_row_input("users".to_string(), &payload)
-            .expect("row payload with ttl should parse");
+        let input = parse_create_row_input("users".to_string(), &payload).expect("");
 
         assert!(input
             .metadata
@@ -512,7 +511,7 @@ mod tests {
     }
 
     fn client_row(json: &str) -> RedDBResult<CreateRowInput> {
-        let payload = crate::json::from_str::<JsonValue>(json).expect("test JSON");
+        let payload = crate::json::from_str::<JsonValue>(json).expect("");
         parse_client_row_input("users".to_string(), &payload)
     }
 
@@ -523,24 +522,24 @@ mod tests {
             r#"{"fields": {"id": 1, "name": "Ada"}}"#,
         ] {
             let row = client_row(json).expect(json);
-            assert_eq!(row.fields.len(), 2, "{json}");
+            assert_eq!(row.fields.len(), 2);
             assert!(row.fields.contains(&("id".to_string(), Value::Integer(1))));
             assert!(row
                 .fields
                 .contains(&("name".to_string(), Value::text("Ada"))));
-            assert!(row.metadata.is_empty(), "{json}");
+            assert!(row.metadata.is_empty());
         }
     }
 
     #[test]
     fn a_flat_client_row_keeps_columns_that_look_like_options() {
-        let row = client_row(r#"{"id": 1, "ttl": 60, "metadata": {"a": 1}, "fields": "x"}"#)
-            .expect("flat row");
+        let row =
+            client_row(r#"{"id": 1, "ttl": 60, "metadata": {"a": 1}, "fields": "x"}"#).expect("");
         assert_eq!(row.fields.len(), 4);
         assert!(row.metadata.is_empty());
         for json in [r#"{}"#, r#"{"ttl": 60}"#, r#"{"fields": 1}"#, r#"[1]"#] {
             let error = client_row(json).expect_err(json).to_string();
-            assert!(error.contains("named 'fields'"), "{json}: {error}");
+            assert!(error.contains("named 'fields'"));
         }
     }
 
@@ -564,7 +563,7 @@ mod tests {
     #[test]
     fn an_insert_refuses_names_it_would_drop() {
         let read = |kind: &str, json: &str| {
-            let payload = crate::json::from_str::<JsonValue>(json).expect("test JSON");
+            let payload = crate::json::from_str::<JsonValue>(json).expect("");
             let name = "c".to_string();
             match kind {
                 "row" => parse_client_row_input(name, &payload).map(drop),
@@ -601,10 +600,7 @@ mod tests {
             }
             let json = format!(r#"{{{start}, "color": "red", "size": 1}}"#);
             let message = read(kind, &json).expect_err(&json).to_string();
-            assert!(
-                message.contains("names 'color', 'size': write"),
-                "{message}"
-            );
+            assert!(message.contains("names 'color', 'size': write"));
         }
     }
 
@@ -619,9 +615,6 @@ mod tests {
         let err = parse_create_node_input("hosts".to_string(), &payload)
             .expect_err("duplicate ttl definitions must fail");
 
-        assert!(
-            err.to_string().contains("cannot be defined both"),
-            "unexpected error: {err}"
-        );
+        assert!(err.to_string().contains("cannot be defined both"));
     }
 }

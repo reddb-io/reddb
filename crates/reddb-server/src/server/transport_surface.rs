@@ -211,9 +211,9 @@ mod tests {
             .collect();
         let (queries, session) = expected.split_at(REDWIRE_QUERY_KINDS);
         let [inline, blocking] = redwire_query_kinds();
-        assert_eq!(inline, queries, "inline query path");
-        assert_eq!(blocking, queries, "blocking query path");
-        assert_eq!(redwire_session_kinds(), session, "session dispatcher");
+        assert_eq!(inline, queries);
+        assert_eq!(blocking, queries);
+        assert_eq!(redwire_session_kinds(), session);
 
         let reachable_ids: BTreeSet<&str> = REDWIRE_DISPATCH_KINDS
             .into_iter()
@@ -226,10 +226,7 @@ mod tests {
             .filter_map(MessageKind::from_u8)
             .filter(|kind| redwire_command_id(*kind).is_some_and(|id| !reachable_ids.contains(id)))
             .collect();
-        assert!(
-            missing.is_empty(),
-            "redwire_command_id binds commands without a real dispatch arm: {missing:?}"
-        );
+        assert!(missing.is_empty());
     }
     const STDIO_LOCAL_METHODS: [&str; 30] = [
         "tx.begin",
@@ -384,10 +381,7 @@ mod tests {
         assert_eq!(dispositions, STDIO_REMOTE_DISPOSITIONS.to_vec());
         assert_eq!(remote.len(), STDIO_REMOTE_DISPOSITIONS.len());
         assert!(stdio_remote_gap().is_empty());
-        assert!(
-            remote.iter().all(|method| local.contains(method)),
-            "remote mode serves a method the local table does not declare"
-        );
+        assert!(remote.iter().all(|method| local.contains(method)));
     }
 
     #[test]
@@ -406,12 +400,9 @@ mod tests {
         ];
 
         for (transport, ids) in inventories {
-            assert!(!ids.is_empty(), "{transport} inventory is empty");
+            assert!(!ids.is_empty());
             for id in ids {
-                assert!(
-                    catalog.command(id).is_some(),
-                    "{transport} binds unknown command {id}"
-                );
+                assert!(catalog.command(id).is_some());
             }
         }
     }

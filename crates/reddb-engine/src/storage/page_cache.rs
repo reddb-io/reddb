@@ -2068,8 +2068,8 @@ mod tests {
         current.as_bytes_mut()[100] = 0x22;
         cache.insert_dirty(0, current);
         cache.insert_if_absent(0, delayed_read);
-        assert_eq!(cache.get(0).expect("current image").as_bytes()[100], 0x22);
-        assert_eq!(cache.dirty_count(), 1, "read cleared the current writer");
+        assert_eq!(cache.get(0).expect("").as_bytes()[100], 0x22);
+        assert_eq!(cache.dirty_count(), 1);
     }
 
     #[test]
@@ -2085,10 +2085,8 @@ mod tests {
         let writer = std::thread::spawn(move || {
             INSERT_PUBLISH_HOOK.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(move || {
-                    published.send(()).expect("notify image publication");
-                    resumed
-                        .recv_timeout(Duration::from_secs(5))
-                        .expect("resume writer");
+                    published.send(()).expect("");
+                    resumed.recv_timeout(Duration::from_secs(5)).expect("");
                 }));
             });
             let mut page = make_page(2);
@@ -2097,18 +2095,18 @@ mod tests {
         });
         publication_done
             .recv_timeout(Duration::from_secs(5))
-            .expect("writer published page 2");
+            .expect("");
         let evicted = [
             cache.insert_if_absent(3, make_page(3)),
             cache.insert_if_absent(4, make_page(4)),
         ];
-        resume.send(()).expect("resume after read pressure");
-        assert!(writer.join().expect("writer finishes").is_none());
+        resume.send(()).expect("");
+        assert!(writer.join().expect("").is_none());
         let image = evicted
             .into_iter()
             .flatten()
             .find(|page| page.page_id() == 2)
-            .expect("concurrent disk reads must preserve the new dirty image for writeback");
+            .expect("");
         assert_eq!(image.as_bytes()[100], 0x42);
     }
 
@@ -2137,27 +2135,23 @@ mod tests {
         let reader = std::thread::spawn(move || {
             SLOT_LOOKUP_HOOK.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(move || {
-                    looked_up.send(()).expect("notify slot lookup");
-                    resumed
-                        .recv_timeout(Duration::from_secs(5))
-                        .expect("resume reader after eviction");
+                    looked_up.send(()).expect("");
+                    resumed.recv_timeout(Duration::from_secs(5)).expect("");
                 }));
             });
             reader_cache.get(0)
         });
-        lookup_done
-            .recv_timeout(Duration::from_secs(5))
-            .expect("reader resolved original page slot");
+        lookup_done.recv_timeout(Duration::from_secs(5)).expect("");
         cache.insert(2, make_page(2));
-        assert!(!cache.contains(0), "fixture must evict the original page");
-        resume.send(()).expect("resume original page reader");
-        let observed = reader.join().expect("reader must finish");
+        assert!(!cache.contains(0));
+        resume.send(()).expect("");
+        let observed = reader.join().expect("");
         assert!(
             observed.is_none(),
-            "evicted page 0 became a hit for replacement page {:?}",
+            "{:?}",
             observed.map(|page| page.page_id())
         );
-        assert_eq!(cache.get(2).expect("replacement retained").page_id(), 2);
+        assert_eq!(cache.get(2).expect("").page_id(), 2);
         assert_eq!(cache.stats().misses, 1);
     }
 
@@ -2187,10 +2181,8 @@ mod tests {
             let worker = std::thread::spawn(move || {
                 SLOT_LOOKUP_HOOK.with(|slot| {
                     *slot.borrow_mut() = Some(Box::new(move || {
-                        looked_up.send(()).expect("notify lookup");
-                        resumed
-                            .recv_timeout(Duration::from_secs(5))
-                            .expect("resume stale lookup");
+                        looked_up.send(()).expect("");
+                        resumed.recv_timeout(Duration::from_secs(5)).expect("");
                     }));
                 });
                 match action {
@@ -2206,9 +2198,7 @@ mod tests {
                     }
                 }
             });
-            lookup_done
-                .recv_timeout(Duration::from_secs(5))
-                .expect("lookup original slot");
+            lookup_done.recv_timeout(Duration::from_secs(5)).expect("");
             cache.insert(2, make_page(2));
             if matches!(action, Action::Unpin) {
                 assert!(cache.pin(2));
@@ -2216,22 +2206,17 @@ mod tests {
             if matches!(action, Action::MarkClean) {
                 cache.mark_dirty(2);
             }
-            resume.send(()).expect("resume worker");
-            let changed = worker.join().expect("worker finishes");
-            assert!(!changed, "{action:?} targeted a replacement page");
+            resume.send(()).expect("");
+            let changed = worker.join().expect("");
+            assert!(!changed);
             let index = cache_read(&cache.index);
             let entries = cache_read(&cache.entries);
-            let entry = entries[index[&2]].as_ref().expect("replacement");
+            let entry = entries[index[&2]].as_ref().expect("");
             assert_eq!(
                 entry.pin_count,
-                usize::from(matches!(action, Action::Unpin)),
-                "{action:?}"
+                usize::from(matches!(action, Action::Unpin))
             );
-            assert_eq!(
-                entry.dirty,
-                matches!(action, Action::MarkClean),
-                "{action:?}"
-            );
+            assert_eq!(entry.dirty, matches!(action, Action::MarkClean));
         }
     }
 
@@ -2249,36 +2234,27 @@ mod tests {
             let writer = std::thread::spawn(move || {
                 EVICT_TAKE_HOOK.with(|slot| {
                     *slot.borrow_mut() = Some(Box::new(move || {
-                        selected.send(()).expect("notify candidate");
-                        resumed
-                            .recv_timeout(Duration::from_secs(5))
-                            .expect("resume eviction");
+                        selected.send(()).expect("");
+                        resumed.recv_timeout(Duration::from_secs(5)).expect("");
                     }));
                 });
                 writer_cache.insert(2, make_page(2))
             });
             selection_done
                 .recv_timeout(Duration::from_secs(5))
-                .expect("selected page 0");
+                .expect("");
             if pin {
                 assert!(cache.pin(0));
             } else {
                 cache.mark_dirty(0);
             }
-            resume.send(()).expect("resume selected eviction");
-            let writeback = writer
-                .join()
-                .expect("eviction must respect a concurrent pin");
+            resume.send(()).expect("");
+            let writeback = writer.join().expect("");
             if pin {
-                assert!(cache.contains(0), "pinned candidate was evicted");
+                assert!(cache.contains(0));
                 assert!(writeback.is_none());
             } else {
-                assert_eq!(
-                    writeback
-                        .expect("new dirty image must be written back")
-                        .page_id(),
-                    0
-                );
+                assert_eq!(writeback.expect("").page_id(), 0);
                 assert_eq!(cache.stats().writebacks, 1);
             }
         }
@@ -2304,29 +2280,20 @@ mod tests {
                 })
                 .collect();
             for worker in workers {
-                worker.join().expect("concurrent insertion");
+                worker.join().expect("");
             }
             let index = cache_read(&cache.index);
             let entries = cache_read(&cache.entries);
             assert!(index.len() <= cache.capacity());
-            assert!(
-                entries.len() <= cache.capacity(),
-                "retained slot metadata grew past capacity"
-            );
+            assert!(entries.len() <= cache.capacity());
             assert_eq!(
                 entries.iter().filter(|entry| entry.is_some()).count(),
-                index.len(),
-                "unindexed pages retained"
+                index.len()
             );
-            assert_eq!(
-                cache_lock(&cache.fifo).len(),
-                index.len(),
-                "duplicate FIFO identities retained"
-            );
+            assert_eq!(cache_lock(&cache.fifo).len(), index.len());
             assert_eq!(
                 cache_lock(&cache.free_slots).len(),
-                entries.len() - index.len(),
-                "unused slots lost at cycle {cycle}"
+                entries.len() - index.len()
             );
         }
     }
@@ -2335,7 +2302,7 @@ mod tests {
     fn cache_key_identity_remains_independent_of_the_payload_header() {
         let cache = PageCacheShard::new(2);
         cache.insert(42, make_page(0));
-        assert_eq!(cache.get(42).expect("requested cache key").page_id(), 0);
+        assert_eq!(cache.get(42).expect("").page_id(), 0);
         assert!(cache.pin(42));
         assert!(cache.unpin(42));
         cache.mark_dirty(42);
@@ -2496,7 +2463,7 @@ mod tests {
         let poison_target = std::sync::Arc::clone(&cache);
         let _ = std::thread::spawn(move || {
             let _guard = cache_write(&poison_target.index);
-            panic!("poison index lock");
+            panic!();
         })
         .join();
 
@@ -2511,7 +2478,7 @@ mod tests {
         let poison_target = std::sync::Arc::clone(&cache);
         let _ = std::thread::spawn(move || {
             let _guard = cache_lock(&poison_target.fifo);
-            panic!("poison fifo lock");
+            panic!();
         })
         .join();
 
@@ -2551,8 +2518,8 @@ mod tests {
         cache.insert(10, make_page(10));
         cache.insert(11, make_page(11));
 
-        assert!(cache.contains(0), "hit page 0 must survive");
-        assert!(cache.contains(1), "hit page 1 must survive");
+        assert!(cache.contains(0));
+        assert!(cache.contains(1));
         assert!(cache.contains(10));
         assert!(cache.contains(11));
         assert!(!cache.contains(2));
@@ -2576,7 +2543,7 @@ mod tests {
             cache.insert(i, make_page(i));
         }
         for p in 0..PINNED {
-            assert!(cache.pin(p), "pin {p}");
+            assert!(cache.pin(p));
         }
         for p in PINNED..PINNED + DIRTY {
             cache.mark_dirty(p);
@@ -2607,31 +2574,27 @@ mod tests {
                         dirty_written_back.fetch_add(1, Ordering::Relaxed);
                     }
                     for p in 0..PINNED {
-                        assert!(
-                            cache.contains(p),
-                            "pinned page {p} was evicted under concurrency"
-                        );
+                        assert!(cache.contains(p));
                     }
                 }
             }));
         }
         for h in inserters {
-            h.join()
-                .expect("inserter thread panicked (invariant broke)");
+            h.join().expect("");
         }
         stop.store(true, Ordering::Relaxed);
         for h in hitters {
-            h.join().expect("hitter thread panicked (invariant broke)");
+            h.join().expect("");
         }
         for p in 0..PINNED {
-            assert!(cache.contains(p), "pinned page {p} missing after storm");
+            assert!(cache.contains(p));
         }
         let dirty_resident = (PINNED..PINNED + DIRTY)
             .filter(|&p| cache.contains(p))
             .count();
         assert!(
             dirty_resident + dirty_written_back.load(Ordering::Relaxed) >= DIRTY as usize,
-            "dirty pages lost: resident={dirty_resident} written_back={}",
+            "{dirty_resident} {}",
             dirty_written_back.load(Ordering::Relaxed)
         );
     }
@@ -2721,21 +2684,8 @@ mod tests {
             "page_cache concurrency: sharded 1w={:?} sharded {}w={:?} legacy {}w={:?}",
             sharded_serial, WORKERS, sharded_parallel, WORKERS, legacy_parallel
         );
-        assert!(
-            sharded_parallel.as_nanos() < sharded_serial.as_nanos() * 7,
-            "sharded cache did not scale: 1w={:?} {}w={:?}",
-            sharded_serial,
-            WORKERS,
-            sharded_parallel
-        );
-        assert!(
-            sharded_parallel.as_nanos() * 12 < legacy_parallel.as_nanos() * 10,
-            "sharded cache did not beat legacy baseline: sharded {}w={:?} legacy {}w={:?}",
-            WORKERS,
-            sharded_parallel,
-            WORKERS,
-            legacy_parallel
-        );
+        assert!(sharded_parallel.as_nanos() < sharded_serial.as_nanos() * 7);
+        assert!(sharded_parallel.as_nanos() * 12 < legacy_parallel.as_nanos() * 10);
     }
 
     #[test]
@@ -2757,15 +2707,8 @@ mod tests {
                 .is_none());
         }
         let surviving_hot = (0..48_u32).filter(|&id| cache.contains(id)).count();
-        assert_eq!(
-            surviving_hot, 48,
-            "BulkRead ring must preserve 100% of the hot OLTP working set across a 4x-cache sequential scan"
-        );
-        assert!(
-            ring.recycled_pages() >= 240,
-            "BulkRead ring should recycle its own cold pages (got {})",
-            ring.recycled_pages()
-        );
+        assert_eq!(surviving_hot, 48);
+        assert!(ring.recycled_pages() >= 240, "{}", ring.recycled_pages());
     }
 
     #[test]
@@ -2779,10 +2722,7 @@ mod tests {
         for cold_id in 508..572_u32 {
             cache.insert_if_absent_with_strategy(cold_id, make_page(cold_id), &mut ring);
         }
-        assert!(
-            cache.contains(500),
-            "page promoted by an OLTP hit while in the scan ring must be spared"
-        );
+        assert!(cache.contains(500));
         assert!(ring.protected_hot_pages() >= 1);
     }
 
@@ -2796,11 +2736,7 @@ mod tests {
             evicted_dirty += victims.len();
         }
         let still_resident = (100..140_u32).filter(|&id| cache.contains(id)).count();
-        assert_eq!(
-            still_resident + evicted_dirty,
-            40,
-            "every dirty page from BulkWrite must either remain cached or be returned for writeback"
-        );
+        assert_eq!(still_resident + evicted_dirty, 40);
     }
 
     #[test]
@@ -2850,22 +2786,17 @@ mod tests {
                         } else {
                             ((tid * 131 + step * 17) % 1_024) as u32 + 1
                         };
-                        let page = c.get(pid).expect("hot page must remain resident");
+                        let page = c.get(pid).expect("");
                         assert_eq!(page.page_id(), pid);
                     }
                 }));
             }
 
             for h in handles {
-                h.join()
-                    .expect("worker thread must complete without deadlock");
+                h.join().expect("");
             }
             let after_hits = cache.stats().hits;
-            assert_eq!(
-                after_hits - before_hits,
-                (threads * ops_per_thread) as u64,
-                "thread-striped stats must account for every concurrent hit across {threads} threads"
-            );
+            assert_eq!(after_hits - before_hits, (threads * ops_per_thread) as u64);
         }
     }
 
@@ -2885,26 +2816,15 @@ mod tests {
                 for offset in 0..cap as u32 {
                     let pid = start + offset;
                     let evicted = cache.insert(pid, make_page(pid));
-                    assert!(
-                        evicted.is_none(),
-                        "cap={cap} start={start} pid={pid} unexpectedly evicted a dirty page"
-                    );
+                    assert!(evicted.is_none());
                 }
-                assert_eq!(
-                    cache.len(),
-                    cap,
-                    "cap={cap} start={start} must retain 100% of contiguous window"
-                );
-                assert_eq!(
-                    cache.stats().evictions,
-                    0,
-                    "cap={cap} start={start} must incur zero spurious evictions"
-                );
+                assert_eq!(cache.len(), cap);
+                assert_eq!(cache.stats().evictions, 0);
                 for offset in 0..cap as u32 {
                     let pid = start + offset;
                     let page = cache
                         .get(pid)
-                        .unwrap_or_else(|| panic!("cap={cap} start={start} missing pid={pid}"));
+                        .unwrap_or_else(|| panic!("{cap} {start} {pid}"));
                     assert_eq!(page.page_id(), pid);
                 }
             }
@@ -2924,43 +2844,26 @@ mod tests {
         ];
         for (cap, want_shards) in expected_small {
             let cache = PageCache::new(cap);
-            assert_eq!(
-                cache.shard_count(),
-                want_shards,
-                "cap={cap} should pick largest power-of-two divisor"
-            );
+            assert_eq!(cache.shard_count(), want_shards);
         }
 
         for cap in 1..=128_usize {
             let cache = PageCache::new(cap);
             let sc = cache.shard_count();
-            assert!(
-                sc.is_power_of_two(),
-                "cap={cap} shard_count={sc} must be a power of two"
-            );
-            assert!(
-                sc <= cap,
-                "cap={cap} shard_count={sc} must not exceed capacity"
-            );
+            assert!(sc.is_power_of_two());
+            assert!(sc <= cap);
             if cap >= 8 {
                 let expected = if cap <= 64 { 8 } else { 16 };
-                assert_eq!(
-                    sc, expected,
-                    "cap={cap} >= 8 shard count must stay unchanged"
-                );
+                assert_eq!(sc, expected);
             }
             let sum_cap: usize = cache.shards.iter().map(PageCacheShard::capacity).sum();
-            assert_eq!(sum_cap, cap, "cap={cap} shard capacity sum mismatch");
+            assert_eq!(sum_cap, cap);
             assert_eq!(cache.capacity(), cap);
             for pid in 0..sc as u32 {
                 assert!(cache.insert(pid, make_page(pid)).is_none());
             }
             for (idx, shard) in cache.shards.iter().enumerate() {
-                assert_eq!(
-                    shard.len(),
-                    1,
-                    "cap={cap} shard {idx}/{sc} must be reachable and hold pid={idx}"
-                );
+                assert_eq!(shard.len(), 1);
                 assert!(shard.contains(idx as u32));
             }
         }
@@ -2978,26 +2881,13 @@ mod tests {
             assert!(cache.pin(1));
             let extra = (cap as u32) + 1;
             let evicted = cache.insert_dirty(extra, make_page(extra));
-            assert!(
-                evicted.is_some(),
-                "cap={cap} inserting over full dirty cache must return dirty victim"
-            );
-            assert!(
-                cache.contains(1),
-                "cap={cap} pinned page 1 must survive eviction"
-            );
-            assert!(
-                cache.contains(extra),
-                "cap={cap} newly inserted page must reside"
-            );
+            assert!(evicted.is_some());
+            assert!(cache.contains(1));
+            assert!(cache.contains(extra));
             assert!(cache.unpin(1));
 
             let flushed = cache.flush_dirty_pages(&[1, extra]);
-            assert_eq!(
-                flushed.len(),
-                2,
-                "cap={cap} flush_dirty_pages must find both"
-            );
+            assert_eq!(flushed.len(), 2);
             assert_eq!(cache.dirty_count(), cap - 2);
             let ring_cache = PageCache::new(cap);
             let hot_count = cap - 2;
@@ -3016,14 +2906,11 @@ mod tests {
             }
             assert!(
                 read_ring.recycled_pages() >= 18,
-                "cap={cap} CustomRing(2) should recycle cold scan pages (got {})",
+                "{cap} {}",
                 read_ring.recycled_pages()
             );
             for hot_id in 0..hot_count as u32 {
-                assert!(
-                    ring_cache.contains(hot_id),
-                    "cap={cap} hot page {hot_id} must remain protected from CustomRing(2) scan"
-                );
+                assert!(ring_cache.contains(hot_id));
             }
             let dirty_ring_cache = PageCache::new(cap);
             let mut write_ring = RingBufferContext::new(BufferAccessStrategy::CustomRing(2));
@@ -3036,11 +2923,7 @@ mod tests {
             let resident = (200..220_u32)
                 .filter(|&pid| dirty_ring_cache.contains(pid))
                 .count();
-            assert_eq!(
-                resident + evicted_dirty,
-                20,
-                "cap={cap} BulkWrite ring must never drop dirty pages"
-            );
+            assert_eq!(resident + evicted_dirty, 20);
         }
     }
 
@@ -3068,27 +2951,13 @@ mod tests {
     fn sieve_staggered_refault_rewind_recovers_working_set_shift_on_shard_and_public_cache() {
         let shift_keys: Vec<u32> = (65..=96).cycle().take(3_200).collect();
         let (stock_hits, stock_stats) = run_shard_trace(false, 48, &shift_keys);
-        assert_eq!(
-            stock_hits, 0,
-            "stock SIEVE (refault rewind disabled) must reproduce the 0/3,200 stall"
-        );
+        assert_eq!(stock_hits, 0);
         assert_eq!(stock_stats.hand_rewinds, 0);
         assert_eq!(stock_stats.refault_rewind_hits, 0);
         let (stagger_hits, stagger_stats) = run_shard_trace(true, 48, &shift_keys);
-        assert!(
-            stagger_hits >= 3_000,
-            "staggered 2-admission refault rewind must recover >= 3,000/3,200 hits (got {stagger_hits})"
-        );
-        assert!(
-            stagger_stats.hand_rewinds > 0,
-            "working-set shift recovery must record nonzero hand_rewinds"
-        );
-        assert!(
-            stagger_stats.refault_rewind_hits >= stagger_stats.hand_rewinds,
-            "refault_rewind_hits ({}) must be >= hand_rewinds ({})",
-            stagger_stats.refault_rewind_hits,
-            stagger_stats.hand_rewinds
-        );
+        assert!(stagger_hits >= 3_000);
+        assert!(stagger_stats.hand_rewinds > 0);
+        assert!(stagger_stats.refault_rewind_hits >= stagger_stats.hand_rewinds);
         let run_public_shift = |enabled: bool| -> (usize, CacheStats) {
             let cache = PageCache::new(8_192).with_refault_rewind(enabled);
             assert_eq!(cache.shard_count(), 128);
@@ -3120,19 +2989,13 @@ mod tests {
         assert_eq!(pub_stock_stats.hand_rewinds, 0);
 
         let (pub_stagger_hits, pub_stagger_stats) = run_public_shift(true);
-        assert!(
-            pub_stagger_hits >= 3_000,
-            "public PageCache staggered rewind must recover >= 3,000/3,200 hits (got {pub_stagger_hits})"
-        );
+        assert!(pub_stagger_hits >= 3_000);
         assert!(pub_stagger_stats.hand_rewinds > 0);
         assert!(pub_stagger_stats.refault_rewind_hits > 0);
         let short_shift: Vec<u32> = (65..=96).cycle().take(320).collect();
         for touch in [0, 16, 32, 33, 48, 56, 63, 64] {
             let (hits, _) = run_shard_trace(true, touch, &short_shift);
-            assert!(
-                hits >= 250,
-                "prefix touch={touch} must not stall under staggered rewind (got {hits}/320)"
-            );
+            assert!(hits >= 250);
         }
     }
 
@@ -3144,14 +3007,8 @@ mod tests {
             keys.extend((65 + 128 * round)..(65 + 128 * (round + 1)));
         }
         let (stagger_hits, stagger_stats) = run_shard_trace(true, 48, &keys);
-        assert_eq!(
-            stagger_hits, 3_072,
-            "all 3,072/3,072 hot hits must survive cold scans (no CLOCK scan-resistance loss)"
-        );
-        assert_eq!(
-            stagger_stats.hand_rewinds, 0,
-            "one-pass cold scans must never trigger false refault hand rewinds"
-        );
+        assert_eq!(stagger_hits, 3_072);
+        assert_eq!(stagger_stats.hand_rewinds, 0);
         assert_eq!(stagger_stats.refault_rewind_hits, 0);
         let cache = PageCache::new(64).with_refault_rewind(true);
         for hot in 0..48_u32 {
@@ -3168,10 +3025,7 @@ mod tests {
             }
         }
         let bulk_stats = cache.stats();
-        assert_eq!(
-            bulk_stats.hand_rewinds, 0,
-            "BulkRead ring traffic must never train or trigger refault hand rewinds"
-        );
+        assert_eq!(bulk_stats.hand_rewinds, 0);
         assert_eq!(bulk_stats.refault_rewind_hits, 0);
     }
 
@@ -3188,15 +3042,9 @@ mod tests {
                 })
                 .collect();
             let (stock_hits, _) = run_shard_trace(false, 63, &keys);
-            assert_eq!(
-                stock_hits, 0,
-                "stock SIEVE stalls on period={period} noise trace"
-            );
+            assert_eq!(stock_hits, 0);
             let (stagger_hits, stagger_stats) = run_shard_trace(true, 63, &keys);
-            assert!(
-                stagger_hits >= 1_700,
-                "staggered jittered rewind must defeat period={period} noise alias (got {stagger_hits}/2048)"
-            );
+            assert!(stagger_hits >= 1_700);
             assert!(stagger_stats.hand_rewinds > 0);
         }
         for truthy in ["1", "true", "TRUE", "yes", "On", " 1 "] {
@@ -3269,16 +3117,8 @@ mod tests {
                 };
                 if let Some(ev) = evicted {
                     assert_eq!(ev.lsn(), ev.page_id() as u64 + 731);
-                    assert!(
-                        ev.page_id() > 8,
-                        "pinned page {} must never be evicted under refault rewind",
-                        ev.page_id()
-                    );
-                    assert!(
-                        pending_dirty.remove(&ev.page_id()),
-                        "evicted dirty page {} must be tracked",
-                        ev.page_id()
-                    );
+                    assert!(ev.page_id() > 8, "{}", ev.page_id());
+                    assert!(pending_dirty.remove(&ev.page_id()), "{}", ev.page_id());
                 }
                 if dirty {
                     assert!(pending_dirty.insert(k));
@@ -3293,7 +3133,7 @@ mod tests {
 
         for pinned_id in 1..=8_u32 {
             assert!(shard.unpin(pinned_id));
-            let p = shard.get(pinned_id).expect("pinned page remains resident");
+            let p = shard.get(pinned_id).expect("");
             assert_eq!(p.lsn(), pinned_id as u64 + 731);
         }
 
@@ -3393,10 +3233,8 @@ mod tests {
         let reader = std::thread::spawn(move || {
             SLOT_LOOKUP_HOOK.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(move || {
-                    looked_up.send(()).expect("notify slot lookup");
-                    resumed
-                        .recv_timeout(Duration::from_secs(5))
-                        .expect("resume reader after eviction");
+                    looked_up.send(()).expect("");
+                    resumed.recv_timeout(Duration::from_secs(5)).expect("");
                 }));
             });
             reader_cache.with_page(0, |page| {
@@ -3404,28 +3242,14 @@ mod tests {
                 page.page_id()
             })
         });
-        lookup_done
-            .recv_timeout(Duration::from_secs(5))
-            .expect("reader resolved original page slot");
+        lookup_done.recv_timeout(Duration::from_secs(5)).expect("");
         cache.insert(2, make_page(2));
-        assert!(!cache.contains(0), "fixture must evict the original page");
-        resume.send(()).expect("resume original page reader");
-        let observed = reader.join().expect("reader must finish");
-        assert_eq!(
-            observed, None,
-            "evicted page 0 became a borrowed hit for replacement page {:?}",
-            observed
-        );
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            0,
-            "borrowed callback must never run on a reused slot"
-        );
-        assert_eq!(
-            cache.with_page(2, Page::page_id),
-            Some(2),
-            "replacement retained"
-        );
+        assert!(!cache.contains(0));
+        resume.send(()).expect("");
+        let observed = reader.join().expect("");
+        assert_eq!(observed, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(cache.with_page(2, Page::page_id), Some(2));
         assert_eq!(cache.stats().misses, 1);
     }
 
@@ -3508,12 +3332,8 @@ mod tests {
                         if let Some((seen_id, seen_lsn)) =
                             cache.with_page(id, |p| (p.page_id(), p.lsn()))
                         {
-                            assert_eq!(seen_id, id, "borrowed hit observed mismatched page_id");
-                            assert_eq!(
-                                seen_lsn,
-                                u64::from(id) * 100,
-                                "borrowed hit observed torn or mismatched lsn"
-                            );
+                            assert_eq!(seen_id, id);
+                            assert_eq!(seen_lsn, u64::from(id) * 100);
                         }
                         reads.fetch_add(1, Ordering::Relaxed);
                     }
@@ -3532,7 +3352,7 @@ mod tests {
                         p.set_lsn(u64::from(id) * 100);
                         let evicted = cache.insert_dirty(id, p);
                         if let Some(ev) = evicted {
-                            assert!(ev.page_id() > 4, "pinned page {} was evicted", ev.page_id());
+                            assert!(ev.page_id() > 4, "{}", ev.page_id());
                             assert_eq!(ev.lsn(), u64::from(ev.page_id()) * 100);
                         }
                         if step % 5 == 0 {
@@ -3545,12 +3365,11 @@ mod tests {
             .collect();
 
         for w in writers {
-            w.join()
-                .expect("writer must make progress without deadlock");
+            w.join().expect("");
         }
         stop.store(true, Ordering::Release);
         for r in readers {
-            r.join().expect("reader must observe consistent pages");
+            r.join().expect("");
         }
 
         assert_eq!(writes_completed.load(Ordering::Relaxed), 800);
@@ -3636,16 +3455,16 @@ mod tests {
                     .stack_size(4 * 1024 * 1024)
                     .spawn(move || {
                         for _ in 0..2_000 {
-                            let lsn = c.with_page(42, Page::lsn).expect("hot root hit");
+                            let lsn = c.with_page(42, Page::lsn).expect("");
                             assert_eq!(lsn, 777);
                             record_borrowed_page_hit(PAGE_SIZE as u64);
                         }
                     })
-                    .expect("spawn cache reader")
+                    .expect("")
             })
             .collect();
         for h in handles {
-            h.join().expect("cache reader");
+            h.join().expect("");
         }
         let after = borrowed_page_stats_snapshot();
         assert_eq!(cache.stats().hits, 16_000);
@@ -3664,15 +3483,11 @@ mod tests {
             let mut shard_sum = 0usize;
             for shard in c.shards.iter() {
                 let exact = cache_read(&shard.index).len();
-                assert_eq!(
-                    shard.len(),
-                    exact,
-                    "shard atomic len must match index.len()"
-                );
+                assert_eq!(shard.len(), exact);
                 index_sum += exact;
                 shard_sum += shard.len();
             }
-            assert_eq!(c.len(), index_sum, "cache total_len must match exact sum");
+            assert_eq!(c.len(), index_sum);
             assert_eq!(c.len(), shard_sum);
             assert_eq!(c.is_empty(), index_sum == 0);
         };

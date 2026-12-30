@@ -418,20 +418,18 @@ mod small_vector_tests {
                 reddb_file::native_store::STORE_VERSION_CURRENT,
             );
             assert!(bytes.len() < COMPRESSION_THRESHOLD);
-            let cell = encode_inline_without_pages(&bytes)
-                .expect("encode")
-                .expect("fits inline");
+            let cell = encode_inline_without_pages(&bytes).expect("").expect("");
             assert_eq!(cell.len(), projected_cell_len(&bytes));
             let BTreeValueCell::Inline {
                 is_compressed,
                 payload,
-            } = reddb_file::decode_btree_value_cell(&cell).expect("cell")
+            } = reddb_file::decode_btree_value_cell(&cell).expect("")
             else {
-                panic!("expected inline")
+                panic!()
             };
             assert_eq!(is_compressed, compressed);
             assert_eq!(
-                reddb_file::decode_btree_inline_payload(is_compressed, payload).expect("expand"),
+                reddb_file::decode_btree_inline_payload(is_compressed, payload).expect(""),
                 bytes
             );
         }

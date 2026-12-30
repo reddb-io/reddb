@@ -266,7 +266,7 @@ mod tests {
             ..Default::default()
         };
         let hits = run_query(logger.path(), &q);
-        assert_eq!(hits.len(), 2, "expected two alice/auth lines");
+        assert_eq!(hits.len(), 2);
         assert!(hits.iter().all(|e| e.principal.as_deref() == Some("alice")));
         assert!(hits.iter().all(|e| e.action.starts_with("auth/")));
     }

@@ -24,19 +24,16 @@ fn writes_return_opaque_bookmark_with_term_and_commit_lsn() {
     let rt = RedDBRuntime::with_options(
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary().with_term(7)),
     )
-    .expect("runtime");
+    .expect("");
 
     rt.exec("CREATE TABLE issue_827_bookmark (id INT, name TEXT)");
     let start = rt.primary_logical_head_lsn();
     let inserted = rt.exec("INSERT INTO issue_827_bookmark (id, name) VALUES (1, 'ana')");
 
-    let token = inserted.bookmark.expect("write returns bookmark");
-    assert!(
-        token.starts_with("rbm1."),
-        "bookmark token should be opaque and versioned: {token}"
-    );
+    let token = inserted.bookmark.expect("");
+    assert!(token.starts_with("rbm1."));
 
-    let bookmark = CausalBookmark::decode(&token).expect("bookmark decodes internally");
+    let bookmark = CausalBookmark::decode(&token).expect("");
     assert_eq!(bookmark.term(), 7);
     assert_eq!(bookmark.commit_lsn(), start + 1);
     assert_eq!(bookmark.commit_lsn(), rt.primary_logical_head_lsn());
@@ -47,20 +44,20 @@ fn causal_session_carries_extracts_and_injects_bookmark() {
     let rt = RedDBRuntime::with_options(
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
     )
-    .expect("runtime");
+    .expect("");
     rt.exec("CREATE TABLE issue_827_session (id INT, name TEXT)");
 
     let mut writer = rt.causal_session();
     writer
         .execute_query("INSERT INTO issue_827_session (id, name) VALUES (1, 'rio')")
-        .expect("insert");
-    let token = writer.bookmark_token().expect("session exposes bookmark");
+        .expect("");
+    let token = writer.bookmark_token().expect("");
 
     let mut reader = rt.causal_session();
-    reader.inject_bookmark(&token).expect("inject bookmark");
+    reader.inject_bookmark(&token).expect("");
     let result = reader
         .execute_query("SELECT name FROM issue_827_session WHERE id = 1")
-        .expect("select");
+        .expect("");
 
     assert_eq!(result.result.records.len(), 1);
 }
@@ -68,12 +65,12 @@ fn causal_session_carries_extracts_and_injects_bookmark() {
 #[test]
 fn bookmark_wait_uses_contiguous_applied_lsn_not_gappy_received_frontier() {
     let path = temp_path("gap-wait");
-    let db = RedDB::open(&path).expect("db");
+    let db = RedDB::open(&path).expect("");
     let applier = LogicalChangeApplier::new(0);
 
     applier
         .apply(&db, &record(1, b"a"), ApplyMode::Replica)
-        .expect("apply lsn 1");
+        .expect("");
     let bookmark = CausalBookmark::new(DEFAULT_REPLICATION_TERM, 5);
 
     let gap = applier
@@ -86,14 +83,14 @@ fn bookmark_wait_uses_contiguous_applied_lsn_not_gappy_received_frontier() {
     let err = applier
         .wait_for_bookmark(&bookmark, Duration::from_millis(25))
         .expect_err("wait must not release on the gappy received frontier");
-    assert!(err.is_timeout(), "expected timeout, got {err:?}");
+    assert!(err.is_timeout());
 
     for lsn in 2..=5 {
         applier
             .apply(&db, &record(lsn, &[lsn as u8]), ApplyMode::Replica)
-            .unwrap_or_else(|err| panic!("apply lsn {lsn}: {err}"));
+            .unwrap_or_else(|err| panic!("{lsn} {err}"));
     }
     applier
         .wait_for_bookmark(&bookmark, Duration::from_secs(1))
-        .expect("contiguous apply reaches bookmark");
+        .expect("");
 }

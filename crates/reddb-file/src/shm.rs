@@ -107,7 +107,7 @@ mod tests {
         assert_eq!(&encoded[0..8], SHM_MAGIC);
         assert_eq!(encoded.len(), SHM_HEADER_SIZE);
 
-        let decoded = ShmHeader::decode(&encoded).expect("decode");
+        let decoded = ShmHeader::decode(&encoded).expect("");
         assert_eq!(decoded.version, header.version);
         assert_eq!(decoded.owner_pid, header.owner_pid);
         assert_eq!(decoded.generation, header.generation);
@@ -138,25 +138,21 @@ mod tests {
             .create(true)
             .truncate(true)
             .open(&path)
-            .expect("create shm file");
+            .expect("");
 
         let header = ShmHeader::new(11, 2, 3, 4);
-        initialize_shm_file(&mut file, &header).expect("initialize");
-        assert_eq!(
-            file.metadata().expect("metadata").len(),
-            SHM_FILE_SIZE,
-            "helper owns the fixed shm file size"
-        );
+        initialize_shm_file(&mut file, &header).expect("");
+        assert_eq!(file.metadata().expect("").len(), SHM_FILE_SIZE);
 
-        let decoded = read_shm_header_from_file(&mut file).expect("read initialized header");
+        let decoded = read_shm_header_from_file(&mut file).expect("");
         assert_eq!(decoded.owner_pid, 11);
         assert_eq!(decoded.generation, 2);
         assert_eq!(decoded.reader_count, 3);
         assert_eq!(decoded.last_heartbeat_ms, 4);
 
         let next = ShmHeader::new(12, 3, 0, 9);
-        write_shm_header_to_file(&mut file, &next).expect("rewrite");
-        let decoded = read_shm_header_from_file(&mut file).expect("read rewritten header");
+        write_shm_header_to_file(&mut file, &next).expect("");
+        let decoded = read_shm_header_from_file(&mut file).expect("");
         assert_eq!(decoded.owner_pid, 12);
         assert_eq!(decoded.generation, 3);
         assert_eq!(decoded.reader_count, 0);
@@ -169,7 +165,7 @@ mod tests {
     fn unique_test_suffix() -> u128 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
+            .expect("")
             .as_nanos()
     }
 }

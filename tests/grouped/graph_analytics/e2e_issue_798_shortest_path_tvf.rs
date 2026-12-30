@@ -14,11 +14,8 @@ struct PathRow {
 }
 
 fn run_shortest_path(rt: &RedDBRuntime, sql: &str) -> Vec<PathRow> {
-    let result = rt.execute_query(sql).expect("shortest_path query");
-    assert_eq!(
-        result.engine, "runtime-graph-tvf",
-        "shortest_path(...) must route through the TVF executor"
-    );
+    let result = rt.execute_query(sql).expect("");
+    assert_eq!(result.engine, "runtime-graph-tvf");
     let unified = result.result;
     assert_eq!(
         unified.columns,
@@ -26,26 +23,25 @@ fn run_shortest_path(rt: &RedDBRuntime, sql: &str) -> Vec<PathRow> {
             "hop".to_string(),
             "node_id".to_string(),
             "cumulative_weight".to_string()
-        ],
-        "columns must be hop, node_id, cumulative_weight"
+        ]
     );
 
     unified
         .records
         .iter()
         .map(|rec| {
-            let hop = match rec.get("hop").expect("hop present") {
+            let hop = match rec.get("hop").expect("") {
                 Value::Integer(n) => *n,
-                other => panic!("hop should be Integer, got {other:?}"),
+                other => panic!("{other:?}"),
             };
-            let node_id = match rec.get("node_id").expect("node_id present") {
+            let node_id = match rec.get("node_id").expect("") {
                 Value::Text(s) => s.to_string(),
-                other => panic!("node_id should be Text, got {other:?}"),
+                other => panic!("{other:?}"),
             };
-            let cumulative_weight = match rec.get("cumulative_weight").expect("weight present") {
+            let cumulative_weight = match rec.get("cumulative_weight").expect("") {
                 Value::Float(w) => *w,
                 Value::Integer(w) => *w as f64,
-                other => panic!("cumulative_weight should be Float, got {other:?}"),
+                other => panic!("{other:?}"),
             };
             PathRow {
                 hop,
@@ -77,23 +73,16 @@ fn shortest_path_tvf_returns_ordered_path_rows() {
     let route: Vec<String> = rows.iter().map(|r| r.node_id.clone()).collect();
     assert_eq!(route, vec![a.clone(), b.clone(), c.clone(), d.clone()]);
     let hops: Vec<i64> = rows.iter().map(|r| r.hop).collect();
-    assert_eq!(
-        hops,
-        vec![0, 1, 2, 3],
-        "hop indices are 0-based and ordered"
-    );
+    assert_eq!(hops, vec![0, 1, 2, 3]);
     assert_eq!(rows[0].cumulative_weight, 0.0);
     assert_eq!(rows[1].cumulative_weight, 1.0);
     assert_eq!(rows[2].cumulative_weight, 2.0);
-    assert_eq!(rows[3].cumulative_weight, 3.0, "total path weight");
+    assert_eq!(rows[3].cumulative_weight, 3.0);
     let rows2 = run_shortest_path(
         &rt,
         &format!("SELECT * FROM shortest_path(g, src => {a}, dst => {d})"),
     );
-    assert_eq!(
-        rows, rows2,
-        "shortest_path must be deterministic across runs"
-    );
+    assert_eq!(rows, rows2);
 }
 
 #[test]
@@ -110,7 +99,7 @@ fn shortest_path_tvf_unreachable_pair_returns_zero_rows() {
         &rt,
         &format!("SELECT * FROM shortest_path(g, src => {a}, dst => {d})"),
     );
-    assert!(rows.is_empty(), "unreachable pair yields empty result set");
+    assert!(rows.is_empty());
 }
 
 #[test]
@@ -135,7 +124,7 @@ fn shortest_path_tvf_max_hops_caps_the_route() {
         &rt,
         &format!("SELECT * FROM shortest_path(g, src => {a}, dst => {d}, max_hops => 1)"),
     );
-    assert_eq!(capped.len(), 2, "source + destination only");
+    assert_eq!(capped.len(), 2);
     assert_eq!(capped[0].node_id, a);
     assert_eq!(capped[1].node_id, d);
     assert_eq!(capped.last().unwrap().cumulative_weight, 10.0);
@@ -145,5 +134,5 @@ fn make_edge(rt: &RedDBRuntime, collection: &str, from: &str, to: &str, weight: 
     rt.execute_query(&format!(
         "INSERT INTO {collection} EDGE (label, from, to, weight) VALUES ('connects', {from}, {to}, {weight})"
     ))
-    .unwrap_or_else(|err| panic!("insert edge {from}->{to}: {err:?}"));
+    .unwrap_or_else(|err| panic!("{from} {to} {err:?}"));
 }

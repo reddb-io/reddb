@@ -555,15 +555,15 @@ mod tests {
 
     fn last_line_json(path: &Path) -> JsonValue {
         let body = std::fs::read_to_string(path).unwrap();
-        let line = body.lines().last().expect("at least one line");
-        crate::json::from_str(line).expect("valid JSON")
+        let line = body.lines().last().expect("");
+        crate::json::from_str(line).expect("")
     }
 
     fn all_lines_json(path: &Path) -> Vec<JsonValue> {
         let body = std::fs::read_to_string(path).unwrap();
         body.lines()
             .filter(|l| !l.trim().is_empty())
-            .map(|l| crate::json::from_str(l).expect("valid JSON"))
+            .map(|l| crate::json::from_str(l).expect(""))
             .collect()
     }
 
@@ -597,7 +597,7 @@ mod tests {
         handle.complete(None).unwrap();
 
         let lines = all_lines_json(&path);
-        assert_eq!(lines.len(), 2, "begin + complete = 2 lines");
+        assert_eq!(lines.len(), 2);
         assert_eq!(
             lines[1].get("phase").and_then(|x| x.as_str()),
             Some("completed")
@@ -660,7 +660,7 @@ mod tests {
 
         let log2 = AdminIntentLog::open(&path).unwrap();
         let unfinished = log2.list_unfinished();
-        assert_eq!(unfinished.len(), 2, "expected exactly 2 dangling intents");
+        assert_eq!(unfinished.len(), 2);
     }
 
     #[test]
@@ -672,14 +672,11 @@ mod tests {
         let err = log.begin(IntentOp::ReplicaBootstrap, "admin", args);
         assert!(
             matches!(err, Err(IntentLogError::TooLarge { .. })),
-            "expected TooLarge, got {:?}",
+            "{:?}",
             err.err().map(|e| e.to_string())
         );
         let content = std::fs::read_to_string(&path).unwrap_or_default();
-        assert!(
-            content.lines().all(|l| l.trim().is_empty()),
-            "no lines should have been written"
-        );
+        assert!(content.lines().all(|l| l.trim().is_empty()));
     }
 
     #[test]
@@ -715,9 +712,9 @@ mod tests {
         let v: JsonValue = crate::json::from_str(first_line).unwrap();
         let args_obj = v.get("args").unwrap();
         let pwd = args_obj.get("password").and_then(|x| x.as_str());
-        assert_eq!(pwd, Some("***REDACTED***"), "password should be redacted");
+        assert_eq!(pwd, Some("***REDACTED***"));
         let host = args_obj.get("host").and_then(|x| x.as_str());
-        assert_eq!(host, Some("db.internal"), "host should not be redacted");
+        assert_eq!(host, Some("db.internal"));
     }
 
     #[test]
@@ -753,7 +750,7 @@ mod tests {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
-                .expect("spawn child process")
+                .expect("")
         };
 
         let mut child1 = spawn_child();
@@ -767,8 +764,8 @@ mod tests {
 
         let s1 = wait_child_with_deadline(&mut child1, "child1");
         let s2 = wait_child_with_deadline(&mut child2, "child2");
-        assert!(s1.success(), "child1 exited with failure");
-        assert!(s2.success(), "child2 exited with failure");
+        assert!(s1.success());
+        assert!(s2.success());
         let content = std::fs::read_to_string(&path).unwrap();
         let mut line_count = 0_usize;
         for (i, line) in content.lines().enumerate() {
@@ -776,11 +773,10 @@ mod tests {
             if line.is_empty() {
                 continue;
             }
-            crate::json::from_str::<JsonValue>(line)
-                .unwrap_or_else(|e| panic!("line {i} is not valid JSON: {e}\n{line:?}"));
+            crate::json::from_str::<JsonValue>(line).unwrap_or_else(|e| panic!("{i} {e} {line:?}"));
             line_count += 1;
         }
-        assert!(line_count >= 120, "expected ≥120 lines, got {line_count}");
+        assert!(line_count >= 120);
 
         let _ = std::fs::remove_file(&path);
     }
@@ -793,13 +789,13 @@ mod tests {
         loop {
             match child
                 .try_wait()
-                .unwrap_or_else(|err| panic!("{name} wait failed: {err}"))
+                .unwrap_or_else(|err| panic!("{name} {err}"))
             {
                 Some(status) => return status,
                 None if std::time::Instant::now() >= deadline => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    panic!("{name} did not exit before deadline");
+                    panic!("{name}");
                 }
                 None => std::thread::yield_now(),
             }

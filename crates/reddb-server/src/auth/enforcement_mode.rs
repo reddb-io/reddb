@@ -118,10 +118,7 @@ mod tests {
             "off",
             " policy_only",
         ] {
-            assert!(
-                PolicyEnforcementMode::parse(bad).is_none(),
-                "parse should reject {bad:?}"
-            );
+            assert!(PolicyEnforcementMode::parse(bad).is_none());
         }
     }
 
@@ -158,18 +155,9 @@ mod tests {
     #[test]
     fn legacy_rbac_dml_write_requires_write() {
         for action in &["insert", "update", "delete", "truncate", "write"] {
-            assert!(
-                !legacy_rbac_decision(Role::Read, action),
-                "Read must not satisfy {action}",
-            );
-            assert!(
-                legacy_rbac_decision(Role::Write, action),
-                "Write must satisfy {action}",
-            );
-            assert!(
-                legacy_rbac_decision(Role::Admin, action),
-                "Admin must satisfy {action}",
-            );
+            assert!(!legacy_rbac_decision(Role::Read, action));
+            assert!(legacy_rbac_decision(Role::Write, action));
+            assert!(legacy_rbac_decision(Role::Admin, action));
         }
     }
 
@@ -187,18 +175,9 @@ mod tests {
             "vault:read",
             "*",
         ] {
-            assert!(
-                !legacy_rbac_decision(Role::Read, action),
-                "Read must not satisfy {action}",
-            );
-            assert!(
-                !legacy_rbac_decision(Role::Write, action),
-                "Write must not satisfy {action}",
-            );
-            assert!(
-                legacy_rbac_decision(Role::Admin, action),
-                "Admin must satisfy {action}",
-            );
+            assert!(!legacy_rbac_decision(Role::Read, action));
+            assert!(!legacy_rbac_decision(Role::Write, action));
+            assert!(legacy_rbac_decision(Role::Admin, action));
         }
     }
 
@@ -212,12 +191,9 @@ mod tests {
     #[test]
     fn hard_version_constant_is_well_formed() {
         let v = POLICY_ONLY_HARD_VERSION;
-        assert!(v.contains('.'), "hard version must look like x.y[.z]");
+        assert!(v.contains('.'));
         for ch in v.chars() {
-            assert!(
-                ch.is_ascii_digit() || ch == '.',
-                "hard version must contain only digits and dots, got {ch:?}"
-            );
+            assert!(ch.is_ascii_digit() || ch == '.');
         }
     }
 }

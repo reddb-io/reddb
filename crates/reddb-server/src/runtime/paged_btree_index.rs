@@ -6150,14 +6150,14 @@ mod tests {
     }
 
     fn fixture() -> (tempfile::TempDir, RedDBRuntime, RedDBOptions) {
-        let directory = tempfile::tempdir().expect("BTREE fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("btree.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
-        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+            .expect("");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("");
         seed.exec("CREATE TABLE ordered_rows (id INTEGER, label TEXT, payload TEXT)");
         seed.exec("CREATE UNIQUE INDEX ordered_id ON ordered_rows (id) USING BTREE");
         seed.exec("CREATE INDEX ordered_label ON ordered_rows (label) USING BTREE");
@@ -6171,7 +6171,7 @@ mod tests {
                 ],
             );
         }
-        seed.flush().expect("seed checkpoint");
+        seed.flush().expect("");
         drop(seed);
         let runtime = open(&options);
         (directory, runtime, options)
@@ -6181,7 +6181,7 @@ mod tests {
         crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options.clone())
         })
-        .expect("cold runtime")
+        .expect("")
     }
 
     fn deny_scan(runtime: &RedDBRuntime) {
@@ -6190,13 +6190,13 @@ mod tests {
 
     fn deny_scan_table(runtime: &RedDBRuntime, table: &str) {
         let store = runtime.db().store();
-        let manager = store.get_collection(table).expect("collection");
-        let root = manager.backing_root_page().expect("root");
-        let count = manager.backing_count_at_root(root).expect("count");
+        let manager = store.get_collection(table).expect("");
+        let root = manager.backing_root_page().expect("");
+        let count = manager.backing_count_at_root(root).expect("");
         let inner = manager.backing_source().unwrap_or_else(|| {
             Arc::new(PagedCollection::new(Arc::new(
                 crate::storage::engine::BTree::with_root(
-                    Arc::clone(store.pager().expect("pager")),
+                    Arc::clone(store.pager().expect("")),
                     root,
                 ),
             )))
@@ -6217,18 +6217,18 @@ mod tests {
             .result
             .records
             .iter()
-            .map(|record| match record.get("id").expect("id") {
+            .map(|record| match record.get("id").expect("") {
                 Value::Integer(id) => *id,
-                other => panic!("unexpected id {other:?}"),
+                other => panic!("{other:?}"),
             })
             .collect()
     }
 
     #[test]
     fn uuid_equality_and_conjunction_survive_reopen() {
-        let directory = tempfile::tempdir().expect("UUID fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("uuid.rdb"));
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("create");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
         for sql in [
             "CREATE TABLE events (id INTEGER, uid UUID)",
             "CREATE INDEX events_uid ON events (uid) USING BTREE",
@@ -6257,28 +6257,28 @@ mod tests {
             .is_empty());
         };
         verify(&runtime);
-        runtime.flush().expect("UUID checkpoint");
+        runtime.flush().expect("");
         drop(runtime);
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("reopen");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
         verify(&runtime);
         runtime.exec("CREATE INDEX events_id ON events (id) USING BTREE");
         verify(&runtime);
-        runtime.flush().expect("checkpoint both indexes");
+        runtime.flush().expect("");
         drop(runtime);
-        verify(&RedDBRuntime::with_options(options.clone()).expect("reopen"));
+        verify(&RedDBRuntime::with_options(options.clone()).expect(""));
     }
 
     #[test]
     fn uuid_equality_projects_mixed_legacy_and_native_rows() {
         for paged in [false, true] {
-            let directory = tempfile::tempdir().expect("mixed UUID fixture");
+            let directory = tempfile::tempdir().expect("");
             let database = directory.path().join("mixed.rdb");
             let mut options = RedDBOptions::persistent(&database);
             if paged {
                 options = options
                     .with_memory_budget(64 << 20)
                     .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
-                    .expect("paged");
+                    .expect("");
                 let seed = open(&options);
                 seed.exec("CREATE TABLE events (id INTEGER, uid TEXT)");
                 seed.exec("CREATE INDEX events_uid ON events (uid) USING BTREE");
@@ -6305,15 +6305,13 @@ mod tests {
                 if paged {
                     open(&options)
                 } else {
-                    RedDBRuntime::with_options(options.clone()).expect("open eager")
+                    RedDBRuntime::with_options(options.clone()).expect("")
                 }
             };
             let rt = open_fixture();
             assert_eq!(
                 ids(&rt, "SELECT id FROM events WHERE id=7 AND uid='00112233-4455-6677-8899-aabbccddeeff'"),
-                [7],
-                "old index on first open, paged={paged}"
-            );
+                [7]);
             rt.exec(
                 "INSERT INTO events (id,uid) VALUES (8,'00112233-4455-6677-8899-aabbccddeeff')",
             );
@@ -6338,7 +6336,7 @@ mod tests {
                 );
             };
             verify(&rt);
-            rt.flush().expect("checkpoint");
+            rt.flush().expect("");
             drop(rt);
             let rt = open_fixture();
             verify(&rt);
@@ -6375,13 +6373,10 @@ mod tests {
         for phase in ["conversion", "reopen"] {
             let runtime = open(&options);
             assert!(runtime.db().store().pager().is_some());
-            assert!(
-                runtime
-                    .index_store_ref()
-                    .find_hash_index_for_column("events", "uid")
-                    .is_some(),
-                "missing UUID index at {phase}"
-            );
+            assert!(runtime
+                .index_store_ref()
+                .find_hash_index_for_column("events", "uid")
+                .is_some());
             let contract = runtime.db().collection_contract("events").expect(phase);
             let column = contract
                 .declared_columns
@@ -6390,8 +6385,7 @@ mod tests {
                 .expect(phase);
             assert_eq!(
                 reddb_types::knowledge::resolve_type_name(&column.data_type),
-                Some(reddb_types::DataType::Uuid),
-                "{phase}"
+                Some(reddb_types::DataType::Uuid)
             );
             for predicate in [format!("id=7 AND {uid}"), format!("{uid} AND id=7")] {
                 assert_eq!(
@@ -6399,8 +6393,7 @@ mod tests {
                         &runtime,
                         &format!("SELECT id FROM events WHERE {predicate}")
                     ),
-                    [7],
-                    "{phase}: {predicate}"
+                    [7]
                 );
             }
             assert!(ids(
@@ -6520,8 +6513,7 @@ mod tests {
                 "UPDATE ordered_rows SET payload = $1 WHERE payload <> $1 AND (id = $2 OR id = $3)",
                 &[Value::text("bound"), Value::Integer(8), Value::Integer(9)]
             ),
-            1,
-            "row 8 already holds the value"
+            1
         );
         runtime.exec("INSERT INTO ordered_rows (id, label, payload) VALUES (90, 'key-90', 'new')");
         assert_eq!(
@@ -6547,8 +6539,7 @@ mod tests {
         .is_empty());
         assert_eq!(
             ids(&runtime, "SELECT id FROM ordered_rows WHERE id IN (5, 6)").len(),
-            2,
-            "the untouched rows remain"
+            2
         );
     }
 
@@ -6568,11 +6559,11 @@ mod tests {
             std::thread::spawn(move || {
                 let store = runtime.db().store();
                 let _publication = store.vault_publication_lock.lock();
-                held.send(()).expect("held");
+                held.send(()).expect("");
                 let _ = wait_release.recv();
             })
         };
-        wait_held.recv().expect("lock taken");
+        wait_held.recv().expect("");
         let (done, finished) = std::sync::mpsc::channel();
         let reader = {
             let runtime = runtime.clone();
@@ -6585,7 +6576,7 @@ mod tests {
                 let direct = runtime
                     .index_store_ref()
                     .paged_btree_lookup("ordered_rows", &between)
-                    .expect("range lookup")
+                    .expect("")
                     .map(|candidates| candidates.len());
                 let mut range = ids(
                     &runtime,
@@ -6602,10 +6593,10 @@ mod tests {
         };
         let found = finished
             .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("a range read waited for the publication lock");
-        release.send(()).expect("release");
-        holder.join().expect("holder");
-        reader.join().expect("reader");
+            .expect("");
+        release.send(()).expect("");
+        holder.join().expect("");
+        reader.join().expect("");
         assert_eq!(found, (Some(3), vec![3, 4, 5], vec![7, 40]));
     }
 
@@ -6634,17 +6625,13 @@ mod tests {
                             low: Value::Integer(low),
                             high: Value::Integer(upto - 1),
                         };
-                        let expected = usize::try_from(upto - low).expect("count");
+                        let expected = usize::try_from(upto - low).expect("");
                         if let Some(candidates) = runtime
                             .index_store_ref()
                             .paged_btree_lookup("ordered_rows", &filter)
-                            .expect("range lookup")
+                            .expect("")
                         {
-                            assert!(
-                                candidates.len() >= expected,
-                                "rows {low}..{upto} committed, {} found",
-                                candidates.len()
-                            );
+                            assert!(candidates.len() >= expected);
                         }
                         reads += 1;
                     }
@@ -6658,12 +6645,12 @@ mod tests {
             ));
             inserted.store(id + 1, Ordering::SeqCst);
             if id % 4 == 3 {
-                runtime.checkpoint().expect("checkpoint");
+                runtime.checkpoint().expect("");
             }
         }
         stop.store(true, Ordering::SeqCst);
         for reader in readers {
-            assert!(reader.join().expect("reader") > 0);
+            assert!(reader.join().expect("") > 0);
         }
         let mut all = ids(
             &runtime,
@@ -6674,11 +6661,11 @@ mod tests {
     }
 
     fn numbers(rows: i64) -> (tempfile::TempDir, RedDBRuntime, RedDBOptions) {
-        let directory = tempfile::tempdir().expect("numbers");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("numbers.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("numbers");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
         for sql in [
             "SET CONFIG runtime.result_cache.enabled = false",
             "CREATE TABLE numbers (id INTEGER, v INTEGER)",
@@ -6717,10 +6704,8 @@ mod tests {
         let store = runtime.index_store_ref();
         let (narrow, _) = store
             .paged_btree_lookup_for_query("numbers", filter, &[])
-            .expect("narrow lookup");
-        let wide = store
-            .paged_btree_wide_lookup("numbers", filter)
-            .expect("wide lookup");
+            .expect("");
+        let wide = store.paged_btree_wide_lookup("numbers", filter).expect("");
         (narrow.map(|ids| ids.len()), wide.map(|ids| ids.len()))
     }
 
@@ -6734,7 +6719,7 @@ mod tests {
     fn b610_a_range_uses_its_index_before_the_first_checkpoint() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
         let (_directory, runtime, options) = numbers(0);
-        runtime.flush().expect("checkpoint without rows");
+        runtime.flush().expect("");
         add_numbers(&runtime, 0..1000);
         assert_eq!(named(&runtime, &v_between(10, 19)).0, Some(10));
         assert_eq!(named(&runtime, &v_in(10..20)).0, Some(10));
@@ -6753,21 +6738,18 @@ mod tests {
         }
         clear_current_connection_id();
         let verify = |runtime: &RedDBRuntime, when: &str| {
-            assert!(
-                named(runtime, &v_between(10, 19)).0.is_some(),
-                "{when}: the index did not answer"
-            );
+            assert!(named(runtime, &v_between(10, 19)).0.is_some());
             for (condition, expected) in [
                 ("v BETWEEN 10 AND 19", (12..20).collect::<Vec<_>>()),
                 ("v >= 5000", vec![11]),
                 ("v IN (10, 11, 12, 5000, 6000)", vec![11, 12]),
             ] {
                 let sql = format!("SELECT id FROM numbers WHERE {condition}");
-                assert_eq!(sorted_ids(runtime, &sql), expected, "{when}: {sql}");
+                assert_eq!(sorted_ids(runtime, &sql), expected);
             }
         };
         verify(&runtime, "before the checkpoint");
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
         verify(&runtime, "after the checkpoint");
         runtime.exec("INSERT INTO numbers (id, v) VALUES (3000, 14)");
         runtime.exec("CREATE INDEX numbers_id ON numbers (id) USING BTREE");
@@ -6776,7 +6758,7 @@ mod tests {
         runtime.exec("DELETE FROM numbers WHERE id = 3000");
         drop(runtime);
         verify(
-            &RedDBRuntime::with_options(options).expect("reopen"),
+            &RedDBRuntime::with_options(options).expect(""),
             "after a restart",
         );
     }
@@ -6800,7 +6782,7 @@ mod tests {
         };
         let clean_up = |runtime: &RedDBRuntime, low: i64, when: &str| {
             let range = v_between(low, low + 9);
-            assert_eq!(named(runtime, &range).0, Some(11), "{when}: the extra row");
+            assert_eq!(named(runtime, &range).0, Some(11));
             for _ in 0..200 {
                 runtime.try_reclaim_history_tick();
                 if named(runtime, &range).0 != Some(11) {
@@ -6812,28 +6794,28 @@ mod tests {
                 low + 9
             );
             let expected: Vec<_> = (low..low + 10).collect();
-            assert_eq!(sorted_ids(runtime, &sql), expected, "{when}: {sql}");
-            assert_eq!(named(runtime, &range).0, Some(10), "{when}: after cleanup");
+            assert_eq!(sorted_ids(runtime, &sql), expected);
+            assert_eq!(named(runtime, &range).0, Some(10));
         };
         rolled_back(&runtime, 2000, 12);
         clean_up(&runtime, 10, "entry in memory");
         rolled_back(&runtime, 2001, 32);
-        runtime.flush().expect("checkpoint with the extra row");
+        runtime.flush().expect("");
         clean_up(&runtime, 30, "entry on disk");
         runtime.exec("INSERT INTO numbers (id, v) VALUES (3000, 32)");
         let verify = |runtime: &RedDBRuntime, when: &str| {
             let sql = "SELECT id FROM numbers WHERE v BETWEEN 30 AND 39";
             let mut expected: Vec<_> = (30..40).collect();
             expected.push(3000);
-            assert_eq!(sorted_ids(runtime, sql), expected, "{when}");
-            assert_eq!(named(runtime, &v_between(30, 39)).0, Some(11), "{when}");
+            assert_eq!(sorted_ids(runtime, sql), expected);
+            assert_eq!(named(runtime, &v_between(30, 39)).0, Some(11));
         };
         verify(&runtime, "before the checkpoint");
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
         verify(&runtime, "after the checkpoint");
         drop(runtime);
         verify(
-            &RedDBRuntime::with_options(options).expect("reopen"),
+            &RedDBRuntime::with_options(options).expect(""),
             "after a restart",
         );
     }
@@ -6859,10 +6841,10 @@ mod tests {
                     })
                 })
                 .collect();
-            runtime.checkpoint().expect("first checkpoint");
+            runtime.checkpoint().expect("");
             stop.store(true, Ordering::SeqCst);
             for reader in readers {
-                reader.join().expect("reader");
+                reader.join().expect("");
             }
             assert_eq!(named(&runtime, &v_between(100, 109)).0, Some(10));
         }
@@ -6872,19 +6854,11 @@ mod tests {
     fn b610_a_wide_range_uses_its_index() {
         let (_directory, runtime, options) = numbers(2000);
         let verify = |runtime: &RedDBRuntime, when: &str| {
-            assert_eq!(
-                named(runtime, &v_between(100, 299)),
-                (None, Some(200)),
-                "{when}: a tenth of the rows"
-            );
-            assert_eq!(
-                named(runtime, &v_between(100, 699)),
-                (None, None),
-                "{when}: almost a third of the rows"
-            );
+            assert_eq!(named(runtime, &v_between(100, 299)), (None, Some(200)));
+            assert_eq!(named(runtime, &v_between(100, 699)), (None, None));
         };
         verify(&runtime, "before the first checkpoint");
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
         verify(&runtime, "after the checkpoint");
         drop(runtime);
 
@@ -6904,29 +6878,25 @@ mod tests {
         let available = accounting.budget().resolved_bytes - accounting.total_used_bytes();
         let _pressure = runtime
             .try_reserve_query_buffer((available - 1024) as usize)
-            .expect("memory pressure");
+            .expect("");
         let wide = runtime
             .index_store_ref()
             .paged_btree_wide_lookup("numbers", &v_between(100, 299));
-        assert!(wide.expect("no error").is_none());
+        assert!(wide.expect("").is_none());
     }
 
     #[test]
     fn b610_a_long_list_uses_an_index() {
         let (_directory, runtime, _options) = numbers(12_800);
         for when in ["before the first checkpoint", "after the checkpoint"] {
-            assert_eq!(named(&runtime, &v_in(0..64)).0, Some(64), "{when}");
-            assert_eq!(named(&runtime, &v_in(0..150)), (None, Some(150)), "{when}");
-            assert_eq!(named(&runtime, &v_in(0..250)), (None, None), "{when}");
+            assert_eq!(named(&runtime, &v_in(0..64)).0, Some(64));
+            assert_eq!(named(&runtime, &v_in(0..150)), (None, Some(150)));
+            assert_eq!(named(&runtime, &v_in(0..250)), (None, None));
             for method in ["BTREE", "HASH"] {
                 for values in [150, 250] {
                     let list: Vec<String> = (0..values).map(|v| v.to_string()).collect();
                     let sql = format!("SELECT id FROM numbers WHERE v IN ({})", list.join(", "));
-                    assert_eq!(
-                        sorted_ids(&runtime, &sql),
-                        (0..values).collect::<Vec<_>>(),
-                        "{when}, {method}"
-                    );
+                    assert_eq!(sorted_ids(&runtime, &sql), (0..values).collect::<Vec<_>>());
                 }
                 if method == "BTREE" {
                     runtime.exec("CREATE INDEX numbers_hash ON numbers (v) USING HASH");
@@ -6934,7 +6904,7 @@ mod tests {
                     runtime.exec("DROP INDEX numbers_hash ON numbers");
                 }
             }
-            runtime.flush().expect("checkpoint");
+            runtime.flush().expect("");
         }
     }
 
@@ -6996,12 +6966,12 @@ mod tests {
                 .iter()
                 .map(|row| match row.get("score") {
                     Some(Value::Integer(n) | Value::BigInt(n)) => *n,
-                    other => panic!("unexpected score {other:?}"),
+                    other => panic!("{other:?}"),
                 })
                 .collect::<Vec<_>>();
             scores.sort_unstable();
-            assert_eq!(scores, expected.collect::<Vec<_>>(), "{sql}");
-            assert_eq!(POINT_FETCHES.get(), fetches, "{sql}");
+            assert_eq!(scores, expected.collect::<Vec<_>>());
+            assert_eq!(POINT_FETCHES.get(), fetches);
             drop(result);
             assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), before);
         }
@@ -7029,14 +6999,14 @@ mod tests {
             let (ids, _) = store
                 .paged_btree_lookup_with_rows("range_docs", &filter, &[], Some(&mut batch))
                 .unwrap();
-            let ids = ids.expect("selective document range");
+            let ids = ids.expect("");
             assert_eq!(ids.len(), 12);
             (ids.iter().copied().collect::<Vec<_>>(), batch)
         };
         RETIRE_ON_FETCH.set(Some(provider));
         POINT_FETCHES.set(0);
         let (expected, batch) = lookup();
-        let batch = batch.expect("reuse the fresh generation");
+        let batch = batch.expect("");
         assert_eq!(POINT_FETCHES.get(), 24);
         let retained: usize = batch
             .rows
@@ -7079,18 +7049,14 @@ mod tests {
         );
         covered.sort_unstable();
         assert_eq!(covered, vec![3, 4, 5]);
-        assert_eq!(
-            POINT_FETCHES.get(),
-            0,
-            "covering SELECT id should avoid heap fetches"
-        );
+        assert_eq!(POINT_FETCHES.get(), 0);
         for (end, expected_fetches) in [(5, 3), (8, 12)] {
             POINT_FETCHES.set(0);
             let sql = format!("SELECT id, payload FROM ordered_rows WHERE id BETWEEN 3 AND {end}");
             let mut found = ids(&runtime, &sql);
             found.sort_unstable();
             assert_eq!(found, (3..=end).collect::<Vec<_>>());
-            assert_eq!(POINT_FETCHES.get(), expected_fetches, "{sql}");
+            assert_eq!(POINT_FETCHES.get(), expected_fetches);
         }
         for (filter, expected, expected_fetches) in [
             ("id >= 3 AND id < 6", vec![3, 4, 5], 3),
@@ -7105,8 +7071,8 @@ mod tests {
             let sql = format!("SELECT id, payload FROM ordered_rows WHERE {filter}");
             let mut found = ids(&runtime, &sql);
             found.sort_unstable();
-            assert_eq!(found, expected, "{sql}");
-            assert_eq!(POINT_FETCHES.get(), expected_fetches, "{sql}");
+            assert_eq!(found, expected);
+            assert_eq!(POINT_FETCHES.get(), expected_fetches);
         }
         assert_eq!(ids(&runtime, "SELECT id FROM ordered_rows WHERE id BETWEEN 3 AND 5 ORDER BY id DESC LIMIT 1 OFFSET 1"), [4]);
         assert_eq!(
@@ -7120,7 +7086,7 @@ mod tests {
         let _scope = cancel.install();
         cancel.cancel();
         let result = runtime.execute_query("SELECT id FROM ordered_rows WHERE id BETWEEN 3 AND 5");
-        assert!(result.is_err(), "cancelled range must not publish rows");
+        assert!(result.is_err());
     }
 
     #[test]
@@ -7143,13 +7109,9 @@ mod tests {
         let (ids, _) = store
             .paged_btree_lookup_with_rows("ordered_rows", &filter, &[], Some(&mut batch))
             .unwrap();
-        let ids = ids.expect("selective range");
-        let batch = batch.expect("second attempt must stage its own rows");
-        assert_eq!(
-            POINT_FETCHES.get(),
-            6,
-            "discard the invalidated three-row attempt"
-        );
+        let ids = ids.expect("");
+        let batch = batch.expect("");
+        assert_eq!(POINT_FETCHES.get(), 6);
         assert_eq!(ids.len(), 3);
         assert!(batch.rows.iter().map(|row| row.id).eq(ids.iter().copied()));
     }
@@ -7255,9 +7217,9 @@ mod tests {
             let candidates = runtime
                 .index_store_ref()
                 .paged_btree_lookup("ordered_rows", &filter)
-                .expect("index lookup")
-                .expect("ordered index must answer without a scan");
-            assert_eq!(candidates.len(), 1, "missing key {key}");
+                .expect("")
+                .expect("");
+            assert_eq!(candidates.len(), 1);
         }
         assert_eq!(
             ids(
@@ -7338,11 +7300,7 @@ mod tests {
                 _ => overlay.remove(id),
             }
             if step % 997 == 0 {
-                assert_eq!(
-                    overlay.memory_bytes(),
-                    overlay.recounted_bytes(),
-                    "step {step}"
-                );
+                assert_eq!(overlay.memory_bytes(), overlay.recounted_bytes());
             }
         }
         assert_eq!(overlay.memory_bytes(), overlay.recounted_bytes());
@@ -7362,7 +7320,7 @@ mod tests {
                 ],
             );
         }
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
         drop(runtime);
         let runtime = open(&options);
         let bulk = "SELECT id FROM ordered_rows WHERE label = 'bulk' ORDER BY id";
@@ -7378,7 +7336,7 @@ mod tests {
             runtime
                 .index_store_ref()
                 .paged_btree_lookup("ordered_rows", &label(value))
-                .expect("lookup")
+                .expect("")
                 .map(|candidates| candidates.len())
         };
         assert_eq!(lookup("key-05"), Some(1));
@@ -7388,12 +7346,12 @@ mod tests {
         let (done, result) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                done.send(lookup("bulk")).expect("broad range");
+                done.send(lookup("bulk")).expect("");
                 assert_eq!(lookup("key-05"), Some(1));
             });
             let broad = result.recv_timeout(std::time::Duration::from_secs(5));
             drop(publication);
-            assert_eq!(broad.expect("broad probe waited for publication"), None);
+            assert_eq!(broad.expect(""), None);
         });
     }
 
@@ -7414,7 +7372,7 @@ mod tests {
                 ],
             );
         }
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
         drop(runtime);
         let runtime = open(&options);
         let compare = |column: &str, op, value| Filter::Compare {
@@ -7433,8 +7391,8 @@ mod tests {
         let candidates = runtime
             .index_store_ref()
             .paged_btree_lookup("windows", &overlap)
-            .expect("lookup")
-            .expect("the index on the closing bound answers");
+            .expect("")
+            .expect("");
         assert_eq!(candidates.len(), 1);
         assert_eq!(
             ids(
@@ -7461,20 +7419,20 @@ mod tests {
             let store = &store;
             scope.spawn(move || {
                 let _publication = store.vault_publication_lock.lock();
-                held.send(()).expect("fence taken");
-                released.recv().expect("fence released");
+                held.send(()).expect("");
+                released.recv().expect("");
             });
-            holding.recv().expect("fence held");
+            holding.recv().expect("");
             let runtime = &runtime;
             scope.spawn(move || {
                 for sql in statements {
                     runtime.execute_query(sql).expect(sql);
                 }
-                done.send(()).expect("statements finished");
+                done.send(()).expect("");
             });
             let outcome = finished.recv_timeout(std::time::Duration::from_secs(20));
-            release.send(()).expect("release the fence");
-            outcome.expect("a statement waited for the publication fence");
+            release.send(()).expect("");
+            outcome.expect("");
         });
     }
 
@@ -7486,7 +7444,7 @@ mod tests {
                 "UPDATE ordered_rows SET payload = 'second' WHERE id = {id}"
             ));
         }
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
         drop(runtime);
         let runtime = open(&options);
         runtime.exec("UPDATE ordered_rows SET payload = 'third' WHERE id = 1");
@@ -7504,15 +7462,15 @@ mod tests {
 
         let (_directory, runtime, _options) = fixture();
         let store = runtime.db().store();
-        let manager = store.get_collection("ordered_rows").expect("collection");
-        assert!(manager.has_backing(), "the walk must use the on-disk base");
+        let manager = store.get_collection("ordered_rows").expect("");
+        assert!(manager.has_backing());
         let mut ids = Vec::new();
         manager
             .try_for_each_entity(usize::MAX, |entity| {
                 ids.push(entity.id);
                 true
             })
-            .expect("row ids");
+            .expect("");
         let victim = ids[0];
         let (walking, started) = std::sync::mpsc::channel();
         let (finish, finished) = std::sync::mpsc::channel::<()>();
@@ -7523,32 +7481,27 @@ mod tests {
                 walk.try_for_each_entity(usize::MAX, |_| {
                     if !reported {
                         reported = true;
-                        walking.send(()).expect("walk started");
-                        finished
-                            .recv_timeout(Duration::from_secs(30))
-                            .expect("walk released");
+                        walking.send(()).expect("");
+                        finished.recv_timeout(Duration::from_secs(30)).expect("");
                     }
                     true
                 })
-                .expect("walk");
+                .expect("");
             });
-            started.recv().expect("walk in flight");
+            started.recv().expect("");
             let began = Instant::now();
             let removed = store
                 .delete_batch_between_walks("ordered_rows", &[victim])
-                .expect("maintenance removal");
-            assert!(removed.is_empty(), "the walk still excludes the removal");
-            assert!(
-                began.elapsed() < Duration::from_secs(2),
-                "maintenance waited for the walk"
-            );
-            assert!(manager.try_get(victim, usize::MAX).expect("read").is_some());
+                .expect("");
+            assert!(removed.is_empty());
+            assert!(began.elapsed() < Duration::from_secs(2));
+            assert!(manager.try_get(victim, usize::MAX).expect("").is_some());
 
-            finish.send(()).expect("release the walk");
+            finish.send(()).expect("");
         });
         let removed = store
             .delete_batch_between_walks("ordered_rows", &[victim])
-            .expect("maintenance removal");
+            .expect("");
         assert_eq!(removed, vec![victim]);
     }
 
@@ -7568,12 +7521,12 @@ mod tests {
             runtime
                 .index_store_ref()
                 .paged_btree_lookup("ordered_rows", &pair)
-                .expect("lookup")
+                .expect("")
                 .map(|candidates| candidates.len())
         };
         runtime
             .execute_query("CREATE INDEX ordered_label_id ON ordered_rows (label, id) USING BTREE")
-            .expect("declare");
+            .expect("");
         assert!(runtime
             .db()
             .store()
@@ -7584,11 +7537,7 @@ mod tests {
             .db()
             .store()
             .rebuild_secondary_indices_on_next_checkpoint("ordered_rows", &["ordered_label_id"]);
-        runtime
-            .db()
-            .store()
-            .flush_paged_registry()
-            .expect("persist missing optional index");
+        runtime.db().store().flush_paged_registry().expect("");
         drop(runtime);
 
         let runtime = open(&options);
@@ -7606,7 +7555,7 @@ mod tests {
             ),
             vec![5]
         );
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
         assert!(runtime
             .db()
             .store()
@@ -7623,12 +7572,8 @@ mod tests {
         deny_scan(&runtime);
         runtime
             .rebuild_runtime_indexes_for_table("ordered_rows")
-            .expect("prepared metadata-only BTREE restore");
-        assert_eq!(
-            runtime.index_store_ref().sorted.memory_bytes(),
-            0,
-            "no resident sorted postings"
-        );
+            .expect("");
+        assert_eq!(runtime.index_store_ref().sorted.memory_bytes(), 0);
         for (predicate, expected) in [
             ("id BETWEEN 9 AND 12", vec![9, 10, 11, 12]),
             ("id > 28", vec![29, 30, 31]),
@@ -7694,7 +7639,7 @@ mod tests {
             ),
             expected
         );
-        runtime.flush().expect("rebase");
+        runtime.flush().expect("");
         drop(runtime);
         let runtime = open(&options);
         deny_scan(&runtime);
@@ -7727,7 +7672,7 @@ mod tests {
         assert!(runtime
             .index_store_ref()
             .paged_btree_lookup("ordered_rows", &filter)
-            .expect("overlay overflow")
+            .expect("")
             .is_none());
         assert_eq!(
             ids(
@@ -7736,13 +7681,13 @@ mod tests {
             ),
             [30, 31, 80]
         );
-        runtime.flush().expect("publish overflow marker");
+        runtime.flush().expect("");
         drop(runtime);
         let runtime = open(&options);
         assert!(runtime
             .index_store_ref()
             .paged_btree_lookup("ordered_rows", &filter)
-            .expect("base overflow")
+            .expect("")
             .is_none());
         assert_eq!(
             ids(
@@ -7764,24 +7709,21 @@ mod tests {
             .read()
             .get(&("ordered_rows".into(), "ordered_id".into()))
             .cloned()
-            .expect("paged BTREE");
+            .expect("");
         let index = store
             .secondary_index("ordered_rows", "ordered_id", &provider.identity)
-            .expect("root");
+            .expect("");
         let root = index.root_page_id();
-        let pager = store.pager().expect("pager");
-        let original = pager.read_page(root).expect("original");
+        let pager = store.pager().expect("");
+        let original = pager.read_page(root).expect("");
         pager
             .write_page(root, Page::new(PageType::Overflow, root))
-            .expect("corrupt fixture");
+            .expect("");
         runtime.exec_err("SELECT id FROM ordered_rows WHERE id BETWEEN 9 AND 12");
-        pager.write_page(root, original).expect("restore");
+        pager.write_page(root, original).expect("");
         let read = "SELECT id FROM ordered_rows WHERE id BETWEEN 9 AND 12 ORDER BY id";
         let error = runtime.exec_err(read);
-        assert!(
-            error.to_string().contains("reopen before further access"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("reopen before further access"));
         drop(index);
         drop(provider);
         drop(store);
@@ -7801,26 +7743,23 @@ mod tests {
         let candidates = runtime
             .index_store_ref()
             .paged_btree_lookup("ordered_rows", &filter)
-            .expect("initial lookup")
-            .expect("paged provider");
+            .expect("")
+            .expect("");
         assert_eq!(candidates.len(), 1);
         let physical_id = candidates[0];
         runtime
             .db()
             .store()
             .get_collection("ordered_rows")
-            .expect("ordered rows")
+            .expect("")
             .delete(physical_id)
-            .expect("remove indexed physical row");
+            .expect("");
 
-        assert!(
-            runtime
-                .index_store_ref()
-                .paged_btree_lookup("ordered_rows", &filter)
-                .expect("dangling lookup")
-                .is_none(),
-            "a posting without its physical entity cannot prove an empty result"
-        );
+        assert!(runtime
+            .index_store_ref()
+            .paged_btree_lookup("ordered_rows", &filter)
+            .expect("")
+            .is_none());
     }
 
     #[test]
@@ -7838,8 +7777,8 @@ mod tests {
         let candidates = runtime
             .index_store_ref()
             .paged_btree_lookup("ordered_rows", &filter)
-            .expect("range")
-            .expect("provider");
+            .expect("")
+            .expect("");
         assert_eq!(candidates.len(), 4);
         let retained = accounting.used_bytes(MemoryPool::QueryBuffers);
         assert!(retained > before);
@@ -7849,11 +7788,11 @@ mod tests {
         assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), retained);
         drop(iterator);
         assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), before);
-        drop(runtime.try_reserve_query_buffer(0).expect("sample"));
+        drop(runtime.try_reserve_query_buffer(0).expect(""));
         let available = accounting.budget().resolved_bytes - accounting.total_used_bytes();
         let held = runtime
             .try_reserve_query_buffer((available - 16 * 1024) as usize)
-            .expect("pressure");
+            .expect("");
         runtime
             .index_store_ref()
             .paged_btree_lookup("ordered_rows", &filter)
@@ -7897,7 +7836,7 @@ mod tests {
                         .map(|ids| ids.as_ref().map(|ids| ids.len()))
                         .map_err(ToString::to_string),
                 )
-                .expect("result");
+                .expect("");
                 barrier.wait();
                 drop(candidates);
             }));
@@ -7906,18 +7845,18 @@ mod tests {
             .map(|_| {
                 receive
                     .recv_timeout(std::time::Duration::from_secs(30))
-                    .expect("all clients finish admission")
+                    .expect("")
             })
             .collect();
         let retained = accounting.used_bytes(MemoryPool::QueryBuffers) - before;
         barrier.wait();
         for worker in workers {
-            worker.join().expect("client");
+            worker.join().expect("");
         }
         for result in results {
-            assert_eq!(result.expect("admitted"), Some(4));
+            assert_eq!(result.expect(""), Some(4));
         }
-        assert!(retained <= 16 * 64 * 1024, "{retained}");
+        assert!(retained <= 16 * 64 * 1024);
         assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), before);
     }
 
@@ -7932,7 +7871,7 @@ mod tests {
             .contains_key(&("ordered_rows".into(), "ordered_id".into())));
         runtime.exec("CREATE INDEX ordered_id ON ordered_rows (label) USING BTREE");
         runtime.exec("INSERT INTO ordered_rows (id, label) VALUES (80, 'key-10')");
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
         drop(runtime);
         let runtime = open(&options);
         deny_scan(&runtime);
@@ -7957,7 +7896,7 @@ mod tests {
         ] {
             let sql =
                 format!("SELECT id FROM ordered_rows WHERE label LIKE '{pattern}' ORDER BY id");
-            assert_eq!(ids(&runtime, &sql), expected, "{sql}");
+            assert_eq!(ids(&runtime, &sql), expected);
         }
     }
 
@@ -7987,7 +7926,7 @@ mod tests {
             )
             };
             let expected = ids(&runtime, &sql("plain_labels"));
-            assert_eq!(ids(&runtime, &sql("ordered_rows")), expected, "{pattern}");
+            assert_eq!(ids(&runtime, &sql("ordered_rows")), expected);
             if pattern == "tagged%" {
                 assert_eq!(expected, [55]);
             }
@@ -8011,7 +7950,7 @@ mod tests {
             ] {
                 let sql =
                     format!("SELECT id FROM ordered_rows WHERE label LIKE '{pattern}' ORDER BY id");
-                assert_eq!(ids(db, &sql), expected, "{sql}");
+                assert_eq!(ids(db, &sql), expected);
             }
             assert_eq!(
                 ids(db, "SELECT id FROM ordered_rows WHERE label LIKE 'é%' ORDER BY id LIMIT 1 OFFSET 1"),
@@ -8026,7 +7965,7 @@ mod tests {
             );
         };
         check(&runtime);
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
         drop(runtime);
         check(&open(&options));
     }
@@ -8044,15 +7983,15 @@ mod tests {
         assert!(runtime
             .index_store_ref()
             .paged_btree_lookup("ordered_rows", &filter)
-            .expect("overlay")
+            .expect("")
             .is_some());
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
         drop(runtime);
         let runtime = open(&options);
         assert!(runtime
             .index_store_ref()
             .paged_btree_lookup("ordered_rows", &filter)
-            .expect("base")
+            .expect("")
             .is_some());
         assert_eq!(
             ids(
@@ -8089,10 +8028,10 @@ mod tests {
             }
         }
         runtime.exec("CREATE INDEX range_only ON compound_3 (id) USING BTREE");
-        runtime.flush().expect("persist");
+        runtime.flush().expect("");
         drop(runtime);
         let runtime = open(&options);
-        runtime.flush().expect("prepared roots");
+        runtime.flush().expect("");
         drop(runtime);
         let runtime = open(&options);
         (directory, runtime, options)
@@ -8111,9 +8050,7 @@ mod tests {
         ] {
             let table = format!("compound_{arity}");
             deny_scan_table(&runtime, &table);
-            runtime
-                .rebuild_runtime_indexes_for_table(&table)
-                .expect("prepared compound metadata-only restore");
+            runtime.rebuild_runtime_indexes_for_table(&table).expect("");
             for (predicate, expected) in [
                 ("id BETWEEN 9 AND 12", vec![9, 10, 11, 12]),
                 ("id > 13", vec![14, 15]),
@@ -8129,8 +8066,7 @@ mod tests {
                             "SELECT id FROM {table} WHERE {prefix} AND {predicate} ORDER BY id"
                         )
                     ),
-                    expected,
-                    "arity={arity} {predicate}"
+                    expected
                 );
                 assert_eq!(
                     ids(
@@ -8139,8 +8075,7 @@ mod tests {
                             "SELECT id FROM {table} WHERE {predicate} AND {prefix} ORDER BY id"
                         )
                     ),
-                    expected,
-                    "reversed arity={arity}"
+                    expected
                 );
             }
         }
@@ -8190,11 +8125,11 @@ mod tests {
             "estimated_at".to_string(),
             "received_at".to_string(),
         ];
-        let range = Range::for_index(&columns, &filter).expect("exact composite prefix");
+        let range = Range::for_index(&columns, &filter).expect("");
         let tuple = |values: &[Value]| {
             values
                 .iter()
-                .flat_map(|value| encode_bound(value).expect("ordered value"))
+                .flat_map(|value| encode_bound(value).expect(""))
                 .collect::<Vec<_>>()
         };
 
@@ -8242,12 +8177,12 @@ mod tests {
             "streamed_at".to_string(),
             "window_start".to_string(),
         ];
-        let range = Range::for_index(&columns, &filter).expect("prefix and IS NOT NULL");
+        let range = Range::for_index(&columns, &filter).expect("");
         assert_eq!(range.matched_columns, 4);
         let key = |values: &[Value]| {
             values
                 .iter()
-                .flat_map(|value| encode_bound(value).expect("ordered value"))
+                .flat_map(|value| encode_bound(value).expect(""))
                 .collect::<Vec<_>>()
         };
         let streamed = |streamed_at: Value| {
@@ -8282,7 +8217,7 @@ mod tests {
                 value: Value::text("2026-11-29T00:01:00Z"),
             }),
         );
-        let range = Range::for_index(&columns, &bounded).expect("prefix and both");
+        let range = Range::for_index(&columns, &bounded).expect("");
         assert!(range.contains(&streamed(Value::text("2026-11-29T00:00:30Z"))));
         assert!(!range.contains(&streamed(Value::text("2026-11-29T00:05:00Z"))));
     }
@@ -8313,7 +8248,7 @@ mod tests {
         let key = |occurred_at: &str| {
             ["stg", "org-main", occurred_at]
                 .iter()
-                .flat_map(|value| encode_bound(&Value::text(*value)).expect("ordered value"))
+                .flat_map(|value| encode_bound(&Value::text(*value)).expect(""))
                 .collect::<Vec<_>>()
         };
 
@@ -8324,7 +8259,7 @@ mod tests {
                 compare("occurred_at", CompareOp::Lt, "2026-11-21"),
             ),
         )
-        .expect("prefix and both bounds");
+        .expect("");
         assert!(day.contains(&key("2026-11-20")));
         assert!(day.contains(&key("2026-11-20T23:59:59Z")));
         assert!(!day.contains(&key("2026-11-19T23:59:59Z")));
@@ -8337,7 +8272,7 @@ mod tests {
                 compare("occurred_at", CompareOp::Ge, "2026-11-20"),
             ),
         )
-        .expect("prefix and both bounds");
+        .expect("");
         assert!(day.contains(&key("2026-11-20")));
         assert!(!day.contains(&key("2026-11-19")));
         assert!(!day.contains(&key("2026-11-21")));
@@ -8348,7 +8283,7 @@ mod tests {
                 compare("occurred_at", CompareOp::Lt, "2026-11-20"),
             ),
         )
-        .expect("prefix and one bound");
+        .expect("");
         assert!(nothing.contains(&key("2026-11-22")));
         assert!(!nothing.contains(&key("2026-11-19")));
     }
@@ -8380,12 +8315,12 @@ mod tests {
             "id".to_string(),
             "window_end".to_string(),
         ];
-        let range = Range::for_index(&columns, &filter).expect("prefix plus middle range");
+        let range = Range::for_index(&columns, &filter).expect("");
         assert_eq!(range.matched_columns, 3);
         let tuple = |values: &[Value]| {
             values
                 .iter()
-                .flat_map(|value| encode_bound(value).expect("ordered value"))
+                .flat_map(|value| encode_bound(value).expect(""))
                 .collect::<Vec<_>>()
         };
 
@@ -8434,7 +8369,7 @@ mod tests {
                 id + 1_000
             ));
         }
-        runtime.flush().expect("jobs checkpoint");
+        runtime.flush().expect("");
         drop(runtime);
 
         let runtime = open(&options);
@@ -8471,7 +8406,7 @@ mod tests {
             .paged_btree_choices("jobs", &filter)
             .into_iter()
             .next()
-            .expect("jobs provider");
+            .expect("");
         let inserted_key = provider
             .projection
             .project_fields(
@@ -8484,37 +8419,26 @@ mod tests {
                     ("window_end".into(), Value::Integer(2050)),
                 ],
             )
-            .expect("insert projection");
+            .expect("");
         {
             let overlay = provider.overlay.read();
-            assert_eq!(
-                overlay.touched.len(),
-                4,
-                "delete, MVCC update pair and insert must leave authoritative overlay markers"
-            );
-            assert!(
-                overlay.postings.contains_key(&inserted_key),
-                "the inserted composite key must be present in the live overlay"
-            );
+            assert_eq!(overlay.touched.len(), 4);
+            assert!(overlay.postings.contains_key(&inserted_key));
             assert!(range.contains(&inserted_key));
         }
         let candidates = runtime
             .index_store_ref()
             .paged_btree_lookup("jobs", &filter)
-            .expect("jobs lookup")
-            .expect("jobs index");
-        let manager = runtime
-            .db()
-            .store()
-            .get_collection("jobs")
-            .expect("jobs manager");
+            .expect("")
+            .expect("");
+        let manager = runtime.db().store().get_collection("jobs").expect("");
         let mut candidate_ids = candidates
             .iter()
             .map(|entity_id| {
                 let entity = manager
                     .try_get(*entity_id, usize::MAX)
-                    .expect("candidate read")
-                    .expect("candidate entity");
+                    .expect("")
+                    .expect("");
                 crate::application::ports::entity_row_fields_snapshot(&entity)
                     .into_iter()
                     .find_map(|(name, value)| (name == "id").then_some(value))
@@ -8522,14 +8446,13 @@ mod tests {
                         Value::Integer(id) => Some(id),
                         _ => None,
                     })
-                    .expect("candidate id")
+                    .expect("")
             })
             .collect::<Vec<_>>();
         candidate_ids.sort_unstable();
         assert_eq!(
             candidate_ids,
-            [100, 101, 102, 105, 106, 107, 108, 109, 110, 1050],
-            "the seek must return only the bounded physical and live-overlay entries"
+            [100, 101, 102, 105, 106, 107, 108, 109, 110, 1050]
         );
         assert_eq!(
             ids(
@@ -8562,21 +8485,21 @@ mod tests {
                     "INSERT INTO monitoring_exports (status, estimated_at, received_at, payload) VALUES {values}"
                 ));
         }
-        runtime.flush().expect("monitoring checkpoint");
+        runtime.flush().expect("");
         drop(runtime);
 
         let runtime = open(&options);
         deny_scan_table(&runtime, "monitoring_exports");
         runtime
             .rebuild_runtime_indexes_for_table("monitoring_exports")
-            .expect("prepared monitoring metadata-only restore");
+            .expect("");
         let result = runtime
             .exec("SELECT payload FROM monitoring_exports WHERE status = 'accepted' AND estimated_at IS NULL ORDER BY received_at LIMIT 100");
         let payloads: Vec<_> = result
             .result
             .records
             .iter()
-            .map(|record| record.get("payload").expect("payload").clone())
+            .map(|record| record.get("payload").expect("").clone())
             .collect();
         assert_eq!(payloads, [Value::text("first"), Value::text("second")]);
     }
@@ -8589,19 +8512,19 @@ mod tests {
             runtime
                 .index_store_ref()
                 .paged_btree_lookup("compound_3", &filter)
-                .expect("lookup")
-                .expect("compound provider")
+                .expect("")
+                .expect("")
                 .len(),
             4
         );
         runtime.exec("INSERT INTO compound_3 (account, bucket, id) VALUES ('beta', NULL, 80)");
-        runtime.flush().expect("publish other prefix family");
+        runtime.flush().expect("");
         assert_eq!(
             runtime
                 .index_store_ref()
                 .paged_btree_lookup("compound_3", &filter)
-                .expect("scoped family")
-                .expect("unrelated NULL does not disable alpha prefix")
+                .expect("")
+                .expect("")
                 .len(),
             4
         );
@@ -8610,11 +8533,11 @@ mod tests {
             runtime
                 .index_store_ref()
                 .paged_btree_lookup("compound_3", &filter)
-                .expect("lookup")
+                .expect("")
                 .map(|ids| ids.len())
         };
         assert_eq!(found(&runtime), Some(4));
-        runtime.flush().expect("publish mixed target prefix");
+        runtime.flush().expect("");
         drop(runtime);
         let runtime = open(&options);
         assert_eq!(found(&runtime), Some(4));
@@ -8648,7 +8571,7 @@ mod tests {
             [9]
         );
         runtime.exec("ROLLBACK");
-        runtime.flush().expect("publish");
+        runtime.flush().expect("");
         drop(runtime);
         let runtime = open(&options);
         deny_scan_table(&runtime, "compound_2");
@@ -8670,7 +8593,7 @@ mod tests {
         let (_directory, runtime, options) = composite_fixture();
         let text = Value::text("z".repeat(600));
         runtime.exec_params("INSERT INTO compound_5 (account, bucket, category, shard, id) VALUES ('alpha', 1, $1, $2, 80)", &[text.clone(),text.clone()]);
-        runtime.flush().expect("overflow marker");
+        runtime.flush().expect("");
         drop(runtime);
         let runtime = open(&options);
         let result = runtime.exec_params("SELECT id FROM compound_5 WHERE account = 'alpha' AND bucket = 1 AND category = $1 AND shard = $2 AND id >= 0", &[text.clone(), text]);
@@ -8698,14 +8621,14 @@ mod tests {
 
     #[test]
     fn paged_composite_btree_skip_scan_2col_eq_between_in_nulls_never_scans_source() {
-        let directory = tempfile::tempdir().expect("paged skip scan fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("skip2.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
-        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+            .expect("");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("");
         seed.exec("CREATE TABLE events_paged (region TEXT, created_at INTEGER, id INTEGER)");
         seed.exec("CREATE INDEX idx_paged_rc ON events_paged (region, created_at) USING BTREE");
         let mut expected_100 = Vec::new();
@@ -8752,7 +8675,7 @@ mod tests {
         expected_r2_r4.sort_unstable();
         expected_in.sort_unstable();
 
-        seed.flush().expect("publish paged btree");
+        seed.flush().expect("");
         drop(seed);
 
         let runtime = open(&options);
@@ -8765,10 +8688,10 @@ mod tests {
             ),
             expected_100
         );
-        let stats = super::take_last_paged_skip_scan_stats().expect("paged skip scan stats");
+        let stats = super::take_last_paged_skip_scan_stats().expect("");
         assert_eq!(stats.prefix_jumps, 9);
         assert_eq!(stats.matched_ids, 9);
-        assert!(stats.keys_visited < 40, "got {}", stats.keys_visited);
+        assert!(stats.keys_visited < 40);
         assert_eq!(
             ids(
                 &runtime,
@@ -8776,7 +8699,7 @@ mod tests {
             ),
             expected_between
         );
-        let stats = super::take_last_paged_skip_scan_stats().expect("paged between stats");
+        let stats = super::take_last_paged_skip_scan_stats().expect("");
         assert_eq!(stats.prefix_jumps, 9);
         assert_eq!(
             ids(
@@ -8792,7 +8715,7 @@ mod tests {
             ),
             expected_r2_r4
         );
-        let stats = super::take_last_paged_skip_scan_stats().expect("paged leading range stats");
+        let stats = super::take_last_paged_skip_scan_stats().expect("");
         assert_eq!(stats.prefix_jumps, 3);
         assert_eq!(
             ids(
@@ -8801,13 +8724,12 @@ mod tests {
             ),
             expected_in
         );
-        let stats = super::take_last_paged_skip_scan_stats().expect("paged leading IN stats");
+        let stats = super::take_last_paged_skip_scan_stats().expect("");
         assert_eq!(stats.prefix_jumps, 2);
         let explain = runtime
             .explain_query("SELECT * FROM events_paged WHERE created_at = 100")
-            .expect("explain paged skip");
-        let skip_node = find_explain_node(&explain.logical_plan.root, "index_skip_scan")
-            .expect("paged EXPLAIN index_skip_scan");
+            .expect("");
+        let skip_node = find_explain_node(&explain.logical_plan.root, "index_skip_scan").expect("");
         assert_eq!(
             skip_node.details.get("index").map(String::as_str),
             Some("idx_paged_rc")
@@ -8839,13 +8761,10 @@ mod tests {
             ),
             expected_100
         );
-        let stats = super::take_last_paged_skip_scan_stats().expect("live overlay skip scan stats");
-        assert_eq!(
-            stats.prefix_jumps, 10,
-            "9 published prefixes + live overlay 'r9'"
-        );
+        let stats = super::take_last_paged_skip_scan_stats().expect("");
+        assert_eq!(stats.prefix_jumps, 10);
         assert_eq!(stats.matched_ids, expected_100.len());
-        assert!(stats.keys_visited < 50, "got {}", stats.keys_visited);
+        assert!(stats.keys_visited < 50);
         runtime.exec("BEGIN");
         runtime.exec("INSERT INTO events_paged (region, created_at, id) VALUES ('r9', 100, 99100)");
         runtime.exec("ROLLBACK");
@@ -8856,7 +8775,7 @@ mod tests {
             ),
             expected_100
         );
-        runtime.flush().expect("publish after rollback");
+        runtime.flush().expect("");
         drop(runtime);
         let runtime = open(&options);
         deny_scan_table(&runtime, "events_paged");
@@ -8871,14 +8790,14 @@ mod tests {
 
     #[test]
     fn paged_composite_btree_skip_scan_3col_intermediate_skip_never_scans_source() {
-        let directory = tempfile::tempdir().expect("paged 3col skip fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("skip3.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
-        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+            .expect("");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("");
         seed.exec("CREATE TABLE metrics_paged (tenant TEXT, env TEXT, ts INTEGER, id INTEGER)");
         seed.exec("CREATE INDEX idx_paged_tet ON metrics_paged (tenant, env, ts) USING BTREE");
         let mut expected_eq = Vec::new();
@@ -8907,7 +8826,7 @@ mod tests {
         }
         expected_eq.sort_unstable();
         expected_rng.sort_unstable();
-        seed.flush().expect("publish 3col");
+        seed.flush().expect("");
         drop(seed);
 
         let runtime = open(&options);
@@ -8920,7 +8839,7 @@ mod tests {
             ),
             expected_eq
         );
-        let stats = super::take_last_paged_skip_scan_stats().expect("paged 3col eq stats");
+        let stats = super::take_last_paged_skip_scan_stats().expect("");
         assert_eq!(stats.prefix_jumps, 4);
         assert_eq!(stats.matched_ids, 4);
 
@@ -8931,14 +8850,13 @@ mod tests {
             ),
             expected_rng
         );
-        let stats = super::take_last_paged_skip_scan_stats().expect("paged 3col between stats");
+        let stats = super::take_last_paged_skip_scan_stats().expect("");
         assert_eq!(stats.prefix_jumps, 4);
 
         let explain = runtime
             .explain_query("SELECT * FROM metrics_paged WHERE tenant = 't1' AND ts = 77")
-            .expect("explain 3col");
-        let skip_node = find_explain_node(&explain.logical_plan.root, "index_skip_scan")
-            .expect("paged 3col EXPLAIN index_skip_scan");
+            .expect("");
+        let skip_node = find_explain_node(&explain.logical_plan.root, "index_skip_scan").expect("");
         assert_eq!(
             skip_node.details.get("skipped_columns").map(String::as_str),
             Some("env")
@@ -8951,14 +8869,14 @@ mod tests {
 
     #[test]
     fn paged_composite_btree_skip_scan_high_cardinality_falls_back_cleanly() {
-        let directory = tempfile::tempdir().expect("paged high card fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("skip_hc.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
-        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+            .expect("");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("");
         seed.exec("CREATE TABLE uuids_paged (uid TEXT, bucket INTEGER, id INTEGER)");
         seed.exec("CREATE INDEX idx_paged_ub ON uuids_paged (uid, bucket) USING BTREE");
         for i in 0..600i64 {
@@ -8971,21 +8889,15 @@ mod tests {
                 ],
             );
         }
-        seed.flush().expect("publish");
+        seed.flush().expect("");
         drop(seed);
 
         let runtime = open(&options);
         let explain = runtime
             .explain_query("SELECT * FROM uuids_paged WHERE bucket = 7")
-            .expect("explain hc");
-        assert!(
-            find_explain_node(&explain.logical_plan.root, "index_skip_scan").is_none(),
-            "high-cardinality paged prefix must NOT report index_skip_scan"
-        );
-        assert!(
-            find_explain_node(&explain.logical_plan.root, "table_scan").is_some(),
-            "high-cardinality paged prefix must report table_scan"
-        );
+            .expect("");
+        assert!(find_explain_node(&explain.logical_plan.root, "index_skip_scan").is_none());
+        assert!(find_explain_node(&explain.logical_plan.root, "table_scan").is_some());
         assert_eq!(
             ids(
                 &runtime,
@@ -9022,27 +8934,15 @@ mod tests {
         super::reset_test_covering_btree_agg_trace();
         let actual = runtime.execute_query(sql).expect(sql).result;
         let trace = super::test_covering_btree_agg_trace();
-        assert_eq!(
-            actual.columns, oracle.columns,
-            "columns mismatch for `{sql}`"
-        );
-        assert_eq!(
-            actual.records.len(),
-            oracle.records.len(),
-            "row count mismatch for `{sql}`: actual={} oracle={}",
-            actual.records.len(),
-            oracle.records.len()
-        );
+        assert_eq!(actual.columns, oracle.columns);
+        assert_eq!(actual.records.len(), oracle.records.len());
         for (idx, (got_rec, want_rec)) in
             actual.records.iter().zip(oracle.records.iter()).enumerate()
         {
             for col in &oracle.columns {
                 let got_val = got_rec.get(col).cloned().unwrap_or(Value::Null);
                 let want_val = want_rec.get(col).cloned().unwrap_or(Value::Null);
-                assert!(
-                    b71b_values_match(&got_val, &want_val),
-                    "mismatch for `{sql}` row {idx} col `{col}`: got={got_val:?} want={want_val:?}"
-                );
+                assert!(b71b_values_match(&got_val, &want_val));
             }
         }
         trace
@@ -9050,14 +8950,14 @@ mod tests {
 
     #[test]
     fn b71b_covering_btree_ordered_agg_oracle_parity_asc_desc_nulls_limits_negatives_overflow() {
-        let directory = tempfile::tempdir().expect("b71b parity fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("b71b_parity.rdb"))
             .with_memory_budget(128 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
-        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+            .expect("");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("");
         seed.exec(
             "CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER, payload TEXT)",
         );
@@ -9127,16 +9027,13 @@ mod tests {
                 &[Value::Integer(i), Value::Integer(1), Value::Integer(huge)],
             );
         }
-        seed.checkpoint().expect("checkpoint");
+        seed.checkpoint().expect("");
         drop(seed);
 
         let runtime = open(&options);
-        assert!(
-            !std::sync::Arc::clone(&runtime.inner.memory_accounting)
-                .elastic_slab_pool()
-                .is_enabled(),
-            "128 MiB fixture should run in tight-memory mode"
-        );
+        assert!(!std::sync::Arc::clone(&runtime.inner.memory_accounting)
+            .elastic_slab_pool()
+            .is_enabled());
 
         let queries = [
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM orders GROUP BY tenant_id ORDER BY tenant_id ASC",
@@ -9154,18 +9051,12 @@ mod tests {
         ];
         for sql in queries {
             let (hits, postings, skip) = b71b_assert_oracle_parity(&runtime, sql);
-            assert_eq!(
-                hits, 1,
-                "expected covering BTREE hit for `{sql}` (skip={skip:?})"
-            );
+            assert_eq!(hits, 1);
             if sql.contains("LIMIT 10") && !sql.contains("DESC") && !sql.contains("OFFSET") {
-                assert!(
-                    postings <= 120,
-                    "expected early-stop prefix scan for `{sql}`, got postings={postings}"
-                );
+                assert!(postings <= 120);
             }
             if sql.contains("LIMIT 0") {
-                assert_eq!(postings, 0, "LIMIT 0 must visit 0 postings");
+                assert_eq!(postings, 0);
             }
         }
         let (empty_hits, empty_postings, _) = b71b_assert_oracle_parity(
@@ -9188,8 +9079,7 @@ mod tests {
         assert_eq!(unidx_skip, Some(super::CoveringBtreeSkipReason::NoIndex));
         assert_eq!(
             runtime.index_store_ref().paged_btrees.read().len(),
-            btree_count_before,
-            "B-71b must never create automatic indexes"
+            btree_count_before
         );
         deny_scan_table(&runtime, "orders");
         runtime.invalidate_result_cache();
@@ -9201,16 +9091,16 @@ mod tests {
         assert_eq!(no_scan_res.result.records.len(), 10);
         let (ns_hits, ns_postings, _) = super::test_covering_btree_agg_trace();
         assert_eq!(ns_hits, 1);
-        assert!(ns_postings <= 120, "ns_postings={ns_postings}");
+        assert!(ns_postings <= 120);
         {
             let store = runtime.db().store();
-            let manager = store.get_collection("orders").expect("orders");
-            let root = manager.backing_root_page().expect("root");
-            let count = manager.backing_count_at_root(root).expect("count");
+            let manager = store.get_collection("orders").expect("");
+            let root = manager.backing_root_page().expect("");
+            let count = manager.backing_count_at_root(root).expect("");
             manager.install_backing(
                 Arc::new(PagedCollection::new(Arc::new(
                     crate::storage::engine::BTree::with_root(
-                        Arc::clone(store.pager().expect("pager")),
+                        Arc::clone(store.pager().expect("")),
                         root,
                     ),
                 ))),
@@ -9224,7 +9114,7 @@ mod tests {
             &runtime,
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 10",
         );
-        assert_eq!(sb_hits, 0, "mismatched base handle must fail closed");
+        assert_eq!(sb_hits, 0);
         assert_eq!(
             sb_skip,
             Some(super::CoveringBtreeSkipReason::GenerationRace)
@@ -9233,14 +9123,14 @@ mod tests {
 
     #[test]
     fn b71b_covering_btree_ordered_agg_live_dirty_overlay_merge_and_reopen() {
-        let directory = tempfile::tempdir().expect("b71b dirty overlay fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("b71b_dirty.rdb"))
             .with_memory_budget(128 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
-        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+            .expect("");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("");
         seed.exec(
             "CREATE TABLE ledger (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER)",
         );
@@ -9256,7 +9146,7 @@ mod tests {
                 ],
             );
         }
-        seed.checkpoint().expect("checkpoint");
+        seed.checkpoint().expect("");
         drop(seed);
 
         let runtime = open(&options);
@@ -9276,30 +9166,28 @@ mod tests {
         ] {
             let (hits, _, skip) = b71b_assert_oracle_parity(&runtime, sql);
             assert_eq!(
-                hits, 1,
-                "live dirty overlay merge must hit covering BTREE with exact parity for `{sql}` (skip={skip:?})"
-            );
+                hits, 1);
         }
-        runtime.checkpoint().expect("checkpoint after dirty");
+        runtime.checkpoint().expect("");
         drop(runtime);
         let reopened = open(&options);
         let (hits, _, skip) = b71b_assert_oracle_parity(
             &reopened,
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM ledger GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 10",
         );
-        assert_eq!(hits, 1, "reopened skip={skip:?}");
+        assert_eq!(hits, 1);
     }
 
     #[test]
     fn b71b_covering_btree_ordered_agg_counts_a_row_without_the_field() {
-        let directory = tempfile::tempdir().expect("b71b missing field fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("b71b_missing.rdb"))
             .with_memory_budget(128 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
-        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+            .expect("");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("");
         seed.exec(
             "CREATE TABLE sparse_orders (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, amount INTEGER)",
         );
@@ -9314,7 +9202,7 @@ mod tests {
                 ],
             );
         }
-        seed.checkpoint().expect("checkpoint complete base");
+        seed.checkpoint().expect("");
         drop(seed);
 
         let runtime = open(&options);
@@ -9325,9 +9213,7 @@ mod tests {
         let (hits_dirty, _, skip_dirty) = b71b_assert_oracle_parity(&runtime, sql);
         assert_eq!((hits_dirty, skip_dirty), (1, None));
 
-        runtime
-            .checkpoint()
-            .expect("checkpoint with missing-field row");
+        runtime.checkpoint().expect("");
         drop(runtime);
         let reopened = open(&options);
         let (hits_reopen, _, skip_reopen) = b71b_assert_oracle_parity(&reopened, sql);
@@ -9339,20 +9225,20 @@ mod tests {
             .records
             .iter()
             .find(|r| r.get("tenant_id") == Some(&Value::Integer(1)))
-            .expect("tenant_id=1 group present");
+            .expect("");
         assert_eq!(tenant_one.get("n"), Some(&Value::Integer(11)));
     }
 
     #[test]
     fn b71b_covering_btree_ordered_agg_ttl_ssi_tx_and_rollback_negative_controls() {
-        let directory = tempfile::tempdir().expect("b71b safety gates fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("b71b_safety.rdb"))
             .with_memory_budget(128 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
-        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+            .expect("");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("");
         seed.exec(
             "CREATE TABLE ttl_orders (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, amount INTEGER) WITH TTL 60 s",
         );
@@ -9379,7 +9265,7 @@ mod tests {
                 &[Value::Integer(i), Value::Integer(i % 20), Value::Integer(i)],
             );
         }
-        seed.checkpoint().expect("checkpoint");
+        seed.checkpoint().expect("");
         drop(seed);
 
         let runtime = open(&options);
@@ -9409,7 +9295,7 @@ mod tests {
                 &runtime,
                 "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM masked_orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5",
             );
-            assert_eq!(mask_hits, 0, "masked table must never use covering BTREE");
+            assert_eq!(mask_hits, 0);
         }
 
         let plain_sql = "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM plain_orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5";
@@ -9451,14 +9337,14 @@ mod tests {
 
     #[test]
     fn b71b_covering_btree_ordered_agg_cost_gate_low_cardinality_and_high_skew_fallback() {
-        let directory = tempfile::tempdir().expect("b71b cost gate fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("b71b_cost.rdb"))
             .with_memory_budget(4 * 1024 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
-        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+            .expect("");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("");
         for tbl in ["uniform_t", "low_card_t", "skew_first_t", "skew_last_t"] {
             seed.exec(&format!(
                 "CREATE TABLE {tbl} (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, amount INTEGER NOT NULL)"
@@ -9496,22 +9382,19 @@ mod tests {
                 ));
             }
         }
-        seed.checkpoint().expect("checkpoint cost tables");
+        seed.checkpoint().expect("");
         drop(seed);
 
         let runtime = open(&options);
-        assert!(
-            std::sync::Arc::clone(&runtime.inner.memory_accounting)
-                .elastic_slab_pool()
-                .is_enabled(),
-            "4 GiB fixture must have elastic slab pool enabled"
-        );
+        assert!(std::sync::Arc::clone(&runtime.inner.memory_accounting)
+            .elastic_slab_pool()
+            .is_enabled());
         let (u_hits, u_postings, u_skip) = b71b_assert_oracle_parity(
             &runtime,
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM uniform_t GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5",
         );
-        assert_eq!(u_hits, 1, "uniform prefix must hit (skip={u_skip:?})");
-        assert!(u_postings <= 150, "u_postings={u_postings}");
+        assert_eq!(u_hits, 1);
+        assert!(u_postings <= 150);
         for sql in [
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM uniform_t GROUP BY tenant_id ORDER BY tenant_id ASC",
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM uniform_t GROUP BY tenant_id ORDER BY tenant_id DESC LIMIT 5",
@@ -9525,23 +9408,20 @@ mod tests {
             &runtime,
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM low_card_t GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 2",
         );
-        assert_eq!(lc_hits, 0, "low-cardinality table must bail via CostGate");
+        assert_eq!(lc_hits, 0);
         assert_eq!(lc_skip, Some(super::CoveringBtreeSkipReason::CostGate));
         let (sf_hits, _, sf_skip) = b71b_assert_oracle_parity(
             &runtime,
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM skew_first_t GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 2",
         );
-        assert_eq!(sf_hits, 0, "90%-hot first key must bail via CostGate");
+        assert_eq!(sf_hits, 0);
         assert_eq!(sf_skip, Some(super::CoveringBtreeSkipReason::CostGate));
         let (sl_hits, sl_postings, sl_skip) = b71b_assert_oracle_parity(
             &runtime,
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM skew_last_t GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 2",
         );
-        assert_eq!(
-            sl_hits, 1,
-            "90%-hot last key prefix must hit covering BTREE (skip={sl_skip:?})"
-        );
-        assert!(sl_postings <= 50, "sl_postings={sl_postings}");
+        assert_eq!(sl_hits, 1);
+        assert!(sl_postings <= 50);
         for start in (0..1_100i64).step_by(100) {
             let vals: Vec<String> = (start..start + 100)
                 .map(|j| format!("({},{},{})", 10_000 + j, j % 240, j))
@@ -9555,7 +9435,7 @@ mod tests {
             &runtime,
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM uniform_t GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5",
         );
-        assert_eq!(ov_hits, 0, "oversized dirty overlay must bail via CostGate");
+        assert_eq!(ov_hits, 0);
         assert_eq!(ov_skip, Some(super::CoveringBtreeSkipReason::CostGate));
     }
 
@@ -9581,13 +9461,13 @@ mod tests {
             Value::Integer(n) => *n as u64,
             Value::BigInt(n) => *n as u64,
             Value::UnsignedInteger(n) => *n,
-            other => panic!("unexpected COUNT(*) value: {other:?}"),
+            other => panic!("{other:?}"),
         };
         let non_null = match row.get("nn").unwrap_or(&Value::Null) {
             Value::Integer(n) => *n as u64,
             Value::BigInt(n) => *n as u64,
             Value::UnsignedInteger(n) => *n,
-            other => panic!("unexpected COUNT(amount) value: {other:?}"),
+            other => panic!("{other:?}"),
         };
         (
             count,
@@ -9610,8 +9490,7 @@ mod tests {
         let low_val = lo.map(Value::Integer);
         let high_val = hi.map(Value::Integer);
         let (lower_owned, upper_owned) =
-            super::encode_prefix_between_bounds(low_val.as_ref(), high_val.as_ref())
-                .expect("encode bounds");
+            super::encode_prefix_between_bounds(low_val.as_ref(), high_val.as_ref()).expect("");
         let req = super::SubtreeRangeAggRequest {
             table,
             index_name: Some(index_name),
@@ -9631,18 +9510,12 @@ mod tests {
         let res = runtime
             .index_store_ref()
             .paged_btree_subtree_range_agg(runtime, &req, &cancel)
-            .expect("subtree range agg call")
-            .expect("subtree summary should answer");
+            .expect("")
+            .expect("");
 
         let (o_cnt, o_nn, o_sum, o_avg, o_min, o_max) = b74a_sql_oracle(runtime, table, lo, hi);
-        assert_eq!(
-            res.summary.count, o_cnt,
-            "COUNT(*) mismatch for {lo:?}..={hi:?}"
-        );
-        assert_eq!(
-            res.summary.non_null_count, o_nn,
-            "COUNT(amount) mismatch for {lo:?}..={hi:?}"
-        );
+        assert_eq!(res.summary.count, o_cnt);
+        assert_eq!(res.summary.non_null_count, o_nn);
         let got_sum = if res.summary.non_null_count == 0 {
             Value::Null
         } else {
@@ -9650,16 +9523,16 @@ mod tests {
         };
         match (&got_sum, &o_sum) {
             (Value::Float(a), Value::Float(b)) => {
-                assert!((a - b).abs() < 1e-6, "SUM float mismatch: {a} vs {b}");
+                assert!((a - b).abs() < 1e-6);
             }
-            _ => assert_eq!(got_sum, o_sum, "SUM mismatch for {lo:?}..={hi:?}"),
+            _ => assert_eq!(got_sum, o_sum),
         }
         let got_avg = res.summary.avg().map_or(Value::Null, Value::Float);
         match (&got_avg, &o_avg) {
             (Value::Float(a), Value::Float(b)) => {
-                assert!((a - b).abs() < 1e-6, "AVG mismatch: {a} vs {b}");
+                assert!((a - b).abs() < 1e-6);
             }
-            _ => assert_eq!(got_avg, o_avg, "AVG mismatch for {lo:?}..={hi:?}"),
+            _ => assert_eq!(got_avg, o_avg),
         }
         let got_min = res.summary.min.map_or(
             Value::Null,
@@ -9669,20 +9542,20 @@ mod tests {
             Value::Null,
             super::subtree_summary::NumericOrderedValue::to_value,
         );
-        assert_eq!(got_min, o_min, "MIN mismatch for {lo:?}..={hi:?}");
-        assert_eq!(got_max, o_max, "MAX mismatch for {lo:?}..={hi:?}");
+        assert_eq!(got_min, o_min);
+        assert_eq!(got_max, o_max);
         res
     }
 
     #[test]
     fn b74a_multi_leaf_between_exact_parity_and_leaf_skip() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(dir.path().join("b74a_multi_leaf.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
+            .expect("");
         let runtime = open(&options);
         runtime.exec("CREATE TABLE b74a_metrics (id INTEGER, bucket INTEGER, amount INTEGER)");
         runtime.exec(
@@ -9707,11 +9580,8 @@ mod tests {
                 vals.join(",")
             ));
         }
-        runtime.flush().expect("checkpoint");
-        assert!(
-            !runtime.paged_btree_has_subtree_summary("b74a_metrics", "idx_b74a_bucket_amount"),
-            "adjunct subtree summary must be strictly opt-in (None by default)"
-        );
+        runtime.flush().expect("");
+        assert!(!runtime.paged_btree_has_subtree_summary("b74a_metrics", "idx_b74a_bucket_amount"));
         let wide_default = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_metrics",
@@ -9721,16 +9591,8 @@ mod tests {
             512,
         );
         assert!(wide_default.telemetry.used_summary);
-        assert!(
-            wide_default.telemetry.leaves_skipped >= 5,
-            "expected >= 5 skipped leaves, got {:?}",
-            wide_default.telemetry
-        );
-        assert!(
-            wide_default.telemetry.leaves_visited <= 2,
-            "expected <= 2 boundary leaves visited, got {:?}",
-            wide_default.telemetry
-        );
+        assert!(wide_default.telemetry.leaves_skipped >= 5);
+        assert!(wide_default.telemetry.leaves_visited <= 2);
         assert!(runtime.paged_btree_has_subtree_summary("b74a_metrics", "idx_b74a_bucket_amount"));
         let small = b74a_assert_summary_matches_oracle(
             &runtime,
@@ -9789,8 +9651,8 @@ mod tests {
                 true,
                 Some(64),
             )
-            .expect("json call")
-            .expect("json result");
+            .expect("")
+            .expect("");
         assert_eq!(json["count"].as_u64(), Some(wide_64.summary.count));
         assert_eq!(
             json["non_null_count"].as_u64(),
@@ -9801,13 +9663,13 @@ mod tests {
 
     #[test]
     fn b74a_repair_on_read_insert_update_delete_extremes_nulls_and_mixed_types() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(dir.path().join("b74a_repair.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
+            .expect("");
         let runtime = open(&options);
         runtime.exec("CREATE TABLE b74a_rw (id INTEGER, bucket INTEGER, amount INTEGER)");
         runtime.exec("CREATE INDEX idx_b74a_rw ON b74a_rw (bucket, amount) USING BTREE");
@@ -9832,7 +9694,7 @@ mod tests {
                 vals.join(",")
             ));
         }
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
         let base = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_rw",
@@ -9888,11 +9750,7 @@ mod tests {
         );
         assert!(after_del_extremes.telemetry.used_summary);
         assert_eq!(after_del_extremes.telemetry.repaired_rows, 2);
-        assert!(
-            after_del_extremes.telemetry.repaired_extreme_leaves >= 1,
-            "deleting interior MIN/MAX must trigger targeted leaf extreme repair: {:?}",
-            after_del_extremes.telemetry
-        );
+        assert!(after_del_extremes.telemetry.repaired_extreme_leaves >= 1);
         runtime.exec("BEGIN");
         runtime.exec("INSERT INTO b74a_rw (id, bucket, amount) VALUES (9001, 55, 555555)");
         runtime.exec("ROLLBACK");
@@ -9930,7 +9788,7 @@ mod tests {
                 vals.join(",")
             ));
         }
-        runtime.flush().expect("float checkpoint");
+        runtime.flush().expect("");
         let _ = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_flt",
@@ -9949,10 +9807,7 @@ mod tests {
             64,
         );
         assert!(flt_after.telemetry.used_summary);
-        assert!(
-            flt_after.telemetry.repaired_extreme_leaves >= 1,
-            "deleting float must trigger targeted leaf sum recompute"
-        );
+        assert!(flt_after.telemetry.repaired_extreme_leaves >= 1);
     }
 
     #[test]
@@ -9960,13 +9815,13 @@ mod tests {
         use super::subtree_summary::{BasePriorKey, SubtreeSummaryConfig, SubtreeSummaryTree};
         use crate::storage::unified::hash_index::DeferredRows;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(dir.path().join("b74a_deferred.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
+            .expect("");
         let runtime = open(&options);
         runtime.exec("CREATE TABLE b74a_def (id INTEGER, bucket INTEGER, amount INTEGER)");
         runtime.exec("CREATE INDEX idx_b74a_def ON b74a_def (bucket, amount) USING BTREE");
@@ -9985,32 +9840,32 @@ mod tests {
                 vals.join(",")
             ));
         }
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
         let provider = runtime
             .index_store_ref()
             .paged_btrees
             .read()
             .get(&("b74a_def".to_string(), "idx_b74a_def".to_string()))
             .cloned()
-            .expect("provider");
+            .expect("");
         let index = runtime
             .db()
             .store()
             .secondary_index_unfenced(&provider.collection, &provider.name, &provider.identity)
-            .expect("published index");
+            .expect("");
 
         let mut all_base: Vec<(Vec<u8>, EntityId, i64)> = Vec::new();
         index
             .try_for_each(|key, eid| {
                 let Some(super::subtree_summary::NumericOrderedValue::Integer(amt)) =
-                    super::subtree_summary::decode_ordered_numeric_column(key, 1).expect("decode")
+                    super::subtree_summary::decode_ordered_numeric_column(key, 1).expect("")
                 else {
-                    panic!("expected integer amount");
+                    panic!();
                 };
                 all_base.push((key.to_vec(), eid, amt));
                 Ok(())
             })
-            .expect("scan base");
+            .expect("");
         assert_eq!(all_base.len(), 600);
         let (victim_key, victim_id, victim_amount) = all_base[300].clone();
         let (second_victim_key, second_victim_id, second_victim_amount) = all_base[350].clone();
@@ -10027,7 +9882,7 @@ mod tests {
                     ("amount".to_string(), Value::Integer(7777)),
                 ],
             )
-            .expect("project");
+            .expect("");
         overlay.insert_with_prior(new_key.clone(), new_eid, BasePriorKey::Absent);
 
         let deferred_set: std::collections::HashSet<EntityId> =
@@ -10035,11 +9890,7 @@ mod tests {
         assert!(overlay
             .retire_through(cut, DeferredRows::Rows(&deferred_set))
             .is_none());
-        assert_eq!(
-            overlay.memory_bytes(),
-            overlay.recounted_bytes(),
-            "memory accounting must remain exact after deferred retire_through"
-        );
+        assert_eq!(overlay.memory_bytes(), overlay.recounted_bytes());
         let (victim_rev, victim_entry) = &overlay.touched[&victim_id];
         assert!(*victim_rev <= cut);
         assert!(victim_entry.is_none());
@@ -10058,8 +9909,8 @@ mod tests {
         };
         let mut tree =
             SubtreeSummaryTree::build(&index, 1, 1, overlay.revision, &touched_seed, config)
-                .expect("build")
-                .expect("tree");
+                .expect("")
+                .expect("");
 
         let expected_count = (all_base.len() as u64) - 1 + 1;
         let expected_sum: i128 = all_base
@@ -10070,13 +9921,10 @@ mod tests {
             + 7777;
         let res = tree
             .query_range(&index, super::Unbounded, super::Unbounded, true, true, 0)
-            .expect("query")
-            .expect("result");
+            .expect("")
+            .expect("");
         assert!(res.telemetry.used_summary);
-        assert_eq!(
-            res.summary.count, expected_count,
-            "CRITICAL P0: deferred DELETE with rev <= cut MUST NOT resurrect!"
-        );
+        assert_eq!(res.summary.count, expected_count);
         assert_eq!(
             res.summary.sum,
             super::subtree_summary::NumericSum::Int(expected_sum)
@@ -10085,7 +9933,7 @@ mod tests {
         let ids = overlay
             .delta_ring
             .coalesced_ids_since(tree.applied_revision())
-            .expect("ring ids");
+            .expect("");
         assert_eq!(ids, vec![second_victim_id]);
         let deltas: Vec<_> = ids
             .into_iter()
@@ -10097,7 +9945,7 @@ mod tests {
             .collect();
         let repaired = tree
             .apply_repair_batch(overlay.revision, &deltas)
-            .expect("repair");
+            .expect("");
         assert_eq!(repaired, 1);
         let res2 = tree
             .query_range(
@@ -10108,8 +9956,8 @@ mod tests {
                 true,
                 repaired,
             )
-            .expect("query2")
-            .expect("result2");
+            .expect("")
+            .expect("");
         assert_eq!(res2.summary.count, expected_count - 1);
         assert_eq!(
             res2.summary.sum,
@@ -10129,23 +9977,18 @@ mod tests {
         for rev in 1..=(OVERLAY_DELTA_RING_CAPACITY as u64) {
             ring.record(rev, EntityId::new(rev % 37));
         }
-        let ids_ok = ring
-            .coalesced_ids_since(0)
-            .expect("exact capacity 1024 must succeed");
+        let ids_ok = ring.coalesced_ids_since(0).expect("");
         assert_eq!(ids_ok.len(), 37);
         ring.record((OVERLAY_DELTA_RING_CAPACITY as u64) + 1, EntityId::new(99));
-        assert!(
-            ring.coalesced_ids_since(0).is_none(),
-            "1,025th revision must fail closed with None"
-        );
-        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(ring.coalesced_ids_since(0).is_none());
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b74a_lifecycle.rdb");
         let options = RedDBOptions::persistent(&db_path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
+            .expect("");
         let runtime = open(&options);
         runtime.exec("CREATE TABLE b74a_life (id INTEGER, bucket INTEGER, amount INTEGER)");
         runtime.exec("CREATE INDEX idx_b74a_life ON b74a_life (bucket, amount) USING BTREE");
@@ -10163,7 +10006,7 @@ mod tests {
                 vals.join(",")
             ));
         }
-        runtime.flush().expect("checkpoint 1");
+        runtime.flush().expect("");
         let r0 = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_life",
@@ -10184,7 +10027,7 @@ mod tests {
             Some(&Value::Integer(5)),
             Some(&Value::Integer(55)),
         )
-        .expect("bounds");
+        .expect("");
         let req = super::SubtreeRangeAggRequest {
             table: "b74a_life",
             index_name: Some("idx_b74a_life"),
@@ -10204,17 +10047,14 @@ mod tests {
         let overflow_err = runtime
             .index_store_ref()
             .paged_btree_subtree_range_agg(&runtime, &req, &cancel)
-            .expect("call")
+            .expect("")
             .expect_err("must fail closed on ring overflow");
         assert_eq!(overflow_err, SubtreeFallbackReason::RingOverflow);
-        assert!(
-            !runtime.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"),
-            "ring overflow must evict stale summary"
-        );
+        assert!(!runtime.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"));
         let churn_err = runtime
             .index_store_ref()
             .paged_btree_subtree_range_agg(&runtime, &req, &cancel)
-            .expect("call")
+            .expect("")
             .expect_err("must fail closed on churn gate");
         assert_eq!(churn_err, SubtreeFallbackReason::ChurnGate);
         let mut high_churn_req = req;
@@ -10222,8 +10062,8 @@ mod tests {
         let rebuilt = runtime
             .index_store_ref()
             .paged_btree_subtree_range_agg(&runtime, &high_churn_req, &cancel)
-            .expect("call")
-            .expect("rebuild should succeed");
+            .expect("")
+            .expect("");
         assert!(rebuilt.telemetry.used_summary);
         let (o_cnt, o_nn, o_sum, _, o_min, o_max) =
             b74a_sql_oracle(&runtime, "b74a_life", Some(5), Some(55));
@@ -10245,19 +10085,13 @@ mod tests {
             o_max
         );
         assert!(runtime.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"));
-        runtime.flush().expect("checkpoint 2");
-        assert!(
-            !runtime.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"),
-            "checkpoint generation bump must invalidate cached subtree summary"
-        );
+        runtime.flush().expect("");
+        assert!(!runtime.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"));
         drop(runtime);
-        let bytes_before = std::fs::read(&db_path).expect("read rdb before");
+        let bytes_before = std::fs::read(&db_path).expect("");
 
         let runtime2 = open(&options);
-        assert!(
-            !runtime2.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"),
-            "fresh reopen must start with zero attached subtree summary"
-        );
+        assert!(!runtime2.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"));
         let after_reopen = b74a_assert_summary_matches_oracle(
             &runtime2,
             "b74a_life",
@@ -10270,22 +10104,19 @@ mod tests {
         assert!(after_reopen.telemetry.leaves_skipped >= 4);
         assert!(runtime2.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"));
         drop(runtime2);
-        let bytes_after = std::fs::read(&db_path).expect("read rdb after");
-        assert_eq!(
-            bytes_before, bytes_after,
-            "adjunct subtree summary must be strictly in-RAM with 0 disk bytes written"
-        );
+        let bytes_after = std::fs::read(&db_path).expect("");
+        assert_eq!(bytes_before, bytes_after);
     }
 
     #[test]
     fn b74a_duplicate_boundary_keys_stay_strictly_disjoint() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(dir.path().join("b74a_dups.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
+            .expect("");
         let runtime = open(&options);
         runtime.exec("CREATE TABLE b74a_dup (id INTEGER, bucket INTEGER, amount INTEGER)");
         runtime.exec("CREATE INDEX idx_b74a_dup ON b74a_dup (bucket, amount) USING BTREE");
@@ -10303,7 +10134,7 @@ mod tests {
                 vals.join(",")
             ));
         }
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
 
         for (lo, hi) in [(0, 39), (3, 35), (8, 28), (12, 24), (1, 10)] {
             let r = b74a_assert_summary_matches_oracle(
@@ -10314,10 +10145,7 @@ mod tests {
                 Some(hi),
                 64,
             );
-            assert!(
-                r.telemetry.used_summary,
-                "range {lo}..={hi} should use summary"
-            );
+            assert!(r.telemetry.used_summary);
         }
         runtime.exec("DELETE FROM b74a_dup WHERE id IN (51, 52, 126, 251, 501)");
         runtime.exec("UPDATE b74a_dup SET amount = 999 WHERE id IN (76, 301)");
@@ -10341,17 +10169,17 @@ mod tests {
         };
         use crate::storage::unified::hash_index::DeferredRows;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(dir.path().join("b74c_def_dup.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
+            .expect("");
         let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options.clone())
         })
-        .expect("runtime");
+        .expect("");
         runtime.exec("CREATE TABLE b74c_dup (id INTEGER, bucket INTEGER, amount INTEGER)");
         runtime.exec("CREATE INDEX idx_b74c_dup ON b74c_dup (bucket, amount) USING BTREE");
         let mut id = 1i64;
@@ -10370,37 +10198,37 @@ mod tests {
                 vals.join(",")
             ));
         }
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
 
         let provider = {
             let guard = runtime.index_store_ref().paged_btrees.read();
             Arc::clone(
                 guard
                     .get(&("b74c_dup".to_string(), "idx_b74c_dup".to_string()))
-                    .expect("provider"),
+                    .expect(""),
             )
         };
         let store = runtime.db().store();
         let index = store
             .secondary_index_unfenced(&provider.collection, &provider.name, &provider.identity)
-            .expect("published index");
+            .expect("");
 
         let mut all_base: Vec<(Vec<u8>, EntityId, i64, i64)> = Vec::new();
         index
             .try_for_each(|key, eid| {
-                let b_len = super::encoded_prefix_len(key, 1).expect("prefix len");
+                let b_len = super::encoded_prefix_len(key, 1).expect("");
                 let Some(Value::Integer(b)) = super::decode_ordered_group_key(&key[..b_len]) else {
-                    panic!("expected integer bucket");
+                    panic!();
                 };
                 let Some(super::subtree_summary::NumericOrderedValue::Integer(a)) =
-                    super::subtree_summary::decode_ordered_numeric_column(key, 1).expect("decode")
+                    super::subtree_summary::decode_ordered_numeric_column(key, 1).expect("")
                 else {
-                    panic!("expected integer amount");
+                    panic!();
                 };
                 all_base.push((key.to_vec(), eid, b, a));
                 Ok(())
             })
-            .expect("walk base");
+            .expect("");
         assert_eq!(all_base.len(), 780);
         let (v1_key, v1_id, _, v1_amt) = all_base[50].clone();
         let (v2_key, v2_id, _, v2_amt) = all_base[380].clone();
@@ -10419,7 +10247,7 @@ mod tests {
                     ("amount".to_string(), Value::Integer(5000)),
                 ],
             )
-            .expect("project");
+            .expect("");
         overlay.insert_with_prior(new_key, new_eid, BasePriorKey::Absent);
 
         let deferred_set: std::collections::HashSet<EntityId> =
@@ -10444,22 +10272,18 @@ mod tests {
                 ..Default::default()
             },
         )
-        .expect("build")
-        .expect("tree");
+        .expect("")
+        .expect("");
 
         let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
         let grouped = tree
             .query_grouped(
                 &index, None, true, true, 0, None, 1000, true, true, 0, &cancel,
             )
-            .expect("grouped")
-            .expect("ok");
+            .expect("")
+            .expect("");
 
-        assert!(
-            grouped.telemetry.used_summary && grouped.telemetry.leaves_skipped > 0,
-            "large groups with duplicate boundary keys must skip interior leaves: {:?}",
-            grouped.telemetry
-        );
+        assert!(grouped.telemetry.used_summary && grouped.telemetry.leaves_skipped > 0);
         assert_eq!(grouped.groups.len(), 3);
 
         let base_sum_per_group: i128 = 100 * 42 + (0..160i128).map(|j| j + 100).sum::<i128>();
@@ -10487,11 +10311,11 @@ mod tests {
 
     #[test]
     fn paged_btree_selectivity_ranking_beats_alphabetical_order_and_in_lists() {
-        let directory = tempfile::tempdir().expect("skewed btree fixture dir");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("skewed_btree.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
-        let seed = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("");
 
         for sql in [
             "CREATE TABLE turn_items (
@@ -10552,10 +10376,9 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            seed.execute_query(&format!(
+            seed.exec(&format!(
                 "INSERT INTO turn_items (turn_item_id, thread_id, run_id, node_id, type, status) VALUES {items}"
-            ))
-            .expect("insert turn_items");
+            ));
 
             let events = (chunk_start..chunk_start + 200)
                 .map(|i| {
@@ -10564,36 +10387,30 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            seed.execute_query(&format!(
+            seed.exec(&format!(
                 "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version) VALUES {events}"
-            ))
-            .expect("insert orchestration_events");
+            ));
         }
-        seed.checkpoint().expect("checkpoint seed");
+        seed.checkpoint().expect("");
         drop(seed);
 
         for phase in ["without_analyze", "with_analyze"] {
             let runtime = open(&options);
             runtime
                 .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable result cache");
+                .expect("");
             if phase == "with_analyze" {
-                runtime
-                    .execute_query("ANALYZE turn_items")
-                    .expect("analyze turn_items");
+                runtime.execute_query("ANALYZE turn_items").expect("");
                 runtime
                     .execute_query("ANALYZE orchestration_events")
-                    .expect("analyze orchestration_events");
+                    .expect("");
                 use crate::storage::query::planner::stats_provider::CatalogStatsProvider;
                 use crate::storage::query::planner::StatsProvider;
                 let db = runtime.db();
                 let stats_provider = CatalogStatsProvider::from_db(db.as_ref());
-                assert!(
-                    stats_provider
-                        .index_stats("turn_items", "thread_id")
-                        .is_some(),
-                    "ANALYZE must persist turn_items stats before NoScan"
-                );
+                assert!(stats_provider
+                    .index_stats("turn_items", "thread_id")
+                    .is_some());
             }
             deny_scan_table(&runtime, "turn_items");
             deny_scan_table(&runtime, "orchestration_events");
@@ -10612,11 +10429,7 @@ mod tests {
             let choices = runtime
                 .index_store_ref()
                 .paged_btree_choices("turn_items", &pk_filter);
-            assert_eq!(
-                choices.first().expect("ranked choice").0.name,
-                "idx_z_turn_item_id",
-                "{phase}: UNIQUE equality must outrank alphabetical idx_a_thread_id"
-            );
+            assert_eq!(choices.first().expect("").0.name, "idx_z_turn_item_id");
             POINT_FETCHES.set(0);
             let p1 = runtime
                 .execute_query(
@@ -10625,13 +10438,9 @@ mod tests {
                        AND type = 'run_interrupt_request'
                        AND status <> 'cancelled'",
                 )
-                .expect("pattern 1");
-            assert_eq!(p1.result.records.len(), 3, "{phase}: pattern 1 count");
-            assert!(
-                POINT_FETCHES.get() <= 20,
-                "{phase}: pattern 1 fetched {} rows (expected <= 20, not 1,000)",
-                POINT_FETCHES.get()
-            );
+                .expect("");
+            assert_eq!(p1.result.records.len(), 3);
+            assert!(POINT_FETCHES.get() <= 20);
             POINT_FETCHES.set(0);
             let p2 = runtime
                 .execute_query(
@@ -10640,29 +10449,18 @@ mod tests {
                        AND thread_id = 'thread-hot'
                        AND type = 'user_message'",
                 )
-                .expect("pattern 2");
-            assert!(
-                !p2.result.records.is_empty(),
-                "{phase}: pattern 2 non-empty"
-            );
-            assert!(
-                POINT_FETCHES.get() <= 60,
-                "{phase}: pattern 2 fetched {} rows (expected <= 60, not 1,000)",
-                POINT_FETCHES.get()
-            );
+                .expect("");
+            assert!(!p2.result.records.is_empty());
+            assert!(POINT_FETCHES.get() <= 60);
             POINT_FETCHES.set(0);
             let p3 = runtime
                 .execute_query(
                     "SELECT turn_item_id FROM turn_items
                      WHERE node_id IN ('node-42') AND thread_id = 'thread-hot'",
                 )
-                .expect("pattern 3");
-            assert_eq!(p3.result.records.len(), 1, "{phase}: pattern 3 count");
-            assert!(
-                POINT_FETCHES.get() <= 4,
-                "{phase}: pattern 3 fetched {} rows (expected <= 4)",
-                POINT_FETCHES.get()
-            );
+                .expect("");
+            assert_eq!(p3.result.records.len(), 1);
+            assert!(POINT_FETCHES.get() <= 4);
             POINT_FETCHES.set(0);
             let p4 = runtime
                 .execute_query(
@@ -10670,18 +10468,13 @@ mod tests {
                      WHERE aggregate_kind = 'thread' AND stream_id = 'stream-4'
                      ORDER BY stream_version DESC LIMIT 1",
                 )
-                .expect("pattern 4");
-            assert_eq!(p4.result.records.len(), 1, "{phase}: pattern 4 count");
+                .expect("");
+            assert_eq!(p4.result.records.len(), 1);
             assert_eq!(
                 p4.result.records[0].get("stream_version"),
-                Some(&Value::Integer(5)),
-                "{phase}: pattern 4 max stream_version"
+                Some(&Value::Integer(5))
             );
-            assert!(
-                POINT_FETCHES.get() <= 20,
-                "{phase}: pattern 4 fetched {} rows (expected <= 20, not 1,000)",
-                POINT_FETCHES.get()
-            );
+            assert!(POINT_FETCHES.get() <= 20);
             POINT_FETCHES.set(0);
             let p5 = runtime
                 .execute_query(
@@ -10689,13 +10482,9 @@ mod tests {
                      WHERE thread_id = 'thread-hot' AND turn_item_id = 'item-42'
                      LIMIT 1",
                 )
-                .expect("pattern 5");
-            assert_eq!(p5.result.records.len(), 1, "{phase}: pattern 5 count");
-            assert!(
-                POINT_FETCHES.get() <= 4,
-                "{phase}: pattern 5 fetched {} rows (expected <= 4)",
-                POINT_FETCHES.get()
-            );
+                .expect("");
+            assert_eq!(p5.result.records.len(), 1);
+            assert!(POINT_FETCHES.get() <= 4);
         }
     }
 }

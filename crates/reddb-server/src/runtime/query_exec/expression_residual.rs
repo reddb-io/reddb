@@ -433,13 +433,12 @@ mod tests {
         let planner = CanonicalPlanner::new(&db);
         for case in cases {
             let sql = case.sql.replace("{t}", "jobs");
-            let QueryExpr::Table(query) = reddb_rql::parser::parse(&sql).expect("parse").query
-            else {
-                panic!("table query: {sql}")
+            let QueryExpr::Table(query) = reddb_rql::parser::parse(&sql).expect("").query else {
+                panic!("{sql}")
             };
             let scan = planner.build(&QueryExpr::Table(query.clone()));
             let candidates = planner.build_over_candidates(&query, 1);
-            assert_eq!(operators(&candidates.root), operators(&scan.root), "{sql}");
+            assert_eq!(operators(&candidates.root), operators(&scan.root));
         }
     }
 
@@ -490,8 +489,8 @@ mod tests {
         let observed = observe(runtime, &sql, &case.params);
         let indexed = reads() > before;
         match case.path {
-            Path::Indexed => assert!(indexed, "expected index candidates: {sql}"),
-            Path::Old => assert!(!indexed, "expected the previous read: {sql}"),
+            Path::Indexed => assert!(indexed),
+            Path::Old => assert!(!indexed),
             Path::Any => {}
         }
         observed
@@ -563,7 +562,7 @@ mod tests {
     fn differential(runtime: &RedDBRuntime, indexes: &[&str], checkpoint: bool) {
         create_and_fill(runtime, "jobs");
         if checkpoint {
-            runtime.checkpoint().expect("rows on disk");
+            runtime.checkpoint().expect("");
         }
         let cases = cases();
         let scanned = cases
@@ -571,31 +570,25 @@ mod tests {
             .map(|case| {
                 let before = reads();
                 let observed = observe(runtime, &case.sql.replace("{t}", "jobs"), &case.params);
-                assert_eq!(reads(), before, "no index yet: {}", case.sql);
+                assert_eq!(reads(), before);
                 observed
             })
             .collect::<Vec<_>>();
-        assert!(
-            scanned
-                .iter()
-                .filter_map(|observed| observed.as_ref().ok())
-                .any(|(_, rows)| rows.len() > 1),
-            "the fixture must select rows"
-        );
-        assert!(
-            scanned.iter().any(Result::is_err),
-            "the fixture must make an expression fail"
-        );
+        assert!(scanned
+            .iter()
+            .filter_map(|observed| observed.as_ref().ok())
+            .any(|(_, rows)| rows.len() > 1));
+        assert!(scanned.iter().any(Result::is_err));
         for index in indexes {
             exec(runtime, index);
         }
         if checkpoint {
-            runtime.checkpoint().expect("indexes on disk");
+            runtime.checkpoint().expect("");
         }
         assert_plans_match(runtime, &cases);
         for (case, expected) in cases.iter().zip(&scanned) {
             let actual = observe_indexed(runtime, case);
-            assert_eq!(&actual, expected, "{}", case.sql);
+            assert_eq!(&actual, expected);
         }
 
         for statement in [
@@ -613,14 +606,14 @@ mod tests {
             .map(|case| observe_indexed(runtime, case))
             .collect::<Vec<_>>();
         for index in indexes {
-            let name = index.split_whitespace().nth(2).expect("index name");
+            let name = index.split_whitespace().nth(2).expect("");
             exec(runtime, &format!("DROP INDEX {name} ON jobs"));
         }
         let mut mismatches = Vec::new();
         for (case, actual) in cases.iter().zip(&indexed) {
             let before = reads();
             let expected = observe(runtime, &case.sql.replace("{t}", "jobs"), &case.params);
-            assert_eq!(reads(), before, "no index left: {}", case.sql);
+            assert_eq!(reads(), before);
             if *actual != expected {
                 mismatches.push(format!(
                     "{}\n  indexed: {actual:?}\n  scanned: {expected:?}",
@@ -628,16 +621,12 @@ mod tests {
                 ));
             }
         }
-        assert!(
-            mismatches.is_empty(),
-            "after changes:\n{}",
-            mismatches.join("\n")
-        );
+        assert!(mismatches.is_empty());
     }
 
     #[test]
     fn expression_residual_matches_the_scan_over_resident_indexes() {
-        let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         differential(
             &runtime,
             &[
@@ -650,13 +639,13 @@ mod tests {
 
     #[test]
     fn expression_residual_matches_the_scan_over_paged_composite_indexes() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let mut runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(directory.path().join("jobs.rdb"))
                 .with_memory_budget(256 * 1024 * 1024)
                 .with_bounded_disk_residency(true),
         )
-        .expect("runtime");
+        .expect("");
         drop(runtime.background_tasks.take());
         differential(
             &runtime,
@@ -673,31 +662,24 @@ mod tests {
     #[test]
     fn only_trailing_pure_expression_conjuncts_are_admitted() {
         use reddb_rql::ast::QueryExpr;
-        let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         exec(&runtime, "CREATE TABLE t (a TEXT, b TEXT, c INTEGER)");
         exec(&runtime, "CREATE INDEX t_a ON t (a) USING HASH");
         let store = runtime.index_store_ref();
         let lookup = |predicate: &str| {
             let sql = format!("SELECT a FROM t WHERE {predicate}");
-            let QueryExpr::Table(query) = reddb_rql::parser::parse(&sql).expect("parse").query
-            else {
-                panic!("table query")
+            let QueryExpr::Table(query) = reddb_rql::parser::parse(&sql).expect("").query else {
+                panic!()
             };
-            let filter = reddb_rql::sql_lowering::effective_table_filter(&query).expect("filter");
+            let filter = reddb_rql::sql_lowering::effective_table_filter(&query).expect("");
             super::lookup_filter(&filter, "t", store).map(|lookup| format!("{lookup:?}"))
         };
         let plain = lookup("a = 'x' AND c > 1").map(|_| ());
-        assert_eq!(
-            plain, None,
-            "a filter without expressions is not this path's"
-        );
-        let admitted = lookup("a = 'x' AND c > 1 AND UPPER(b) = 'Y' AND COALESCE(c, 0) + 1 > 2")
-            .expect("trailing pure expressions");
-        assert!(!admitted.contains("CompareExpr"), "{admitted}");
-        assert!(
-            admitted.contains("\"a\"") && admitted.contains("\"c\""),
-            "{admitted}"
-        );
+        assert_eq!(plain, None);
+        let admitted =
+            lookup("a = 'x' AND c > 1 AND UPPER(b) = 'Y' AND COALESCE(c, 0) + 1 > 2").expect("");
+        assert!(!admitted.contains("CompareExpr"));
+        assert!(admitted.contains("\"a\"") && admitted.contains("\"c\""));
         for session in [
             "a = 'x' AND b = CURRENT_TENANT()",
             "a = 'x' AND CURRENT_USER() = b AND UPPER(b) = 'Y'",
@@ -705,10 +687,7 @@ mod tests {
             "a = 'x' AND NOT (b = CURRENT_ROLE())",
         ] {
             let admitted = lookup(session).expect(session);
-            assert!(
-                !admitted.contains("CURRENT") && !admitted.contains("SESSION"),
-                "{admitted}"
-            );
+            assert!(!admitted.contains("CURRENT") && !admitted.contains("SESSION"));
         }
         for rejected in [
             "UPPER(b) = 'Y' AND a = 'x'",
@@ -721,7 +700,7 @@ mod tests {
             "b = CURRENT_TENANT() AND a = 'x'",
             "a = 'x' AND PG_TRY_ADVISORY_LOCK(c) = true",
         ] {
-            assert_eq!(lookup(rejected), None, "{rejected}");
+            assert_eq!(lookup(rejected), None);
         }
     }
 }

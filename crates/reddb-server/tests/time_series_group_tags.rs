@@ -23,13 +23,11 @@ fn check_groups(db: &RedDBRuntime) {
         "SELECT t.tags.host AS host, COUNT(*) AS n FROM ts AS t WHERE metric = 'cpu' GROUP BY t.tags.host",
     ] {
         let rows = db.execute_query(sql).expect(sql).result.records;
-        assert_eq!(rows.len(), 3, "{sql}");
+        assert_eq!(rows.len(), 3);
         for (host, n) in [(Value::text("a"), 2), (Value::text("b"), 1), (Value::Null, 1)] {
             assert!(
                 rows.iter().any(|row| row.get("host") == Some(&host)
-                    && row.get("n") == Some(&Value::Integer(n))),
-                "{sql} missing {host:?} with {n} rows"
-            );
+                    && row.get("n") == Some(&Value::Integer(n))));
         }
     }
     let rows = db
@@ -82,10 +80,7 @@ fn tag_aggregates_keep_scalar_types_and_do_not_read_sample_fields() {
         Value::Boolean(true),
         Value::Null,
     ] {
-        assert!(
-            rows.iter().any(|row| row.get("kind") == Some(&kind)),
-            "{kind:?}"
-        );
+        assert!(rows.iter().any(|row| row.get("kind") == Some(&kind)));
     }
     let rows = db
         .exec(
@@ -151,10 +146,7 @@ fn missing_series_is_an_error_but_empty_tags_form_a_null_group() {
         "SELECT COUNT(*) AS n FROM ts WHERE tags.host IS NULL",
     ] {
         let error = db.execute_query(sql).err().expect(sql).to_string();
-        assert!(
-            error.contains("tags of series") && error.contains("missing"),
-            "{sql}: {error}"
-        );
+        assert!(error.contains("tags of series") && error.contains("missing"));
     }
     let rows = db
         .exec("SELECT SUM(value) AS total FROM ts WHERE metric = 'cpu'")
@@ -210,12 +202,7 @@ fn tag_grouping_bounds_dictionary_reads_by_scan_size() {
         "SELECT tags.host AS host, COUNT(*) AS n FROM ts WHERE metric = 'cpu' GROUP BY tags.host",
     ] {
         let (result, work) = capture(|| db.execute_query(sql).expect(sql));
-        assert_eq!(result.result.records.len(), 128, "{sql}");
-        assert!(
-            work.logical_page_reads <= 3 * baseline.logical_page_reads + 16,
-            "{sql} read {} pages for {} pages of points and series",
-            work.logical_page_reads,
-            baseline.logical_page_reads,
-        );
+        assert_eq!(result.result.records.len(), 128);
+        assert!(work.logical_page_reads <= 3 * baseline.logical_page_reads + 16);
     }
 }

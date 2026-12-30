@@ -51,7 +51,7 @@ fn append_only_retention_deletes_expired_rows_without_external_segments() {
     runtime.exec(&format!(
         "INSERT INTO events (id, msg, ts) VALUES (2, 'live', {live_ts})"
     ));
-    runtime.flush().expect("live row checkpoint");
+    runtime.flush().expect("");
     let live_ids = |rt: &RedDBRuntime| {
         let mut ids = Vec::new();
         rt.db()

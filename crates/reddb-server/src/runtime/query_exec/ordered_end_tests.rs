@@ -15,7 +15,7 @@ thread_local! {
 fn open(directory: &tempfile::TempDir) -> RedDBRuntime {
     STOP_WITHOUT_MATCHES.set(false);
     RedDBRuntime::with_options(RedDBOptions::persistent(directory.path().join("end.rdb")))
-        .expect("runtime")
+        .expect("")
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
@@ -52,8 +52,8 @@ fn same(
     OFF.with(|off| off.set(true));
     let expected = rows(runtime, &sql.replace("SELECT id, at", "SELECT  id,  at"));
     OFF.with(|off| off.set(false));
-    assert_eq!(answer, expected, "{state}: {sql}");
-    assert!(!used || FULL_READS.with(Cell::get) != full_reads, "{sql}");
+    assert_eq!(answer, expected);
+    assert!(!used || FULL_READS.with(Cell::get) != full_reads);
     (answer, used)
 }
 
@@ -191,7 +191,7 @@ fn an_index_end_answers_as_the_full_read_does_for_times() {
 
 fn index_end_answers_as_the_full_read(name: &str, column: &str, middle: &str, at: Writes) {
     let mut random = Random(0x9E37_79B9_7F4A_7C15);
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let mut runtime = open(&directory);
     run(
         &runtime,
@@ -200,7 +200,7 @@ fn index_end_answers_as_the_full_read(name: &str, column: &str, middle: &str, at
     run(&runtime, "CREATE INDEX t_at ON t (at) USING BTREE");
     insert(&runtime, &mut random, 0..2_500, at);
     let mut used = compare(&runtime, &mut random, middle, &format!("{name}, new"));
-    runtime.flush().expect("checkpoint");
+    runtime.flush().expect("");
     used += compare(&runtime, &mut random, middle, &format!("{name}, on disk"));
     insert(&runtime, &mut random, 2_500..3_000, at);
     run(&runtime, "DELETE FROM t WHERE kind = 7");
@@ -216,7 +216,7 @@ fn index_end_answers_as_the_full_read(name: &str, column: &str, middle: &str, at
     }
     run(&runtime, "UPDATE t SET kind = 3 WHERE kind = 4");
     used += compare(&runtime, &mut random, middle, &format!("{name}, changed"));
-    runtime.flush().expect("checkpoint");
+    runtime.flush().expect("");
     used += compare(
         &runtime,
         &mut random,
@@ -231,7 +231,7 @@ fn index_end_answers_as_the_full_read(name: &str, column: &str, middle: &str, at
         middle,
         &format!("{name}, opened again"),
     );
-    assert!(used > 20, "{name}: the index answered {used} statements");
+    assert!(used > 20);
 }
 
 fn table_with_times(directory: &tempfile::TempDir, rows: u64) -> RedDBRuntime {
@@ -244,7 +244,7 @@ fn table_with_times(directory: &tempfile::TempDir, rows: u64) -> RedDBRuntime {
     insert(&runtime, &mut Random(7), 0..rows, |_, id| {
         Some((id / 300).to_string())
     });
-    runtime.flush().expect("checkpoint");
+    runtime.flush().expect("");
     runtime
 }
 
@@ -252,10 +252,10 @@ const NEWEST: &str = "SELECT id, at FROM t ORDER BY at DESC LIMIT 10";
 
 #[test]
 fn many_equal_values_at_the_border_keep_their_order() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = table_with_times(&directory, 24_000);
     let (newest, used) = same(&runtime, NEWEST, "equal values");
-    assert!(used, "300 equal values are few of 24,000 rows");
+    assert!(used);
     let ids: Vec<_> = newest.into_iter().map(|(id, _)| id).collect();
     let expected: Vec<_> = (23_700..23_710)
         .map(|id| Some(Value::Integer(id)))
@@ -265,53 +265,53 @@ fn many_equal_values_at_the_border_keep_their_order() {
         "SELECT id, at FROM t ORDER BY at DESC LIMIT 10 OFFSET 295",
         "SELECT id, at FROM t ORDER BY at LIMIT 7 OFFSET 299",
     ] {
-        assert!(same(&runtime, sql, "equal values").1, "{sql}");
+        assert!(same(&runtime, sql, "equal values").1);
     }
 }
 
 #[test]
 fn a_row_without_the_column_comes_first_again() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     drop(table_with_times(&directory, 12_000));
     let runtime = open(&directory);
     assert!(same(&runtime, NEWEST, "a value in every row").1);
     run(&runtime, "INSERT INTO t (id, kind) VALUES (90000, 1)");
     for state in ["new row", "on disk"] {
         let (newest, _) = same(&runtime, NEWEST, state);
-        assert_eq!(newest[0].0, Some(Value::Integer(90_000)), "{state}");
+        assert_eq!(newest[0].0, Some(Value::Integer(90_000)));
         let last = "SELECT id, at FROM t ORDER BY at DESC NULLS LAST LIMIT 10";
-        assert!(same(&runtime, last, state).1, "{state}");
-        runtime.flush().expect("checkpoint");
+        assert!(same(&runtime, last, state).1);
+        runtime.flush().expect("");
     }
 }
 
 #[test]
 fn a_tree_of_an_older_version_hides_no_row_without_the_column() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     crate::runtime::old_index_entries::before_the_change(|| {
         let runtime = table_with_times(&directory, 12_000);
         run(&runtime, "INSERT INTO t (id, kind) VALUES (90000, 1)");
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
     });
     let runtime = open(&directory);
     let (newest, used) = same(&runtime, NEWEST, "older tree");
     assert_eq!(newest[0].0, Some(Value::Integer(90_000)));
-    assert!(!used, "the tree has no entry for that row");
+    assert!(!used);
     for sql in [
         "SELECT id, at FROM t ORDER BY at DESC NULLS LAST LIMIT 10",
         "SELECT id, at FROM t WHERE at < 30 ORDER BY at DESC LIMIT 10",
     ] {
-        assert!(same(&runtime, sql, "older tree").1, "{sql}");
+        assert!(same(&runtime, sql, "older tree").1);
     }
 }
 
 #[test]
 fn another_index_with_few_rows_goes_first() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = table_with_times(&directory, 12_000);
     run(&runtime, "CREATE INDEX t_kind ON t (kind) USING BTREE");
     run(&runtime, "UPDATE t SET kind = 77 WHERE id < 50");
-    runtime.flush().expect("checkpoint");
+    runtime.flush().expect("");
     let newest =
         |kind: u32| format!("SELECT id, at FROM t WHERE kind = {kind} ORDER BY at DESC LIMIT 5");
     assert!(!same(&runtime, &newest(77), "50 rows").1);
@@ -320,7 +320,7 @@ fn another_index_with_few_rows_goes_first() {
 
 #[test]
 fn an_open_transaction_sees_its_own_rows() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = table_with_times(&directory, 12_000);
     let newest = |state| {
         let (rows, _) = same(&runtime, NEWEST, state);
@@ -340,7 +340,7 @@ fn an_open_transaction_sees_its_own_rows() {
 
 #[test]
 fn a_cursor_after_reopen_tracks_commits_and_rollbacks() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     drop(table_with_times(&directory, 24_000));
     let open_again = || {
         let runtime = open(&directory);
@@ -351,8 +351,8 @@ fn a_cursor_after_reopen_tracks_commits_and_rollbacks() {
     let cursor = "SELECT id, at FROM t WHERE at < 81 ORDER BY at DESC LIMIT 10";
     let check = |db: &RedDBRuntime, sql: &str, first: i64, state: &str| {
         let (page, used) = same(db, sql, state);
-        assert_eq!(page.len(), 10, "{state}");
-        assert_eq!(page[0].0, Some(Value::Integer(first)), "{state}");
+        assert_eq!(page.len(), 10);
+        assert_eq!(page[0].0, Some(Value::Integer(first)));
         used
     };
     assert!(check(&runtime, NEWEST, 23_700, "first read after reopen"));
@@ -378,7 +378,7 @@ fn a_cursor_after_reopen_tracks_commits_and_rollbacks() {
     run(&runtime, "ROLLBACK");
     check(&runtime, NEWEST, 90_000, "rolled back insert");
     check(&runtime, cursor, 90_000, "rolled back delete");
-    runtime.flush().expect("checkpoint after rollback");
+    runtime.flush().expect("");
     drop(runtime);
     let runtime = open_again();
     assert!(check(&runtime, cursor, 90_000, "cursor after restart"));
@@ -388,7 +388,7 @@ fn a_cursor_after_reopen_tracks_commits_and_rollbacks() {
 
 #[test]
 fn every_tenant_gets_its_own_newest_rows() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory);
     run(
         &runtime,
@@ -409,7 +409,7 @@ fn every_tenant_gets_its_own_newest_rows() {
             );
         }
     }
-    runtime.flush().expect("checkpoint");
+    runtime.flush().expect("");
     for (org, newest) in [("a", 2_997), ("b", 2_998), ("rare", 2_702)] {
         run(&runtime, &format!("SET TENANT '{org}'"));
         let (rows, _) = same(&runtime, NEWEST, org);
@@ -417,7 +417,7 @@ fn every_tenant_gets_its_own_newest_rows() {
             Some(Value::Integer(id)) => Some(*id),
             _ => None,
         });
-        assert_eq!(highest.max(), Some(newest), "{org}");
+        assert_eq!(highest.max(), Some(newest));
     }
 }
 
@@ -445,7 +445,7 @@ fn start(trace: Trace) {
 }
 
 fn finish() -> Trace {
-    TRACE.with(|slot| slot.take().expect("trace"))
+    TRACE.with(|slot| slot.take().expect(""))
 }
 
 pub(super) fn seen_growth_request(previous: usize, bytes: usize) -> usize {
@@ -464,7 +464,7 @@ pub(super) fn before_interval(ids: &mut [EntityId], spent: usize) {
     TRACE.with_borrow_mut(|trace| {
         let Some(trace) = trace else { return };
         if trace.dangling && trace.batches.len() == 2 {
-            *ids.last_mut().expect("third interval") = EntityId::new(1_000_000_000);
+            *ids.last_mut().expect("") = EntityId::new(1_000_000_000);
         }
         trace.spent.push(spent);
         trace.batches.push(ids.to_vec());
@@ -501,7 +501,7 @@ fn assert_disjoint(trace: &Trace, spent: &[usize]) {
     let mut ids = std::collections::HashSet::new();
     for batch in &trace.batches {
         for id in batch {
-            assert!(ids.insert(*id), "revisited candidate {id:?}");
+            assert!(ids.insert(*id));
         }
     }
 }
@@ -515,7 +515,7 @@ fn without_id_index(directory: &tempfile::TempDir, count: i64) -> RedDBRuntime {
     let options =
         RedDBOptions::persistent(directory.path().join("end.rdb")).with_auto_index_id(false);
     populate(
-        RedDBRuntime::with_options(options).expect("runtime"),
+        RedDBRuntime::with_options(options).expect(""),
         count,
         |id| id,
     )
@@ -539,7 +539,7 @@ fn populate(mut db: RedDBRuntime, count: i64, key: impl Fn(i64) -> i64) -> RedDB
             &format!("INSERT INTO t (id, kind, at) VALUES {values}"),
         );
     }
-    db.flush().expect("publish fixture");
+    db.flush().expect("");
     db
 }
 
@@ -591,8 +591,8 @@ fn reverse_pages_stop_at_the_limit_with_and_without_a_cursor() {
                 )
             })
             .collect();
-        assert_eq!(actual, expected, "{sql}");
-        assert_eq!(READS.get(), previous + 1, "{sql}");
+        assert_eq!(actual, expected);
+        assert_eq!(READS.get(), previous + 1);
         assert_disjoint(&trace, &[10]);
         assert_eq!(trace.hits, [10]);
     };
@@ -644,7 +644,7 @@ fn reverse_cursor_breaks_ties_by_scan_position_even_when_user_ids_decrease() {
         .collect::<Vec<_>>()
         .join(", ");
     run(&db, &format!("INSERT INTO t (id, at) VALUES {padding}"));
-    db.flush().expect("publish fixture");
+    db.flush().expect("");
 
     for (suffix, expected) in [("LIMIT 1", 99), ("LIMIT 1 OFFSET 1", 2)] {
         let sql = format!("SELECT id, at FROM t WHERE at < 9 ORDER BY at DESC {suffix}");
@@ -761,15 +761,11 @@ fn a_reverse_page_without_a_match_stops_at_its_limit() {
                 start(Trace::default());
                 let (page, used) = same(&db, &sql, &format!("{rows} rows"));
                 let trace = finish();
-                assert!(page.is_empty() && !used, "{rows} rows: {sql}");
+                assert!(page.is_empty() && !used);
                 assert_disjoint(&trace, spent);
-                assert_eq!(trace.hits, vec![0; spent.len()], "{rows} rows: {sql}");
+                assert_eq!(trace.hits, vec![0; spent.len()]);
                 let read: usize = trace.batches.iter().map(Vec::len).sum();
-                assert_eq!(
-                    read,
-                    spent.last().copied().unwrap_or(0),
-                    "{rows} rows: {sql}"
-                );
+                assert_eq!(read, spent.last().copied().unwrap_or(0));
             }
         }
     }
@@ -818,7 +814,7 @@ fn a_page_with_matches_reads_beyond_the_early_stop() {
     run(&db, "CREATE TABLE t (id INTEGER, kind INTEGER, at INTEGER)");
     run(&db, "CREATE INDEX t_at ON t (at) USING BTREE");
     insert(&db, &mut Random(7), 0..36_000, |_, id| Some(id.to_string()));
-    db.flush().expect("publish fixture");
+    db.flush().expect("");
     STOP_WITHOUT_MATCHES.set(true);
     let cases: [(&str, &[usize], &[usize]); 3] = [
         ("kind <> 3", &[18], &[17]),
@@ -830,9 +826,9 @@ fn a_page_with_matches_reads_beyond_the_early_stop() {
         start(Trace::default());
         let (page, used) = same(&db, &sql, condition);
         let trace = finish();
-        assert_eq!(used, !page.is_empty(), "{condition}");
+        assert_eq!(used, !page.is_empty());
         assert_disjoint(&trace, spent);
-        assert_eq!(trace.hits, hits, "{condition}");
+        assert_eq!(trace.hits, hits);
     }
     let dir = tempfile::tempdir().unwrap();
     let mut db = open(&dir);
@@ -841,7 +837,7 @@ fn a_page_with_matches_reads_beyond_the_early_stop() {
     run(&db, "CREATE TABLE t (id INTEGER, kind INTEGER, at INTEGER)");
     run(&db, "CREATE INDEX t_at ON t (at) USING BTREE");
     insert(&db, &mut Random(7), 0..5_000, |_, id| Some(id.to_string()));
-    db.flush().expect("publish fixture");
+    db.flush().expect("");
     STOP_WITHOUT_MATCHES.set(true);
     let sql = "SELECT id, at FROM t WHERE kind < 2 ORDER BY at DESC LIMIT 10";
     start(Trace::default());
@@ -864,7 +860,7 @@ fn a_page_with_matches_reads_beyond_the_early_stop() {
             false,
         ),
     ] {
-        assert_eq!(same(&small, sql, "small table").1, expected, "{sql}");
+        assert_eq!(same(&small, sql, "small table").1, expected);
     }
 }
 
@@ -996,7 +992,7 @@ fn disjoint_write_after_two_intervals_preserves_the_statement_snapshot() {
                 tx.send(()).unwrap();
             });
             rx.recv_timeout(std::time::Duration::from_secs(10))
-                .expect("writer committed");
+                .expect("");
             worker.join().unwrap();
         })),
         ..Trace::default()
@@ -1026,11 +1022,9 @@ fn disjoint_cancellation_after_two_intervals_is_an_error() {
     drop(guard);
     let trace = finish();
     assert_disjoint(&trace, &[24, 80]);
-    let Err(error) = result else {
-        panic!("cancellation must escape")
-    };
+    let Err(error) = result else { panic!() };
     let error = error.to_string();
-    assert!(error.contains("query_cancelled"), "{error}");
+    assert!(error.contains("query_cancelled"));
 }
 
 fn id_range_read(
@@ -1047,19 +1041,16 @@ fn id_range_read(
     if auto_id {
         expected.push(("idx_id", "id", Hash));
     }
-    assert_eq!(registry.len(), expected.len(), "{registry:?}");
+    assert_eq!(registry.len(), expected.len());
     for (name, column, method) in expected {
-        assert!(
-            registry.iter().any(|index| {
-                index.name == name && index.columns == [column] && index.method == method
-            }),
-            "{registry:?}"
-        );
+        assert!(registry.iter().any(|index| {
+            index.name == name && index.columns == [column] && index.method == method
+        }));
     }
 
     let reddb_rql::ast::QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query
     else {
-        panic!("expected a table query: {sql}");
+        panic!("{sql}");
     };
     let plan = super::plan(&db.db(), &query, indexes);
     let planned = plan.as_ref().map(|(end, _)| end.index_name());
@@ -1067,7 +1058,7 @@ fn id_range_read(
     start(trace);
     let (page, used) = same(db, sql, "id range");
     let trace = finish();
-    let (scanned, total) = trace.segments.expect("actual query statistics");
+    let (scanned, total) = trace.segments.expect("");
     let sizes = trace.batches.iter().map(Vec::len).collect::<Vec<_>>();
     println!(
         "{sql} registry={registry:?} plan={planned:?} used={used} segments={scanned}/{total} \
@@ -1075,10 +1066,7 @@ fn id_range_read(
         trace.spent, trace.hits, trace.growth
     );
     assert_eq!(planned, (!auto_id).then_some("t_at"));
-    assert!(
-        FULL_READS.get() > full_reads,
-        "missing full-read control: {sql}"
-    );
+    assert!(FULL_READS.get() > full_reads);
     if auto_id {
         assert!(!used);
         assert_disjoint(&trace, &[]);

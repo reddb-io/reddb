@@ -1934,7 +1934,7 @@ mod tests {
 
     fn stored(runtime: &RedDBRuntime, graph: &str) -> BTreeMap<u64, String> {
         let store = runtime.db().store();
-        let manager = store.get_collection(graph).expect("graph");
+        let manager = store.get_collection(graph).expect("");
         let mut rows = BTreeMap::new();
         store
             .for_each_stored_row(&manager, |entity, _| {
@@ -1957,7 +1957,7 @@ mod tests {
                 rows.insert(entity.id.raw(), row);
                 true
             })
-            .expect("rows");
+            .expect("");
         rows
     }
 
@@ -1969,9 +1969,9 @@ mod tests {
 
     #[test]
     fn tree_commands_change_only_rows_of_the_caller() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("trees.rdb"));
-        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         let own = ["b", "leaf"];
         let cases = [
             ("TREE DELETE {t}.org NODE {g}", false, false),
@@ -2064,14 +2064,14 @@ mod tests {
                 clear_current_tenant();
 
                 let after = stored(&runtime, &t);
-                assert_eq!(answer.is_ok(), works, "{sql}: {answer:?}");
+                assert_eq!(answer.is_ok(), works);
                 for id in [g, below] {
                     for shown in &shown {
-                        assert!(!shown.contains(&format!("({id})")), "{sql}: {shown}");
+                        assert!(!shown.contains(&format!("({id})")));
                     }
                 }
                 if !works {
-                    assert_eq!(after, before, "{sql}");
+                    assert_eq!(after, before);
                 }
                 if command.contains("DELETE") && !works {
                     let node = sql.rsplit(' ').next().unwrap();
@@ -2089,7 +2089,7 @@ mod tests {
                     });
                     others
                 };
-                assert_eq!(others(&after), others(&before), "{sql}");
+                assert_eq!(others(&after), others(&before));
             }
         }
     }
@@ -2132,15 +2132,11 @@ mod tests {
                     .collect();
                 nodes.sort();
                 let valid = runtime.exec(&format!("TREE VALIDATE {graph}.org")).result;
-                assert_eq!(
-                    valid.records[0].get("ok"),
-                    Some(&Value::Boolean(true)),
-                    "{valid:?}"
-                );
+                assert_eq!(valid.records[0].get("ok"), Some(&Value::Boolean(true)));
                 Some(nodes)
             }
             Err(error) => {
-                assert!(error.to_string().contains("not found"), "{error}");
+                assert!(error.to_string().contains("not found"));
                 None
             }
         };
@@ -2198,12 +2194,12 @@ mod tests {
 
     #[test]
     fn rollback_undoes_tree_commands() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("trees.rdb");
         let open = || {
             let options = RedDBOptions::persistent(&path)
                 .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
-            RedDBRuntime::with_options(options).expect("runtime")
+            RedDBRuntime::with_options(options).expect("")
         };
         let on = |runtime: &RedDBRuntime, connection: u64, sql: &str| {
             crate::runtime::impl_core::set_current_connection_id(connection);
@@ -2228,7 +2224,7 @@ mod tests {
         }
         for place in ["memory", "disk", "restart"] {
             if place != "memory" {
-                runtime.checkpoint().expect("checkpoint");
+                runtime.checkpoint().expect("");
             }
             if place == "restart" {
                 drop(runtime);
@@ -2236,26 +2232,26 @@ mod tests {
             }
             for (_, graph, sql, end) in trees.iter().filter(|tree| tree.0 == place) {
                 let before = shape(&runtime, graph);
-                on(&runtime, 7, "BEGIN").expect("begin");
-                on(&runtime, 7, "SAVEPOINT s").expect("savepoint");
+                on(&runtime, 7, "BEGIN").expect("");
+                on(&runtime, 7, "SAVEPOINT s").expect("");
                 for sql in sql {
                     on(&runtime, 7, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
-                    assert_eq!(shape(&runtime, graph), before, "{place}, {sql}");
+                    assert_eq!(shape(&runtime, graph), before);
                 }
                 on(&runtime, 7, end).expect(end);
-                assert_eq!(shape(&runtime, graph), before, "{place}, {sql:?}, {end}");
+                assert_eq!(shape(&runtime, graph), before);
                 if *end != "ROLLBACK" {
-                    on(&runtime, 7, "COMMIT").expect("commit");
-                    assert_eq!(shape(&runtime, graph), before, "{place}, {sql:?}, {end}");
+                    on(&runtime, 7, "COMMIT").expect("");
+                    assert_eq!(shape(&runtime, graph), before);
                 }
             }
         }
         let before: Vec<_> = trees.iter().map(|tree| shape(&runtime, &tree.1)).collect();
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         drop(runtime);
         let runtime = open();
         for ((_, graph, sql, _), before) in trees.iter().zip(before) {
-            assert_eq!(shape(&runtime, graph), before, "{sql:?} after a restart");
+            assert_eq!(shape(&runtime, graph), before);
             for sql in sql {
                 on(&runtime, 7, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
             }
@@ -2268,7 +2264,7 @@ mod tests {
         fn labels(runtime: &RedDBRuntime, graph: &str) -> (Option<usize>, Vec<String>) {
             let (tree, _) = shape(runtime, graph);
             let store = runtime.db().store();
-            let manager = store.get_collection(graph).expect("graph");
+            let manager = store.get_collection(graph).expect("");
             let (mut names, mut edges) = (BTreeMap::new(), Vec::new());
             runtime
                 .for_each_tree_row(&manager, |entity, metadata| match &entity.kind {
@@ -2285,7 +2281,7 @@ mod tests {
                     )),
                     _ => {}
                 })
-                .expect("rows");
+                .expect("");
             let mut rows: Vec<_> = names.values().cloned().collect();
             rows.extend(edges.iter().map(|(label, from, to, place)| {
                 format!("{label} {} {} {place:?}", names[from], names[to])
@@ -2293,9 +2289,9 @@ mod tests {
             rows.sort();
             (tree.map(|nodes| nodes.len()), rows)
         }
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("trees.rdb");
-        let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+        let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         let runtime = open();
         for (number, change) in CHANGES.iter().enumerate() {
             for sql in grown(&runtime, &format!("single_{number}"), change) {
@@ -2316,8 +2312,7 @@ mod tests {
             for (number, change) in CHANGES.iter().enumerate() {
                 assert_eq!(
                     labels(runtime, &format!("together_{number}")),
-                    labels(runtime, &format!("single_{number}")),
-                    "{change:?} {when}"
+                    labels(runtime, &format!("single_{number}"))
                 );
             }
         };
@@ -2328,16 +2323,16 @@ mod tests {
         runtime.exec("VACUUM");
         check(&runtime, "after VACUUM");
         assert!(shape(&runtime, "together_6").1.is_empty());
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         drop(runtime);
         check(&open(), "after a checkpoint and a restart");
     }
 
     #[test]
     fn two_transactions_do_not_make_the_same_tree() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("trees.rdb"));
-        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         let on = |connection: u64, sql: &str| {
             crate::runtime::impl_core::set_current_connection_id(connection);
             let answer = runtime
@@ -2347,37 +2342,37 @@ mod tests {
             answer
         };
         let make = "CREATE TREE org IN g ROOT LABEL company MAX_CHILDREN 3";
-        on(1, "CREATE GRAPH g").expect("graph");
-        on(1, "BEGIN").expect("begin");
-        on(1, make).expect("create");
+        on(1, "CREATE GRAPH g").expect("");
+        on(1, "BEGIN").expect("");
+        on(1, make).expect("");
         assert!(on(1, "TREE VALIDATE g.org").is_ok());
         assert!(on(2, "TREE VALIDATE g.org")
             .unwrap_err()
             .contains("not found"));
         assert!(on(2, make).unwrap_err().contains("another transaction"));
-        on(1, "ROLLBACK").expect("rollback");
+        on(1, "ROLLBACK").expect("");
         assert!(on(1, "TREE VALIDATE g.org")
             .unwrap_err()
             .contains("not found"));
 
-        on(2, make).expect("create again");
-        on(1, "BEGIN").expect("begin");
-        on(1, "DROP TREE org IN g").expect("drop");
+        on(2, make).expect("");
+        on(1, "BEGIN").expect("");
+        on(1, "DROP TREE org IN g").expect("");
         assert!(on(2, make).unwrap_err().contains("already exists"));
-        on(1, "COMMIT").expect("commit");
+        on(1, "COMMIT").expect("");
         assert!(on(2, "TREE VALIDATE g.org")
             .unwrap_err()
             .contains("not found"));
-        on(2, make).expect("create after the drop");
+        on(2, make).expect("");
         assert_eq!(runtime.db().tree_definitions_named("g", "org").len(), 1);
         assert_eq!(shape(&runtime, "g").1.len(), 1);
     }
 
     #[test]
     fn a_move_changes_only_the_place_of_a_foreign_neighbour() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("places.rdb"));
-        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         let run = |sql: &str| runtime.exec(sql);
         let number = |sql: &str, column: &str| match run(sql).result.records[0].get(column) {
             Some(Value::UnsignedInteger(number)) => *number,
@@ -2411,7 +2406,7 @@ mod tests {
                     ids.insert(label, id);
                 }
                 let store = runtime.db().store();
-                let manager = store.get_collection(&t).expect("graph");
+                let manager = store.get_collection(&t).expect("");
                 let edges: Vec<_> = manager
                     .query_all(|entity| matches!(entity.data, EntityData::Edge(_)))
                     .into_iter()
@@ -2419,15 +2414,15 @@ mod tests {
                     .collect();
                 assert_eq!(edges.len(), 6);
                 for id in &edges {
-                    let mut entity = store.get(&t, *id).expect("edge");
+                    let mut entity = store.get(&t, *id).expect("");
                     if let EntityData::Edge(edge) = &mut entity.data {
                         edge.weight = 7.5;
                         edge.properties.insert("note".into(), Value::text("kept"));
                     }
-                    manager.update(entity).expect("update");
-                    let mut metadata = store.get_metadata(&t, *id).expect("metadata");
+                    manager.update(entity).expect("");
+                    let mut metadata = store.get_metadata(&t, *id).expect("");
                     metadata.set("source", MetadataValue::String("kept".into()));
-                    store.set_metadata(&t, *id, metadata).expect("metadata");
+                    store.set_metadata(&t, *id, metadata).expect("");
                 }
                 match rule {
                     "tenancy" => {
@@ -2447,12 +2442,12 @@ mod tests {
                         let mut metadata = store.get_metadata(&t, entity.id).unwrap_or_default();
                         if let EntityKind::GraphEdge(edge) = &entity.kind {
                             let place = metadata.remove(TREE_METADATA_CHILD_INDEX);
-                            let child = parse_tree_entity_id_text(&edge.to_node).expect("child");
+                            let child = parse_tree_entity_id_text(&edge.to_node).expect("");
                             let label = ids.iter().find(|(_, id)| **id == child.raw());
                             let Some(MetadataValue::Int(place)) = place else {
                                 panic!("{place:?}")
                             };
-                            places.insert(place, *label.expect("label").0);
+                            places.insert(place, *label.expect("").0);
                         }
                         let metadata: BTreeMap<_, _> = metadata.fields.into_iter().collect();
                         let data = match &entity.data {
@@ -2494,8 +2489,8 @@ mod tests {
                 clear_current_auth_identity();
                 clear_current_tenant();
 
-                assert!(error.contains("for 2 children"), "{t}: {error}");
-                assert_eq!(answer, shown, "{t}");
+                assert!(error.contains("for 2 children"));
+                assert_eq!(answer, shown);
                 for column in ["old_index", "new_index"] {
                     let mut indexes: Vec<_> = plan
                         .result
@@ -2505,11 +2500,11 @@ mod tests {
                         .collect();
                     indexes.sort_by_key(|index| format!("{index:?}"));
                     let expected = [0, 1, 2].map(|index| Some(Value::UnsignedInteger(index)));
-                    assert_eq!(indexes, expected, "{t}, {column}");
+                    assert_eq!(indexes, expected);
                 }
                 let (after, places) = all();
-                assert_eq!(after, before, "{t}");
-                assert_eq!(places, order, "{t}");
+                assert_eq!(after, before);
+                assert_eq!(places, order);
             }
         }
     }
@@ -2517,18 +2512,18 @@ mod tests {
     fn open_in(directory: &std::path::Path) -> RedDBRuntime {
         let options = RedDBOptions::persistent(directory.join("trees.rdb"))
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
-        RedDBRuntime::with_options(options).expect("runtime")
+        RedDBRuntime::with_options(options).expect("")
     }
 
     fn copy(from: &std::path::Path, to: &std::path::Path) {
-        std::fs::create_dir_all(to).expect("directory");
-        for entry in std::fs::read_dir(from).expect("directory") {
-            let entry = entry.expect("entry");
+        std::fs::create_dir_all(to).expect("");
+        for entry in std::fs::read_dir(from).expect("") {
+            let entry = entry.expect("");
             let target = to.join(entry.file_name());
-            if entry.file_type().expect("type").is_dir() {
+            if entry.file_type().expect("").is_dir() {
                 copy(&entry.path(), &target);
             } else {
-                std::fs::copy(entry.path(), target).expect("copy");
+                std::fs::copy(entry.path(), target).expect("");
             }
         }
     }
@@ -2544,9 +2539,9 @@ mod tests {
     #[test]
     fn a_kill_never_leaves_a_part_of_a_tree_command() {
         for checkpoint in [false, true] {
-            let directory = tempfile::tempdir().expect("directory");
+            let directory = tempfile::tempdir().expect("");
             let files = directory.path().join("server");
-            std::fs::create_dir(&files).expect("directory");
+            std::fs::create_dir(&files).expect("");
             let runtime = open_in(&files);
             let mut killed = Vec::new();
             for (number, change) in CHANGES.iter().enumerate() {
@@ -2589,10 +2584,7 @@ mod tests {
                             after.clone(),
                             after.clone(),
                         ));
-                        assert!(
-                            !copies.lock().is_empty() || sql.starts_with("DELETE"),
-                            "{sql} has no steps"
-                        );
+                        assert!(!copies.lock().is_empty() || sql.starts_with("DELETE"));
                     }
                     let copies = std::mem::take(&mut *copies.lock());
                     killed.push((graph.clone(), sql, copies, before, after));
@@ -2603,15 +2595,12 @@ mod tests {
                 for (step, files) in copies.iter().enumerate() {
                     let runtime = open_in(files);
                     let found = shape(&runtime, &graph);
-                    assert!(
-                        found == before || found == after,
-                        "{sql}, killed after step {step}: {found:?}, not {before:?} or {after:?}"
-                    );
+                    assert!(found == before || found == after);
                     if found == before && before != after {
                         runtime
                             .execute_query(&sql)
-                            .unwrap_or_else(|error| panic!("{sql} after step {step}: {error}"));
-                        assert_eq!(shape(&runtime, &graph).1.len(), after.1.len(), "{sql}");
+                            .unwrap_or_else(|error| panic!("{sql} {step} {error}"));
+                        assert_eq!(shape(&runtime, &graph).1.len(), after.1.len());
                     }
                 }
             }
@@ -2620,9 +2609,9 @@ mod tests {
 
     #[test]
     fn a_kill_during_create_tree_leaves_the_name_free() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let files = directory.path().join("server");
-        std::fs::create_dir(&files).expect("directory");
+        std::fs::create_dir(&files).expect("");
         let runtime = open_in(&files);
         runtime.exec("CREATE GRAPH g");
         let make = "CREATE TREE org IN g ROOT LABEL company MAX_CHILDREN 3";
@@ -2636,7 +2625,7 @@ mod tests {
                 copies.push(copied);
             }
         };
-        with_steps(step, || runtime.execute_query(make)).expect("create");
+        with_steps(step, || runtime.execute_query(make)).expect("");
         drop(runtime);
         let copies = std::mem::take(&mut *copies.lock());
         assert!(copies.len() > 2);
@@ -2652,12 +2641,12 @@ mod tests {
             assert_eq!(shape(&runtime, "g").0, Some(Vec::new()));
             assert_eq!(runtime.db().tree_definitions_named("g", "org").len(), 1);
         }
-        assert!(left > 0, "no copy has a definition without a root");
+        assert!(left > 0);
     }
 
     fn cut_off(runtime: &RedDBRuntime, graph: &str, child: u64) {
         let store = runtime.db().store();
-        let manager = store.get_collection(graph).expect("graph");
+        let manager = store.get_collection(graph).expect("");
         let mut above = Vec::new();
         runtime
             .for_each_tree_row(&manager, |entity, _| {
@@ -2669,16 +2658,16 @@ mod tests {
                     }
                 }
             })
-            .expect("rows");
+            .expect("");
         let [edge] = above[..] else {
             panic!("{above:?}")
         };
-        assert!(store.delete(graph, edge).expect("delete"));
+        assert!(store.delete(graph, edge).expect(""));
     }
 
     #[test]
     fn a_tree_with_a_cut_off_node_can_be_repaired() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let runtime = open_in(directory.path());
         let run = |sql: &str| runtime.exec(sql);
         let repairs = [
@@ -2703,7 +2692,7 @@ mod tests {
             let [a, below, other, moved, into, rebalance, repair] = &sql[..] else {
                 panic!("{sql:?}")
             };
-            cut_off(&runtime, &graph, a.parse().expect("number"));
+            cut_off(&runtime, &graph, a.parse().expect(""));
             let issues = || {
                 let records = run(&format!("TREE VALIDATE {graph}.org")).result.records;
                 let codes = records.iter().map(|row| match row.get("code") {
@@ -2716,18 +2705,18 @@ mod tests {
             assert_eq!(issues(), broken);
             for sql in [other, moved, rebalance] {
                 run(sql);
-                assert_eq!(issues(), broken, "{sql}");
+                assert_eq!(issues(), broken);
             }
             for sql in [below, into] {
                 let error = runtime.exec_err(sql).to_string();
-                assert!(error.contains("cut off from the root"), "{sql}: {error}");
+                assert!(error.contains("cut off from the root"));
             }
             let answer = run(repair);
             if repair.contains("MOVE") {
                 let row = &answer.result.records[0];
                 assert_eq!(row.get("old_parent_id"), Some(&Value::Null));
             }
-            let nodes = shape(&runtime, &graph).0.expect("tree").len();
+            let nodes = shape(&runtime, &graph).0.expect("").len();
             assert_eq!(nodes, if repair.contains("MOVE") { 5 } else { 3 });
             run(&format!("DROP TREE org IN {graph}"));
         }
@@ -2736,12 +2725,8 @@ mod tests {
             "rootless",
             &["{root}", "TREE DELETE {t}.org NODE {a}"],
         );
-        let root = EntityId::new(sql[0].parse().expect("number"));
-        assert!(runtime
-            .db()
-            .store()
-            .delete("rootless", root)
-            .expect("delete"));
+        let root = EntityId::new(sql[0].parse().expect(""));
+        assert!(runtime.db().store().delete("rootless", root).expect(""));
         assert!(runtime.execute_query(&sql[1]).is_err());
         run("DROP TREE org IN rootless");
         assert_eq!(shape(&runtime, "rootless"), (None, Vec::new()));
@@ -2749,13 +2734,13 @@ mod tests {
 
     #[test]
     fn a_failed_command_puts_the_places_back() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let runtime = open_in(directory.path());
         grown(&runtime, "g", &[]);
         let before = shape(&runtime, "g");
         let state = || {
             let definition = runtime.db().tree_definitions_named("g", "org").remove(0);
-            runtime.load_tree_state(&definition).expect("state")
+            runtime.load_tree_state(&definition).expect("")
         };
         let places = |state: &TreeState| {
             let links = state.structural_edges.values();
@@ -2776,7 +2761,7 @@ mod tests {
                 Err::<(), _>(RedDBError::Query("refused".into()))
             })
             .unwrap_err();
-        assert!(error.to_string().contains("refused"), "{error}");
+        assert!(error.to_string().contains("refused"));
         assert_eq!(places(&state()), stored);
         assert_eq!(shape(&runtime, "g"), before);
         drop(runtime);
@@ -2785,7 +2770,7 @@ mod tests {
 
     #[test]
     fn commands_of_many_clients_leave_a_whole_tree() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let runtime = open_in(directory.path());
         runtime.exec("CREATE GRAPH g");
         let make = "CREATE TREE org IN g ROOT LABEL company MAX_CHILDREN 200";
@@ -2822,7 +2807,7 @@ mod tests {
 
     #[test]
     fn many_clients_make_one_tree_of_a_name() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let runtime = open_in(directory.path());
         let start = std::sync::Barrier::new(4);
         for round in 0..20 {
@@ -2839,19 +2824,19 @@ mod tests {
                         usize::from(answer.result.columns.contains(&"root_id".to_string()))
                     }
                     Err(error) => {
-                        assert!(error.to_string().contains("already exists"), "{error}");
+                        assert!(error.to_string().contains("already exists"));
                         0
                     }
                 }
             };
             let created: usize = std::thread::scope(|scope| {
                 let clients: Vec<_> = (0..4).map(|n| scope.spawn(move || make(n))).collect();
-                clients.into_iter().map(|c| c.join().expect("client")).sum()
+                clients.into_iter().map(|c| c.join().expect("")).sum()
             });
             let graph = format!("g{round}");
             let definitions = runtime.db().tree_definitions_named(&graph, "org");
-            assert_eq!((created, definitions.len()), (1, 1), "{graph}");
-            assert_eq!(shape(&runtime, &graph).1.len(), 1, "{graph}");
+            assert_eq!((created, definitions.len()), (1, 1));
+            assert_eq!(shape(&runtime, &graph).1.len(), 1);
         }
     }
 
@@ -2859,13 +2844,13 @@ mod tests {
     fn a_replica_gets_a_tree_command_as_a_whole() {
         use crate::replication::cdc::ChangeRecord;
         use crate::replication::logical::{ApplyMode, LogicalChangeApplier};
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let open = |name: &str, replication: crate::replication::ReplicationConfig| {
             let options = RedDBOptions::persistent(directory.path().join(name))
                 .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaSmall.selection())
-                .expect("profile")
+                .expect("")
                 .with_replication(replication);
-            RedDBRuntime::with_options(options).expect("runtime")
+            RedDBRuntime::with_options(options).expect("")
         };
         let primary = open(
             "primary.rdb",
@@ -2877,23 +2862,23 @@ mod tests {
         );
         let applier = LogicalChangeApplier::new(0);
         let follow = || {
-            let log = primary.primary_replication().expect("primary");
+            let log = primary.primary_replication().expect("");
             let sent = log
                 .wal_buffer
                 .read_since(applier.last_applied_lsn(), usize::MAX);
             let mut changes = 0;
             for (_, bytes) in sent {
-                let record = ChangeRecord::decode(&bytes).expect("record");
+                let record = ChangeRecord::decode(&bytes).expect("");
                 changes += usize::from(record.collection != "red.config");
                 applier
                     .apply(&replica.db(), &record, ApplyMode::Replica)
-                    .expect("apply");
+                    .expect("");
             }
             changes
         };
         let rows = |runtime: &RedDBRuntime, graph: &str| {
             let store = runtime.db().store();
-            let manager = store.get_collection(graph).expect("graph");
+            let manager = store.get_collection(graph).expect("");
             let mut rows = BTreeMap::new();
             runtime
                 .for_each_tree_row(&manager, |entity, metadata| {
@@ -2904,7 +2889,7 @@ mod tests {
                     let metadata: BTreeMap<_, _> = metadata.into_iter().collect();
                     rows.insert(entity.id, format!("{:?} {metadata:?}", entity.kind));
                 })
-                .expect("rows");
+                .expect("");
             rows
         };
         for (number, change) in CHANGES.iter().enumerate() {
@@ -2915,8 +2900,8 @@ mod tests {
             for sql in sql {
                 primary.execute_query(&sql).expect(&sql);
                 let changes = follow();
-                assert_eq!(rows(&replica, &graph), rows(&primary, &graph), "{sql}");
-                assert_eq!(changes, 1, "{sql}");
+                assert_eq!(rows(&replica, &graph), rows(&primary, &graph));
+                assert_eq!(changes, 1);
             }
         }
     }

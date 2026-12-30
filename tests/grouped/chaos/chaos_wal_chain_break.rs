@@ -55,13 +55,13 @@ fn restore_fails_closed_when_wal_chain_is_broken() {
             prev.clone(),
         )
         .unwrap()
-        .expect("archived");
+        .expect("");
         prev = m.sha256.clone();
         metas.push(m);
     }
     let mut sidecar2 = load_wal_segment_manifest(&LocalBackend, &metas[1].key)
         .unwrap()
-        .expect("segment 2 sidecar");
+        .expect("");
     sidecar2.prev_hash = Some("00".repeat(32));
     publish_wal_segment_manifest(&LocalBackend, &sidecar2).unwrap();
 
@@ -74,8 +74,5 @@ fn restore_fails_closed_when_wal_chain_is_broken() {
         .restore_to(0, &restore_path)
         .expect_err("chain break must fail closed");
     let msg = err.to_string();
-    assert!(
-        msg.to_lowercase().contains("chain"),
-        "error must mention chain; got: {msg}"
-    );
+    assert!(msg.to_lowercase().contains("chain"));
 }

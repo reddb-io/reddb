@@ -441,7 +441,7 @@ mod tests {
                         }
                         std::process::exit(0);
                     });
-            panic!("crash injection did not exit");
+            panic!();
         }
         let directory = tempfile::tempdir().unwrap();
         for operational in [false, true] {
@@ -452,11 +452,7 @@ mod tests {
                 .env(CHILD_PROFILE, operational.to_string())
                 .output()
                 .unwrap();
-            assert!(
-                output.status.success(),
-                "child: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            assert!(output.status.success());
             let runtime = open(&path, operational);
             if !operational {
                 let ranges = runtime

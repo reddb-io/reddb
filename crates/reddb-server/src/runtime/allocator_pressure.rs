@@ -548,14 +548,14 @@ mod tests {
 
     #[test]
     fn adaptive_targets_resize_caches_without_changing_admission_or_decode_limits() {
-        let dir = tempfile::tempdir().expect("residency fixture");
+        let dir = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(dir.path().join("pressure.rdb"))
             .with_memory_budget(64 * 1024 * 1024);
-        let mut runtime = RedDBRuntime::with_options(options).expect("local pager");
+        let mut runtime = RedDBRuntime::with_options(options).expect("");
         runtime.stop_background_tasks_for_test();
         let mut pressure = AllocatorPressure::default();
         let store = runtime.db().store();
-        let pager = store.pager().expect("default pager");
+        let pager = store.pager().expect("");
         let capacity = pager.cache_capacity();
         let limit = store.config().resident_memory_bytes_max;
         let accounting = runtime.memory_accounting();
@@ -597,8 +597,8 @@ mod tests {
         pressure.check(
             now + Duration::from_millis(200),
             false,
-            || panic!("the maintenance hot path must not read controller files"),
-            |_, _| panic!("allocator reclamation must be paced"),
+            || panic!(),
+            |_, _| panic!(),
         );
         pressure.check(
             now + CHECK_INTERVAL,
@@ -612,12 +612,7 @@ mod tests {
     #[test]
     fn missing_unbounded_or_low_usage_never_requests_reclamation() {
         for usage in [None, Some((74, 100)), Some((0, 0)), Some((1, u64::MAX))] {
-            AllocatorPressure::default().check(
-                Instant::now(),
-                false,
-                || usage,
-                |_, _| panic!("no bounded pressure"),
-            );
+            AllocatorPressure::default().check(Instant::now(), false, || usage, |_, _| panic!());
         }
         let trimmed = Cell::new(false);
         AllocatorPressure::default().check(
@@ -632,13 +627,13 @@ mod tests {
     #[test]
     fn reads_the_process_controller_and_the_container_namespace_fallback() {
         let usage = |root, membership| usage_at(root, membership, FilePages::UnwrittenCount);
-        let temp = tempfile::tempdir().expect("controller fixture");
+        let temp = tempfile::tempdir().expect("");
         let root = temp.path();
         let own = root.join("user.slice/engine.service");
-        fs::create_dir_all(&own).expect("membership");
-        fs::write(root.join("memory.max"), "max\n").expect("unbounded host");
-        fs::write(own.join("memory.max"), "400\n").expect("process limit");
-        fs::write(own.join("memory.current"), "350\n").expect("process usage");
+        fs::create_dir_all(&own).expect("");
+        fs::write(root.join("memory.max"), "max\n").expect("");
+        fs::write(own.join("memory.max"), "400\n").expect("");
+        fs::write(own.join("memory.current"), "350\n").expect("");
         assert_eq!(
             usage(root, "0::/user.slice/engine.service\n"),
             Some((350, 400))
@@ -647,7 +642,7 @@ mod tests {
             own.join("memory.stat"),
             "anon 100\nfile_dirty 40\nfile_writeback 10\ninactive_file 150\nactive_file 100\n",
         )
-        .expect("file cache");
+        .expect("");
         assert_eq!(
             usage(root, "0::/user.slice/engine.service\n"),
             Some((150, 400))
@@ -669,10 +664,10 @@ RssAnon:	       3 kB
             ),
             Some(3072)
         );
-        fs::write(root.join("memory.max"), "400\n").expect("namespace limit");
-        fs::write(root.join("memory.current"), "300\n").expect("namespace usage");
-        fs::write(root.join("user.slice/memory.max"), "500").expect("parent limit");
-        fs::write(root.join("user.slice/memory.current"), "490").expect("parent usage");
+        fs::write(root.join("memory.max"), "400\n").expect("");
+        fs::write(root.join("memory.current"), "300\n").expect("");
+        fs::write(root.join("user.slice/memory.max"), "500").expect("");
+        fs::write(root.join("user.slice/memory.current"), "490").expect("");
         assert_eq!(
             usage(root, "0::/user.slice/engine.service\n"),
             Some((490, 500))
@@ -758,15 +753,15 @@ RssAnon:	       3 kB
 
     #[test]
     fn workingset_refault_file_gives_back_free_elastic_slabs_before_evicting_live_tiles() {
-        let temp = tempfile::tempdir().expect("cgroup refault fixture");
+        let temp = tempfile::tempdir().expect("");
         let root = temp.path();
         let own = root.join("user.slice/reddb.service");
-        fs::create_dir_all(&own).expect("membership");
+        fs::create_dir_all(&own).expect("");
         fs::write(
             own.join("memory.stat"),
             "anon 100\ninactive_file 200\nworkingset_refault_file 42\n",
         )
-        .expect("memory.stat");
+        .expect("");
         assert_eq!(
             workingset_refault_file_at(root, "0::/user.slice/reddb.service\n"),
             Some(42)
@@ -777,18 +772,18 @@ RssAnon:	       3 kB
         assert_eq!(pressure.sample_file_refault_delta(Some(42)), 0);
         assert_eq!(pressure.sample_file_refault_delta(Some(57)), 15);
 
-        let dir = tempfile::tempdir().expect("runtime fixture");
+        let dir = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(dir.path().join("refault.rdb"))
             .with_memory_budget(512 * 1024 * 1024);
-        let mut runtime = RedDBRuntime::with_options(options).expect("runtime");
+        let mut runtime = RedDBRuntime::with_options(options).expect("");
         runtime.stop_background_tasks_for_test();
         let pool = std::sync::Arc::clone(&runtime.inner.memory_accounting).elastic_slab_pool();
         let tag = crate::storage::elastic_slab::ElasticBoundaryTag::new(
             crate::storage::elastic_slab::ElasticModelKind::Sql,
             1,
         );
-        let live_tile = pool.try_acquire_tile(tag).expect("live tile").freeze();
-        let idle_tile = pool.try_acquire_tile(tag).expect("idle tile").freeze();
+        let live_tile = pool.try_acquire_tile(tag).expect("").freeze();
+        let idle_tile = pool.try_acquire_tile(tag).expect("").freeze();
         pool.retire_tile(idle_tile);
         assert_eq!(pool.stats().free_tiles, 1);
         assert_eq!(pool.stats().live_tiles, 2);

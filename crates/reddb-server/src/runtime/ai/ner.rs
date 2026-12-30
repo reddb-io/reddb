@@ -679,7 +679,7 @@ mod tests {
     #[tokio::test]
     async fn adversarial_corpus_is_fully_rejected() {
         let corpus = adversarial_corpus();
-        assert!(corpus.len() >= 10, "corpus must be ≥10 payloads");
+        assert!(corpus.len() >= 10);
         for (label, raw) in corpus {
             let ner = LlmNer::new(
                 NerProvider::Stub(StubBehavior::RawJson(raw)),
@@ -689,13 +689,10 @@ mod tests {
                 .extract("q?", &make_scope(), &allow())
                 .await
                 .expect_err(&format!("payload {label} should have been rejected"));
-            assert!(
-                matches!(
-                    err,
-                    NerError::ResponseMalformed { .. } | NerError::SecretInResponse { .. }
-                ),
-                "payload {label}: unexpected error variant {err:?}"
-            );
+            assert!(matches!(
+                err,
+                NerError::ResponseMalformed { .. } | NerError::SecretInResponse { .. }
+            ));
         }
     }
 
@@ -712,7 +709,7 @@ mod tests {
             .unwrap_err()
         {
             NerError::SecretInResponse { pattern } => assert_eq!(pattern, "sk_prefix"),
-            other => panic!("expected SecretInResponse, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -733,7 +730,7 @@ mod tests {
                 assert_eq!(count, 33);
                 assert_eq!(max, DEFAULT_MAX_TOKENS);
             }
-            other => panic!("expected ResponseExceedsTokenLimit, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 

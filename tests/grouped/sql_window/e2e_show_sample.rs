@@ -55,8 +55,5 @@ fn show_sample_missing_collection_reports_select_path_error() {
     let rt = open_runtime();
 
     let err = rt.exec_err("SHOW SAMPLE missing_users");
-    assert!(
-        err.to_string().contains("missing_users"),
-        "unexpected error: {err:?}"
-    );
+    assert!(err.to_string().contains("missing_users"));
 }

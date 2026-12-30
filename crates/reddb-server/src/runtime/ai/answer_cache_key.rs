@@ -177,7 +177,7 @@ mod tests {
             key("ab", "c", "d"),
         ];
         let different: std::collections::HashSet<_> = keys.iter().collect();
-        assert_eq!(different.len(), keys.len(), "{keys:?}");
+        assert_eq!(different.len(), keys.len());
     }
 
     #[test]
@@ -196,7 +196,7 @@ mod tests {
             },
             inputs(),
         );
-        assert_ne!(a, b, "per-tenant scope must isolate cache keys");
+        assert_ne!(a, b);
     }
 
     #[test]
@@ -282,10 +282,7 @@ mod tests {
         let base = derive_key(scope(), i);
         i.sources_fingerprint = "def456";
         let other = derive_key(scope(), i);
-        assert_ne!(
-            base, other,
-            "different sources must miss cache even for identical question"
-        );
+        assert_ne!(base, other);
     }
 
     #[test]
@@ -295,10 +292,7 @@ mod tests {
         let none = derive_key(scope(), i);
         i.temperature = Some(0.0);
         let zero = derive_key(scope(), i);
-        assert_ne!(
-            none, zero,
-            "None and Some(0.0) must not collide — a provider that ignores temperature is not the same as one that received zero"
-        );
+        assert_ne!(none, zero);
     }
 
     #[test]

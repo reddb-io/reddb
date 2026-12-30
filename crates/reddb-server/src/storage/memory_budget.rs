@@ -271,7 +271,7 @@ mod tests {
             cgroup_v1_memory_limit: Some("2147483648".to_string()),
             ..inputs()
         })
-        .expect("configured budget resolves");
+        .expect("");
 
         assert_eq!(resolved.source, MemoryBudgetSource::Config);
         assert_eq!(resolved.resolved_bytes, 512 * 1024 * 1024);
@@ -292,7 +292,7 @@ mod tests {
         ];
 
         for (raw, expected) in cases {
-            assert_eq!(parse_budget_bytes(raw), Some(expected), "parsing {raw}");
+            assert_eq!(parse_budget_bytes(raw), Some(expected));
         }
     }
 
@@ -317,15 +317,9 @@ mod tests {
             .expect_err("nonsensical configured budget must fail boot");
 
             let message = err.to_string();
-            assert!(
-                message.contains("expected a positive byte count"),
-                "{message}"
-            );
-            assert!(
-                message.contains("512MiB"),
-                "error names the valid form: {message}"
-            );
-            assert!(message.contains("no unlimited mode"), "{message}");
+            assert!(message.contains("expected a positive byte count"));
+            assert!(message.contains("512MiB"));
+            assert!(message.contains("no unlimited mode"));
         }
     }
 
@@ -336,7 +330,7 @@ mod tests {
             cgroup_v2_memory_max: Some("34359738368".to_string()),
             ..inputs()
         })
-        .expect("profile default resolves");
+        .expect("");
 
         assert_eq!(resolved.source, MemoryBudgetSource::ProfileDefault);
         assert_eq!(resolved.resolved_bytes, SERVERLESS_PROFILE_BUDGET_BYTES);
@@ -354,7 +348,7 @@ mod tests {
                 cgroup_v2_memory_max: Some("1073741824\n".to_string()),
                 ..inputs()
             })
-            .expect("cgroup budget resolves");
+            .expect("");
 
             assert_eq!(resolved.source, MemoryBudgetSource::CgroupV2);
             assert_eq!(resolved.resolved_bytes, GIB);
@@ -368,7 +362,7 @@ mod tests {
             cgroup_v1_memory_limit: Some("2147483648".to_string()),
             ..inputs()
         })
-        .expect("v1 fallback resolves");
+        .expect("");
         assert_eq!(to_v1.source, MemoryBudgetSource::CgroupV1);
         assert_eq!(to_v1.resolved_bytes, 2 * GIB);
 
@@ -376,7 +370,7 @@ mod tests {
             cgroup_v2_memory_max: Some("MAX".to_string()),
             ..inputs()
         })
-        .expect("physical fallback resolves");
+        .expect("");
         assert_eq!(to_physical.source, MemoryBudgetSource::PhysicalFraction);
     }
 
@@ -386,7 +380,7 @@ mod tests {
             cgroup_v1_memory_limit: Some(CGROUP_V1_UNLIMITED_SENTINEL.to_string()),
             ..inputs()
         })
-        .expect("sentinel falls through");
+        .expect("");
 
         assert_eq!(resolved.source, MemoryBudgetSource::PhysicalFraction);
         assert_eq!(resolved.resolved_bytes, 16 * GIB / 100 * 70);
@@ -394,14 +388,14 @@ mod tests {
 
     #[test]
     fn physical_fraction_is_the_last_tier_and_never_zero() {
-        let detected = resolve(&inputs()).expect("physical fraction resolves");
+        let detected = resolve(&inputs()).expect("");
         assert_eq!(detected.source, MemoryBudgetSource::PhysicalFraction);
         assert_eq!(detected.resolved_bytes, 16 * GIB / 100 * 70);
         let undetectable = resolve(&MemoryBudgetInputs {
             physical_ram_bytes: 0,
             ..inputs()
         })
-        .expect("undetectable physical RAM resolves");
+        .expect("");
         assert_eq!(undetectable.source, MemoryBudgetSource::PhysicalFraction);
         assert_eq!(undetectable.resolved_bytes, MINIMUM_DETECTED_BUDGET_BYTES);
     }
@@ -432,7 +426,7 @@ mod tests {
                                 cgroup_v1_memory_limit: v1.map(str::to_string),
                                 physical_ram_bytes: ram,
                             })
-                            .expect("valid inputs always resolve");
+                            .expect("");
                             assert!(resolved.resolved_bytes > 0);
                         }
                     }

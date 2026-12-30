@@ -99,11 +99,7 @@ fn value_layout_report() {
     let value_align = align_of::<Value>();
     let measures = measure();
 
-    let max_payload = measures
-        .iter()
-        .map(|m| m.payload)
-        .max()
-        .expect("variant list is non-empty");
+    let max_payload = measures.iter().map(|m| m.payload).max().expect("");
     let mut dominant: Vec<&VariantMeasure> = measures
         .iter()
         .filter(|m| m.payload == max_payload)
@@ -147,23 +143,10 @@ fn value_layout_report() {
         };
         println!("  {:<16} {:>3}  [{kind}]", m.name, m.payload);
     }
-    assert!(
-        max_payload <= size_of::<String>(),
-        "expected no Value payload to exceed String ({} bytes), got {max_payload}",
-        size_of::<String>()
-    );
-    assert!(
-        value_size <= 32,
-        "Value grew beyond 32 bytes ({value_size} bytes) — re-evaluate boxing wide variants"
-    );
-    assert!(
-        small_scalar_count * 2 > measures.len(),
-        "expected most variants to be small word-sized scalars"
-    );
-    assert!(
-        value_size >= max_payload,
-        "enum smaller than its widest payload"
-    );
+    assert!(max_payload <= size_of::<String>());
+    assert!(value_size <= 32);
+    assert!(small_scalar_count * 2 > measures.len());
+    assert!(value_size >= max_payload);
 
     println!("\n-- conclusion --");
     println!(

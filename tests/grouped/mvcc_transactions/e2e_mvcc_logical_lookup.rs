@@ -6,21 +6,21 @@ use reddb_types::Value;
 
 fn single_i64(rt: &RedDBRuntime, sql: &str, column: &str) -> i64 {
     let result = rt.exec(sql);
-    assert_eq!(result.result.records.len(), 1, "{sql}");
+    assert_eq!(result.result.records.len(), 1);
     match result.result.records[0].get(column) {
         Some(Value::Integer(value)) => *value,
         Some(Value::UnsignedInteger(value)) => *value as i64,
-        other => panic!("expected integer {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
 fn single_u64(rt: &RedDBRuntime, sql: &str, column: &str) -> u64 {
     let result = rt.exec(sql);
-    assert_eq!(result.result.records.len(), 1, "{sql}");
+    assert_eq!(result.result.records.len(), 1);
     match result.result.records[0].get(column) {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) => *value as u64,
-        other => panic!("expected integer {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 

@@ -1,5 +1,4 @@
-use std::cell::Cell;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 thread_local! {
@@ -500,10 +499,10 @@ mod tests {
 
     fn row_count(runtime: &RedDBRuntime, table: &str) -> u64 {
         let result = runtime.exec(&format!("SELECT COUNT(*) AS n FROM {table}"));
-        match result.result.records[0].get("n").expect("count") {
+        match result.result.records[0].get("n").expect("") {
             Value::UnsignedInteger(value) => *value,
-            Value::Integer(value) => u64::try_from(*value).expect("non-negative count"),
-            value => panic!("unexpected count {value:?}"),
+            Value::Integer(value) => u64::try_from(*value).expect(""),
+            value => panic!("{value:?}"),
         }
     }
 
@@ -514,7 +513,7 @@ mod tests {
             assert_eq!(take_delete_limit(), Some(2));
             assert_eq!(take_delete_limit(), None);
             let _ = std::panic::catch_unwind(|| {
-                with_delete_limit(3, "events", "created_at", || panic!("test unwind"))
+                with_delete_limit(3, "events", "created_at", || panic!())
             });
             assert_eq!(take_delete_limit(), None);
         });
@@ -530,7 +529,7 @@ mod tests {
 
     #[test]
     fn individual_ttl_sweep_is_bounded_without_policy_call() {
-        let mut runtime = RedDBRuntime::in_memory().expect("runtime");
+        let mut runtime = RedDBRuntime::in_memory().expect("");
         drop(runtime.background_tasks.take());
         runtime.exec("CREATE TABLE ttl_rows (id INTEGER)");
         for id in 0..5 {
@@ -539,11 +538,7 @@ mod tests {
             ));
         }
         runtime.exec("INSERT INTO ttl_rows (id) VALUES (99) WITH EXPIRES AT 9999999999999");
-        let manager = runtime
-            .db()
-            .store()
-            .get_collection("ttl_rows")
-            .expect("TTL manager");
+        let manager = runtime.db().store().get_collection("ttl_rows").expect("");
         assert_eq!(manager.scheduled_metadata_expiry_count(), 6);
         assert_eq!(manager.expired_metadata_ids(2, 10).len(), 5);
 
@@ -575,14 +570,14 @@ mod tests {
 
     #[test]
     fn background_sweeper_expires_individual_ttl_without_policy_call() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.exec("CREATE TABLE ttl_background (id INTEGER)");
         runtime.exec("INSERT INTO ttl_background (id) VALUES (1) WITH EXPIRES AT 1");
         let manager = runtime
             .db()
             .store()
             .get_collection("ttl_background")
-            .expect("TTL manager");
+            .expect("");
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while manager.scheduled_metadata_expiry_count() != 0 && std::time::Instant::now() < deadline
@@ -596,22 +591,19 @@ mod tests {
 
     #[test]
     fn expired_rows_are_invisible_on_the_primary_before_the_sweeper_deletes_them() {
-        let mut runtime = RedDBRuntime::in_memory().expect("runtime");
+        let mut runtime = RedDBRuntime::in_memory().expect("");
         drop(runtime.background_tasks.take());
         runtime.exec("CREATE TABLE ttl_primary_visibility (id INTEGER)");
         runtime.exec("INSERT INTO ttl_primary_visibility (id) VALUES (1) WITH EXPIRES AT 1");
 
         let result = runtime.exec("SELECT id FROM ttl_primary_visibility");
 
-        assert!(
-            result.result.records.is_empty(),
-            "primary reads must not expose logically expired rows before bounded physical cleanup"
-        );
+        assert!(result.result.records.is_empty());
     }
 
     #[test]
     fn grouped_aggregates_exclude_expired_rows_before_the_sweeper_deletes_them() {
-        let mut runtime = RedDBRuntime::in_memory().expect("runtime");
+        let mut runtime = RedDBRuntime::in_memory().expect("");
         drop(runtime.background_tasks.take());
         runtime.exec("CREATE TABLE ttl_grouped_visibility (bucket TEXT, id INTEGER)");
         runtime.exec("INSERT INTO ttl_grouped_visibility (bucket, id) VALUES ('live', 1)");
@@ -632,7 +624,7 @@ mod tests {
 
     #[test]
     fn bounded_ttl_sweeps_allow_concurrent_reads_and_writes() {
-        let mut runtime = RedDBRuntime::in_memory().expect("runtime");
+        let mut runtime = RedDBRuntime::in_memory().expect("");
         drop(runtime.background_tasks.take());
         runtime.exec("CREATE TABLE ttl_concurrent (id INTEGER)");
         for id in 0..16 {
@@ -664,22 +656,22 @@ mod tests {
             assert!(batch <= 4);
             swept += batch;
         }
-        reader.join().expect("reader thread");
-        writer.join().expect("writer thread");
+        reader.join().expect("");
+        writer.join().expect("");
         assert_eq!(swept, 16);
         assert_eq!(row_count(&runtime, "ttl_concurrent"), 16);
     }
 
     #[test]
     fn ttl_reclamation_returns_pages_for_reuse() {
-        let directory = tempfile::tempdir().expect("TTL reuse fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("ttl-reuse.rdb");
         let mut runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path)
                 .with_memory_budget(32 * 1024 * 1024)
                 .with_bounded_disk_residency(true),
         )
-        .expect("runtime");
+        .expect("");
         drop(runtime.background_tasks.take());
         runtime.exec("CREATE TABLE ttl_reuse (id INTEGER, payload TEXT)");
         let payload = "x".repeat(64 * 1024);
@@ -689,27 +681,22 @@ mod tests {
                 &[Value::Integer(id), Value::text(payload.clone())],
             );
         }
-        runtime.checkpoint().expect("initial checkpoint");
+        runtime.checkpoint().expect("");
         let (initial_page_count, initial_in_use) = {
             let db = runtime.db();
             let store = db.store();
-            let pager = store.pager().expect("pager");
-            let pages = pager.page_count().expect("initial page count");
-            (
-                pages,
-                pages - pager.free_page_count().expect("initial free pages"),
-            )
+            let pager = store.pager().expect("");
+            let pages = pager.page_count().expect("");
+            (pages, pages - pager.free_page_count().expect(""))
         };
         let mut swept = 0;
         while swept < 8 {
             swept += runtime.sweep_individual_ttl_tick_at(2, 2);
         }
-        runtime.checkpoint().expect("tombstone checkpoint");
+        runtime.checkpoint().expect("");
 
         let store = runtime.db().store();
-        let mut cursor = store
-            .mvcc_reclaim_cursor("ttl_reuse".into())
-            .expect("TTL GC cursor");
+        let mut cursor = store.mvcc_reclaim_cursor("ttl_reuse".into()).expect("");
         let mut reclaimed = 0;
         for _ in 0..64 {
             reclaimed += store
@@ -720,7 +707,7 @@ mod tests {
                     32,
                     8,
                 )
-                .expect("TTL MVCC reclaim");
+                .expect("");
             if cursor.finished() {
                 break;
             }
@@ -729,11 +716,11 @@ mod tests {
         assert_eq!(reclaimed, 8);
         drop(cursor);
         for _ in 0..3 {
-            runtime.checkpoint().expect("publish free pages");
+            runtime.checkpoint().expect("");
         }
-        let pager = store.pager().expect("pager");
-        let total_before_reuse = pager.page_count().expect("page count");
-        let free_before_reuse = pager.free_page_count().expect("free pages");
+        let pager = store.pager().expect("");
+        let total_before_reuse = pager.page_count().expect("");
+        let free_before_reuse = pager.free_page_count().expect("");
 
         for id in 100..108 {
             runtime.exec_params(
@@ -742,30 +729,27 @@ mod tests {
                 &[Value::Integer(id), Value::text(payload.clone())],
             );
         }
-        runtime.checkpoint().expect("reuse checkpoint");
-        let total_after_reuse = pager.page_count().expect("page count after reuse");
-        let in_use_after_reuse =
-            total_after_reuse - pager.free_page_count().expect("free pages after reuse");
+        runtime.checkpoint().expect("");
+        let total_after_reuse = pager.page_count().expect("");
+        let in_use_after_reuse = total_after_reuse - pager.free_page_count().expect("");
         assert!(
             total_after_reuse <= total_before_reuse.saturating_add(16)
                 && in_use_after_reuse <= initial_in_use.saturating_add(16),
-            "replacement TTL payloads failed to reuse the initial allocation: \
-             initial={initial_page_count} (in use {initial_in_use}), before reuse={total_before_reuse} \
-             (free {free_before_reuse}), after reuse={total_after_reuse} (in use {in_use_after_reuse})"
+            "{initial_page_count} {initial_in_use} {total_before_reuse} {free_before_reuse} {total_after_reuse} {in_use_after_reuse}"
         );
     }
 
     #[test]
     fn persisted_ttl_deadlines_rebuild_without_materializing_the_collection() {
-        let directory = tempfile::tempdir().expect("TTL fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("ttl.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
+            .expect("");
         let deadline = 9_000_000_000_000u64;
-        let mut runtime = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
+        let mut runtime = RedDBRuntime::with_options(options.clone()).expect("");
         drop(runtime.background_tasks.take());
         runtime.exec("CREATE TABLE ttl_restart (id INTEGER)");
         for id in 0..3 {
@@ -780,25 +764,23 @@ mod tests {
                 .db()
                 .store()
                 .get_collection("ttl_restart")
-                .expect("TTL collection before checkpoint")
+                .expect("")
                 .scheduled_metadata_expiry_count(),
             1
         );
-        runtime
-            .flush()
-            .expect("checkpoint during bounded sweep backlog");
+        runtime.flush().expect("");
         drop(runtime);
 
         let mut runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options)
         })
-        .expect("reopen disk-resident runtime");
+        .expect("");
         drop(runtime.background_tasks.take());
         let manager = runtime
             .db()
             .store()
             .get_collection("ttl_restart")
-            .expect("TTL collection");
+            .expect("");
         assert_eq!(manager.scheduled_metadata_expiry_count(), 1);
         assert_eq!(runtime.sweep_individual_ttl_tick_at(2, deadline), 1);
         assert_eq!(row_count(&runtime, "ttl_restart"), 0);
@@ -808,12 +790,12 @@ mod tests {
 
     #[test]
     fn disk_resident_ttl_tick_caps_cold_delete_work() {
-        let directory = tempfile::tempdir().expect("TTL cold-delete fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("ttl-cold.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
         {
-            let mut runtime = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
+            let mut runtime = RedDBRuntime::with_options(options.clone()).expect("");
             drop(runtime.background_tasks.take());
             runtime.exec("CREATE TABLE ttl_cold (id INTEGER)");
             let values = (0..64)
@@ -823,29 +805,25 @@ mod tests {
             runtime.exec(&format!(
                 "INSERT INTO ttl_cold (id) VALUES {values} WITH EXPIRES AT 1"
             ));
-            runtime.flush().expect("persist cold TTL fixture");
+            runtime.flush().expect("");
         }
 
         let mut runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options)
         })
-        .expect("reopen disk-resident runtime");
+        .expect("");
         drop(runtime.background_tasks.take());
 
         let swept = runtime.sweep_individual_ttl_tick_at(DEFAULT_SWEEPER_BATCH, 2);
-        assert_eq!(
-            swept, 32,
-            "one disk-resident maintenance tick must cap cold row materialization"
-        );
+        assert_eq!(swept, 32);
         assert_eq!(
             runtime
                 .db()
                 .store()
                 .get_collection("ttl_cold")
-                .expect("cold TTL collection")
+                .expect("")
                 .scheduled_metadata_expiry_count(),
-            32,
-            "logical expiry must remain queued for later physical ticks"
+            32
         );
         assert_eq!(row_count(&runtime, "ttl_cold"), 0);
     }
@@ -917,7 +895,7 @@ mod tests {
                 Some(Value::Integer(n)) => *n,
                 Some(Value::BigInt(n)) => *n,
                 Some(Value::UnsignedInteger(n)) => *n as i64,
-                other => panic!("unexpected `{col}` for `{sql}`: {other:?}"),
+                other => panic!("{col} {sql} {other:?}"),
             }
         };
 
@@ -928,7 +906,7 @@ mod tests {
                 StorageLayout::PagedOverlay,
             ] {
                 for begin_sql in ["BEGIN", "BEGIN ISOLATION LEVEL REPEATABLE READ"] {
-                    let dir = tempfile::tempdir().expect("tempdir");
+                    let dir = tempfile::tempdir().expect("");
                     let path = dir.path().join("b95_ttl.rdb");
                     let opts = match layout {
                         StorageLayout::Resident => crate::api::RedDBOptions::persistent(&path)
@@ -938,7 +916,7 @@ mod tests {
                                 .with_bounded_disk_residency(true)
                         }
                     };
-                    let mut rt = RedDBRuntime::with_options(opts).expect("open rt");
+                    let mut rt = RedDBRuntime::with_options(opts).expect("");
                     drop(rt.background_tasks.take());
                     rt.exec("SET CONFIG runtime.result_cache.enabled = false");
 
@@ -967,13 +945,13 @@ mod tests {
                         ));
                     }
                     if matches!(layout, StorageLayout::PagedOverlay) {
-                        rt.checkpoint().expect("checkpoint base before overlay");
+                        rt.checkpoint().expect("");
                     }
                     rt.exec(&format!(
                         "INSERT INTO {coll} (id, ts, grp, val) VALUES (999999, 1700000099999000000, 0, 999999) WITH EXPIRES AT 1000"
                     ));
                     if matches!(layout, StorageLayout::Paged) {
-                        rt.checkpoint().expect("checkpoint paged with sentinel");
+                        rt.checkpoint().expect("");
                     }
 
                     let check_snapshot_reads = |phase: &str| {
@@ -986,42 +964,31 @@ mod tests {
                         for rec in &gb.result.records {
                             let n = match rec.get("n") {
                                 Some(Value::Integer(v)) => *v,
-                                other => panic!("{phase} unexpected n={other:?}"),
+                                other => panic!("{phase} {other:?}"),
                             };
                             let mx = match rec.get("mx") {
                                 Some(Value::Integer(v)) => *v,
-                                other => panic!("{phase} unexpected mx={other:?}"),
+                                other => panic!("{phase} {other:?}"),
                             };
                             total_n += n;
                             global_mx = global_mx.max(mx);
                         }
-                        assert_eq!(
-                            total_n, 4_096,
-                            "{phase} is_ht={is_hypertable} layout={layout:?} tx=`{begin_sql}` GROUP BY count resurrected sentinel"
-                        );
-                        assert_eq!(
-                            global_mx, 4_095,
-                            "{phase} is_ht={is_hypertable} layout={layout:?} tx=`{begin_sql}` GROUP BY max resurrected 999999"
-                        );
+                        assert_eq!(total_n, 4_096);
+                        assert_eq!(global_mx, 4_095);
                         let top10 = rt.exec(&format!(
                             "SELECT val FROM {coll} ORDER BY val DESC LIMIT 10"
                         ));
                         assert_eq!(top10.result.records.len(), 10);
                         assert_eq!(
                             top10.result.records[0].get("val"),
-                            Some(&Value::Integer(4_095)),
-                            "{phase} is_ht={is_hypertable} layout={layout:?} tx=`{begin_sql}` Top-10 resurrected sentinel"
+                            Some(&Value::Integer(4_095))
                         );
                         let sent =
                             rt.exec(&format!("SELECT id, val FROM {coll} WHERE id = 999999"));
-                        assert!(
-                            sent.result.records.is_empty(),
-                            "{phase} is_ht={is_hypertable} layout={layout:?} tx=`{begin_sql}` sentinel SELECT resurrected row"
-                        );
+                        assert!(sent.result.records.is_empty());
                         assert_eq!(
                             single_int(&rt, &format!("SELECT COUNT(*) AS n FROM {coll}"), "n"),
-                            4_096,
-                            "{phase} is_ht={is_hypertable} layout={layout:?} tx=`{begin_sql}` COUNT(*) resurrected sentinel"
+                            4_096
                         );
                     };
                     set_current_connection_id(101);
@@ -1029,26 +996,12 @@ mod tests {
                     check_snapshot_reads("pre-sweep");
                     set_current_connection_id(202);
                     let swept1 = rt.sweep_individual_ttl_tick_at(DEFAULT_SWEEPER_BATCH, 1_000);
-                    assert_eq!(swept1, 1, "first sweep must sweep the 1 expired sentinel");
-                    let mgr = rt
-                        .db()
-                        .store()
-                        .get_collection(coll)
-                        .expect("collection manager");
-                    assert_eq!(
-                        mgr.scheduled_metadata_expiry_count(),
-                        0,
-                        "swept row must leave live sweep schedule"
-                    );
-                    assert!(
-                        mgr.has_any_metadata_expiry_versions(),
-                        "historical TTL guard must remain armed after sweep"
-                    );
+                    assert_eq!(swept1, 1);
+                    let mgr = rt.db().store().get_collection(coll).expect("");
+                    assert_eq!(mgr.scheduled_metadata_expiry_count(), 0);
+                    assert!(mgr.has_any_metadata_expiry_versions());
                     let swept2 = rt.sweep_individual_ttl_tick_at(DEFAULT_SWEEPER_BATCH, 1_000);
-                    assert_eq!(
-                        swept2, 0,
-                        "sweeper must NOT re-sweep already-swept row twice"
-                    );
+                    assert_eq!(swept2, 0);
                     set_current_connection_id(101);
                     check_snapshot_reads("post-sweep-same-snapshot");
                     rt.exec("COMMIT");
@@ -1062,12 +1015,12 @@ mod tests {
     fn b95_cold_reopen_retains_historical_ttl_guard_and_kv_list_snapshot_parity() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b95_reopen_kv.rdb");
         let opts = crate::api::RedDBOptions::persistent(&path).with_bounded_disk_residency(true);
 
         {
-            let mut rt = RedDBRuntime::with_options(opts.clone()).expect("open rt");
+            let mut rt = RedDBRuntime::with_options(opts.clone()).expect("");
             drop(rt.background_tasks.take());
             rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             rt.exec("CREATE KV b95_kv");
@@ -1085,19 +1038,14 @@ mod tests {
                 .as_millis() as u64
                 + 10_000;
             let swept = rt.sweep_individual_ttl_tick_at(DEFAULT_SWEEPER_BATCH, now_ms);
-            assert_eq!(swept, 1, "sweep must remove expired kv row");
+            assert_eq!(swept, 1);
             assert_eq!(
                 rt.sweep_individual_ttl_tick_at(DEFAULT_SWEEPER_BATCH, now_ms),
-                0,
-                "sweeper must not re-sweep kv row"
+                0
             );
             set_current_connection_id(301);
             let post = rt.exec("KV LIST b95_kv");
-            assert_eq!(
-                post.result.records.len(),
-                1,
-                "KV LIST inside open snapshot must not resurrect swept TTL key"
-            );
+            assert_eq!(post.result.records.len(), 1);
             rt.exec("COMMIT");
             clear_current_connection_id();
             rt.exec("CREATE TABLE b95_reopen_tbl (id INTEGER PRIMARY KEY, val INTEGER)");
@@ -1112,17 +1060,17 @@ mod tests {
             rt.exec(
                 "INSERT INTO b95_reopen_tbl (id, val) VALUES (999999, 999999) WITH EXPIRES AT 1000",
             );
-            rt.checkpoint().expect("checkpoint paged table");
+            rt.checkpoint().expect("");
         }
 
-        let mut reopened = RedDBRuntime::with_options(opts).expect("cold paged reopen");
+        let mut reopened = RedDBRuntime::with_options(opts).expect("");
         drop(reopened.background_tasks.take());
         reopened.exec("SET CONFIG runtime.result_cache.enabled = false");
         let mgr = reopened
             .db()
             .store()
             .get_collection("b95_reopen_tbl")
-            .expect("reopened paged table");
+            .expect("");
         assert_eq!(mgr.scheduled_metadata_expiry_count(), 1);
         assert!(mgr.has_any_metadata_expiry_versions());
 
@@ -1142,18 +1090,12 @@ mod tests {
             0
         );
         assert_eq!(mgr.scheduled_metadata_expiry_count(), 0);
-        assert!(
-            mgr.has_any_metadata_expiry_versions(),
-            "post-reopen sweep must retain historical TTL guard"
-        );
+        assert!(mgr.has_any_metadata_expiry_versions());
 
         set_current_connection_id(303);
         assert_eq!(row_count(&reopened, "b95_reopen_tbl"), 256);
         let post_sentinel = reopened.exec("SELECT id FROM b95_reopen_tbl WHERE val = 999999");
-        assert!(
-            post_sentinel.result.records.is_empty(),
-            "cold-reopened REPEATABLE READ snapshot must not resurrect swept TTL sentinel"
-        );
+        assert!(post_sentinel.result.records.is_empty());
         reopened.exec("COMMIT");
         clear_current_connection_id();
         drop(reopened);
@@ -1161,7 +1103,7 @@ mod tests {
         let resident_opts =
             crate::api::RedDBOptions::persistent(&resident_path).with_bounded_disk_residency(false);
         {
-            let mut rt = RedDBRuntime::with_options(resident_opts.clone()).expect("open resident");
+            let mut rt = RedDBRuntime::with_options(resident_opts.clone()).expect("");
             drop(rt.background_tasks.take());
             rt.exec("CREATE TABLE b95_res_tbl (id INTEGER PRIMARY KEY)");
             rt.exec("INSERT INTO b95_res_tbl (id) VALUES (1) WITH EXPIRES AT 1000");
@@ -1169,20 +1111,16 @@ mod tests {
                 rt.sweep_individual_ttl_tick_at(DEFAULT_SWEEPER_BATCH, 1_000),
                 1
             );
-            rt.checkpoint().expect("checkpoint resident swept row");
+            rt.checkpoint().expect("");
         }
-        let resident_reopened =
-            RedDBRuntime::with_options(resident_opts).expect("cold resident reopen");
+        let resident_reopened = RedDBRuntime::with_options(resident_opts).expect("");
         let res_mgr = resident_reopened
             .db()
             .store()
             .get_collection("b95_res_tbl")
-            .expect("reopened resident table");
+            .expect("");
         assert_eq!(res_mgr.scheduled_metadata_expiry_count(), 0);
-        assert!(
-            res_mgr.has_any_metadata_expiry_versions(),
-            "resident cold reopen with persisted dead TTL row must retain historical TTL guard"
-        );
+        assert!(res_mgr.has_any_metadata_expiry_versions());
         assert_eq!(row_count(&resident_reopened, "b95_res_tbl"), 0);
     }
 

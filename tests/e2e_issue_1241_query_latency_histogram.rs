@@ -19,27 +19,21 @@ fn executed_queries_populate_the_kind_bounded_latency_histogram() {
     let snap = rt.query_latency_snapshot();
     let by_kind: std::collections::BTreeMap<&str, u64> =
         snap.iter().map(|h| (h.kind, h.count)).collect();
-    assert!(
-        by_kind.get("select").copied().unwrap_or(0) >= 10,
-        "expected >=10 select samples, got {by_kind:?}"
-    );
-    assert!(
-        by_kind.get("insert").copied().unwrap_or(0) >= 20,
-        "expected >=20 insert samples, got {by_kind:?}"
-    );
+    assert!(by_kind.get("select").copied().unwrap_or(0) >= 10);
+    assert!(by_kind.get("insert").copied().unwrap_or(0) >= 20);
     for h in &snap {
         let mut prev = 0u64;
         for &b in &h.bucket_counts {
-            assert!(b >= prev, "buckets must be cumulative for {}", h.kind);
-            assert!(b <= h.count, "no bucket may exceed count for {}", h.kind);
+            assert!(b >= prev);
+            assert!(b <= h.count);
             prev = b;
         }
     }
     let roll = rt.query_latency_rollup();
-    assert!(roll.count >= 31, "rollup count = {}", roll.count);
-    let p50 = roll.quantile(0.50).expect("p50 available after samples");
-    let p95 = roll.quantile(0.95).expect("p95 available after samples");
-    let p99 = roll.quantile(0.99).expect("p99 available after samples");
-    assert!(p50 <= p95 && p95 <= p99, "percentiles must be monotonic");
-    assert!(p99 >= 0.0, "percentiles are non-negative seconds");
+    assert!(roll.count >= 31);
+    let p50 = roll.quantile(0.50).expect("");
+    let p95 = roll.quantile(0.95).expect("");
+    let p99 = roll.quantile(0.99).expect("");
+    assert!(p50 <= p95 && p95 <= p99);
+    assert!(p99 >= 0.0);
 }

@@ -82,11 +82,11 @@ fn install_policy(store: &AuthStore, username: &str, id: &str, actions: &[&str])
         r#"{{"id":"{id}","version":1,"statements":[{{"effect":"allow","actions":[{actions_json}],"resources":["cluster:replication"]}}]}}"#
     );
     store
-        .put_policy(Policy::from_json_str(&policy_json).expect("policy parses"))
-        .expect("put policy");
+        .put_policy(Policy::from_json_str(&policy_json).expect(""))
+        .expect("");
     store
         .attach_policy(PrincipalRef::User(UserId::platform(username)), id)
-        .expect("attach policy");
+        .expect("");
 }
 
 async fn connect_mtls_client(
@@ -109,7 +109,7 @@ async fn connect_mtls_client(
         .connect_timeout(Duration::from_secs(5))
         .tls_config(tls)
         .unwrap();
-    RedDbClient::new(endpoint.connect().await.expect("mTLS connect"))
+    RedDbClient::new(endpoint.connect().await.expect(""))
 }
 
 fn pull_request(replica_id: &str) -> tonic::Request<JsonPayloadRequest> {
@@ -134,17 +134,17 @@ async fn replication_mtls_subject_identity_binds_ack_attribution() {
     let peer_identity = reddb::cluster::NodeIdentity::from_peer_certificate_der(
         &CertificateDer::from(replica_cert.der.clone()),
     )
-    .expect("client cert subject becomes node identity");
+    .expect("");
     let voter_identity =
         reddb::cluster::ClusterVoterIdentity::from_certificate_subject(peer_identity.as_str())
-            .expect("witness voting uses the same node identity model");
+            .expect("");
     assert_eq!(voter_identity, peer_identity);
     assert_eq!(peer_identity.as_str(), "CN=replica_a");
 
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
     )
-    .expect("runtime");
+    .expect("");
 
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
@@ -176,7 +176,7 @@ async fn replication_mtls_subject_identity_binds_ack_attribution() {
         store,
     );
     let server_handle = tokio::spawn(async move {
-        server.serve_on(listener).await.expect("gRPC server");
+        server.serve_on(listener).await.expect("");
     });
     wait_for_port(port, 5000).await;
 
@@ -191,7 +191,7 @@ async fn replication_mtls_subject_identity_binds_ack_attribution() {
     client
         .pull_wal_records(pull_request(peer_identity.as_str()))
         .await
-        .expect("cert-identified replica can stream WAL records");
+        .expect("");
 
     let forged = client
         .ack_replica_lsn(ack_request("CN=replica_b", 25))
@@ -202,16 +202,16 @@ async fn replication_mtls_subject_identity_binds_ack_attribution() {
     let ack = client
         .ack_replica_lsn(ack_request(peer_identity.as_str(), 25))
         .await
-        .expect("client cert subject can ack as itself")
+        .expect("")
         .into_inner();
-    let body: serde_json::Value = serde_json::from_str(&ack.payload).expect("ack reply JSON");
+    let body: serde_json::Value = serde_json::from_str(&ack.payload).expect("");
     assert_eq!(body["replica_id"], peer_identity.as_str());
 
     let replica = runtime
         .primary_replica_snapshots()
         .into_iter()
         .find(|replica| replica.id == peer_identity.as_str())
-        .expect("replica registered by cert identity");
+        .expect("");
     assert_eq!(replica.last_acked_lsn, 25);
 
     server_handle.abort();

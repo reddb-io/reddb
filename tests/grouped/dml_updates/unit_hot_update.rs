@@ -92,6 +92,6 @@ fn indexed_blocker_picks_some_modified_indexed_column() {
         page_free_space: 4096,
     });
     assert!(!d.can_hot);
-    let blocker = d.indexed_blocker.expect("must have a blocker");
-    assert!(blocker == "a" || blocker == "b", "got {blocker}");
+    let blocker = d.indexed_blocker.expect("");
+    assert!(blocker == "a" || blocker == "b");
 }

@@ -590,7 +590,7 @@ mod tests {
 
     fn random_graph(seed: u64) -> (RedDBRuntime, Vec<String>) {
         let mut random = numbers(seed);
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let store = runtime.db().store();
         let collections = ["links", "places"];
         for collection in collections {
@@ -610,7 +610,7 @@ mod tests {
                     collections[random(2)],
                     UnifiedEntity::graph_node(id, label, kind, HashMap::new()),
                 )
-                .expect("insert node");
+                .expect("");
             nodes.push(id);
         }
         let mut edges = Vec::new();
@@ -630,11 +630,11 @@ mod tests {
                         HashMap::new(),
                     ),
                 )
-                .expect("insert edge");
+                .expect("");
             edges.push((collection, id));
         }
         for (collection, id) in edges.into_iter().step_by(9) {
-            store.delete(collection, id).expect("delete edge");
+            store.delete(collection, id).expect("");
         }
         (
             runtime,
@@ -653,8 +653,8 @@ mod tests {
     ) -> Vec<String> {
         let filters = crate::runtime::graph_dsl::merge_edge_filters(labels, projection);
         let filters = filters.as_ref();
-        let _view = runtime.read_view().expect("read view");
-        let graph = materialize_graph_with_projection(runtime, projection).expect("full read");
+        let _view = runtime.read_view().expect("");
+        let graph = materialize_graph_with_projection(runtime, projection).expect("");
         let mut answers = Vec::new();
         for command in 0..5 {
             let mut run = |view: &mut GraphView<'_>| -> RedDBResult<String> {
@@ -690,8 +690,8 @@ mod tests {
             let answer = if indexed {
                 runtime
                     .read_indexed_graph(projection, &mut run)
-                    .expect("indexed read")
-                    .expect("the indexes hold the whole graph")
+                    .expect("")
+                    .expect("")
             } else {
                 run(&mut GraphView::Materialized(&graph))
             };
@@ -739,11 +739,7 @@ mod tests {
                         projection.as_ref(),
                     )
                 };
-                assert_eq!(
-                    read(true),
-                    read(false),
-                    "seed {seed}: {source} to {target}, {direction:?}, {labels:?}, {projection:?}"
-                );
+                assert_eq!(read(true), read(false));
             }
         }
     }
@@ -768,7 +764,7 @@ mod tests {
     fn a_path_is_the_shortest_one() {
         for seed in 1..=25 {
             let (runtime, nodes) = random_graph(seed);
-            let graph = materialize_graph_with_projection(&runtime, None).expect("full read");
+            let graph = materialize_graph_with_projection(&runtime, None).expect("");
             let edges: Vec<_> = nodes
                 .iter()
                 .flat_map(|from| {
@@ -807,18 +803,16 @@ mod tests {
                                 None,
                                 None,
                             )
-                            .expect("path")
+                            .expect("")
                             .path
                     };
                     assert_eq!(
                         path(RuntimeGraphPathAlgorithm::Bfs).map(|path| path.hop_count as f64),
-                        hops.get(target).copied(),
-                        "seed {seed}: edges from {source} to {target}"
+                        hops.get(target).copied()
                     );
                     assert_eq!(
                         path(RuntimeGraphPathAlgorithm::Dijkstra).map(|path| path.total_weight),
-                        weights.get(target).copied(),
-                        "seed {seed}: weight from {source} to {target}"
+                        weights.get(target).copied()
                     );
                 }
             }
@@ -828,14 +822,14 @@ mod tests {
     #[test]
     fn equal_paths_give_the_one_with_the_smallest_numbers() {
         for order in [[0, 1, 2, 3], [3, 2, 1, 0], [2, 0, 3, 1]] {
-            let runtime = RedDBRuntime::in_memory().expect("runtime");
+            let runtime = RedDBRuntime::in_memory().expect("");
             let store = runtime.db().store();
             store.get_or_create_collection("links");
             let nodes: Vec<_> = (0..6).map(|_| store.next_entity_id()).collect();
             for (index, id) in nodes.iter().enumerate() {
                 let node =
                     UnifiedEntity::graph_node(*id, format!("n{index}"), "Node", HashMap::new());
-                store.insert("links", node).expect("insert node");
+                store.insert("links", node).expect("");
             }
             for middle in order {
                 for (from, to) in [(0, middle + 1), (middle + 1, 5)] {
@@ -847,7 +841,7 @@ mod tests {
                         1.0,
                         HashMap::new(),
                     );
-                    store.insert("links", edge).expect("insert edge");
+                    store.insert("links", edge).expect("");
                 }
             }
             for algorithm in [
@@ -863,24 +857,24 @@ mod tests {
                         None,
                         None,
                     )
-                    .expect("path")
+                    .expect("")
                     .path
-                    .expect("connected");
+                    .expect("");
                 let labels: Vec<_> = path.nodes.iter().map(|node| node.label.as_str()).collect();
-                assert_eq!(labels, ["n0", "n1", "n5"], "{algorithm:?}, {order:?}");
+                assert_eq!(labels, ["n0", "n1", "n5"]);
             }
         }
     }
 
     #[test]
     fn the_work_for_one_step_does_not_grow_with_the_graph() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let store = runtime.db().store();
         store.get_or_create_collection("links");
         let nodes: Vec<_> = (0..2_000).map(|_| store.next_entity_id()).collect();
         for (index, id) in nodes.iter().enumerate() {
             let node = UnifiedEntity::graph_node(*id, format!("n{index}"), "Node", HashMap::new());
-            store.insert("links", node).expect("insert node");
+            store.insert("links", node).expect("");
         }
         for pair in nodes.windows(2) {
             let edge = UnifiedEntity::graph_edge(
@@ -891,16 +885,16 @@ mod tests {
                 1.0,
                 HashMap::new(),
             );
-            store.insert("links", edge).expect("insert edge");
+            store.insert("links", edge).expect("");
         }
         runtime
             .graph_neighborhood("n0", RuntimeGraphDirection::Both, 1, None, None)
-            .expect("by name");
-        let _budget = function_budget::Scope::enter(1_000, 10_000).expect("budget");
+            .expect("");
+        let _budget = function_budget::Scope::enter(1_000, 10_000).expect("");
         for start in [nodes[500].raw().to_string(), "n500".to_string()] {
             let found = runtime
                 .graph_neighborhood(&start, RuntimeGraphDirection::Both, 1, None, None)
-                .expect("less work than one full read");
+                .expect("");
             assert_eq!(found.nodes.len(), 3);
         }
     }

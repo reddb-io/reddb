@@ -4,11 +4,11 @@ use reddb_types::Value;
 
 #[test]
 fn sql_quoted_identifiers_persist_and_roundtrip_schema() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("quotes.rdb"));
     let ddl;
     {
-        let rt = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        let rt = RedDBRuntime::with_options(options.clone()).expect("");
         rt.exec(r#"CREATE TABLE "select" ("key name" INT PRIMARY KEY, "a""b" TEXT, "CASE" INT, "body" JSON)"#);
         rt.exec_params(
             r#"INSERT INTO "select" ("key name", "a""b", "CASE", "body") VALUES ($1,$2,$3,$4)"#,
@@ -30,10 +30,7 @@ fn sql_quoted_identifiers_persist_and_roundtrip_schema() {
             Some(&Value::Integer(7))
         );
         let updated = rt.exec(r#"UPDATE "select" SET "a""b"='replacement' WHERE "key name"=1"#);
-        assert_eq!(
-            updated.affected_rows, 1,
-            "JSON column must not hide a table row"
-        );
+        assert_eq!(updated.affected_rows, 1);
         let updated = rt.exec(r#"SELECT "a""b" FROM "select" WHERE "key name"=1"#);
         assert_eq!(
             updated.result.records[0].get("a\"b"),
@@ -41,18 +38,18 @@ fn sql_quoted_identifiers_persist_and_roundtrip_schema() {
         );
         let result = rt.exec(r#"SHOW CREATE TABLE "select""#);
         let Some(Value::Text(value)) = result.result.records[0].get("ddl") else {
-            panic!("DDL")
+            panic!()
         };
         ddl = value.to_string();
-        assert!(ddl.contains(r#""a""b""#), "{ddl}");
+        assert!(ddl.contains(r#""a""b""#));
     }
-    let rt = RedDBRuntime::with_options(options).expect("reopen");
+    let rt = RedDBRuntime::with_options(options).expect("");
     let result = rt.exec(r#"SELECT "a""b" FROM "select" WHERE "key name"=1"#);
     assert_eq!(
         result.result.records[0].get("a\"b"),
         Some(&Value::text("replacement"))
     );
-    let fresh = RedDBRuntime::in_memory().expect("fresh");
+    let fresh = RedDBRuntime::in_memory().expect("");
     for statement in ddl.split(';').map(str::trim).filter(|sql| !sql.is_empty()) {
         fresh.exec(statement);
     }
@@ -60,7 +57,7 @@ fn sql_quoted_identifiers_persist_and_roundtrip_schema() {
 
 #[test]
 fn sql_quoted_columns_do_not_share_cached_literal_plans() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE TABLE labels (first_label TEXT, second_label TEXT)");
     rt.exec("INSERT INTO labels (first_label,second_label) VALUES ('left','right')");
     for (sql, expected) in [
@@ -80,16 +77,14 @@ fn sql_quoted_columns_do_not_share_cached_literal_plans() {
         let result = rt.exec(sql);
         assert_eq!(
             result.result.records[0].get("value"),
-            Some(&Value::text(expected)),
-            "{sql}: {:?}",
-            result.result.records
+            Some(&Value::text(expected))
         );
     }
 }
 
 #[test]
 fn unfiltered_projection_keeps_retention_filtering() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE retention_items (id INT, ts TIMESTAMP)",
         "INSERT INTO retention_items (id,ts) VALUES (1,1)",
@@ -112,7 +107,7 @@ fn unfiltered_projection_keeps_retention_filtering() {
 
 #[test]
 fn signed_vector_insert_matches_parameter_and_exact_search() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE VECTOR signed_embeddings DIM 2 METRIC cosine");
     rt.exec("INSERT INTO signed_embeddings VECTOR (dense,content) VALUES ([-0.25,0.5],'literal')");
     rt.exec_params(
@@ -124,11 +119,11 @@ fn signed_vector_insert_matches_parameter_and_exact_search() {
     let mut contents = Vec::new();
     for row in &result.result.records {
         let Some(Value::Float(score)) = row.get("score") else {
-            panic!("score")
+            panic!()
         };
         assert!((score - 1.0).abs() < 1e-5);
         let Some(Value::Text(content)) = row.get("content") else {
-            panic!("content")
+            panic!()
         };
         contents.push(content.to_string());
     }
@@ -138,7 +133,7 @@ fn signed_vector_insert_matches_parameter_and_exact_search() {
 
 #[test]
 fn quoted_identifier_metacharacters_do_not_execute_statements() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE TABLE protected_rows (id INT)");
     rt.exec("INSERT INTO protected_rows (id) VALUES (7)");
     rt.exec(r#"CREATE TABLE "users; DROP TABLE protected_rows" (id INT)"#);
@@ -149,7 +144,7 @@ fn quoted_identifier_metacharacters_do_not_execute_statements() {
 
 #[test]
 fn declared_table_key_value_columns_remain_updateable_rows() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec(r#"CREATE TABLE table_pairs ("key" INT, "value" TEXT)"#);
     rt.exec(r#"INSERT INTO table_pairs ("key","value") VALUES (1,'before')"#);
     let result = rt.exec(r#"UPDATE table_pairs SET "value"='after' WHERE "key"=1"#);

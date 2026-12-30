@@ -8,27 +8,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use support::PersistentDbPath;
 
 fn run_louvain(rt: &RedDBRuntime, sql: &str) -> BTreeMap<String, i64> {
-    let result = rt.execute_query(sql).expect("louvain query");
-    assert_eq!(
-        result.engine, "runtime-graph-tvf",
-        "louvain(...) must route through the TVF executor"
-    );
+    let result = rt.execute_query(sql).expect("");
+    assert_eq!(result.engine, "runtime-graph-tvf");
     let unified = result.result;
     assert_eq!(
         unified.columns,
-        vec!["node_id".to_string(), "community_id".to_string()],
-        "columns must be node_id, community_id"
+        vec!["node_id".to_string(), "community_id".to_string()]
     );
 
     let mut map = BTreeMap::new();
     for rec in &unified.records {
-        let node = match rec.get("node_id").expect("node_id present") {
+        let node = match rec.get("node_id").expect("") {
             Value::Text(s) => s.to_string(),
-            other => panic!("node_id should be Text, got {other:?}"),
+            other => panic!("{other:?}"),
         };
-        let community = match rec.get("community_id").expect("community_id present") {
+        let community = match rec.get("community_id").expect("") {
             Value::Integer(n) => *n,
-            other => panic!("community_id should be Integer, got {other:?}"),
+            other => panic!("{other:?}"),
         };
         map.insert(node, community);
     }
@@ -48,22 +44,18 @@ fn louvain_tvf_recovers_two_communities() {
     clique(&rt, "g", b);
     make_edge(&rt, "g", &a[3], &b[0]);
     let map = run_louvain(&rt, "SELECT * FROM louvain(g)");
-    assert_eq!(map.len(), 8, "all nodes assigned: {map:?}");
+    assert_eq!(map.len(), 8);
     let communities: BTreeSet<i64> = map.values().copied().collect();
-    assert_eq!(
-        communities.len(),
-        2,
-        "expected two communities, got {communities:?}"
-    );
+    assert_eq!(communities.len(), 2);
     for n in &a[1..] {
-        assert_eq!(map[n], map[&a[0]], "cluster A coheres");
+        assert_eq!(map[n], map[&a[0]]);
     }
     for n in &b[1..] {
-        assert_eq!(map[n], map[&b[0]], "cluster B coheres");
+        assert_eq!(map[n], map[&b[0]]);
     }
-    assert_ne!(map[&a[0]], map[&b[0]], "the two clusters are distinct");
+    assert_ne!(map[&a[0]], map[&b[0]]);
     let map2 = run_louvain(&rt, "SELECT * FROM louvain(g)");
-    assert_eq!(map, map2, "louvain must be deterministic across runs");
+    assert_eq!(map, map2);
 }
 
 #[test]
@@ -81,7 +73,7 @@ fn louvain_tvf_accepts_resolution_named_arg() {
     let map = run_louvain(&rt, "SELECT * FROM louvain(g, resolution => 1.0)");
     assert_eq!(map.len(), 8);
     let communities: BTreeSet<i64> = map.values().copied().collect();
-    assert_eq!(communities.len(), 2, "two communities at resolution 1.0");
+    assert_eq!(communities.len(), 2);
     assert_ne!(map[&a[0]], map[&b[0]]);
 }
 

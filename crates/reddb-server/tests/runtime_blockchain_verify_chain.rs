@@ -10,7 +10,7 @@ use reddb_types::Value;
 use runtime_ext::RuntimeTestExt;
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime boots")
+    RedDBRuntime::in_memory().expect("")
 }
 
 fn hex32(bytes: &[u8]) -> String {
@@ -22,7 +22,7 @@ fn hex32(bytes: &[u8]) -> String {
 }
 
 fn insert_block(rt: &RedDBRuntime, name: &str, actor: &str) {
-    let tip = rt.chain_tip_for_collection(name).expect("tip");
+    let tip = rt.chain_tip_for_collection(name).expect("");
     let prev = hex32(&tip.hash);
     let height = tip.height + 1;
     let ts = reddb_server::runtime::blockchain_kind::now_ms();
@@ -35,7 +35,7 @@ fn insert_block(rt: &RedDBRuntime, name: &str, actor: &str) {
 
 fn tamper_block_actor(rt: &RedDBRuntime, collection: &str, height: u64, new_actor: &str) {
     let store = rt.db().store();
-    let manager = store.get_collection(collection).expect("collection");
+    let manager = store.get_collection(collection).expect("");
     let target = manager
         .query_all(|_| true)
         .into_iter()
@@ -45,14 +45,14 @@ fn tamper_block_actor(rt: &RedDBRuntime, collection: &str, height: u64, new_acto
             };
             matches!(r.get_field("block_height"), Some(Value::UnsignedInteger(h)) if *h == height)
         })
-        .expect("target block exists");
+        .expect("");
     let mut new_named = match &target.data {
         EntityData::Row(r) => Box::new(
             r.iter_fields()
                 .map(|(k, v)| (k.to_owned(), v.clone()))
                 .collect::<std::collections::HashMap<_, _>>(),
         ),
-        _ => panic!("not a row"),
+        _ => panic!(),
     };
     new_named.insert("actor".to_string(), Value::text(new_actor));
     let tampered = UnifiedEntity::new(
@@ -63,14 +63,14 @@ fn tamper_block_actor(rt: &RedDBRuntime, collection: &str, height: u64, new_acto
             ..Default::default()
         }),
     );
-    manager.update(tampered).expect("update");
+    manager.update(tampered).expect("");
 }
 
 #[test]
 fn genesis_only_chain_verifies_ok() {
     let rt = rt();
     rt.exec("CREATE COLLECTION audit_log KIND blockchain");
-    let outcome = rt.verify_chain_for_collection("audit_log").expect("verify");
+    let outcome = rt.verify_chain_for_collection("audit_log").expect("");
     assert_eq!(
         outcome,
         VerifyChainOutcome {
@@ -88,8 +88,8 @@ fn intact_multi_block_chain_verifies_ok() {
     for actor in ["alice", "bob", "carol"] {
         insert_block(&rt, "audit_log", actor);
     }
-    let outcome = rt.verify_chain_for_collection("audit_log").expect("verify");
-    assert!(outcome.ok, "intact chain must be ok, got {outcome:?}");
+    let outcome = rt.verify_chain_for_collection("audit_log").expect("");
+    assert!(outcome.ok);
     assert_eq!(outcome.checked, 4);
     assert_eq!(outcome.first_bad_height, None);
 }
@@ -102,7 +102,7 @@ fn corrupting_middle_block_reports_its_height() {
         insert_block(&rt, "audit_log", actor);
     }
     tamper_block_actor(&rt, "audit_log", 2, "EVE");
-    let outcome = rt.verify_chain_for_collection("audit_log").expect("verify");
+    let outcome = rt.verify_chain_for_collection("audit_log").expect("");
     assert!(!outcome.ok);
     assert_eq!(outcome.first_bad_height, Some(2));
 }
@@ -115,7 +115,7 @@ fn corrupting_tip_reports_tip_height() {
         insert_block(&rt, "audit_log", actor);
     }
     tamper_block_actor(&rt, "audit_log", 2, "MALLORY");
-    let outcome = rt.verify_chain_for_collection("audit_log").expect("verify");
+    let outcome = rt.verify_chain_for_collection("audit_log").expect("");
     assert!(!outcome.ok);
     assert_eq!(outcome.first_bad_height, Some(2));
 }
@@ -134,9 +134,9 @@ fn failed_verify_blocks_new_inserts_until_admin_clears_flag() {
     let err = rt.exec_err("INSERT INTO audit_log (actor) VALUES ('charlie')");
     match err {
         RedDBError::InvalidOperation(msg) => {
-            assert!(msg.starts_with("ChainIntegrityBroken:"), "got {msg}");
+            assert!(msg.starts_with("ChainIntegrityBroken:"));
         }
-        other => panic!("expected InvalidOperation, got {other:?}"),
+        other => panic!("{other:?}"),
     }
     assert!(rt.clear_chain_integrity_flag("audit_log"));
     rt.exec("INSERT INTO audit_log (actor) VALUES ('charlie')");
@@ -172,7 +172,7 @@ fn canonical_encoder_matches_engine_genesis_hash() {
     rt.exec("CREATE COLLECTION audit_log KIND blockchain");
     let blocks =
         reddb_server::runtime::blockchain_kind::collect_blocks_for_db(&rt.db(), "audit_log")
-            .expect("blocks");
+            .expect("");
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].block_height, 0);
     assert_eq!(blocks[0].prev_hash, GENESIS_PREV_HASH);

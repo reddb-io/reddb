@@ -860,32 +860,30 @@ mod tests {
         let manifest: serde_json::Value = serde_json::from_str(include_str!(
             "../../../testdata/conformance/redwire/params/manifest.json"
         ))
-        .expect("manifest json");
+        .expect("");
 
-        for fixture in manifest["values"].as_array().expect("values array") {
-            let name = fixture["name"].as_str().expect("fixture name");
-            let expected = fixture["grpc_hex"].as_str().expect("fixture grpc_hex");
+        for fixture in manifest["values"].as_array().expect("") {
+            let name = fixture["name"].as_str().expect("");
+            let expected = fixture["grpc_hex"].as_str().expect("");
             let encoded = params_to_grpc_values(&[fixture_param_value(name)]);
-            assert_eq!(expected, hex(&encoded[0].encode_to_vec()), "{name}");
+            assert_eq!(expected, hex(&encoded[0].encode_to_vec()));
         }
 
-        for query in manifest["queries"].as_array().expect("queries array") {
+        for query in manifest["queries"].as_array().expect("") {
             let params = query["params"]
                 .as_array()
-                .expect("query params")
+                .expect("")
                 .iter()
-                .map(|param| fixture_param_value(param.as_str().expect("param name")))
+                .map(|param| fixture_param_value(param.as_str().expect("")))
                 .collect::<Vec<_>>();
             let request = reddb_grpc_proto::QueryRequest {
-                query: query["sql"].as_str().expect("query sql").to_string(),
+                query: query["sql"].as_str().expect("").to_string(),
                 entity_types: Vec::new(),
                 capabilities: Vec::new(),
                 params: params_to_grpc_values(&params),
             };
             assert_eq!(
-                query["grpc_request_hex"]
-                    .as_str()
-                    .expect("query grpc_request_hex"),
+                query["grpc_request_hex"].as_str().expect(""),
                 hex(&request.encode_to_vec()),
                 "{}",
                 query["name"].as_str().unwrap()
@@ -932,7 +930,7 @@ mod tests {
             "vector_empty" => ParamValue::Vector(Vec::new()),
             "vector_three" => ParamValue::Vector(vec![1.0, 2.0, -0.5]),
             "vector_128" => ParamValue::Vector((0..128).map(|value| value as f32).collect()),
-            other => panic!("unknown fixture {other}"),
+            other => panic!("{other}"),
         }
     }
 

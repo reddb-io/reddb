@@ -126,15 +126,10 @@ fn prefix_read_only_exposes_stable_taxonomy_columns() {
             "time_field",
         ]
         .into_iter()
-        .collect::<std::collections::HashSet<_>>(),
-        "prefix reads must only expose stable descriptor columns, got {:?}",
-        result.result.columns
+        .collect::<std::collections::HashSet<_>>()
     );
     for forbidden in ["dimensions", "labels", "host", "instance", "value"] {
-        assert!(
-            !columns.contains(forbidden),
-            "prefix read leaked high-cardinality column `{forbidden}`"
-        );
+        assert!(!columns.contains(forbidden));
     }
 }
 

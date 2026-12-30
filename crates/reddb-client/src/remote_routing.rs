@@ -1622,7 +1622,7 @@ mod tests {
         });
         let route =
             parse_topology_range_json(&legacy, "http://127.0.0.1:8001".to_string(), Vec::new())
-                .expect("legacy range parses");
+                .expect("");
         assert_eq!(route.shard_key_mode, "hash");
         assert_eq!(route.lower_bound, None);
         assert_eq!(route.upper_bound, None);
@@ -1645,7 +1645,7 @@ mod tests {
             "http://127.0.0.1:8002".to_string(),
             vec!["http://127.0.0.1:8003".to_string()],
         )
-        .expect("ordered range parses");
+        .expect("");
         assert!(ordered_route.is_ordered());
         assert_eq!(ordered_route.lower_bound, Some(Vec::new()));
         assert_eq!(

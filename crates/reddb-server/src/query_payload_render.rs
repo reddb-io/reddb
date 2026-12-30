@@ -639,7 +639,7 @@ mod tests {
         ] {
             let value = Value::Float(number);
             let mut out = String::new();
-            write_storage_value_json(&mut out, &value).expect("write");
+            write_storage_value_json(&mut out, &value).expect("");
             assert_eq!(out, text);
             assert_eq!(out, storage_value_to_json(&value).to_string_compact());
         }

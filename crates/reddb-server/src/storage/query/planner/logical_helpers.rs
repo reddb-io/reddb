@@ -676,10 +676,7 @@ mod tests {
             op: CompareOp::Eq,
             rhs: call("CURRENT_TENANT"),
         };
-        assert!(
-            !filter_uses_document_path(&policy, &q),
-            "flat `col = CURRENT_TENANT()` must take the regular filter path"
-        );
+        assert!(!filter_uses_document_path(&policy, &q));
     }
 
     #[test]
@@ -708,8 +705,8 @@ mod tests {
     #[test]
     fn declared_models_classify_collections_as_the_catalog_does() {
         use crate::catalog::CollectionModel;
-        let runtime = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-            .expect("in-memory runtime");
+        let runtime =
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         for sql in [
             "CREATE TABLE plain_rows (id INTEGER, name TEXT)",
             "INSERT INTO plain_rows (id, name) VALUES (1, 'a')",
@@ -726,11 +723,7 @@ mod tests {
                 .iter()
                 .find(|descriptor| descriptor.name == name)
                 .is_some_and(|descriptor| descriptor.model == CollectionModel::Document);
-            assert_eq!(
-                super::is_document_like_collection(&db, name),
-                expected,
-                "{name}"
-            );
+            assert_eq!(super::is_document_like_collection(&db, name), expected);
         }
         assert!(super::is_document_like_collection(&db, "loose_docs"));
     }

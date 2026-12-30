@@ -12,11 +12,8 @@ use reddb::service_cli::{
 use serde_json::{json, Value as JsonValue};
 
 fn occupy_random_port() -> (TcpListener, String) {
-    let occupier = TcpListener::bind("127.0.0.1:0").expect("seed bind");
-    let addr = occupier
-        .local_addr()
-        .expect("seed listener local_addr")
-        .to_string();
+    let occupier = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = occupier.local_addr().expect("").to_string();
     (occupier, addr)
 }
 
@@ -25,26 +22,26 @@ fn spawn_http_server(readiness: TransportReadiness) -> (support::TempDbFile, Str
     options.transport_readiness = readiness;
     let (db, rt) = support::persistent_runtime("transport-readiness-http");
     let server = RedDBServer::with_options(rt, options);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("http listener bind");
-    let addr = listener.local_addr().expect("local addr");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("");
     server.serve_in_background_on(listener);
     (db, addr.to_string())
 }
 
 fn http_get(addr: &str, path: &str) -> (u16, JsonValue) {
     let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    let mut stream = TcpStream::connect(addr).expect("connect");
+    let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set read timeout");
+        .expect("");
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
-        .expect("set write timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.flush().expect("flush request");
+        .expect("");
+    stream.write_all(request.as_bytes()).expect("");
+    stream.flush().expect("");
 
     let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read response");
+    stream.read_to_string(&mut response).expect("");
     let status = response
         .split_whitespace()
         .nth(1)
@@ -66,65 +63,34 @@ fn explicit_bind_failure_is_fatal_and_recorded() {
     let result = bind_listener_for_startup(&mut readiness, "http", &busy_addr, true);
 
     let err = result.expect_err("explicit bind failure must propagate as Err");
-    assert!(
-        err.contains("explicit"),
-        "fatal error string should mark the bind as explicit: {err}"
-    );
-    assert!(
-        err.contains(&busy_addr),
-        "fatal error string should include the bind address: {err}"
-    );
-    assert!(
-        readiness.active.is_empty(),
-        "no listener should be recorded active on bind failure: {:?}",
-        readiness.active
-    );
-    assert_eq!(
-        readiness.failed.len(),
-        1,
-        "the failed bind should be recorded for operator diagnostics: {:?}",
-        readiness.failed
-    );
+    assert!(err.contains("explicit"));
+    assert!(err.contains(&busy_addr));
+    assert!(readiness.active.is_empty());
+    assert_eq!(readiness.failed.len(), 1);
     let failure = &readiness.failed[0];
     assert_eq!(failure.transport, "http");
     assert_eq!(failure.bind_addr, busy_addr);
-    assert!(
-        failure.explicit,
-        "failure must remember it came from an explicit operator request"
-    );
-    assert!(
-        !failure.reason.is_empty(),
-        "failure must carry an operator-readable reason"
-    );
+    assert!(failure.explicit);
+    assert!(!failure.reason.is_empty());
 }
 
 #[test]
 fn implicit_bind_failure_degrades_and_does_not_block_other_listeners() {
     let (_occupier, busy_addr) = occupy_random_port();
     let mut readiness = TransportReadiness::default();
-    let degraded = bind_listener_for_startup(&mut readiness, "wire", &busy_addr, false)
-        .expect("implicit bind failure must not surface as Err");
-    assert!(
-        degraded.is_none(),
-        "no listener should be produced for a failed implicit bind"
-    );
-    assert_eq!(readiness.failed.len(), 1, "{:?}", readiness.failed);
+    let degraded = bind_listener_for_startup(&mut readiness, "wire", &busy_addr, false).expect("");
+    assert!(degraded.is_none());
+    assert_eq!(readiness.failed.len(), 1);
     let failure = &readiness.failed[0];
     assert_eq!(failure.transport, "wire");
     assert_eq!(failure.bind_addr, busy_addr);
-    assert!(
-        !failure.explicit,
-        "failure must remember it came from an implicit default"
-    );
-    assert!(
-        !failure.reason.is_empty(),
-        "implicit failure still needs an operator-readable reason"
-    );
+    assert!(!failure.explicit);
+    assert!(!failure.reason.is_empty());
     let healthy = bind_listener_for_startup(&mut readiness, "grpc", "127.0.0.1:0", false)
-        .expect("a free address must bind cleanly after a prior degrade")
-        .expect("a successful bind must yield a TcpListener");
-    let local = healthy.local_addr().expect("healthy local_addr");
-    assert_eq!(readiness.active.len(), 1, "{:?}", readiness.active);
+        .expect("")
+        .expect("");
+    let local = healthy.local_addr().expect("");
+    assert_eq!(readiness.active.len(), 1);
     let active = &readiness.active[0];
     assert_eq!(active.transport, "grpc");
     assert_eq!(active.bind_addr, local.to_string());
@@ -157,46 +123,32 @@ fn health_endpoint_enumerates_active_and_failed_listeners() {
     let (_db, addr) = spawn_http_server(readiness);
 
     let (status, body) = http_get(&addr, "/health");
-    assert!(
-        matches!(status, 200 | 503),
-        "/health should answer 200 or 503, got {status} body={body}"
-    );
+    assert!(matches!(status, 200 | 503));
 
-    let listeners = body
-        .get("transport_listeners")
-        .expect("/health JSON must include transport_listeners");
+    let listeners = body.get("transport_listeners").expect("");
     let active = listeners
         .get("active")
         .and_then(JsonValue::as_array)
-        .expect("transport_listeners.active must be an array");
+        .expect("");
     let failed = listeners
         .get("failed")
         .and_then(JsonValue::as_array)
-        .expect("transport_listeners.failed must be an array");
+        .expect("");
 
-    assert_eq!(
-        active.len(),
-        2,
-        "active listeners should enumerate verbatim"
-    );
-    assert_eq!(
-        failed.len(),
-        1,
-        "failed listeners should enumerate verbatim"
-    );
+    assert_eq!(active.len(), 2);
+    assert_eq!(failed.len(), 1);
 
     let http_entry = active
         .iter()
         .find(|entry| entry.get("transport").and_then(JsonValue::as_str) == Some("http"))
-        .expect("http listener should appear under active");
+        .expect("");
     assert_eq!(
         http_entry.get("bind_addr").and_then(JsonValue::as_str),
         Some("127.0.0.1:55055")
     );
     assert_eq!(
         http_entry.get("explicit").and_then(JsonValue::as_bool),
-        Some(true),
-        "explicit flag must survive serialization so operators can tell whether the listener was operator-requested"
+        Some(true)
     );
 
     let wire_entry = &failed[0];
@@ -215,9 +167,6 @@ fn health_endpoint_enumerates_active_and_failed_listeners() {
     let reason = wire_entry
         .get("reason")
         .and_then(JsonValue::as_str)
-        .expect("failed listeners must surface a reason");
-    assert!(
-        reason.contains("127.0.0.1:6378"),
-        "reason should echo the bind address so the operator can correlate logs: {reason}"
-    );
+        .expect("");
+    assert!(reason.contains("127.0.0.1:6378"));
 }

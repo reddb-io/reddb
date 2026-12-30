@@ -7,33 +7,32 @@ fn rt() -> RedDBRuntime {
 }
 
 fn field<'a>(row: &'a reddb::storage::query::unified::UnifiedRecord, name: &str) -> &'a Value {
-    row.get(name)
-        .unwrap_or_else(|| panic!("missing field {name}: {row:?}"))
+    row.get(name).unwrap_or_else(|| panic!("{name} {row:?}"))
 }
 
 fn text(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) -> String {
     match field(row, name) {
         Value::Text(value) => value.to_string(),
-        other => panic!("expected text field {name}, got {other:?}"),
+        other => panic!("{name} {other:?}"),
     }
 }
 
 fn integer(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) -> i64 {
     match field(row, name) {
         Value::Integer(value) => *value,
-        other => panic!("expected integer field {name}, got {other:?}"),
+        other => panic!("{name} {other:?}"),
     }
 }
 
 fn boolean(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) -> bool {
     match field(row, name) {
         Value::Boolean(value) => *value,
-        other => panic!("expected boolean field {name}, got {other:?}"),
+        other => panic!("{name} {other:?}"),
     }
 }
 
 fn null(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) {
-    assert_eq!(field(row, name), &Value::Null, "expected null field {name}");
+    assert_eq!(field(row, name), &Value::Null);
 }
 
 #[test]
@@ -110,7 +109,7 @@ fn config_schema_type_is_validated_and_versioned() {
     let err = rt
         .exec_err("ROTATE CONFIG app_settings feature_flag = 'yes'")
         .to_string();
-    assert!(err.contains("type mismatch"), "{err}");
+    assert!(err.contains("type mismatch"));
 
     let changed = rt.exec("ROTATE CONFIG app_settings feature_flag = 'enabled' TYPE string");
     let row = &changed.result.records[0];
@@ -149,7 +148,7 @@ fn config_accepts_supported_schema_types_but_plain_kv_stays_schemaless() {
     let err = rt
         .exec_err("PUT CONFIG typed url_value = 'not-a-url' WITH TYPE url")
         .to_string();
-    assert!(err.contains("type mismatch"), "{err}");
+    assert!(err.contains("type mismatch"));
 
     rt.exec("PUT CONFIG typed flexible = 1");
     rt.exec("ROTATE CONFIG typed flexible = 'now text'");
@@ -176,7 +175,7 @@ fn config_rejects_kv_only_volatility_operations() {
         "INVALIDATE CONFIG app_settings ttl_key",
     ] {
         let err = rt.execute_query(sql).expect_err(sql).to_string();
-        assert!(err.contains("INVALID_OPERATION"), "{sql}: {err}");
+        assert!(err.contains("INVALID_OPERATION"));
     }
 }
 
@@ -204,10 +203,10 @@ fn a_setting_in_single_quotes_is_refused_and_not_ignored() {
     ] {
         let error = rt.execute_query(statement).expect_err(statement);
         let error = error.to_string();
-        assert!(error.contains("SET CONFIG app.color"), "{error}");
+        assert!(error.contains("SET CONFIG app.color"));
     }
     let shown = rt.exec("SHOW CONFIG app.color");
     let shown = format!("{:?}", shown.result.records);
-    assert!(shown.contains("blue"), "{shown}");
+    assert!(shown.contains("blue"));
     rt.exec("PUT CONFIG app_settings 'theme' = 'dark'");
 }

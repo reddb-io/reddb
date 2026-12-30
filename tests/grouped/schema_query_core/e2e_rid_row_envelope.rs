@@ -12,7 +12,7 @@ use reddb_types::Value;
 fn text_field<'a>(record: &'a UnifiedRecord, field: &str) -> &'a str {
     match record.get(field) {
         Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected {field} text field, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
@@ -20,7 +20,7 @@ fn uint_field(record: &UnifiedRecord, field: &str) -> u64 {
     match record.get(field) {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected {field} unsigned integer field, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
@@ -33,19 +33,16 @@ fn assert_public_envelope(record: &UnifiedRecord, collection: &str, kind: &str) 
     assert_eq!(text_field(record, "collection"), collection);
     assert_eq!(text_field(record, "kind"), kind);
     assert_eq!(record.get("tenant"), Some(&Value::Null));
-    assert!(record.get("created_at").is_some(), "missing created_at");
-    assert!(record.get("updated_at").is_some(), "missing updated_at");
-    assert!(
-        record.get("red_entity_id").is_none(),
-        "public item envelope should not expose red_entity_id: {record:?}"
-    );
+    assert!(record.get("created_at").is_some());
+    assert!(record.get("updated_at").is_some());
+    assert!(record.get("red_entity_id").is_none());
     rid
 }
 
 fn spawn_http(rt: RedDBRuntime) -> String {
     let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr").to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("").to_string();
     thread::spawn(move || {
         let _ = server.serve_one_on(listener);
     });
@@ -54,10 +51,10 @@ fn spawn_http(rt: RedDBRuntime) -> String {
 
 fn http_post_query(addr: &str, query: &str) -> (u16, serde_json::Value) {
     let body = format!(r#"{{"query":{}}}"#, serde_json::to_string(query).unwrap());
-    let mut stream = TcpStream::connect(addr).expect("connect");
+    let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set timeout");
+        .expect("");
     let req = format!(
         "POST /query HTTP/1.1\r\n\
          Host: {addr}\r\n\
@@ -67,17 +64,16 @@ fn http_post_query(addr: &str, query: &str) -> (u16, serde_json::Value) {
         body.len(),
         body
     );
-    stream.write_all(req.as_bytes()).expect("write request");
+    stream.write_all(req.as_bytes()).expect("");
     let mut resp = String::new();
-    stream.read_to_string(&mut resp).expect("read response");
+    stream.read_to_string(&mut resp).expect("");
     let status = resp
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
     let body_idx = resp.find("\r\n\r\n").map(|i| i + 4).unwrap_or(resp.len());
-    let json = serde_json::from_str(&resp[body_idx..])
-        .unwrap_or_else(|err| panic!("HTTP body should be JSON: {err}: {resp}"));
+    let json = serde_json::from_str(&resp[body_idx..]).unwrap_or_else(|err| panic!("{err} {resp}"));
     (status, json)
 }
 
@@ -117,19 +113,19 @@ fn http_query_json_uses_rid_for_row_identity() {
 
     let (status, body) = http_post_query(&addr, "SELECT * FROM http_rows WHERE id = 1");
 
-    assert_eq!(status, 200, "body = {body}");
+    assert_eq!(status, 200);
     assert_eq!(body["ok"], true);
     assert!(body["result"]["columns"]
         .as_array()
-        .expect("columns")
+        .expect("")
         .iter()
         .any(|column| column.as_str() == Some("rid")));
     let values = &body["result"]["records"][0]["values"];
-    assert!(values["rid"].as_u64().is_some(), "body = {body}");
+    assert!(values["rid"].as_u64().is_some());
     assert_eq!(values["collection"], "http_rows");
     assert_eq!(values["kind"], "row");
     assert_eq!(values["tenant"], serde_json::Value::Null);
-    assert!(values.get("red_entity_id").is_none(), "body = {body}");
+    assert!(values.get("red_entity_id").is_none());
 }
 
 #[test]

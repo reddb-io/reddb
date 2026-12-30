@@ -7,25 +7,19 @@ fn wait_for_refresh(rt: &RedDBRuntime, name: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let metadata = rt.materialized_view_metadata();
-        let view = metadata
-            .iter()
-            .find(|view| view.name == name)
-            .expect("scheduled view must stay registered");
-        assert_eq!(view.last_error, None, "scheduled refresh failed for {name}");
+        let view = metadata.iter().find(|view| view.name == name).expect("");
+        assert_eq!(view.last_error, None);
         if view.last_refresh_at_ms > 0 {
             return;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "scheduler never refreshed {name}"
-        );
+        assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
 
 #[test]
 fn scheduled_refresh_ticks_view_and_updates_red_materialized_views() {
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     let q = &rt;
 
     q.exec("CREATE TABLE signups (id INTEGER, name TEXT)");
@@ -35,7 +29,7 @@ fn scheduled_refresh_ticks_view_and_updates_red_materialized_views() {
                 SELECT id FROM signups REFRESH EVERY 150 ms"
             .into(),
     })
-    .expect("create materialized view");
+    .expect("");
 
     wait_for_refresh(&rt, "daily_signups");
     let result = q
@@ -45,29 +39,22 @@ fn scheduled_refresh_ticks_view_and_updates_red_materialized_views() {
                     FROM red.materialized_views WHERE name = 'daily_signups'"
                 .into(),
         })
-        .expect("select from red.materialized_views");
-    let row = result
-        .result
-        .records
-        .first()
-        .expect("daily_signups row in red.materialized_views");
-    match row.get("refresh_every_ms").expect("refresh_every_ms") {
+        .expect("");
+    let row = result.result.records.first().expect("");
+    match row.get("refresh_every_ms").expect("") {
         Value::UnsignedInteger(ms) => assert_eq!(*ms, 150),
-        other => panic!("expected UnsignedInteger refresh_every_ms, got {other:?}"),
+        other => panic!("{other:?}"),
     }
-    match row.get("current_row_count").expect("current_row_count") {
+    match row.get("current_row_count").expect("") {
         Value::UnsignedInteger(c) => assert_eq!(*c, 3),
-        other => panic!("expected UnsignedInteger current_row_count, got {other:?}"),
+        other => panic!("{other:?}"),
     }
-    assert!(
-        matches!(row.get("last_error").expect("last_error"), Value::Null),
-        "scheduled refresh succeeded — last_error must be NULL"
-    );
+    assert!(matches!(row.get("last_error").expect(""), Value::Null));
 }
 
 #[test]
 fn refresh_failure_preserves_prior_content_and_records_error() {
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     let q = &rt;
 
     q.exec("CREATE TABLE t (id INTEGER)");
@@ -79,7 +66,7 @@ fn refresh_failure_preserves_prior_content_and_records_error() {
         .materialized_view_metadata()
         .into_iter()
         .find(|m| m.name == "mv")
-        .expect("mv metadata");
+        .expect("");
     assert_eq!(prior.current_row_count, 2);
     assert!(prior.last_error.is_none());
     q.exec("DROP TABLE t");
@@ -90,20 +77,14 @@ fn refresh_failure_preserves_prior_content_and_records_error() {
         .materialized_view_metadata()
         .into_iter()
         .find(|m| m.name == "mv")
-        .expect("mv metadata after failure");
-    assert!(
-        after.last_error.is_some(),
-        "failure must populate last_error"
-    );
-    assert_eq!(
-        after.current_row_count, 2,
-        "prior content must remain readable after refresh failure"
-    );
+        .expect("");
+    assert!(after.last_error.is_some());
+    assert_eq!(after.current_row_count, 2);
 }
 
 #[test]
 fn drop_materialized_view_cleans_up_scheduled_task() {
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     let q = &rt;
 
     q.exec("CREATE TABLE t (id INTEGER)");
@@ -113,15 +94,9 @@ fn drop_materialized_view_cleans_up_scheduled_task() {
     wait_for_refresh(&rt, "mv");
     q.exec("DROP MATERIALIZED VIEW mv");
     let after = rt.materialized_view_metadata();
-    assert!(
-        after.iter().all(|m| m.name != "mv"),
-        "dropped view must not remain in red.materialized_views"
-    );
+    assert!(after.iter().all(|m| m.name != "mv"));
     q.exec("CREATE MATERIALIZED VIEW next_mv AS SELECT id FROM t REFRESH EVERY 100 ms");
     wait_for_refresh(&rt, "next_mv");
     let still_gone = rt.materialized_view_metadata();
-    assert!(
-        still_gone.iter().all(|m| m.name != "mv"),
-        "dropped view must not be re-registered by the scheduler"
-    );
+    assert!(still_gone.iter().all(|m| m.name != "mv"));
 }

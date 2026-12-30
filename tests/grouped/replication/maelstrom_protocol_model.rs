@@ -6,16 +6,16 @@ const QUORUM: usize = 2;
 
 #[test]
 fn maelstrom_protocol_model_reports_replayable_safety_runs() {
-    let report = run_maelstrom_protocol_model(0x5eed).expect("seed 0x5eed stays safe");
+    let report = run_maelstrom_protocol_model(0x5eed).expect("");
 
     assert_eq!(report.trace_id, "seed=0x0000000000005eed");
-    assert!(report.elections > 0, "{report:?}");
-    assert!(report.client_writes > 0, "{report:?}");
-    assert!(report.partitions > 0, "{report:?}");
-    assert!(report.drops > 0, "{report:?}");
-    assert!(report.delays > 0, "{report:?}");
-    assert!(report.reorders > 0, "{report:?}");
-    assert!(report.crashes > 0, "{report:?}");
+    assert!(report.elections > 0);
+    assert!(report.client_writes > 0);
+    assert!(report.partitions > 0);
+    assert!(report.drops > 0);
+    assert!(report.delays > 0);
+    assert!(report.reorders > 0);
+    assert!(report.crashes > 0);
 }
 
 #[test]
@@ -31,9 +31,9 @@ fn maelstrom_protocol_model_failure_reports_replay_seed_and_trace() {
         .unwrap_err();
     let rendered = err.to_string();
 
-    assert!(rendered.contains("seed=0x0000000000000bad"), "{rendered}");
-    assert!(rendered.contains("trace="), "{rendered}");
-    assert!(rendered.contains("single-writer"), "{rendered}");
+    assert!(rendered.contains("seed=0x0000000000000bad"));
+    assert!(rendered.contains("trace="));
+    assert!(rendered.contains("single-writer"));
 }
 
 fn run_maelstrom_protocol_model(seed: u64) -> Result<ModelReport, ModelError> {

@@ -640,8 +640,8 @@ mod tests {
                 r0.wait();
                 Ok(Some(result_with_val(snap as i64)))
             })
-            .expect("t0 ok")
-            .expect("t0 some")
+            .expect("")
+            .expect("")
         });
         wave1_started.wait();
         version.store(2, Ordering::SeqCst);
@@ -657,37 +657,27 @@ mod tests {
                     let snap = vi.load(Ordering::SeqCst);
                     Ok(Some(result_with_val(snap as i64)))
                 })
-                .expect("follower ok")
-                .expect("follower some")
+                .expect("")
+                .expect("")
             }));
         }
         coalescer
             .wait_for_next_wave_readers(&sample_key("SELECT v FROM accounts WHERE id = 1"), 32);
         wave1_release.wait();
 
-        let r_t0 = t0.join().expect("join t0");
+        let r_t0 = t0.join().expect("");
         assert_eq!(r_t0.result.records[0].get("v"), Some(&Value::Integer(1)));
 
         for h in followers {
-            let res = h.join().expect("join follower");
-            assert_eq!(
-                res.result.records[0].get("v"),
-                Some(&Value::Integer(2)),
-                "coalesced reader MUST NOT observe Wave 1's stale pre-write snapshot"
-            );
+            let res = h.join().expect("");
+            assert_eq!(res.result.records[0].get("v"), Some(&Value::Integer(2)));
         }
 
         let calls = exec_calls.load(Ordering::SeqCst);
         let (waves, coalesced) = coalescer.metrics();
-        assert!(
-            calls <= 4,
-            "33 concurrent readers should collapse into ~2 waves, executed {calls}"
-        );
+        assert!(calls <= 4);
         assert_eq!(waves as usize, calls);
-        assert!(
-            coalesced >= 25,
-            "expected >=25 coalesced reads, got {coalesced}"
-        );
+        assert!(coalesced >= 25);
     }
 
     #[test]
@@ -721,9 +711,9 @@ mod tests {
         coalescer.wait_for_next_wave_readers(&key, 2);
         wave1_release.wait();
 
-        assert!(t0.join().expect("t0").is_ok());
-        assert!(t1.join().expect("t1").is_err());
-        let r2 = t2.join().expect("t2").expect("t2 ok").expect("t2 some");
+        assert!(t0.join().expect("").is_ok());
+        assert!(t1.join().expect("").is_err());
+        let r2 = t2.join().expect("").expect("").expect("");
         assert_eq!(r2.result.records[0].get("v"), Some(&Value::Integer(42)));
     }
 
@@ -770,7 +760,7 @@ mod tests {
             }));
         }
         for w in workers {
-            w.join().expect("worker");
+            w.join().expect("");
         }
         let t_local = coalescer.telemetry();
         assert_eq!(t_local.local_direct, 8 * 90);
@@ -800,8 +790,8 @@ mod tests {
                     Ok(Some(result_with_val(snap as i64)))
                 },
             )
-            .expect("fwd leader ok")
-            .expect("fwd leader some")
+            .expect("")
+            .expect("")
         });
         wave1_started.wait();
         version.store(11, Ordering::SeqCst);
@@ -820,8 +810,8 @@ mod tests {
                         Ok(Some(result_with_val(snap as i64)))
                     },
                 )
-                .expect("fwd follower ok")
-                .expect("fwd follower some")
+                .expect("")
+                .expect("")
             }));
         }
         let fwd_key = sample_key("SELECT v FROM accounts WHERE id = 9");
@@ -830,12 +820,12 @@ mod tests {
         wave1_release.wait();
 
         assert_eq!(
-            t0.join().expect("t0").result.records[0].get("v"),
+            t0.join().expect("").result.records[0].get("v"),
             Some(&Value::Integer(10))
         );
         for h in fwd_followers {
             assert_eq!(
-                h.join().expect("follower").result.records[0].get("v"),
+                h.join().expect("").result.records[0].get("v"),
                 Some(&Value::Integer(11))
             );
         }
@@ -870,8 +860,8 @@ mod tests {
                 sample_key("SELECT v FROM accounts WHERE id = 99"),
                 || Ok(Some(result_with_val(99))),
             )
-            .expect("local coalesced rollback")
-            .expect("some");
+            .expect("")
+            .expect("");
         assert_eq!(res.result.records[0].get("v"), Some(&Value::Integer(99)));
         let t_rb = coalescer.telemetry();
         assert_eq!(t_rb.local_waves_executed, 1);

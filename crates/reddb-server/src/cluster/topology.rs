@@ -459,9 +459,7 @@ mod tests {
         assert_eq!(snapshot.version(), CatalogVersion::initial());
         assert_eq!(snapshot.ranges().len(), 1);
 
-        let range = snapshot
-            .route(&orders, b"any-key")
-            .expect("full range covers all keys");
+        let range = snapshot.route(&orders, b"any-key").expect("");
         assert_eq!(range.owner(), &ident("CN=node-a"));
         assert_eq!(range.replicas(), &[ident("CN=node-b")]);
         assert_eq!(range.epoch(), OwnershipEpoch::initial());
@@ -478,9 +476,7 @@ mod tests {
 
         let snapshot = catalog.topology_snapshot();
         assert_eq!(snapshot.authority(), TopologyAuthority::RoutingMetadataOnly);
-        let range = snapshot
-            .route(&orders, b"any-key")
-            .expect("full range covers all keys");
+        let range = snapshot.route(&orders, b"any-key").expect("");
 
         assert_eq!(range.owner(), &ident("CN=node-a"));
         assert_eq!(range.range_owner(), &ident("CN=node-a"));
@@ -589,9 +585,7 @@ mod tests {
         let catalog = catalog_with([hash_slot_range(&orders, 1, key, "CN=node-a")]);
         let client = ClientTopology::from_snapshot(catalog.topology_snapshot());
 
-        let routed = client
-            .route_shard_key(&orders, key)
-            .expect("hash slot range covers the logical shard key");
+        let routed = client.route_shard_key(&orders, key).expect("");
         assert_eq!(routed.owner(), &ident("CN=node-a"));
         assert_eq!(client.resolve(&orders, key).unwrap(), &ident("CN=node-a"));
     }
@@ -735,14 +729,11 @@ mod tests {
             RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::Transaction);
         let hint = match catalog.plan_route(&stale_owner, &request, &RoutingPolicy::forwarding()) {
             RouteDecision::Redirect { hint, .. } => hint,
-            other => panic!("expected redirect, got {other:?}"),
+            other => panic!("{other:?}"),
         };
         assert_eq!(client.apply_hint(&hint), HintOutcome::Corrected);
         assert_eq!(client.resolve(&orders, b"k").unwrap(), &ident("CN=node-b"));
-        assert!(
-            client.needs_refresh(),
-            "a hint is advisory, not authoritative"
-        );
+        assert!(client.needs_refresh());
         assert!(client
             .apply_refresh(catalog.topology_snapshot())
             .was_applied());
@@ -767,10 +758,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(client.apply_hint(&hint), HintOutcome::UnknownRange);
-        assert!(
-            client.range(&other, RangeId::new(9)).is_none(),
-            "no phantom range"
-        );
+        assert!(client.range(&other, RangeId::new(9)).is_none());
         assert!(client.needs_refresh());
     }
 

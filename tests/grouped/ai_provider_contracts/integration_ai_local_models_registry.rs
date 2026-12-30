@@ -10,8 +10,8 @@ use reddb::RedDBRuntime;
 
 fn spawn_http_server(rt: RedDBRuntime) -> String {
     let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("local addr");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("");
     server.serve_in_background_on(listener);
     addr.to_string()
 }
@@ -35,20 +35,20 @@ fn send(addr: &str, method: &str, path: &str, body: &str) -> (u16, String) {
         body,
     );
 
-    let mut stream = TcpStream::connect(addr).expect("connect");
+    let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set read timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.flush().expect("flush request");
+        .expect("");
+    stream.write_all(request.as_bytes()).expect("");
+    stream.flush().expect("");
 
     let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read response");
+    stream.read_to_string(&mut response).expect("");
     let status = response
         .split_whitespace()
         .nth(1)
         .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or_else(|| panic!("missing status in response: {response}"));
+        .unwrap_or_else(|| panic!("{response}"));
     let body = response
         .split_once("\r\n\r\n")
         .map(|(_, body)| body.to_string())
@@ -69,30 +69,24 @@ fn register_persists_a_valid_local_embedding_model() {
     let (_db, addr) = spawn_persistent_http_server("ai-registry-register");
 
     let (status, body) = send(&addr, "POST", "/ai/models", MINIMAL_VALID);
-    assert_eq!(status, 201, "register failed: {body}");
-    assert!(body.contains("\"provider\":\"local\""), "{body}");
-    assert!(body.contains("\"task\":\"embedding\""), "{body}");
-    assert!(body.contains("\"engine\":\"candle\""), "{body}");
-    assert!(body.contains("\"pull_policy\":\"if_missing\""), "{body}");
-    assert!(body.contains("\"trust_policy\":\"disabled\""), "{body}");
-    assert!(body.contains("\"status\":\"registered\""), "{body}");
-    assert!(body.contains("\"dimensions\":384"), "{body}");
+    assert_eq!(status, 201);
+    assert!(body.contains("\"provider\":\"local\""));
+    assert!(body.contains("\"task\":\"embedding\""));
+    assert!(body.contains("\"engine\":\"candle\""));
+    assert!(body.contains("\"pull_policy\":\"if_missing\""));
+    assert!(body.contains("\"trust_policy\":\"disabled\""));
+    assert!(body.contains("\"status\":\"registered\""));
+    assert!(body.contains("\"dimensions\":384"));
 
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2", "");
-    assert_eq!(status, 200, "inspect failed: {body}");
-    assert!(
-        body.contains("\"source\":\"sentence-transformers/all-MiniLM-L6-v2\""),
-        "{body}"
-    );
-    assert!(
-        body.contains("\"revision\":\"fa97f6e7cb1a59073dff9e6b13e2715cf7475ac9\""),
-        "{body}"
-    );
+    assert_eq!(status, 200);
+    assert!(body.contains("\"source\":\"sentence-transformers/all-MiniLM-L6-v2\""));
+    assert!(body.contains("\"revision\":\"fa97f6e7cb1a59073dff9e6b13e2715cf7475ac9\""));
 
     let (status, body) = send(&addr, "GET", "/ai/models", "");
-    assert_eq!(status, 200, "list failed: {body}");
-    assert!(body.contains("\"count\":1"), "{body}");
-    assert!(body.contains("\"name\":\"minilm-l6-v2\""), "{body}");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"count\":1"));
+    assert!(body.contains("\"name\":\"minilm-l6-v2\""));
 }
 
 #[test]
@@ -102,9 +96,9 @@ fn register_rejects_duplicate_model_name() {
     assert_eq!(status, 201);
 
     let (status, body) = send(&addr, "POST", "/ai/models", MINIMAL_VALID);
-    assert_eq!(status, 409, "{body}");
-    assert!(body.contains("already registered"), "{body}");
-    assert!(body.contains("minilm-l6-v2"), "{body}");
+    assert_eq!(status, 409);
+    assert!(body.contains("already registered"));
+    assert!(body.contains("minilm-l6-v2"));
 }
 
 #[test]
@@ -164,11 +158,9 @@ fn register_rejects_empty_source_name_revision_task() {
         ),
     ] {
         let (status, body) = send(&addr, "POST", "/ai/models", payload);
-        assert_eq!(status, 400, "{case}: {body}");
+        assert_eq!(status, 400);
         assert!(
-            body.to_ascii_lowercase().contains(must_contain),
-            "{case}: missing '{must_contain}' in {body}"
-        );
+            body.to_ascii_lowercase().contains(must_contain));
     }
 }
 
@@ -181,13 +173,10 @@ fn register_rejects_prompt_or_generation_task() {
             r#"{{"name":"m1","source":"x/y","task":"{task}","revision":"abc","dimensions":4}}"#
         );
         let (status, body) = send(&addr, "POST", "/ai/models", &payload);
-        assert_eq!(status, 400, "task={task}: {body}");
+        assert_eq!(status, 400);
         let lower = body.to_ascii_lowercase();
-        assert!(
-            lower.contains("out of scope") || lower.contains("not supported"),
-            "task={task}: must explain unsupported task: {body}"
-        );
-        assert!(lower.contains("embedding"), "task={task}: {body}");
+        assert!(lower.contains("out of scope") || lower.contains("not supported"));
+        assert!(lower.contains("embedding"));
     }
 }
 
@@ -196,8 +185,8 @@ fn register_rejects_unknown_task() {
     let (_db, addr) = spawn_persistent_http_server("ai-registry-unknown-task");
     let payload = r#"{"name":"m1","source":"x/y","task":"vision","revision":"abc","dimensions":4}"#;
     let (status, body) = send(&addr, "POST", "/ai/models", payload);
-    assert_eq!(status, 400, "{body}");
-    assert!(body.to_ascii_lowercase().contains("vision"), "{body}");
+    assert_eq!(status, 400);
+    assert!(body.to_ascii_lowercase().contains("vision"));
 }
 
 #[test]
@@ -207,7 +196,7 @@ fn trust_policy_defaults_to_disabled_and_rejects_unacknowledged_remote_code() {
     let (status, _) = send(&addr, "POST", "/ai/models", MINIMAL_VALID);
     assert_eq!(status, 201);
     let (_, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2", "");
-    assert!(body.contains("\"trust_policy\":\"disabled\""), "{body}");
+    assert!(body.contains("\"trust_policy\":\"disabled\""));
 
     let payload = r#"{
         "name":"unsafe-model",
@@ -218,8 +207,8 @@ fn trust_policy_defaults_to_disabled_and_rejects_unacknowledged_remote_code() {
         "trust_policy":"allow_remote_code"
     }"#;
     let (status, body) = send(&addr, "POST", "/ai/models", payload);
-    assert_eq!(status, 400, "{body}");
-    assert!(body.contains("acknowledge_remote_code_risk"), "{body}");
+    assert_eq!(status, 400);
+    assert!(body.contains("acknowledge_remote_code_risk"));
     let bad = r#"{
         "name":"unsafe-model",
         "source":"some-org/risky",
@@ -229,8 +218,8 @@ fn trust_policy_defaults_to_disabled_and_rejects_unacknowledged_remote_code() {
         "trust_policy":"yolo"
     }"#;
     let (status, body) = send(&addr, "POST", "/ai/models", bad);
-    assert_eq!(status, 400, "{body}");
-    assert!(body.contains("trust_policy"), "{body}");
+    assert_eq!(status, 400);
+    assert!(body.contains("trust_policy"));
     let safe = r#"{
         "name":"unsafe-model",
         "source":"some-org/risky",
@@ -241,11 +230,8 @@ fn trust_policy_defaults_to_disabled_and_rejects_unacknowledged_remote_code() {
         "acknowledge_remote_code_risk": true
     }"#;
     let (status, body) = send(&addr, "POST", "/ai/models", safe);
-    assert_eq!(status, 201, "{body}");
-    assert!(
-        body.contains("\"trust_policy\":\"allow_remote_code\""),
-        "{body}"
-    );
+    assert_eq!(status, 201);
+    assert!(body.contains("\"trust_policy\":\"allow_remote_code\""));
 }
 
 #[test]
@@ -261,7 +247,7 @@ fn update_rejects_missing_or_invalid_fields() {
         "dimensions":4
     }"#;
     let (status, body) = send(&addr, "PUT", "/ai/models/ghost", other);
-    assert_eq!(status, 404, "{body}");
+    assert_eq!(status, 404);
     let bad = r#"{
         "name":"minilm-l6-v2",
         "source":"sentence-transformers/all-MiniLM-L6-v2",
@@ -270,7 +256,7 @@ fn update_rejects_missing_or_invalid_fields() {
         "dimensions":384
     }"#;
     let (status, body) = send(&addr, "PUT", "/ai/models/minilm-l6-v2", bad);
-    assert_eq!(status, 400, "{body}");
+    assert_eq!(status, 400);
     let mismatch = r#"{
         "name":"some-other-name",
         "source":"sentence-transformers/all-MiniLM-L6-v2",
@@ -279,8 +265,8 @@ fn update_rejects_missing_or_invalid_fields() {
         "dimensions":384
     }"#;
     let (status, body) = send(&addr, "PUT", "/ai/models/minilm-l6-v2", mismatch);
-    assert_eq!(status, 400, "{body}");
-    assert!(body.contains("does not match"), "{body}");
+    assert_eq!(status, 400);
+    assert!(body.contains("does not match"));
     let bumped = r#"{
         "name":"minilm-l6-v2",
         "source":"sentence-transformers/all-MiniLM-L6-v2",
@@ -289,18 +275,18 @@ fn update_rejects_missing_or_invalid_fields() {
         "dimensions":384
     }"#;
     let (status, body) = send(&addr, "PUT", "/ai/models/minilm-l6-v2", bumped);
-    assert_eq!(status, 200, "{body}");
-    assert!(body.contains("\"revision\":\"v2.0.0\""), "{body}");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"revision\":\"v2.0.0\""));
 
     let (_, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2", "");
-    assert!(body.contains("\"revision\":\"v2.0.0\""), "{body}");
+    assert!(body.contains("\"revision\":\"v2.0.0\""));
 }
 
 #[test]
 fn inspect_unknown_model_returns_404() {
     let (_db, addr) = spawn_persistent_http_server("ai-registry-inspect-404");
     let (status, body) = send(&addr, "GET", "/ai/models/does-not-exist", "");
-    assert_eq!(status, 404, "{body}");
+    assert_eq!(status, 404);
 }
 
 #[test]
@@ -310,6 +296,6 @@ fn registered_model_survives_runtime_handoff() {
     let (status, _) = send(&addr, "POST", "/ai/models", MINIMAL_VALID);
     assert_eq!(status, 201);
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2", "");
-    assert_eq!(status, 200, "{body}");
-    assert!(body.contains("\"name\":\"minilm-l6-v2\""), "{body}");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"name\":\"minilm-l6-v2\""));
 }

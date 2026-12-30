@@ -5,7 +5,7 @@ use crate::RedDBOptions;
 fn fixture() -> (RedDBRuntime, PreparedRegistry, Vec<u8>) {
     let runtime =
         RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(1024 * 1024))
-            .expect("runtime");
+            .expect("");
     runtime.exec("CREATE TABLE owned_results (payload BLOB)");
     let payload = vec![0x71; 64 * 1024];
     runtime.exec_params(
@@ -31,17 +31,11 @@ fn retained_request_results_compete_for_shared_memory_and_release_on_last_drop()
             }
         }
     }
-    assert!(
-        refused,
-        "retained runtime results must share one budget after execution finishes"
-    );
-    assert!(!results.is_empty(), "a fitting read succeeds");
+    assert!(refused);
+    assert!(!results.is_empty());
     let copies: Vec<_> = results.iter().cloned().collect();
     drop(results);
-    assert!(
-        executor.execute(request()).is_err(),
-        "copies retain the result charge"
-    );
+    assert!(executor.execute(request()).is_err());
     assert!(executor
         .execute(QueryRequest::sql("SELECT 1 AS healthy", Vec::new()))
         .is_ok());
@@ -50,14 +44,8 @@ fn retained_request_results_compete_for_shared_memory_and_release_on_last_drop()
         runtime.memory_accounting().total_used_bytes() <= runtime.memory_budget().resolved_bytes
     );
     drop(copies);
-    let retried = executor
-        .execute(request())
-        .expect("last owner returns headroom");
-    assert_eq!(
-        retried.result.records.len(),
-        1,
-        "refusal preserves the original row"
-    );
+    let retried = executor.execute(request()).expect("");
+    assert_eq!(retried.result.records.len(), 1);
     assert_eq!(
         retried.result.records[0].get("payload"),
         Some(&Value::Blob(payload))
@@ -72,29 +60,18 @@ fn request_result_clones_share_records_and_binary_payload_instead_of_deep_copyin
             "SELECT payload FROM owned_results",
             Vec::new(),
         ))
-        .expect("read");
+        .expect("");
     let (copy, allocated) =
         crate::storage::no_malloc_hot_paths::measure_allocations(|| result.clone());
-    assert_eq!(
-        allocated.allocated_bytes, 0,
-        "cloning a result must not allocate payloads or metadata"
-    );
-    assert_eq!(
-        result.result.records.as_ptr(),
-        copy.result.records.as_ptr(),
-        "result clones must share their record allocation"
-    );
+    assert_eq!(allocated.allocated_bytes, 0);
+    assert_eq!(result.result.records.as_ptr(), copy.result.records.as_ptr());
     let (Some(Value::Blob(original)), Some(Value::Blob(cloned))) = (
         result.result.records[0].get("payload"),
         copy.result.records[0].get("payload"),
     ) else {
-        panic!("binary payload");
+        panic!();
     };
-    assert_eq!(
-        original.as_ptr(),
-        cloned.as_ptr(),
-        "binary payload shares ownership too"
-    );
+    assert_eq!(original.as_ptr(), cloned.as_ptr());
     drop(result);
     assert_eq!(cloned.len(), 64 * 1024);
 }
@@ -245,7 +222,7 @@ fn retained_capacity_cannot_hide_in_nested_values_graphs_vectors_or_metadata() {
     ];
     let runtime =
         RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(1024 * 1024))
-            .expect("runtime");
+            .expect("");
     for (name, populate) in cases {
         let mut result = RuntimeQueryResult::ok_records(
             "SELECT fixture".into(),
@@ -255,28 +232,24 @@ fn retained_capacity_cannot_hide_in_nested_values_graphs_vectors_or_metadata() {
         );
         populate(&mut result);
         let error = runtime.own_query_result(result).expect_err(name);
-        assert!(
-            matches!(
-                error,
-                RedDBError::MaterializationLimitExceeded {
-                    executor: super::super::owned_query_result::SHARED_RESULT_EXECUTOR,
-                    ..
-                }
-            ),
-            "{name}: {error}"
-        );
+        assert!(matches!(
+            error,
+            RedDBError::MaterializationLimitExceeded {
+                executor: super::super::owned_query_result::SHARED_RESULT_EXECUTOR,
+                ..
+            }
+        ));
         assert_eq!(
             runtime
                 .memory_accounting()
                 .used_bytes(MemoryPool::QueryBuffers),
-            0,
-            "{name}: failed admission retains nothing"
+            0
         );
     }
     let prepared = PreparedRegistry::new();
     QueryRequestExecutor::new(&runtime, &prepared)
         .execute(QueryRequest::sql("SELECT 1 AS healthy", Vec::new()))
-        .expect("a healthy read still succeeds");
+        .expect("");
 }
 
 #[test]
@@ -289,13 +262,10 @@ fn admitted_result_rendering_keeps_ownership_on_success_and_unwind() {
                 "SELECT payload FROM owned_results",
                 Vec::new(),
             ))
-            .expect("read")
+            .expect("")
     };
     execute().render(|value| {
-        assert!(
-            matches!(value, std::borrow::Cow::Borrowed(_)),
-            "admitted allocations cannot move past their lease"
-        );
+        assert!(matches!(value, std::borrow::Cow::Borrowed(_)));
         assert!(
             runtime
                 .memory_accounting()
@@ -312,7 +282,7 @@ fn admitted_result_rendering_keeps_ownership_on_success_and_unwind() {
     let result = execute();
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         result.render(|_| {
-            panic!("render unwind fixture");
+            panic!();
         })
     }));
     assert!(panic.is_err());
@@ -333,20 +303,20 @@ fn prepared_and_parameterized_requests_keep_the_same_owned_admission() {
             &runtime,
             "SELECT payload FROM owned_results WHERE payload = $1",
         )
-        .expect("prepare");
+        .expect("");
     let executor = QueryRequestExecutor::new(&runtime, &prepared);
     let first = executor
         .execute(QueryRequest::prepared(
             statement.id,
             vec![ParamValue::Bytes(vec![0x71; 64 * 1024])],
         ))
-        .expect("prepared read");
+        .expect("");
     let second = executor
         .execute(QueryRequest::sql(
             "SELECT payload FROM owned_results WHERE payload = $1",
             vec![ParamValue::Bytes(vec![0x71; 64 * 1024])],
         ))
-        .expect("parameterized read");
+        .expect("");
     assert_eq!(
         first.result.records[0].get("payload"),
         second.result.records[0].get("payload")
@@ -374,9 +344,5 @@ fn retained_memory_bound_covers_real_allocations_for_many_short_text_values() {
     let mut result = UnifiedResult::with_columns(vec!["payload".into()]);
     result.push(record);
     let retained_bytes = result.retained_memory_bytes();
-    assert!(
-        retained_bytes >= measured.allocated_bytes,
-        "result allowance must cover real allocations: estimated={retained_bytes}, allocated={}",
-        measured.allocated_bytes
-    );
+    assert!(retained_bytes >= measured.allocated_bytes);
 }

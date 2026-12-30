@@ -645,10 +645,10 @@ mod tests {
             member("replica-b:5050", MemberRole::Replica, false, 0),
         ];
         let edges = derive_edges(&members);
-        assert_eq!(edges.len(), 1, "only the reachable replica gets an edge");
+        assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].source, "primary:5050");
         assert_eq!(edges[0].target, "replica-a:5050");
-        assert_eq!(edges[0].lag_lsn, 10, "lag_lsn = primary lsn - replica lsn");
+        assert_eq!(edges[0].lag_lsn, 10);
     }
 
     #[test]
@@ -667,16 +667,14 @@ mod tests {
         b.reverse();
         assert_eq!(
             fingerprint(&a, &derive_edges(&a)),
-            fingerprint(&b, &derive_edges(&b)),
-            "member order must not affect the fingerprint"
+            fingerprint(&b, &derive_edges(&b))
         );
 
         let mut c = a.clone();
         c[1].healthy = false;
         assert_ne!(
             fingerprint(&a, &derive_edges(&a)),
-            fingerprint(&c, &derive_edges(&c)),
-            "flipping a replica's health must change the fingerprint"
+            fingerprint(&c, &derive_edges(&c))
         );
     }
 }

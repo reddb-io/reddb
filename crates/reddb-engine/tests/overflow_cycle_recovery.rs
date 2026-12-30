@@ -20,13 +20,13 @@ impl Fixture {
     fn new() -> Self {
         let nonce = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
-            .expect("system clock")
+            .expect("")
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
             "reddb-overflow-cycle-{}-{nonce}",
             std::process::id()
         ));
-        std::fs::create_dir(&path).expect("create fixture directory");
+        std::fs::create_dir(&path).expect("");
         Self(path)
     }
 }
@@ -38,9 +38,7 @@ impl Drop for Fixture {
 }
 
 fn open(path: &Path, create: bool) -> Arc<Pager<<StdVfs as Vfs>::File, NoWal>> {
-    let file = StdVfs
-        .open(path, OpenMode::create_keep())
-        .expect("open page file");
+    let file = StdVfs.open(path, OpenMode::create_keep()).expect("");
     Arc::new(
         Pager::open_owned(
             file,
@@ -49,7 +47,7 @@ fn open(path: &Path, create: bool) -> Arc<Pager<<StdVfs as Vfs>::File, NoWal>> {
             NoWal,
             create,
         )
-        .expect("open pager"),
+        .expect(""),
     )
 }
 
@@ -71,51 +69,36 @@ fn child(path: &Path, root: u32) {
     let error = tree
         .get(b"durable-row")
         .expect_err("cyclic overflow chain must be rejected");
-    assert!(
-        error.to_string().contains("cyclic overflow chain"),
-        "explicit corruption error: {error}"
-    );
+    assert!(error.to_string().contains("cyclic overflow chain"));
     std::process::exit(217);
 }
 
 fn run_child(path: &Path, root: u32) {
-    let mut child = Command::new(std::env::current_exe().expect("test executable"))
+    let mut child = Command::new(std::env::current_exe().expect(""))
         .args(["--exact", TEST, "--nocapture"])
         .env(CHILD_PATH, path)
         .env(CHILD_ROOT, root.to_string())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("overflow recovery child");
+        .expect("");
     let deadline = Instant::now() + Duration::from_secs(15);
-    while child.try_wait().expect("child status").is_none() {
+    while child.try_wait().expect("").is_none() {
         if Instant::now() >= deadline {
-            child.kill().expect("stop nonterminating recovery");
-            let output = child.wait_with_output().expect("stuck recovery output");
-            panic!(
-                "checksum-valid overflow cycle made no progress: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            child.kill().expect("");
+            let output = child.wait_with_output().expect("");
+            panic!("{}", String::from_utf8_lossy(&output.stderr));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let output = child.wait_with_output().expect("overflow child output");
-    assert_eq!(
-        output.status.code(),
-        Some(217),
-        "overflow recovery must report corruption: {}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let output = child.wait_with_output().expect("");
+    assert_eq!(output.status.code(), Some(217));
 }
 
 #[test]
 fn checksum_valid_overflow_cycle_terminates_with_corruption_error() {
     if let Some(path) = std::env::var_os(CHILD_PATH) {
-        let root = std::env::var(CHILD_ROOT)
-            .expect("root")
-            .parse()
-            .expect("numeric root");
+        let root = std::env::var(CHILD_ROOT).expect("").parse().expect("");
         child(Path::new(&path), root);
     }
 
@@ -124,8 +107,8 @@ fn checksum_valid_overflow_cycle_terminates_with_corruption_error() {
     let pager = open(&path, true);
     let tree = BTree::new(Arc::clone(&pager));
     let value = noise(48 * 1024);
-    tree.insert(b"durable-row", &value).expect("overflow row");
-    pager.sync().expect("persist row");
+    tree.insert(b"durable-row", &value).expect("");
+    pager.sync().expect("");
     let root = tree.root_page_id();
     drop(tree);
     drop(pager);
@@ -133,13 +116,12 @@ fn checksum_valid_overflow_cycle_terminates_with_corruption_error() {
     let pager = open(&path, false);
     let recovered = BTree::with_root(Arc::clone(&pager), root);
     assert_eq!(
-        recovered.get(b"durable-row").expect("cold healthy read"),
+        recovered.get(b"durable-row").expect(""),
         Some(value.clone())
     );
     drop(recovered);
 
-    let (page_id, mut page) = (FIRST_ALLOCATABLE_PAGE
-        ..pager.page_count().expect("read fixture page count"))
+    let (page_id, mut page) = (FIRST_ALLOCATABLE_PAGE..pager.page_count().expect(""))
         .filter_map(|page_id| pager.read_page(page_id).ok().map(|page| (page_id, page)))
         .find(|(_, page)| {
             page.page_type().ok() == Some(PageType::Overflow)
@@ -148,11 +130,11 @@ fn checksum_valid_overflow_cycle_terminates_with_corruption_error() {
                     .windows(64)
                     .any(|bytes| bytes == &value[..64])
         })
-        .expect("large value overflow page");
+        .expect("");
     page.content_mut()[0..4].copy_from_slice(&page_id.to_le_bytes());
     page.content_mut()[4..8].copy_from_slice(&0_u32.to_le_bytes());
-    pager.write_page(page_id, page).expect("inject valid cycle");
-    pager.sync().expect("persist valid cycle");
+    pager.write_page(page_id, page).expect("");
+    pager.sync().expect("");
     drop(pager);
 
     run_child(&path, root);

@@ -634,7 +634,7 @@ mod tests {
         let estimator = CostEstimator::with_stats(provider);
         let q = table_query("users", Some(eq_filter("users", "email", 0)));
         let card = estimator.estimate_table_cardinality(&q);
-        assert!(card.rows < 2.0, "expected ~1 row, got {}", card.rows);
+        assert!(card.rows < 2.0);
     }
 
     #[test]
@@ -707,7 +707,7 @@ mod tests {
         );
         let q = table_query("t", Some(filter));
         let card = estimator.estimate_table_cardinality(&q);
-        assert!(card.rows < 15.0, "got {}", card.rows);
+        assert!(card.rows < 15.0);
     }
 
     #[test]
@@ -781,7 +781,7 @@ mod tests {
         let estimator = CostEstimator::new();
         let q = table_query("any_table", None);
         let cost = estimator.estimate(&QueryExpr::Table(q));
-        assert_eq!(cost.startup_cost, 0.0, "full scan must have zero startup");
+        assert_eq!(cost.startup_cost, 0.0);
         assert!(cost.total > 0.0);
     }
 
@@ -877,12 +877,7 @@ mod tests {
         let left = PlanCost::new(80.0, 8.0, 100.0);
         let build = PlanCost::with_startup(50.0, 0.0, 200.0, 50.0);
         let after_build = left.combine_blocking(&build);
-        assert!(
-            after_build.startup_cost >= left.total,
-            "after-build startup ({}) must absorb left.total ({})",
-            after_build.startup_cost,
-            left.total
-        );
+        assert!(after_build.startup_cost >= left.total);
         assert!(after_build.total >= after_build.startup_cost);
     }
 
@@ -950,10 +945,7 @@ mod tests {
             value: Value::text("boss".to_string()),
         };
         let s = estimator.filter_selectivity(&filter, "people");
-        assert!(
-            (s - 0.5).abs() < 1e-9,
-            "MCV-tracked equality should report exact frequency, got {s}"
-        );
+        assert!((s - 0.5).abs() < 1e-9);
     }
 
     #[test]
@@ -966,7 +958,7 @@ mod tests {
             value: Value::text("staff".to_string()),
         };
         let s = estimator.filter_selectivity(&filter, "people");
-        assert!(s > 0.0 && s < 0.01, "residual eq should be tiny, got {s}");
+        assert!(s > 0.0 && s < 0.01);
     }
 
     #[test]
@@ -979,7 +971,7 @@ mod tests {
             value: Value::text("boss".to_string()),
         };
         let s = estimator.filter_selectivity(&filter, "people");
-        assert!((s - 0.5).abs() < 1e-9, "Ne selectivity = 0.5, got {s}");
+        assert!((s - 0.5).abs() < 1e-9);
     }
 
     #[test]
@@ -992,10 +984,7 @@ mod tests {
             value: Value::Integer(9),
         };
         let s = estimator.filter_selectivity(&filter, "people");
-        assert!(
-            s > 0.5,
-            "histogram-based range selectivity should beat 0.3, got {s}"
-        );
+        assert!(s > 0.5);
     }
 
     #[test]
@@ -1008,7 +997,7 @@ mod tests {
             high: Value::Integer(9),
         };
         let s = estimator.filter_selectivity(&filter, "people");
-        assert!(s > 0.5, "BETWEEN should use histogram too, got {s}");
+        assert!(s > 0.5);
     }
 
     #[test]
@@ -1029,6 +1018,6 @@ mod tests {
             value: Value::Integer(50),
         };
         let s = estimator.filter_selectivity(&filter, "people");
-        assert!((s - 0.3).abs() < 1e-9, "fallback heuristic 0.3, got {s}");
+        assert!((s - 0.3).abs() < 1e-9);
     }
 }

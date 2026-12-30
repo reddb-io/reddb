@@ -13,8 +13,8 @@ pub fn values() -> Vec<Value> {
         Value::Blob(vec![0, 127, 255]),
         Value::Timestamp(-123456),
         Value::Duration(987654),
-        Value::IpAddr("127.0.0.1".parse().expect("IPv4 fixture")),
-        Value::IpAddr("2001:db8::1".parse().expect("IPv6 fixture")),
+        Value::IpAddr("127.0.0.1".parse().expect("")),
+        Value::IpAddr("2001:db8::1".parse().expect("")),
         Value::MacAddr([0, 1, 2, 3, 4, 255]),
         Value::Vector(vec![0.5, -2.0]),
         Value::Json(b"{\"n\":9007199254740993}".to_vec()),
@@ -77,7 +77,7 @@ pub fn entities() -> Vec<UnifiedEntity> {
     let mut named = UnifiedEntity::table_row(EntityId::new(1025), "documents", 1, vec![]);
     let mut body = Vec::new();
     reddb_types::document_body_codec::encode(&[("answer", &Value::Integer(42))], &mut body)
-        .expect("document fixture");
+        .expect("");
     named.data = EntityData::Row(RowData::with_names(
         vec![Value::Json(body), Value::text("fixture")],
         vec!["body".into(), "title".into()],

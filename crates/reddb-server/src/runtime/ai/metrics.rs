@@ -306,25 +306,12 @@ mod tests {
         let mut body = String::new();
         render_ai_metrics(&mut body);
 
+        assert!(body.contains("reddb_ai_provider_requests_total{provider=\"test_prov_rnd\""));
+        assert!(body.contains("reddb_ai_provider_retries_total{provider=\"test_prov_rnd\""));
+        assert!(body.contains("reddb_ai_embedding_batch_size_count{provider=\"test_prov_rnd\"}"));
+        assert!(body.contains("reddb_ai_text_tokens_total{provider=\"test_prov_rnd\""));
         assert!(
-            body.contains("reddb_ai_provider_requests_total{provider=\"test_prov_rnd\""),
-            "requests counter"
-        );
-        assert!(
-            body.contains("reddb_ai_provider_retries_total{provider=\"test_prov_rnd\""),
-            "retries counter"
-        );
-        assert!(
-            body.contains("reddb_ai_embedding_batch_size_count{provider=\"test_prov_rnd\"}"),
-            "batch size hist"
-        );
-        assert!(
-            body.contains("reddb_ai_text_tokens_total{provider=\"test_prov_rnd\""),
-            "tokens counter"
-        );
-        assert!(
-            body.contains("reddb_ai_provider_request_duration_ms_count{provider=\"test_prov_rnd\""),
-            "duration hist"
+            body.contains("reddb_ai_provider_request_duration_ms_count{provider=\"test_prov_rnd\"")
         );
     }
 

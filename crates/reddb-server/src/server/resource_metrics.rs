@@ -2735,7 +2735,7 @@ mod tests {
         let io = parse_proc_self_io(
             "rchar: 100\nwchar: 200\nsyscr: 10\nsyscw: 77\nread_bytes: 4096\nwrite_bytes: 8192\n",
         )
-        .expect("io sample");
+        .expect("");
         assert_eq!(
             io,
             ProcessIoSample {
@@ -2752,7 +2752,7 @@ mod tests {
 
     #[test]
     fn render_resource_metrics_emits_hardware_envelope_and_autotune_series() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let mut out = String::new();
         render_resource_metrics(&mut out, &runtime);
         assert!(out.contains("reddb_resource_memory_budget_bytes "));
@@ -2780,37 +2780,33 @@ mod tests {
         let prefix = format!("{metric} ");
         body.lines()
             .find_map(|line| line.strip_prefix(&prefix))
-            .unwrap_or_else(|| panic!("missing metric `{metric}` in:\n{body}"))
+            .unwrap_or_else(|| panic!("{metric} {body}"))
             .trim()
             .parse::<u64>()
-            .unwrap_or_else(|err| panic!("invalid u64 for `{metric}`: {err}"))
+            .unwrap_or_else(|err| panic!("{metric} {err}"))
     }
 
     #[test]
     fn runtime_wires_page_cache_override_read_stream_and_live_metrics() {
         use crate::utils::hardware_governor::HardwareGreedMode;
-        let dir_override = tempfile::tempdir().expect("override dir");
+        let dir_override = tempfile::tempdir().expect("");
         let override_opts = RedDBOptions::persistent(dir_override.path().join("override.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_cache_pages(384)
             .with_bounded_disk_residency(true);
-        let rt_override = RedDBRuntime::with_options(override_opts).expect("override runtime");
+        let rt_override = RedDBRuntime::with_options(override_opts).expect("");
         let store_override = rt_override.db().store();
-        let pager_override = store_override.pager().expect("native pager");
-        assert_eq!(
-            pager_override.cache_capacity(),
-            384,
-            "explicit RedDBOptions::with_cache_pages must be honored at PageCache construction"
-        );
+        let pager_override = store_override.pager().expect("");
+        assert_eq!(pager_override.cache_capacity(), 384);
         drop(rt_override);
-        let dir = tempfile::tempdir().expect("paged runtime dir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("wired.rdb");
         let opts = RedDBOptions::persistent(&db_path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
 
         {
-            let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
+            let seed = RedDBRuntime::with_options(opts.clone()).expect("");
             seed.exec("CREATE TABLE items (id INTEGER, payload TEXT)");
             let pad = "x".repeat(1024);
             for i in 0..400i64 {
@@ -2822,27 +2818,25 @@ mod tests {
                     ],
                 );
             }
-            seed.flush().expect("flush pages to disk");
+            seed.flush().expect("");
         }
         let _ = std::fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
             &db_path,
         ));
 
-        let runtime = RedDBRuntime::with_options(opts).expect("cold reopen");
+        let runtime = RedDBRuntime::with_options(opts).expect("");
         let store = runtime.db().store();
-        let pager = store.pager().expect("native pager");
+        let pager = store.pager().expect("");
         let plan = runtime.auto_tuning_plan();
 
         assert_eq!(
             pager.cache_capacity(),
-            plan.page_cache_capacity_pages(HardwareGreedMode::Greedy),
-            "PageCache construction capacity must match HardwareEnvelope Greedy ceiling"
+            plan.page_cache_capacity_pages(HardwareGreedMode::Greedy)
         );
         let snap_boot = pager.read_stream_snapshot();
         assert_eq!(
             snap_boot.max_readahead_distance,
-            plan.effective_readahead_distance(runtime.hardware_governor().mode()),
-            "Pager read_stream ceiling must be wired from HardwareEnvelope at runtime boot"
+            plan.effective_readahead_distance(runtime.hardware_governor().mode())
         );
         assert_eq!(
             snap_boot.effective_combine_pages,
@@ -2850,8 +2844,7 @@ mod tests {
                 crate::storage::engine::PAGE_SIZE,
                 runtime.hardware_governor().mode(),
             )
-            .effective_combine_pages(),
-            "Pager combine_distance must be wired from HardwareEnvelope at runtime boot"
+            .effective_combine_pages()
         );
         let count1 = runtime.exec("SELECT COUNT(*) FROM items WHERE id >= 0");
         assert_eq!(count1.result.records.len(), 1);
@@ -2872,25 +2865,13 @@ mod tests {
             snap_boot.max_readahead_distance as u64
         );
         assert!(metrics.contains("reddb_read_stream_backend_info{backend=\""));
-        assert!(
-            parse_prometheus_u64(&metrics, "reddb_read_stream_runs_submitted_total") > 0,
-            "expected nonzero read_stream runs submitted during multi-leaf paged scan:\n{metrics}"
-        );
-        assert!(
-            parse_prometheus_u64(&metrics, "reddb_read_stream_pages_prefetched_total") > 0,
-            "expected nonzero read_stream pages prefetched during multi-leaf paged scan:\n{metrics}"
-        );
+        assert!(parse_prometheus_u64(&metrics, "reddb_read_stream_runs_submitted_total") > 0);
+        assert!(parse_prometheus_u64(&metrics, "reddb_read_stream_pages_prefetched_total") > 0);
         let io_uring_sub =
             parse_prometheus_u64(&metrics, "reddb_read_stream_io_uring_submissions_total");
         let fadvise_hits = parse_prometheus_u64(&metrics, "reddb_read_stream_fadvise_hits_total");
-        assert!(
-            io_uring_sub + fadvise_hits > 0,
-            "expected nonzero io_uring submissions or fadvise hits on /metrics"
-        );
-        assert!(
-            parse_prometheus_u64(&metrics, "reddb_read_stream_cache_hit_decays_total") > 0,
-            "expected nonzero cache_hit_decays on /metrics after warm second scan:\n{metrics}"
-        );
+        assert!(io_uring_sub + fadvise_hits > 0);
+        assert!(parse_prometheus_u64(&metrics, "reddb_read_stream_cache_hit_decays_total") > 0);
         assert!(metrics.contains("reddb_read_stream_current_distance_pages "));
         assert!(metrics.contains("reddb_read_stream_io_uring_completions_total "));
         assert!(metrics.contains("reddb_read_stream_io_uring_fallbacks_total "));
@@ -2899,14 +2880,14 @@ mod tests {
 
     #[test]
     fn runtime_wires_write_governor_scan_rings_pagegive_and_live_metrics() {
-        let dir = tempfile::tempdir().expect("wiring3 dir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("wiring3.rdb");
         let opts = RedDBOptions::persistent(&db_path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
 
         {
-            let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
+            let seed = RedDBRuntime::with_options(opts.clone()).expect("");
             seed.exec("CREATE TABLE items (id INTEGER, payload TEXT)");
             let pad = "z".repeat(1024);
             for i in 0..320i64 {
@@ -2918,10 +2899,10 @@ mod tests {
                     ],
                 );
             }
-            seed.flush().expect("flush pages to disk");
+            seed.flush().expect("");
         }
 
-        let runtime = RedDBRuntime::with_options(opts).expect("reopen runtime");
+        let runtime = RedDBRuntime::with_options(opts).expect("");
         let _ = runtime.exec("SELECT COUNT(*) FROM items WHERE id >= 0");
         let _ = runtime.exec("SELECT COUNT(*) FROM items WHERE id >= 0");
         let blob_cache = runtime.result_blob_cache();
@@ -2939,20 +2920,11 @@ mod tests {
             parse_prometheus_u64(&metrics, "reddb_write_governor_enabled"),
             1
         );
-        assert!(
-            parse_prometheus_u64(&metrics, "reddb_write_governor_bytes_recorded_total") > 0,
-            "expected nonzero reddb_write_governor_bytes_recorded_total:\n{metrics}"
-        );
+        assert!(parse_prometheus_u64(&metrics, "reddb_write_governor_bytes_recorded_total") > 0);
         assert!(metrics.contains("reddb_write_governor_bytes_kicked_total "));
         assert_eq!(parse_prometheus_u64(&metrics, "reddb_scan_ring_enabled"), 1);
-        assert!(
-            parse_prometheus_u64(&metrics, "reddb_scan_ring_bulk_read_reads_total") > 0,
-            "expected nonzero reddb_scan_ring_bulk_read_reads_total:\n{metrics}"
-        );
-        assert!(
-            parse_prometheus_u64(&metrics, "reddb_scan_ring_protected_hot_pages_total") > 0,
-            "expected nonzero reddb_scan_ring_protected_hot_pages_total:\n{metrics}"
-        );
+        assert!(parse_prometheus_u64(&metrics, "reddb_scan_ring_bulk_read_reads_total") > 0);
+        assert!(parse_prometheus_u64(&metrics, "reddb_scan_ring_protected_hot_pages_total") > 0);
         assert!(metrics.contains("reddb_scan_ring_bulk_write_pages_total "));
         assert!(metrics.contains("reddb_scan_ring_recycled_pages_total "));
         assert_eq!(parse_prometheus_u64(&metrics, "reddb_pagegive_enabled"), 1);
@@ -2960,32 +2932,29 @@ mod tests {
         assert!(metrics.contains("reddb_pagegive_pmd_splits_total "));
         assert!(metrics.contains("reddb_pagegive_bytes_advised_total "));
         #[cfg(target_os = "linux")]
-        assert!(
-            parse_prometheus_u64(&metrics, "reddb_pagegive_calls_total") > 0,
-            "expected nonzero reddb_pagegive_calls_total on Linux:\n{metrics}"
-        );
+        assert!(parse_prometheus_u64(&metrics, "reddb_pagegive_calls_total") > 0);
     }
 
     #[test]
     fn runtime_exports_borrowed_page_and_ts_clock_count_live_metrics() {
-        let dir = tempfile::tempdir().expect("live metrics dir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("live-metrics.rdb");
         let opts = RedDBOptions::persistent(&db_path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0);
         {
-            let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
+            let seed = RedDBRuntime::with_options(opts.clone()).expect("");
             seed.exec("CREATE TABLE kv_items (id INTEGER PRIMARY KEY, val TEXT)");
             for i in 0..200i64 {
                 seed.exec(&format!(
                     "INSERT INTO kv_items (id, val) VALUES ({i}, 'payload-{i:04}')"
                 ));
             }
-            seed.checkpoint().expect("checkpoint paged table");
+            seed.checkpoint().expect("");
         }
 
-        let runtime = RedDBRuntime::with_options(opts).expect("reopen runtime");
+        let runtime = RedDBRuntime::with_options(opts).expect("");
         runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         for i in 0..32i64 {
             let _ = runtime.exec(&format!("SELECT val FROM kv_items WHERE id = {i}"));
@@ -3006,9 +2975,7 @@ mod tests {
             "INSERT INTO metrics_clock (ts, value) VALUES {tuples}"
         ));
         assert_eq!(
-            runtime
-                .seal_hypertable_chunks("metrics_clock")
-                .expect("seal hypertable"),
+            runtime.seal_hypertable_chunks("metrics_clock").expect(""),
             1
         );
 
@@ -3030,31 +2997,16 @@ mod tests {
         );
         let hits = parse_prometheus_u64(&metrics, "reddb_borrowed_page_hits_total");
         let saved = parse_prometheus_u64(&metrics, "reddb_borrowed_page_bytes_clone_avoided_total");
-        assert!(
-            hits > 0,
-            "expected nonzero reddb_borrowed_page_hits_total on /metrics:\n{metrics}"
-        );
-        assert!(
-            saved >= hits * crate::storage::engine::PAGE_SIZE as u64,
-            "expected bytes_clone_avoided_total ({saved}) >= hits ({hits}) * PAGE_SIZE"
-        );
+        assert!(hits > 0);
+        assert!(saved >= hits * crate::storage::engine::PAGE_SIZE as u64);
         assert!(metrics.contains("reddb_borrowed_page_miss_fallbacks_total "));
         assert_eq!(
             parse_prometheus_u64(&metrics, "reddb_ts_clock_count_enabled"),
             1
         );
-        assert!(
-            parse_prometheus_u64(&metrics, "reddb_ts_clock_count_resolved_total") > 0,
-            "expected nonzero reddb_ts_clock_count_resolved_total on /metrics:\n{metrics}"
-        );
-        assert!(
-            parse_prometheus_u64(&metrics, "reddb_ts_clock_count_proofs_built_total") > 0,
-            "expected nonzero reddb_ts_clock_count_proofs_built_total on /metrics:\n{metrics}"
-        );
-        assert!(
-            parse_prometheus_u64(&metrics, "reddb_ts_clock_count_proof_bytes") > 0,
-            "expected nonzero reddb_ts_clock_count_proof_bytes on /metrics:\n{metrics}"
-        );
+        assert!(parse_prometheus_u64(&metrics, "reddb_ts_clock_count_resolved_total") > 0);
+        assert!(parse_prometheus_u64(&metrics, "reddb_ts_clock_count_proofs_built_total") > 0);
+        assert!(parse_prometheus_u64(&metrics, "reddb_ts_clock_count_proof_bytes") > 0);
         assert!(metrics.contains("reddb_ts_clock_count_fallback_total "));
         assert!(metrics.contains("reddb_ts_clock_count_proofs_evicted_total "));
         let freed = runtime.db().hypertables().evict_clock_proofs();
@@ -3072,14 +3024,14 @@ mod tests {
 
     #[test]
     fn runtime_exports_doc_bitmap_cache_live_metrics() {
-        let dir = tempfile::tempdir().expect("doc bitmap metrics dir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("doc-bitmap-metrics.rdb");
         let opts = RedDBOptions::persistent(&db_path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0);
         {
-            let seed = RedDBRuntime::with_options(opts.clone()).expect("seed");
+            let seed = RedDBRuntime::with_options(opts.clone()).expect("");
             seed.exec("CREATE DOCUMENT docs_metrics");
             for i in 0..160i64 {
                 let body = format!(r#"{{"score":{},"region":"sp"}}"#, i % 100);
@@ -3087,10 +3039,10 @@ mod tests {
                     "INSERT INTO docs_metrics DOCUMENT VALUES ({body})"
                 ));
             }
-            seed.checkpoint().expect("checkpoint docs_metrics");
+            seed.checkpoint().expect("");
         }
 
-        let runtime = RedDBRuntime::with_options(opts).expect("reopen");
+        let runtime = RedDBRuntime::with_options(opts).expect("");
         runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         for _ in 0..3 {
             let res = runtime.exec("SELECT COUNT(*) AS n FROM docs_metrics WHERE score < 5");
@@ -3106,10 +3058,7 @@ mod tests {
             parse_prometheus_u64(&metrics, "reddb_doc_bitmap_enabled"),
             1
         );
-        assert!(
-            parse_prometheus_u64(&metrics, "reddb_doc_bitmap_bytes") > 0,
-            "expected nonzero reddb_doc_bitmap_bytes:\n{metrics}"
-        );
+        assert!(parse_prometheus_u64(&metrics, "reddb_doc_bitmap_bytes") > 0);
         assert!(parse_prometheus_u64(&metrics, "reddb_doc_bitmap_entries") >= 1);
         assert!(parse_prometheus_u64(&metrics, "reddb_doc_bitmap_learns_total") > 0);
         assert!(parse_prometheus_u64(&metrics, "reddb_doc_bitmap_hits_total") > 0);
@@ -3132,7 +3081,7 @@ mod tests {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024),
         )
-        .expect("runtime");
+        .expect("");
         runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         runtime.exec("CREATE VECTOR vec_metrics DIM 32 METRIC cosine");
 
@@ -3164,10 +3113,7 @@ mod tests {
             "reddb_vector_simd_kernel_info{{kernel=\"{}\"}} 1",
             crate::storage::engine::simd_distance::simd_level().as_str()
         );
-        assert!(
-            metrics.contains(&expected_kernel),
-            "expected `{expected_kernel}` in /metrics:\n{metrics}"
-        );
+        assert!(metrics.contains(&expected_kernel));
         assert_eq!(
             parse_prometheus_u64(&metrics, "reddb_vector_sq8_enabled"),
             1
@@ -3198,7 +3144,7 @@ mod tests {
     #[test]
     fn runtime_exports_warmup_manifest_live_metrics() {
         let _lock = crate::storage::engine::pager_warmup::warmup_manifest_override_lock();
-        let dir = tempfile::tempdir().expect("warmup metrics dir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("serverless-metrics.rdb");
         let opts = RedDBOptions::persistent(&db_path)
             .with_memory_budget(64 * 1024 * 1024)
@@ -3207,26 +3153,23 @@ mod tests {
 
         let before = crate::storage::engine::pager_warmup::warmup_manifest_stats_snapshot();
         {
-            let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
+            let seed = RedDBRuntime::with_options(opts.clone()).expect("");
             seed.exec("CREATE TABLE warmup_items (id INT, val TEXT)");
             for i in 0..120i64 {
                 seed.exec(&format!(
                     "INSERT INTO warmup_items (id, val) VALUES ({i}, 'payload_{i}')"
                 ));
             }
-            seed.checkpoint().expect("checkpoint warmup_items");
+            seed.checkpoint().expect("");
             let res = seed.exec("SELECT COUNT(*) AS n FROM warmup_items");
             assert_eq!(
                 res.result.records[0].get("n"),
                 Some(&reddb_types::Value::Integer(120))
             );
         }
-        assert!(
-            crate::storage::engine::pager_warmup::warmup_manifest_path(&db_path).exists(),
-            "graceful shutdown must persist <db>.warmup manifest"
-        );
+        assert!(crate::storage::engine::pager_warmup::warmup_manifest_path(&db_path).exists());
 
-        let runtime = RedDBRuntime::with_options(opts).expect("cold reopen runtime");
+        let runtime = RedDBRuntime::with_options(opts).expect("");
         let res = runtime.exec("SELECT COUNT(*) AS n FROM warmup_items");
         assert_eq!(
             res.result.records[0].get("n"),
@@ -3241,23 +3184,19 @@ mod tests {
         );
         assert!(
             parse_prometheus_u64(&metrics, "reddb_warmup_manifest_saves_total")
-                > before.saves_total,
-            "expected warmup manifest saves_total to increment:\n{metrics}"
+                > before.saves_total
         );
         assert!(
             parse_prometheus_u64(&metrics, "reddb_warmup_manifest_loads_total")
-                > before.loads_total,
-            "expected warmup manifest loads_total to increment on cold open:\n{metrics}"
+                > before.loads_total
         );
         assert!(
             parse_prometheus_u64(&metrics, "reddb_warmup_manifest_pages_prewarmed_total")
-                > before.pages_prewarmed_total,
-            "expected nonzero pages pre-warmed on cold open:\n{metrics}"
+                > before.pages_prewarmed_total
         );
         assert!(
             parse_prometheus_u64(&metrics, "reddb_warmup_manifest_bytes_prewarmed_total")
-                > before.bytes_prewarmed_total,
-            "expected nonzero bytes pre-warmed on cold open:\n{metrics}"
+                > before.bytes_prewarmed_total
         );
         assert!(metrics.contains("reddb_warmup_manifest_corrupt_fallbacks_total "));
         assert!(metrics.contains("reddb_warmup_manifest_last_prewarm_microseconds "));
@@ -3267,7 +3206,7 @@ mod tests {
     fn runtime_exports_geo_envelope_and_h3_reuse_live_metrics() {
         let _doc_lock = crate::storage::doc_bitmap_cache::doc_bitmap_override_lock();
         let _geo_lock = crate::storage::geo_envelope::geo_envelope_override_lock();
-        let dir = tempfile::tempdir().expect("geo envelope metrics dir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("geo-envelope-metrics.rdb");
         let opts = RedDBOptions::persistent(&db_path)
             .with_memory_budget(64 * 1024 * 1024)
@@ -3279,7 +3218,7 @@ mod tests {
         let pad = "g".repeat(320);
 
         {
-            let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
+            let seed = RedDBRuntime::with_options(opts.clone()).expect("");
             seed.exec("CREATE DOCUMENT geo_metrics");
             for i in 0..320usize {
                 let (lat, lon, h3_cell) = if i < 300 {
@@ -3292,10 +3231,10 @@ mod tests {
                 );
                 seed.exec(&format!("INSERT INTO geo_metrics DOCUMENT VALUES ({body})"));
             }
-            seed.checkpoint().expect("checkpoint geo_metrics");
+            seed.checkpoint().expect("");
         }
 
-        let runtime = RedDBRuntime::with_options(opts).expect("reopen geo_metrics");
+        let runtime = RedDBRuntime::with_options(opts).expect("");
         runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
 
         let before = crate::storage::geo_envelope::geo_envelope_stats_snapshot();
@@ -3363,13 +3302,13 @@ mod tests {
 
     #[test]
     fn render_resource_metrics_emits_c3_checkpoint_phases_and_c5_elastic_projection_series() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("c3_c5_metrics.rdb");
         let opts = RedDBOptions::persistent(&db_path)
             .with_memory_budget(1024 * 1024 * 1024)
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0);
-        let runtime = RedDBRuntime::with_options(opts).expect("runtime");
+        let runtime = RedDBRuntime::with_options(opts).expect("");
         runtime.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, grp INTEGER, amt INTEGER)");
         for start in (0..1_200i64).step_by(200) {
             let values = (start..start + 200)
@@ -3380,7 +3319,7 @@ mod tests {
                 "INSERT INTO orders (id, grp, amt) VALUES {values}"
             ));
         }
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         for _ in 0..3 {
             let res = runtime.exec("SELECT grp, COUNT(*), SUM(amt) FROM orders GROUP BY grp");
             assert_eq!(res.result.records.len(), 10);
@@ -3430,7 +3369,7 @@ mod tests {
         const BASE: u64 = 1_797_721_200_000_000_000;
         const MIN: u64 = 60_000_000_000;
 
-        let runtime = RedDBRuntime::in_memory().expect("in_memory");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         runtime.exec("CREATE TABLE m_ts (series INT, ts BIGINT, val BIGINT)");
         for m in 0u64..3 {

@@ -21,13 +21,13 @@ mod tests {
         let mut obj = Map::new();
         obj.insert("field".to_string(), SerializedJsonField::tainted(input));
         let envelope = Value::Object(obj).to_string_compact();
-        let parsed: Value = from_str(&envelope).expect("envelope must be valid JSON");
+        let parsed: Value = from_str(&envelope).expect("");
         match parsed {
             Value::Object(map) => match map.get("field").cloned() {
                 Some(Value::String(s)) => s,
-                other => panic!("field missing or wrong shape: {other:?}"),
+                other => panic!("{other:?}"),
             },
-            other => panic!("expected object, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -51,8 +51,7 @@ mod tests {
             obj.insert("k".to_string(), SerializedJsonField::tainted(&payload));
             let envelope = Value::Object(obj).to_string_compact();
             assert!(
-                !envelope.as_bytes().contains(&byte) || byte == b'\n' && envelope.contains("\\n"),
-                "byte 0x{byte:02x} appeared raw in envelope: {envelope:?}"
+                !envelope.as_bytes().contains(&byte) || byte == b'\n' && envelope.contains("\\n")
             );
             assert_eq!(round_trip(&payload), payload);
         }
@@ -77,14 +76,10 @@ mod tests {
         let mut obj = Map::new();
         obj.insert(key.to_string(), SerializedJsonField::tainted("v"));
         let envelope = Value::Object(obj).to_string_compact();
-        let parsed: Value = from_str(&envelope).expect("envelope must be valid JSON");
+        let parsed: Value = from_str(&envelope).expect("");
         match parsed {
-            Value::Object(map) => assert!(
-                map.get(key).is_some(),
-                "key did not round-trip; map keys: {:?}",
-                map.keys().collect::<Vec<_>>()
-            ),
-            other => panic!("expected object, got {other:?}"),
+            Value::Object(map) => assert!(map.get(key).is_some()),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -103,7 +98,7 @@ mod tests {
             "Hello مرحبا שלום — mix",
         ];
         for payload in corpus {
-            assert_eq!(round_trip(payload), *payload, "payload {payload:?}");
+            assert_eq!(round_trip(payload), *payload);
         }
     }
 
@@ -131,7 +126,7 @@ mod tests {
             r#"sql parse error: unexpected token "}" near "select * from t where j = '{\"x\":1}'""#,
         ];
         for payload in corpus {
-            assert_eq!(round_trip(payload), *payload, "corpus payload: {payload:?}");
+            assert_eq!(round_trip(payload), *payload);
         }
     }
 }

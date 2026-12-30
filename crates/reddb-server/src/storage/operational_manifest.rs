@@ -10,21 +10,21 @@ mod tests {
 
     #[test]
     fn store_reuses_manifest_replay_state_across_operations() {
-        let directory = tempfile::tempdir().expect("temp directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("cached.rdb");
         let store = UnifiedStore::new();
         let manifest = store.operational_manifest_for_path(&path);
         let names = (0..200)
             .map(|id| format!("collection-{id}"))
             .collect::<Vec<_>>();
-        manifest.recover_or_bootstrap(&names).expect("bootstrap");
+        manifest.recover_or_bootstrap(&names).expect("");
         drop(manifest);
         let warm = store.operational_manifest_for_path(&path);
-        let mut reader = warm.begin_incremental_read().expect("open").expect("head");
-        assert!(reader.step(512).expect("cached replay").complete);
+        let mut reader = warm.begin_incremental_read().expect("").expect("");
+        assert!(reader.step(512).expect("").complete);
         let cold = OperationalManifest::for_db_path(&path);
-        let mut reader = cold.begin_incremental_read().expect("open").expect("head");
-        assert!(!reader.step(512).expect("cold bounded replay").complete);
+        let mut reader = cold.begin_incremental_read().expect("").expect("");
+        assert!(!reader.step(512).expect("").complete);
     }
 
     #[test]
@@ -125,10 +125,7 @@ mod tests {
         reopened.persist().unwrap();
         drop(reopened);
         let recovered = UnifiedStore::open(&path).unwrap();
-        assert!(
-            recovered.get_collection("gone").is_some(),
-            "imported drop must not repeat"
-        );
+        assert!(recovered.get_collection("gone").is_some());
     }
 
     #[test]
@@ -211,12 +208,9 @@ mod tests {
         fs::write(&manifest_path, serde_json::to_vec(&document).unwrap()).unwrap();
 
         let err = match UnifiedStore::open(&path) {
-            Ok(_) => panic!("corrupt manifest must fail closed"),
+            Ok(_) => panic!(),
             Err(err) => err,
         };
-        assert!(
-            err.to_string().contains("checksum mismatch"),
-            "unexpected error: {err}"
-        );
+        assert!(err.to_string().contains("checksum mismatch"));
     }
 }

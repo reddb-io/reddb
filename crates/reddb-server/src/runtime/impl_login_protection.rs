@@ -276,7 +276,7 @@ mod tests {
     };
 
     fn runtime_with_auth() -> (RedDBRuntime, Arc<AuthStore>) {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
@@ -288,7 +288,7 @@ mod tests {
 
     fn effective(auth: &AuthStore, key: &str) -> (String, SettingSource) {
         let settings = auth.login_settings();
-        let setting = settings.iter().find(|s| s.key == key).expect("listed");
+        let setting = settings.iter().find(|s| s.key == key).expect("");
         (setting.value.clone(), setting.source)
     }
 
@@ -318,7 +318,7 @@ mod tests {
             .find(|r| {
                 matches!(r.get("key"), Some(Value::Text(k)) if k.as_ref() == "auth.login.principal.burst")
             })
-            .expect("burst row");
+            .expect("");
         assert!(matches!(row.get("value"), Some(Value::Text(v)) if v.as_ref() == "2"));
         assert!(matches!(row.get("source"), Some(Value::Text(v)) if v.as_ref() == "config"));
     }
@@ -330,9 +330,9 @@ mod tests {
             let set = |value: &str| runtime.execute_query(&format!("SET CONFIG {key} = {value}"));
             for value in ["true", "'on'", "1"] {
                 let error = set(value).expect_err(key).to_string();
-                assert!(error.contains("--require-auth"), "{key} = {value}: {error}");
+                assert!(error.contains("--require-auth"));
                 let write = (key.to_string(), Some(Value::text(value)));
-                assert!(runtime.check_red_config_writes(&[write]).is_err(), "{key}");
+                assert!(runtime.check_red_config_writes(&[write]).is_err());
             }
             set("false").expect(key);
         }
@@ -349,7 +349,7 @@ mod tests {
             "SET CONFIG auth.session_ttl_secs = 10",
         ] {
             let error = runtime.execute_query(statement).expect_err(statement);
-            assert!(error.to_string().contains("invalid value"), "{error}");
+            assert!(error.to_string().contains("invalid value"));
         }
         assert_eq!(
             auth.login_guard().config().source.max_retry,
@@ -369,13 +369,13 @@ mod tests {
         let refused = runtime.execute_query("SET CONFIG auth.login.principal.burst = 0");
         clear_current_auth_identity();
         let error = refused.expect_err("write role refused");
-        assert!(error.to_string().contains("permission denied"), "{error}");
+        assert!(error.to_string().contains("permission denied"));
         assert_eq!(auth.login_rate_limiter().config().principal.burst, 10);
 
         set_current_auth_identity("root".to_string(), Role::Admin);
         let allowed = runtime.execute_query("SET CONFIG auth.login.principal.burst = 20");
         clear_current_auth_identity();
-        allowed.expect("admin allowed");
+        allowed.expect("");
         assert_eq!(auth.login_rate_limiter().config().principal.burst, 20);
     }
 
@@ -458,7 +458,7 @@ mod tests {
             .expect_err("bounds")
             .to_string()
             .contains("invalid value"));
-        applied.expect("admin allowed");
+        applied.expect("");
         assert_eq!(auth.login_rate_limiter().config().principal.burst, 7);
     }
 }

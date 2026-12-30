@@ -1098,7 +1098,7 @@ mod tests {
     }
 
     fn dom(spec: &str) -> FailureDomainMap {
-        FailureDomainMap::parse_member_spec(spec).expect("invariant: valid test domain spec")
+        FailureDomainMap::parse_member_spec(spec).expect("")
     }
 
     fn add_voter(id: &str) -> VoterReconfigTransition {
@@ -1124,17 +1124,15 @@ mod tests {
         for &(id, region, is_witness) in learners {
             machine
                 .register_learner(VoterMember::learner(id, region, is_witness))
-                .expect("invariant: register learner");
-            machine
-                .mark_learner_caught_up(id)
-                .expect("invariant: learner caught up");
+                .expect("");
+            machine.mark_learner_caught_up(id).expect("");
         }
     }
 
     fn quorum_masks(nodes: &[String], config: &VoterConfig) -> Vec<usize> {
-        assert!(nodes.len() <= 8, "invariant: exhaustive sweep <= 8 voters");
-        let shift = u32::try_from(nodes.len()).expect("invariant: node count fits in u32");
-        let count = 1usize.checked_shl(shift).expect("invariant: 2^nodes fits");
+        assert!(nodes.len() <= 8);
+        let shift = u32::try_from(nodes.len()).expect("");
+        let count = 1usize.checked_shl(shift).expect("");
         (0..count)
             .filter(|&mask| {
                 let subset: BTreeSet<String> = nodes
@@ -1150,10 +1148,7 @@ mod tests {
 
     fn assert_no_disjoint_quorums(config: &VoterConfig) {
         let nodes: Vec<String> = config.active_voter_ids().into_iter().collect();
-        assert!(
-            !quorum_masks(&nodes, config).is_empty(),
-            "invariant: has quorums"
-        );
+        assert!(!quorum_masks(&nodes, config).is_empty());
         assert!(!has_disjoint_cross_quorum_pair(config, config));
     }
 
@@ -1187,11 +1182,10 @@ mod tests {
         let members: Vec<VoterMember> = specs
             .iter()
             .map(|&(id, spec, is_witness)| {
-                VoterMember::from_failure_domains(id, &dom(spec), is_witness, false)
-                    .expect("invariant: valid test voter spec")
+                VoterMember::from_failure_domains(id, &dom(spec), is_witness, false).expect("")
             })
             .collect();
-        VoterConfig::single_from_members(members).expect("invariant: valid voter config")
+        VoterConfig::single_from_members(members).expect("")
     }
 
     fn two_data_plus_witness_fixture() -> (VoterConfig, BTreeMap<String, Vec<RegionalDataMember>>) {
@@ -1234,8 +1228,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(id, spec, dur, w)| {
-            RegionalDataMember::from_failure_domains(id, &dom(spec), dur, w, true)
-                .expect("invariant: regional data member")
+            RegionalDataMember::from_failure_domains(id, &dom(spec), dur, w, true).expect("")
         })
         .collect();
         (voters, group_regional_data_members(&members))
@@ -1245,24 +1238,23 @@ mod tests {
     fn single_server_add_and_remove_require_catchup_and_commit_serialization() {
         let mut m =
             VoterReconfigMachine::new(three_region_voters(), 1, VoterReconfigPolicy::default())
-                .expect("invariant: valid 3-region cluster");
-        m.elect_leader("a", &id_set(&["a", "b"]))
-            .expect("invariant: a");
+                .expect("");
+        m.elect_leader("a", &id_set(&["a", "b"])).expect("");
 
         assert!(matches!(
             m.propose(add_voter("d")),
             Err(VoterReconfigError::LearnerNotCaughtUp { .. })
         ));
         m.register_learner(VoterMember::learner("d", "us-west", false))
-            .expect("invariant: reg");
+            .expect("");
         assert!(matches!(
             m.propose(add_voter("d")),
             Err(VoterReconfigError::LearnerNotCaughtUp { .. })
         ));
-        m.mark_learner_caught_up("d").expect("invariant: caught up");
+        m.mark_learner_caught_up("d").expect("");
 
         let old_cfg = m.active_config().clone();
-        let added = m.propose(add_voter("d")).expect("invariant: add learner");
+        let added = m.propose(add_voter("d")).expect("");
         assert_eq!(
             added.warnings,
             vec![VoterReconfigWarning::EvenVoterCountWarning { voter_count: 4 }]
@@ -1280,21 +1272,16 @@ mod tests {
             })
         ));
         assert_no_quorum(m.commit_config(2, &id_set(&["a", "b"])));
-        m.commit_config(2, &id_set(&["a", "b", "d"]))
-            .expect("invariant: 3 of 4");
+        m.commit_config(2, &id_set(&["a", "b", "d"])).expect("");
         assert!(m.pending_learners().is_empty());
 
-        let rm = m
-            .propose_as_leader("a", rm_voter("a"))
-            .expect("invariant: remove a");
+        let rm = m.propose_as_leader("a", rm_voter("a")).expect("");
         assert!(!has_disjoint_cross_quorum_pair(
             &added.active_config,
             &rm.active_config
         ));
         assert_no_quorum(m.commit_config(3, &id_set(&["a", "b"])));
-        let done = m
-            .commit_config(3, &id_set(&["b", "d"]))
-            .expect("invariant: commit");
+        let done = m.commit_config(3, &id_set(&["b", "d"])).expect("");
         assert_eq!(done.leader_step_down, Some("a".to_owned()));
         assert_eq!(m.current_leader(), None);
         assert_eq!(
@@ -1309,10 +1296,8 @@ mod tests {
     #[test]
     fn joint_consensus_replaces_dead_voter_atomically_without_split_brain() {
         let initial = three_region_voters();
-        let mut m =
-            VoterReconfigMachine::new(initial.clone(), 1, strict_policy()).expect("invariant: ok");
-        m.elect_leader("a", &id_set(&["a", "b"]))
-            .expect("invariant: a");
+        let mut m = VoterReconfigMachine::new(initial.clone(), 1, strict_policy()).expect("");
+        m.elect_leader("a", &id_set(&["a", "b"])).expect("");
         register_caught_up(&mut m, &[("d", "ap-south", false)]);
 
         assert_eq!(
@@ -1329,7 +1314,7 @@ mod tests {
             .propose(VoterReconfigTransition::ReplaceJoint {
                 new_voters: target.clone(),
             })
-            .expect("invariant: joint proposed");
+            .expect("");
         assert_eq!(joint.phase, VoterReconfigPhase::JointPendingCommit);
         assert_no_disjoint_quorums(&joint.active_config);
         let (c_old, c_new) = (VoterConfig::Single(initial), VoterConfig::Single(target));
@@ -1350,19 +1335,10 @@ mod tests {
             })
         ));
         assert_no_quorum(m.commit_config(2, &id_set(&["b", "d"])));
-        let cj = m
-            .commit_config(2, &id_set(&["a", "b"]))
-            .expect("invariant: joint");
+        let cj = m.commit_config(2, &id_set(&["a", "b"])).expect("");
         assert_eq!(cj.phase, VoterReconfigPhase::JointCommitted);
-        assert_eq!(
-            m.finalize_joint_to_new()
-                .expect("invariant: finalize")
-                .active_config,
-            c_new
-        );
-        let done = m
-            .commit_config(3, &id_set(&["b", "d"]))
-            .expect("invariant: C_new");
+        assert_eq!(m.finalize_joint_to_new().expect("").active_config, c_new);
+        let done = m.commit_config(3, &id_set(&["b", "d"])).expect("");
         assert_eq!(done.phase, VoterReconfigPhase::Stable);
         assert_eq!(done.leader_step_down, None);
     }
@@ -1390,8 +1366,8 @@ mod tests {
         assert!(!cfg_learner.has_voting_quorum(&id_set(&["us-1", "l1"])));
 
         members.remove("l1");
-        let mut m = VoterReconfigMachine::new(members, 1, VoterReconfigPolicy::default())
-            .expect("invariant: valid 2 data + 1 witness");
+        let mut m =
+            VoterReconfigMachine::new(members, 1, VoterReconfigPolicy::default()).expect("");
         assert_eq!(
             m.elect_leader("ap-w", &id_set(&["us-1", "eu-1", "ap-w"])),
             Err(VoterReconfigError::CandidateNotElectable {
@@ -1499,10 +1475,8 @@ mod tests {
         assert!(has_disjoint_cross_quorum_pair(&c_old, &c_new));
 
         let policy = strict_policy();
-        let mut leader = VoterReconfigMachine::new(old_voters, 1, policy).expect("invariant: init");
-        leader
-            .elect_leader("a", &id_set(&["a", "b"]))
-            .expect("invariant: a");
+        let mut leader = VoterReconfigMachine::new(old_voters, 1, policy).expect("");
+        leader.elect_leader("a", &id_set(&["a", "b"])).expect("");
         register_caught_up(
             &mut leader,
             &[
@@ -1513,7 +1487,7 @@ mod tests {
         );
         let c_joint = leader
             .propose_as_leader("a", VoterReconfigTransition::ReplaceJoint { new_voters })
-            .expect("invariant: joint appended")
+            .expect("")
             .active_config;
         assert_no_disjoint_quorums(&c_joint);
         assert!(!has_disjoint_cross_quorum_pair(&c_old, &c_joint));
@@ -1524,35 +1498,26 @@ mod tests {
             Some((2, c_joint.clone())),
             policy,
         )
-        .expect("invariant: recover uncommitted joint");
+        .expect("");
         assert_no_quorum(rec.elect_leader("b", &id_set(&["a", "b"])));
         assert_no_quorum(rec.elect_leader("d", &id_set(&["d", "e"])));
         let jq = id_set(&["b", "c", "d", "e"]);
-        rec.elect_leader("b", &jq)
-            .expect("invariant: joint elects b");
-        let cj = rec.commit_config(2, &jq).expect("invariant: joint");
+        rec.elect_leader("b", &jq).expect("");
+        let cj = rec.commit_config(2, &jq).expect("");
         assert_eq!(cj.phase, VoterReconfigPhase::JointCommitted);
-        rec.finalize_joint_to_new()
-            .expect("invariant: append C_new");
+        rec.finalize_joint_to_new().expect("");
         let mut at_new = VoterReconfigMachine::recover_from_durable_state(
             c_joint.clone(),
             2,
             Some((3, c_new)),
             policy,
         )
-        .expect("invariant: recover uncommitted C_new");
-        assert_eq!(
-            at_new.rollback_uncommitted().expect("invariant: rollback"),
-            c_joint
-        );
+        .expect("");
+        assert_eq!(at_new.rollback_uncommitted().expect(""), c_joint);
         assert_eq!(at_new.phase(), VoterReconfigPhase::JointCommitted);
         assert!(at_new.rollback_uncommitted().is_err());
-        at_new
-            .finalize_joint_to_new()
-            .expect("invariant: re-finalize");
-        let done = rec
-            .commit_config(3, &id_set(&["d", "e"]))
-            .expect("invariant: commit C_new");
+        at_new.finalize_joint_to_new().expect("");
+        let done = rec.commit_config(3, &id_set(&["d", "e"])).expect("");
         assert_eq!(done.leader_step_down, Some("b".to_owned()));
         assert!(matches!(
             rec.verify_leader_in_config("b"),
@@ -1561,10 +1526,7 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(
-            leader.rollback_uncommitted().expect("invariant: rollback"),
-            c_old
-        );
+        assert_eq!(leader.rollback_uncommitted().expect(""), c_old);
         assert_eq!(leader.config_index(), 1);
         assert_eq!(leader.phase(), VoterReconfigPhase::Stable);
         let mut partial = VoterReconfigMachine::recover_from_durable_state(
@@ -1573,20 +1535,12 @@ mod tests {
             Some((5, c_joint)),
             VoterReconfigPolicy::default(),
         )
-        .expect("invariant: recover gap");
-        partial
-            .commit_config(3, &jq)
-            .expect("invariant: advance commit to 3");
-        partial
-            .rollback_uncommitted()
-            .expect("invariant: rollback uncommitted @ 5");
-        let idem = partial
-            .commit_config(3, &BTreeSet::new())
-            .expect("invariant: idempotent");
+        .expect("");
+        partial.commit_config(3, &jq).expect("");
+        partial.rollback_uncommitted().expect("");
+        let idem = partial.commit_config(3, &BTreeSet::new()).expect("");
         assert_eq!(idem.committed_index, 3);
-        let after = partial
-            .propose(rm_voter("c"))
-            .expect("invariant: re-propose after rollback");
+        let after = partial.propose(rm_voter("c")).expect("");
         assert_eq!(after.config_index, 4);
     }
 }

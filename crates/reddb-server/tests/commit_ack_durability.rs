@@ -45,7 +45,7 @@ fn primary() -> RedDBRuntime {
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
     )
-    .expect("valid primary setup or SQL statement");
+    .expect("");
     create_commits(&runtime);
     runtime
 }
@@ -73,14 +73,14 @@ fn restarted_with(
             RedDBOptions::persistent(folder.path().join("data.rdb"))
                 .with_replication(replication.clone()),
         )
-        .expect("open the primary")
+        .expect("")
     };
     {
         let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
         let runtime = open();
         create_commits(&runtime);
         setup(&runtime);
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
     }
     let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", policy);
     open()
@@ -88,7 +88,7 @@ fn restarted_with(
 
 #[test]
 fn ack_timeout_is_uncertain_even_without_the_old_opt_in_flag() {
-    let _lock = ENV.lock().expect("environment lock");
+    let _lock = ENV.lock().expect("");
     let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
     let _timeout = EnvGuard::set("RED_REPLICATION_ACK_TIMEOUT_MS", Some("1"));
     for flag in [None, Some("false"), Some("true")] {
@@ -110,7 +110,7 @@ fn ack_timeout_is_uncertain_even_without_the_old_opt_in_flag() {
 
 #[test]
 fn distinct_replicas_must_ack_the_actual_commit_position() {
-    let _lock = ENV.lock().expect("environment lock");
+    let _lock = ENV.lock().expect("");
     let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
     let _timeout = EnvGuard::set("RED_REPLICATION_ACK_TIMEOUT_MS", Some("1"));
     let runtime = primary();
@@ -119,38 +119,38 @@ fn distinct_replicas_must_ack_the_actual_commit_position() {
     let lsn = runtime.primary_logical_head_lsn();
     runtime
         .ack_primary_replica_lsn_and_prune("replica-a", lsn, lsn, 0, 0)
-        .expect("valid primary setup or SQL statement");
+        .expect("");
     runtime
         .ack_primary_replica_lsn_and_prune("replica-a", lsn, lsn, 0, 0)
-        .expect("valid primary setup or SQL statement");
+        .expect("");
     runtime
         .ack_primary_replica_lsn_and_prune("replica-b", lsn - 1, lsn - 1, 0, 0)
-        .expect("valid primary setup or SQL statement");
+        .expect("");
     assert!(runtime
         .enforce_commit_policy_for_request(lsn, Some(CommitPolicy::AckN(2)))
         .is_err());
     runtime
         .ack_primary_replica_lsn_and_prune("replica-b", lsn, lsn, 0, 0)
-        .expect("valid primary setup or SQL statement");
+        .expect("");
     assert!(matches!(
         runtime
             .enforce_commit_policy_for_request(lsn, Some(CommitPolicy::AckN(2)))
-            .expect("valid primary setup or SQL statement"),
+            .expect(""),
         AwaitOutcome::Reached(2)
     ));
 }
 
 #[test]
 fn queue_ack_claims_no_replica_while_the_replication_log_fails() {
-    let _lock = ENV.lock().expect("environment lock");
+    let _lock = ENV.lock().expect("");
     let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
     let _timeout = EnvGuard::set("RED_REPLICATION_ACK_TIMEOUT_MS", Some("1"));
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("primary.rdb");
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary()),
     )
-    .expect("primary");
+    .expect("");
     for sql in [
         "CREATE QUEUE jobs WORK",
         "QUEUE GROUP CREATE jobs workers",
@@ -159,17 +159,15 @@ fn queue_ack_claims_no_replica_while_the_replication_log_fails() {
         runtime.execute_query(sql).expect(sql);
     }
     let spool = reddb_server::replication::primary::LogicalWalSpool::path_for(&path);
-    let replication = runtime.primary_replication().expect("primary replication");
-    replication
-        .sync_durable_projections()
-        .expect("the records reach the files");
+    let replication = runtime.primary_replication().expect("");
+    replication.sync_durable_projections().expect("");
     replication
         .logical_wal_spool
         .as_ref()
-        .expect("logical WAL spool")
+        .expect("")
         .close_writer();
-    std::fs::rename(&spool, directory.path().join("saved.spool")).expect("move the spool");
-    std::fs::create_dir(&spool).expect("make spool append fail");
+    std::fs::rename(&spool, directory.path().join("saved.spool")).expect("");
+    std::fs::create_dir(&spool).expect("");
 
     let registry = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&runtime, &registry);
@@ -181,14 +179,14 @@ fn queue_ack_claims_no_replica_while_the_replication_log_fails() {
             )
             .with_commit_policy(CommitPolicy::AckN(1)),
         )
-        .expect("the messages are handed over under every policy");
+        .expect("");
     let ids: Vec<String> = delivered
         .result
         .records
         .iter()
         .map(|record| {
             let id = record.get("message_id").and_then(|value| value.as_text());
-            id.expect("message id").to_string()
+            id.expect("").to_string()
         })
         .collect();
     assert_eq!(ids.len(), 2);
@@ -198,9 +196,7 @@ fn queue_ack_claims_no_replica_while_the_replication_log_fails() {
         .execute(ack(&ids[0]).with_commit_policy(CommitPolicy::AckN(1)))
         .expect_err("no replica has confirmed the acknowledgement");
     assert!(matches!(error, RedDBError::CommitUncertain { .. }));
-    executor
-        .execute(ack(&ids[1]))
-        .expect("stored on this server, as the default policy asks");
+    executor.execute(ack(&ids[1])).expect("");
 }
 
 fn redwire_reply(runtime: &RedDBRuntime, frames: &[Frame]) -> Frame {
@@ -211,51 +207,43 @@ fn redwire_reply(runtime: &RedDBRuntime, frames: &[Frame]) -> Frame {
     use tokio::io::AsyncWriteExt;
 
     let runtime = std::sync::Arc::new(runtime.clone());
-    tokio::runtime::Runtime::new()
-        .expect("tokio runtime")
-        .block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind");
-            let address = listener.local_addr().expect("address");
-            let server = tokio::spawn(async move {
-                let _ =
-                    reddb_server::wire::redwire::start_redwire_listener_on(listener, runtime).await;
-            });
-            let mut client = tokio::net::TcpStream::connect(address)
-                .await
-                .expect("connect");
-            client
-                .write_all(&[REDWIRE_MAGIC, 0x01])
-                .await
-                .expect("magic");
-            let hello = build_client_hello_frame(1, ["anonymous"], 0, None).expect("hello");
-            let login = build_request_frame(
-                2,
-                MessageKind::AuthResponse,
-                build_auth_response_anonymous_payload(),
-            )
-            .expect("login");
-            for (frame, expected) in [
-                (&hello, MessageKind::HelloAck),
-                (&login, MessageKind::AuthOk),
-            ] {
-                write_frame_async(&mut client, frame).await.expect("send");
-                let reply = read_frame_async(&mut client).await.expect("reply");
-                assert_eq!(reply.kind, expected);
+    tokio::runtime::Runtime::new().expect("").block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("");
+        let address = listener.local_addr().expect("");
+        let server = tokio::spawn(async move {
+            let _ = reddb_server::wire::redwire::start_redwire_listener_on(listener, runtime).await;
+        });
+        let mut client = tokio::net::TcpStream::connect(address).await.expect("");
+        client.write_all(&[REDWIRE_MAGIC, 0x01]).await.expect("");
+        let hello = build_client_hello_frame(1, ["anonymous"], 0, None).expect("");
+        let login = build_request_frame(
+            2,
+            MessageKind::AuthResponse,
+            build_auth_response_anonymous_payload(),
+        )
+        .expect("");
+        for (frame, expected) in [
+            (&hello, MessageKind::HelloAck),
+            (&login, MessageKind::AuthOk),
+        ] {
+            write_frame_async(&mut client, frame).await.expect("");
+            let reply = read_frame_async(&mut client).await.expect("");
+            assert_eq!(reply.kind, expected);
+        }
+        for frame in frames {
+            write_frame_async(&mut client, frame).await.expect("");
+        }
+        let last = frames.last().expect("").correlation_id;
+        loop {
+            let reply = read_frame_async(&mut client).await.expect("");
+            if reply.correlation_id == last {
+                server.abort();
+                return reply;
             }
-            for frame in frames {
-                write_frame_async(&mut client, frame).await.expect("send");
-            }
-            let last = frames.last().expect("a frame").correlation_id;
-            loop {
-                let reply = read_frame_async(&mut client).await.expect("reply");
-                if reply.correlation_id == last {
-                    server.abort();
-                    return reply;
-                }
-            }
-        })
+        }
+    })
 }
 
 fn create_jobs(runtime: &RedDBRuntime) {
@@ -273,16 +261,16 @@ fn ack_frame(runtime: &RedDBRuntime) -> Frame {
     let id = delivered.result.records[0]
         .get("message_id")
         .and_then(|value| value.as_text())
-        .expect("message id");
+        .expect("");
     let id = id.strip_prefix("msg_").unwrap_or(id);
     let payload = reddb_wire::redwire::encode_queue_ack(&reddb_wire::redwire::QueueAckRequest {
         queue: "jobs".into(),
         group: "workers".into(),
-        message_ids: vec![id.parse().expect("numeric message id")],
+        message_ids: vec![id.parse().expect("")],
         auto_refill_credits: false,
     })
-    .expect("acknowledgement");
-    reddb_wire::redwire::build_request_frame(3, MessageKind::QueueAck, payload).expect("frame")
+    .expect("");
+    reddb_wire::redwire::build_request_frame(3, MessageKind::QueueAck, payload).expect("")
 }
 
 fn binary_writes(runtime: &RedDBRuntime) -> Vec<(&'static str, Vec<Frame>)> {
@@ -293,19 +281,18 @@ fn binary_writes(runtime: &RedDBRuntime) -> Vec<(&'static str, Vec<Frame>)> {
         QueuePushRequest,
     };
 
-    let frame = |id, kind, payload: Vec<u8>| build_request_frame(id, kind, payload).expect("frame");
+    let frame = |id, kind, payload: Vec<u8>| build_request_frame(id, kind, payload).expect("");
     let insert = |json: &str| {
         let payload = json.as_bytes().to_vec();
         vec![frame(3, MessageKind::BulkInsert, payload)]
     };
-    let stream = |id, kind, json: &str| {
-        build_stream_frame(id, 5, kind, json.as_bytes().to_vec()).expect("stream frame")
-    };
+    let stream =
+        |id, kind, json: &str| build_stream_frame(id, 5, kind, json.as_bytes().to_vec()).expect("");
     let inserted = runtime.exec("INSERT INTO commits (id) VALUES (9) RETURNING rid");
     let rid = match inserted.result.records[0].get("rid") {
         Some(reddb_types::Value::UnsignedInteger(rid)) => rid.to_string(),
         Some(reddb_types::Value::Integer(rid)) => rid.to_string(),
-        other => panic!("no rid: {other:?}"),
+        other => panic!("{other:?}"),
     };
     let delete = format!(r#"{{"collection":"commits","id":"{rid}"}}"#);
     let push = encode_queue_push(&QueuePushRequest {
@@ -313,7 +300,7 @@ fn binary_writes(runtime: &RedDBRuntime) -> Vec<(&'static str, Vec<Frame>)> {
         side: BinaryQueueSide::Right,
         payloads: vec![BinaryQueuePayload::Text("three".into())],
     })
-    .expect("push");
+    .expect("");
     vec![
         ("QueueAck", vec![ack_frame(runtime)]),
         ("QueuePush", vec![frame(3, MessageKind::QueuePush, push)]),
@@ -339,12 +326,12 @@ fn binary_writes(runtime: &RedDBRuntime) -> Vec<(&'static str, Vec<Frame>)> {
                 frame(
                     3,
                     MessageKind::BulkStreamStart,
-                    encode_bulk_stream_start_payload("commits", &["id"]).expect("start"),
+                    encode_bulk_stream_start_payload("commits", &["id"]).expect(""),
                 ),
                 frame(
                     4,
                     MessageKind::BulkStreamRows,
-                    encode_bulk_stream_rows_payload(&[vec![WireValue::I64(6)]], 1).expect("rows"),
+                    encode_bulk_stream_rows_payload(&[vec![WireValue::I64(6)]], 1).expect(""),
                 ),
                 frame(5, MessageKind::BulkStreamCommit, Vec::new()),
             ],
@@ -369,36 +356,32 @@ fn binary_writes(runtime: &RedDBRuntime) -> Vec<(&'static str, Vec<Frame>)> {
 
 #[test]
 fn binary_writes_wait_for_the_replicas_that_the_policy_asks_for() {
-    let _lock = ENV.lock().expect("environment lock");
+    let _lock = ENV.lock().expect("");
     let _timeout = EnvGuard::set("RED_REPLICATION_ACK_TIMEOUT_MS", Some("1"));
     for policy in [None, Some("ack_n=1")] {
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let runtime = primary_restarted_with(&folder, policy, create_jobs);
         for (name, frames) in binary_writes(&runtime) {
             let reply = redwire_reply(&runtime, &frames);
             let text = String::from_utf8_lossy(&reply.payload);
             let failed = matches!(reply.kind, MessageKind::Error | MessageKind::StreamError);
-            assert_eq!(failed, policy.is_some(), "{name}: {text}");
-            assert_eq!(
-                text.contains("commit_uncertain"),
-                policy.is_some(),
-                "{name}: {text}"
-            );
+            assert_eq!(failed, policy.is_some());
+            assert_eq!(text.contains("commit_uncertain"), policy.is_some());
         }
     }
 }
 
 #[test]
 fn binary_writes_store_nothing_when_the_policy_cannot_be_met() {
-    let _lock = ENV.lock().expect("environment lock");
-    let folder = tempfile::tempdir().expect("folder");
+    let _lock = ENV.lock().expect("");
+    let folder = tempfile::tempdir().expect("");
     let runtime = primary_restarted_with(&folder, Some("remote_wal"), |_| {});
     let insert = reddb_wire::redwire::build_request_frame(
         3,
         MessageKind::BulkInsert,
         br#"{"collection":"commits","payload":{"id":2}}"#.to_vec(),
     )
-    .expect("frame");
+    .expect("");
     let reply = redwire_reply(&runtime, &[insert]);
     assert_eq!(reply.kind, MessageKind::Error);
     let rows = runtime.exec("SELECT id FROM commits");
@@ -407,7 +390,7 @@ fn binary_writes_store_nothing_when_the_policy_cannot_be_met() {
 
 #[test]
 fn explicit_transaction_defers_ack_and_retains_its_strongest_policy_until_commit() {
-    let _lock = ENV.lock().expect("environment lock");
+    let _lock = ENV.lock().expect("");
     let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
     let _timeout = EnvGuard::set("RED_REPLICATION_ACK_TIMEOUT_MS", Some("1"));
     let runtime = primary();
@@ -417,13 +400,13 @@ fn explicit_transaction_defers_ack_and_retains_its_strongest_policy_until_commit
     set_current_connection_id(9101);
     executor
         .execute(QueryRequest::sql("BEGIN", vec![]))
-        .expect("valid primary setup or SQL statement");
+        .expect("");
     let staged = executor
         .execute(
             QueryRequest::sql("INSERT INTO commits (id) VALUES (1), (2), (3)", vec![])
                 .with_commit_policy(CommitPolicy::AckN(1)),
         )
-        .expect("valid primary setup or SQL statement");
+        .expect("");
     assert!(staged.bookmark.is_none());
     assert_eq!(runtime.primary_logical_head_lsn(), start);
     let error = executor
@@ -440,12 +423,12 @@ fn explicit_transaction_defers_ack_and_retains_its_strongest_policy_until_commit
             "INSERT INTO commits (id) VALUES (4)",
             vec![],
         ))
-        .expect("valid primary setup or SQL statement");
+        .expect("");
 }
 
 #[test]
 fn rollback_discards_the_transaction_ack_requirement() {
-    let _lock = ENV.lock().expect("environment lock");
+    let _lock = ENV.lock().expect("");
     let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
     let runtime = primary();
     let start = runtime.primary_logical_head_lsn();
@@ -454,28 +437,28 @@ fn rollback_discards_the_transaction_ack_requirement() {
     set_current_connection_id(9102);
     executor
         .execute(QueryRequest::sql("BEGIN", vec![]))
-        .expect("valid primary setup or SQL statement");
+        .expect("");
     executor
         .execute(
             QueryRequest::sql("INSERT INTO commits (id) VALUES (1)", vec![])
                 .with_commit_policy(CommitPolicy::AckN(1)),
         )
-        .expect("valid primary setup or SQL statement");
+        .expect("");
     executor
         .execute(QueryRequest::sql("ROLLBACK", vec![]))
-        .expect("valid primary setup or SQL statement");
+        .expect("");
     executor
         .execute(QueryRequest::sql(
             "INSERT INTO commits (id) VALUES (2)",
             vec![],
         ))
-        .expect("valid primary setup or SQL statement");
+        .expect("");
     assert_eq!(runtime.primary_logical_head_lsn(), start + 1);
 }
 
 #[test]
 fn unsupported_or_invalid_durability_is_rejected_before_mutation() {
-    let _lock = ENV.lock().expect("environment lock");
+    let _lock = ENV.lock().expect("");
     let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
     let runtime = primary();
     let start = runtime.primary_logical_head_lsn();
@@ -500,7 +483,7 @@ fn unsupported_or_invalid_durability_is_rejected_before_mutation() {
     };
     is_unchanged(&runtime, start);
 
-    let folder = tempfile::tempdir().expect("folder");
+    let folder = tempfile::tempdir().expect("");
     let runtime = primary_restarted_with(&folder, Some("ak_n=1"), |_| {});
     let start = runtime.primary_logical_head_lsn();
     let executor = QueryRequestExecutor::new(&runtime, &registry);
@@ -515,7 +498,7 @@ fn unsupported_or_invalid_durability_is_rejected_before_mutation() {
 
 #[test]
 fn sql_prefixes_and_prepared_writes_cannot_skip_ack_policy() {
-    let _lock = ENV.lock().expect("environment lock");
+    let _lock = ENV.lock().expect("");
     let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
     let _timeout = EnvGuard::set("RED_REPLICATION_ACK_TIMEOUT_MS", Some("1"));
     let runtime = primary();
@@ -528,17 +511,14 @@ fn sql_prefixes_and_prepared_writes_cannot_skip_ack_policy() {
         let error = executor
             .execute(QueryRequest::sql(sql, vec![]).with_commit_policy(CommitPolicy::AckN(1)))
             .expect_err("policy must reject this operation");
-        assert!(
-            matches!(error, RedDBError::CommitUncertain { .. }),
-            "{error}"
-        );
+        assert!(matches!(error, RedDBError::CommitUncertain { .. }));
         assert!(executor
             .execute(QueryRequest::sql(sql, vec![]).with_commit_policy(CommitPolicy::RemoteWal))
             .is_err());
     }
     let prepared = registry
         .prepare(&runtime, "INSERT INTO commits (id) VALUES ($1)")
-        .expect("valid primary setup or SQL statement");
+        .expect("");
     let error = executor
         .execute(
             QueryRequest::prepared(
@@ -548,10 +528,7 @@ fn sql_prefixes_and_prepared_writes_cannot_skip_ack_policy() {
             .with_commit_policy(CommitPolicy::AckN(1)),
         )
         .expect_err("policy must reject this operation");
-    assert!(
-        matches!(error, RedDBError::CommitUncertain { .. }),
-        "{error}"
-    );
+    assert!(matches!(error, RedDBError::CommitUncertain { .. }));
     assert_eq!(
         runtime.exec("SELECT id FROM commits").result.records.len(),
         3
@@ -560,7 +537,7 @@ fn sql_prefixes_and_prepared_writes_cannot_skip_ack_policy() {
 
 #[test]
 fn commit_cannot_downgrade_the_transaction_policy() {
-    let _lock = ENV.lock().expect("environment lock");
+    let _lock = ENV.lock().expect("");
     let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
     let runtime = primary();
     let start = runtime.primary_logical_head_lsn();
@@ -569,7 +546,7 @@ fn commit_cannot_downgrade_the_transaction_policy() {
     set_current_connection_id(9103);
     executor
         .execute(QueryRequest::sql("BEGIN", vec![]))
-        .expect("valid primary setup or SQL statement");
+        .expect("");
     executor
         .execute(
             QueryRequest::sql(
@@ -578,7 +555,7 @@ fn commit_cannot_downgrade_the_transaction_policy() {
             )
             .with_commit_policy(CommitPolicy::AckN(1)),
         )
-        .expect("valid primary setup or SQL statement");
+        .expect("");
     assert!(executor
         .execute(QueryRequest::sql("COMMIT", vec![]).with_commit_policy(CommitPolicy::Local))
         .is_err());
@@ -586,18 +563,18 @@ fn commit_cannot_downgrade_the_transaction_policy() {
     assert_eq!(runtime.primary_logical_head_lsn(), start);
     executor
         .execute(QueryRequest::sql("ROLLBACK", vec![]))
-        .expect("valid primary setup or SQL statement");
+        .expect("");
 }
 
 #[test]
 fn transaction_cannot_replace_ack_count_with_a_smaller_quorum() {
-    let _lock = ENV.lock().expect("environment lock");
+    let _lock = ENV.lock().expect("");
     let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
     let _timeout = EnvGuard::set("RED_REPLICATION_ACK_TIMEOUT_MS", Some("1"));
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory().with_replication(
         ReplicationConfig::primary().with_quorum(reddb_server::replication::QuorumConfig::sync(1)),
     ))
-    .expect("valid primary setup or SQL statement");
+    .expect("");
     runtime.exec("CREATE TABLE commits (id INT)");
     let start = runtime.primary_logical_head_lsn();
     let registry = PreparedRegistry::new();
@@ -605,31 +582,28 @@ fn transaction_cannot_replace_ack_count_with_a_smaller_quorum() {
     set_current_connection_id(9104);
     executor
         .execute(QueryRequest::sql("BEGIN", vec![]))
-        .expect("valid primary setup or SQL statement");
+        .expect("");
     executor
         .execute(
             QueryRequest::sql("INSERT INTO commits (id) VALUES (1)", vec![])
                 .with_commit_policy(CommitPolicy::AckN(2)),
         )
-        .expect("valid primary setup or SQL statement");
+        .expect("");
     for sql in ["INSERT INTO commits (id) VALUES (2)", "COMMIT"] {
         let error = executor
             .execute(QueryRequest::sql(sql, vec![]).with_commit_policy(CommitPolicy::Quorum))
             .expect_err("policy must reject this operation");
-        assert!(error.to_string().contains("cannot mix"), "{error}");
+        assert!(error.to_string().contains("cannot mix"));
         assert!(runtime.connection_in_transaction(9104));
         assert_eq!(runtime.primary_logical_head_lsn(), start);
     }
     runtime
         .ack_primary_replica_lsn_and_prune("replica-a", start + 1, start + 1, 0, 0)
-        .expect("valid primary setup or SQL statement");
+        .expect("");
     let error = executor
         .execute(QueryRequest::sql("WITHIN TENANT 'acme' COMMIT", vec![]))
         .expect_err("policy must reject this operation");
-    assert!(
-        matches!(error, RedDBError::CommitUncertain { lsn, .. } if lsn == start + 1),
-        "{error}"
-    );
+    assert!(matches!(error, RedDBError::CommitUncertain { lsn, .. } if lsn == start + 1));
     assert_eq!(
         runtime.exec("SELECT id FROM commits").result.records.len(),
         1
@@ -638,8 +612,8 @@ fn transaction_cannot_replace_ack_count_with_a_smaller_quorum() {
 
 #[test]
 fn cte_reads_do_not_acquire_a_write_commit_policy() {
-    let _lock = ENV.lock().expect("environment lock");
-    let folder = tempfile::tempdir().expect("folder");
+    let _lock = ENV.lock().expect("");
+    let folder = tempfile::tempdir().expect("");
     let runtime = primary_restarted_with(&folder, Some("ack_n=1"), |_| {});
     let start = runtime.primary_logical_head_lsn();
     let registry = PreparedRegistry::new();
@@ -652,7 +626,7 @@ fn cte_reads_do_not_acquire_a_write_commit_policy() {
             )
             .with_commit_policy(CommitPolicy::Local),
         )
-        .expect("valid primary setup or SQL statement");
+        .expect("");
     assert!(result.result.records.is_empty());
     assert_eq!(runtime.primary_logical_head_lsn(), start);
 }
@@ -662,25 +636,25 @@ fn primary_with_quorum(quorum: QuorumConfig) -> RedDBRuntime {
         RedDBOptions::in_memory()
             .with_replication(ReplicationConfig::primary().with_quorum(quorum)),
     )
-    .expect("quorum primary");
+    .expect("");
     runtime.exec("CREATE TABLE commits (id BIGINT)");
     runtime
 }
 
 #[test]
 fn b208_quorum_needs_enough_replicas_at_the_commit() {
-    let _lock = ENV.lock().expect("environment lock");
+    let _lock = ENV.lock().expect("");
     let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
     let runtime =
         primary_with_quorum(QuorumConfig::sync(2).with_timeout(Duration::from_millis(50)));
-    let replicas = runtime.primary_replication().expect("primary");
+    let replicas = runtime.primary_replication().expect("");
     let insert = || {
         runtime.exec("INSERT INTO commits (id) VALUES (1)");
         runtime.primary_logical_head_lsn()
     };
     let commit = |lsn| runtime.enforce_commit_policy_for_request(lsn, Some(CommitPolicy::Quorum));
     let assert_uncertain = |lsn, case: &str| match commit(lsn) {
-        Err(RedDBError::CommitUncertain { lsn: actual, .. }) => assert_eq!(actual, lsn, "{case}"),
+        Err(RedDBError::CommitUncertain { lsn: actual, .. }) => assert_eq!(actual, lsn),
         other => panic!("{case}: {other:?}"),
     };
 
@@ -695,12 +669,12 @@ fn b208_quorum_needs_enough_replicas_at_the_commit() {
     replicas.ack_replica_lsn("replica-b", first, first - 1);
     assert_uncertain(first, "applied but not durable");
     replicas.ack_replica_lsn("replica-b", first, first);
-    commit(first).expect("two of two");
+    commit(first).expect("");
 
     let second = insert();
     replicas.ack_replica_lsn("replica-a", second, second);
     assert_uncertain(second, "one replica stopped");
-    commit(first).expect("the earlier commit stays confirmed");
+    commit(first).expect("");
 }
 
 struct LiveReplicas {
@@ -710,7 +684,7 @@ struct LiveReplicas {
 
 impl LiveReplicas {
     fn start(runtime: &RedDBRuntime, ids: &'static [&'static str]) -> Self {
-        let primary = runtime.primary_replication().expect("primary");
+        let primary = runtime.primary_replication().expect("");
         for id in ids {
             primary.ensure_replica_registered(id, 0);
         }
@@ -735,53 +709,47 @@ impl LiveReplicas {
 impl Drop for LiveReplicas {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
-        self.thread
-            .take()
-            .expect("replica thread")
-            .join()
-            .expect("replicas");
+        self.thread.take().expect("").join().expect("");
     }
 }
 
 async fn http_insert(address: SocketAddr, id: usize) -> Result<(), String> {
-    let mut stream = TcpStream::connect(address).await.expect("connect HTTP");
+    let mut stream = TcpStream::connect(address).await.expect("");
     let body = format!(r#"{{"query":"INSERT INTO commits (id) VALUES ({id})"}}"#);
     let request = format!(
         "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(request.as_bytes()).await.expect("send");
+    stream.write_all(request.as_bytes()).await.expect("");
     let mut response = String::new();
-    stream.read_to_string(&mut response).await.expect("read");
+    stream.read_to_string(&mut response).await.expect("");
     if response.starts_with("HTTP/1.1 200") {
         return Ok(());
     }
-    assert!(response.starts_with("HTTP/1.1 504"), "{response}");
+    assert!(response.starts_with("HTTP/1.1 504"));
     Err(response)
 }
 
 fn grpc_result<T>(reply: Result<T, tonic::Status>) -> Result<(), String> {
     reply.map(|_| ()).map_err(|status| {
-        assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status}");
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
         status.message().to_string()
     })
 }
 
 async fn redwire_send(stream: &mut TcpStream, kind: MessageKind, payload: Vec<u8>) -> Frame {
-    let frame = redwire::build_request_frame(1, kind, payload).expect("frame");
-    redwire::write_frame_async(stream, &frame)
-        .await
-        .expect("send frame");
-    redwire::read_frame_async(stream).await.expect("read frame")
+    let frame = redwire::build_request_frame(1, kind, payload).expect("");
+    redwire::write_frame_async(stream, &frame).await.expect("");
+    redwire::read_frame_async(stream).await.expect("")
 }
 
 async fn redwire_connect(address: SocketAddr) -> TcpStream {
-    let mut stream = TcpStream::connect(address).await.expect("connect RedWire");
+    let mut stream = TcpStream::connect(address).await.expect("");
     stream
         .write_all(&[redwire::REDWIRE_MAGIC, 1])
         .await
-        .expect("preface");
+        .expect("");
     let hello = redwire::handshake::Hello {
         versions: vec![1],
         auth_methods: vec!["anonymous".into()],
@@ -800,17 +768,17 @@ fn redwire_result(reply: Frame) -> Result<(), String> {
     match reply.kind {
         MessageKind::Error => Err(String::from_utf8_lossy(&reply.payload).into_owned()),
         MessageKind::Result | MessageKind::BulkOk => Ok(()),
-        other => panic!("unexpected reply {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
 async fn postgres_result(stream: &mut TcpStream) -> Result<(), String> {
     let mut result = Ok(());
     loop {
-        let kind = stream.read_u8().await.expect("message kind");
-        let length = stream.read_u32().await.expect("message length") as usize;
+        let kind = stream.read_u8().await.expect("");
+        let length = stream.read_u32().await.expect("") as usize;
         let mut body = vec![0; length - 4];
-        stream.read_exact(&mut body).await.expect("message body");
+        stream.read_exact(&mut body).await.expect("");
         match kind {
             b'E' => result = Err(String::from_utf8_lossy(&body).into_owned()),
             b'Z' => return result,
@@ -820,15 +788,12 @@ async fn postgres_result(stream: &mut TcpStream) -> Result<(), String> {
 }
 
 async fn postgres_insert(address: SocketAddr, id: usize) -> Result<(), String> {
-    let mut stream = TcpStream::connect(address).await.expect("connect PGWire");
+    let mut stream = TcpStream::connect(address).await.expect("");
     let mut startup = 196_608u32.to_be_bytes().to_vec();
     startup.extend_from_slice(b"user\0postgres\0database\0reddb\0\0");
-    stream
-        .write_u32(startup.len() as u32 + 4)
-        .await
-        .expect("startup length");
-    stream.write_all(&startup).await.expect("startup");
-    postgres_result(&mut stream).await.expect("session");
+    stream.write_u32(startup.len() as u32 + 4).await.expect("");
+    stream.write_all(&startup).await.expect("");
+    postgres_result(&mut stream).await.expect("");
     let parse = format!("\0INSERT INTO commits (id) VALUES ({id})\0\0\0");
     let messages: [(u8, &[u8]); 4] = [
         (b'P', parse.as_bytes()),
@@ -837,12 +802,9 @@ async fn postgres_insert(address: SocketAddr, id: usize) -> Result<(), String> {
         (b'S', &[]),
     ];
     for (kind, body) in messages {
-        stream.write_u8(kind).await.expect("message kind");
-        stream
-            .write_u32(body.len() as u32 + 4)
-            .await
-            .expect("message length");
-        stream.write_all(body).await.expect("message body");
+        stream.write_u8(kind).await.expect("");
+        stream.write_u32(body.len() as u32 + 4).await.expect("");
+        stream.write_all(body).await.expect("");
     }
     postgres_result(&mut stream).await
 }
@@ -851,8 +813,8 @@ async fn insert_on_every_protocol(
     runtime: &RedDBRuntime,
 ) -> Vec<(&'static str, Result<(), String>)> {
     let bind = || {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("address");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let address = listener.local_addr().expect("");
         (listener, address)
     };
     let shared = Arc::new(runtime.clone());
@@ -861,17 +823,17 @@ async fn insert_on_every_protocol(
     RedDBServer::new(runtime.clone()).serve_in_background_on(listener);
     let (listener, grpc) = bind();
     let server = RedDBGrpcServer::new(runtime.clone());
-    tokio::spawn(async move { server.serve_on(listener).await.expect("gRPC server") });
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let redwire = listener.local_addr().expect("address");
+    tokio::spawn(async move { server.serve_on(listener).await.expect("") });
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+    let redwire = listener.local_addr().expect("");
     let redwire_runtime = Arc::clone(&shared);
     tokio::spawn(async move {
         start_redwire_listener_on(listener, redwire_runtime)
             .await
-            .expect("RedWire server")
+            .expect("")
     });
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let postgres = listener.local_addr().expect("address");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+    let postgres = listener.local_addr().expect("");
     let config = PgWireConfig {
         bind_addr: postgres.to_string(),
         ..PgWireConfig::default()
@@ -879,12 +841,12 @@ async fn insert_on_every_protocol(
     tokio::spawn(async move {
         start_pg_wire_listener_on(listener, config, shared)
             .await
-            .expect("PGWire server")
+            .expect("")
     });
 
     let mut grpc = RedDbClient::connect(format!("http://{grpc}"))
         .await
-        .expect("connect gRPC");
+        .expect("");
     let mut wire = redwire_connect(redwire).await;
     let typed = redwire::encode_typed_insert(&redwire::TypedInsertRequest {
         collection: "commits".into(),
@@ -893,9 +855,9 @@ async fn insert_on_every_protocol(
             value: ParamValue::Int(5),
         }],
     })
-    .expect("typed insert");
+    .expect("");
     let bulk = redwire::encode_bulk_binary_payload("commits", &["id"], &[vec![WireValue::I64(6)]])
-        .expect("binary insert");
+        .expect("");
     vec![
         ("HTTP query", http_insert(http, 1).await),
         (
@@ -946,28 +908,25 @@ fn check_every_protocol(policy: &str, runtime: &RedDBRuntime, confirmed: bool) {
         .worker_threads(4)
         .enable_all()
         .build()
-        .expect("server runtime");
+        .expect("");
     let results = servers.block_on(insert_on_every_protocol(runtime));
     servers.shutdown_background();
     for (protocol, result) in &results {
         match result {
-            Ok(()) => assert!(confirmed, "{policy}, {protocol}: reported success"),
-            Err(error) => assert!(
-                !confirmed && error.contains("is stored on this server"),
-                "{policy}, {protocol}: {error}"
-            ),
+            Ok(()) => assert!(confirmed),
+            Err(error) => assert!(!confirmed && error.contains("is stored on this server")),
         }
     }
     let rows = runtime.exec("SELECT id FROM commits");
-    assert_eq!(rows.result.records.len(), results.len(), "{policy}");
+    assert_eq!(rows.result.records.len(), results.len());
 }
 
 #[test]
 fn b208_every_protocol_reports_a_commit_without_replicas_as_uncertain() {
-    let _lock = ENV.lock().expect("environment lock");
+    let _lock = ENV.lock().expect("");
     let _timeout = EnvGuard::set("RED_REPLICATION_ACK_TIMEOUT_MS", Some("50"));
     for policy in ["quorum", "ack_n=1"] {
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let quorum = QuorumConfig::sync(1).with_timeout(Duration::from_millis(50));
         let replication = ReplicationConfig::primary().with_quorum(quorum);
         let runtime = restarted_with(replication, &folder, Some(policy), |_| {});
@@ -977,16 +936,16 @@ fn b208_every_protocol_reports_a_commit_without_replicas_as_uncertain() {
 
 #[test]
 fn b208_every_protocol_confirms_a_commit_on_a_live_majority() {
-    let _lock = ENV.lock().expect("environment lock");
+    let _lock = ENV.lock().expect("");
     let _timeout = EnvGuard::set("RED_REPLICATION_ACK_TIMEOUT_MS", Some("20000"));
     for policy in ["quorum", "ack_n=2"] {
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let quorum = QuorumConfig::sync(2).with_timeout(Duration::from_secs(20));
         let replication = ReplicationConfig::primary().with_quorum(quorum);
         let runtime = restarted_with(replication, &folder, Some(policy), |_| {});
         runtime
             .primary_replication()
-            .expect("primary")
+            .expect("")
             .ensure_replica_registered("stopped", 0);
         let _replicas = LiveReplicas::start(&runtime, &["replica-a", "replica-b"]);
         check_every_protocol(policy, &runtime, true);

@@ -461,7 +461,7 @@ mod tests {
         );
         let packed = records.clone();
         pack_checkpoint_records(&mut records, 14, None).unwrap();
-        assert_eq!(records, packed, "early recovery must preserve both formats");
+        assert_eq!(records, packed);
         for (key, bytes) in records {
             let (entity, _) = deserialize_entity_record(&bytes, 14).unwrap();
             assert_eq!(entity.id.raw().to_be_bytes().as_slice(), key.as_slice());
@@ -507,7 +507,7 @@ mod tests {
         for key in SCRAPE_SCOPE {
             let mut other = point.clone();
             other.tags.insert(key.into(), "another-source".into());
-            assert!(original != group(&other), "crossed {key}");
+            assert!(original != group(&other));
             other.tags.remove(key);
             assert!(matches!(group(&other), BlockGroup::Series(_)));
         }

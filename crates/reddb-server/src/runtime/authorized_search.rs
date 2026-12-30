@@ -207,7 +207,7 @@ mod tests {
     use crate::runtime::RedDBRuntime;
 
     fn rt() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("rt")
+        RedDBRuntime::in_memory().expect("")
     }
 
     fn set(items: &[&str]) -> HashSet<String> {
@@ -388,10 +388,7 @@ mod tests {
         )
         .expect_err("all-out-of-scope SEARCH CONTEXT must refuse");
         let msg = format!("{err}");
-        assert!(
-            msg.contains("no requested collection is in the caller's visible scope"),
-            "expected scope-refusal, got: {msg}"
-        );
+        assert!(msg.contains("no requested collection is in the caller's visible scope"));
     }
 
     #[test]
@@ -408,10 +405,7 @@ mod tests {
             &vec!["orders".to_string()],
         );
         let stats1 = store.auth_cache_stats();
-        assert!(
-            stats1.misses >= 1,
-            "first lookup must record a miss, got {stats1:?}"
-        );
+        assert!(stats1.misses >= 1);
         let _ = store.visible_collections_for_scope(
             None,
             Role::Read,
@@ -419,10 +413,7 @@ mod tests {
             &vec!["orders".to_string()],
         );
         let stats2 = store.auth_cache_stats();
-        assert!(
-            stats2.hits >= 1,
-            "second lookup must record a hit, got {stats2:?}"
-        );
+        assert!(stats2.hits >= 1);
         let _ = stats2.hit_rate();
     }
 
@@ -446,17 +437,14 @@ mod tests {
                 false,
                 None,
             )
-            .expect("grant alice orders");
+            .expect("");
 
         let collections = vec!["orders".to_string()];
         let alice = store.visible_collections_for_scope(None, Role::Read, "alice", &collections);
         let bob = store.visible_collections_for_scope(None, Role::Read, "bob", &collections);
 
         assert!(alice.contains("orders"));
-        assert!(
-            !bob.contains("orders"),
-            "bob must not reuse alice's visible-collections cache entry"
-        );
+        assert!(!bob.contains("orders"));
     }
 }
 
@@ -575,7 +563,7 @@ mod frame_regression_tests {
 
     #[test]
     fn search_text_uses_frame_allowlist_and_identity_before_limit() {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         for sql in [
             "CREATE TABLE docs (owner TEXT, body TEXT)",
             "CREATE TABLE secrets (owner TEXT, body TEXT)",
@@ -634,7 +622,7 @@ mod frame_regression_tests {
 
     #[test]
     fn search_similar_filters_policy_before_topk_and_uses_frame_identity() {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         for sql in [
             "CREATE VECTOR embeddings DIM 2 METRIC cosine",
             "INSERT INTO embeddings VECTOR (dense,content) VALUES ([1.0,0.0],'denied') WITH METADATA (owner='bob')",
@@ -658,10 +646,10 @@ mod frame_regression_tests {
                     1,
                     0.0,
                 )
-                .expect("similar");
+                .expect("");
                 assert_eq!(hits.len(), 1);
                 let EntityData::Vector(data) = &hits[0].entity.data else {
-                    panic!("vector")
+                    panic!()
                 };
                 assert_eq!(data.content.as_deref(), Some("visible"));
             },

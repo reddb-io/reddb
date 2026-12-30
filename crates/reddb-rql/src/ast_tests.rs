@@ -25,7 +25,7 @@ mod query_tests {
             assert_eq!(tq.columns.len(), 2);
             assert_eq!(tq.limit, Some(100));
         } else {
-            panic!("Expected TableQuery");
+            panic!();
         }
     }
 
@@ -43,7 +43,7 @@ mod query_tests {
             assert_eq!(gq.pattern.edges.len(), 1);
             assert_eq!(gq.return_.len(), 1);
         } else {
-            panic!("Expected GraphQuery");
+            panic!();
         }
     }
 
@@ -62,7 +62,7 @@ mod query_tests {
             assert_eq!(pq.via.len(), 2);
             assert_eq!(pq.max_length, 5);
         } else {
-            panic!("Expected PathQuery");
+            panic!();
         }
     }
 
@@ -103,7 +103,7 @@ mod query_tests {
             assert_eq!(jq.limit, Some(25));
             assert_eq!(jq.return_.len(), 1);
         } else {
-            panic!("Expected JoinQuery");
+            panic!();
         }
     }
 
@@ -126,7 +126,7 @@ mod query_tests {
             assert!(matches!(*jq.right, QueryExpr::Table(_)));
             assert_eq!(jq.return_.len(), 1);
         } else {
-            panic!("Expected JoinQuery");
+            panic!();
         }
     }
 
@@ -150,11 +150,11 @@ mod query_tests {
             assert!(matches!(*jq.left, QueryExpr::Table(_)));
             match jq.right.as_ref() {
                 QueryExpr::Vector(vq) => assert_eq!(vq.alias.as_deref(), Some("sim")),
-                _ => panic!("Expected VectorQuery"),
+                _ => panic!(),
             }
             assert_eq!(jq.return_.len(), 1);
         } else {
-            panic!("Expected JoinQuery");
+            panic!();
         }
     }
 
@@ -179,11 +179,11 @@ mod query_tests {
             assert!(matches!(*jq.left, QueryExpr::Table(_)));
             match jq.right.as_ref() {
                 QueryExpr::Path(pq) => assert_eq!(pq.alias.as_deref(), Some("p")),
-                _ => panic!("Expected PathQuery"),
+                _ => panic!(),
             }
             assert_eq!(jq.return_.len(), 1);
         } else {
-            panic!("Expected JoinQuery");
+            panic!();
         }
     }
 
@@ -210,11 +210,11 @@ mod query_tests {
             assert!(matches!(*jq.left, QueryExpr::Table(_)));
             match jq.right.as_ref() {
                 QueryExpr::Hybrid(hq) => assert_eq!(hq.alias.as_deref(), Some("hy")),
-                _ => panic!("Expected HybridQuery"),
+                _ => panic!(),
             }
             assert_eq!(jq.return_.len(), 1);
         } else {
-            panic!("Expected JoinQuery");
+            panic!();
         }
     }
 

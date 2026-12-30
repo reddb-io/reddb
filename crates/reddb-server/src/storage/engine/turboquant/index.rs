@@ -209,9 +209,6 @@ mod tests {
         }
         let raw_fp32_bytes = N * DIM * std::mem::size_of::<f32>();
         let index_bytes = index.estimated_memory_bytes();
-        assert!(
-            index_bytes * 3 < raw_fp32_bytes,
-            "expected quantized index ({index_bytes} B) to stay below 1/3 of raw FP32 ({raw_fp32_bytes} B)"
-        );
+        assert!(index_bytes * 3 < raw_fp32_bytes);
     }
 }

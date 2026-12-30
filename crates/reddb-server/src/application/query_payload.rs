@@ -733,8 +733,8 @@ mod tests {
         let payload: JsonValue = crate::json::from_str(
             r#"{"lookup":{"index":"cpf","value":"000.000.000-00"},"mode":"hybrid"}"#,
         )
-        .expect("valid json");
-        let input = parse_unified_search_input(&payload).expect("lookup should parse");
+        .expect("");
+        let input = parse_unified_search_input(&payload).expect("");
         assert!(matches!(input, UnifiedSearchInput::Index(_)));
     }
 
@@ -743,10 +743,10 @@ mod tests {
         let payload: JsonValue = crate::json::from_str(
             r#"{"mode":"index","index":"cpf","value":"000.000.000-00","exact":false}"#,
         )
-        .expect("valid json");
-        let input = parse_unified_search_input(&payload).expect("index payload should parse");
+        .expect("");
+        let input = parse_unified_search_input(&payload).expect("");
         let UnifiedSearchInput::Index(input) = input else {
-            panic!("expected index input");
+            panic!();
         };
         assert_eq!(input.index, "cpf");
         assert_eq!(input.value, "000.000.000-00");

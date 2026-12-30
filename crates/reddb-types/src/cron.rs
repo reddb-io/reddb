@@ -343,9 +343,7 @@ mod tests {
     use super::*;
 
     fn timestamp(s: &str) -> i64 {
-        s.parse::<Timestamp>()
-            .expect("test timestamp")
-            .as_millisecond()
+        s.parse::<Timestamp>().expect("").as_millisecond()
     }
 
     #[test]
@@ -373,12 +371,11 @@ mod tests {
             ),
         ] {
             let (start, end) = (timestamp(start), timestamp(end));
-            let masks = index_window_fields(zone, start, end).expect("short window");
-            let zone = timezone_from_name(zone).expect("test zone");
+            let masks = index_window_fields(zone, start, end).expect("");
+            let zone = timezone_from_name(zone).expect("");
             let mut expected = [0; 5];
             for second_ms in (start..end).step_by(1000) {
-                let civil =
-                    zone.to_datetime(Timestamp::from_millisecond(second_ms).expect("timestamp"));
+                let civil = zone.to_datetime(Timestamp::from_millisecond(second_ms).expect(""));
                 if civil.second() == 0 {
                     let fields = [
                         civil.minute(),
@@ -430,9 +427,9 @@ mod tests {
         let next_midnight = timestamp("2026-03-09T04:00:00Z");
         let instants = rule
             .occurrences(midnight, next_midnight)
-            .expect("spring day")
+            .expect("")
             .collect::<Result<Vec<_>, _>>()
-            .expect("valid window");
+            .expect("");
         assert_eq!(
             instants,
             [

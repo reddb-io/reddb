@@ -498,10 +498,7 @@ mod tests {
         let b2 = HyperLogLog::from_bytes(b.as_bytes().to_vec()).unwrap();
         merged.merge(&b2);
         let est = merged.count();
-        assert!(
-            (720..=780).contains(&est),
-            "expected ~750 distinct users, got {est}"
-        );
+        assert!((720..=780).contains(&est));
     }
 
     #[test]
@@ -519,8 +516,8 @@ mod tests {
         merged.merge(&b2);
         let p50 = merged.quantile(0.50).unwrap();
         let p99 = merged.quantile(0.99).unwrap();
-        assert!((480.0..=520.0).contains(&p50), "p50={p50}");
-        assert!((975.0..=1000.0).contains(&p99), "p99={p99}");
+        assert!((480.0..=520.0).contains(&p50));
+        assert!((975.0..=1000.0).contains(&p99));
     }
 
     #[test]
@@ -696,10 +693,7 @@ mod tests {
         for q in [0.0, 0.25, 0.5, 0.75, 0.95, 1.0] {
             let lhs = ab.quantile(q).unwrap();
             let rhs = ba.quantile(q).unwrap();
-            assert!(
-                (lhs - rhs).abs() <= 2.0,
-                "commutativity drift at q={q}: lhs={lhs}, rhs={rhs}"
-            );
+            assert!((lhs - rhs).abs() <= 2.0);
         }
         let mut ab_c = ab.clone();
         ab_c.merge(&c);
@@ -717,14 +711,8 @@ mod tests {
             let v1 = ab_c.quantile(q).unwrap();
             let v2 = a_bc.quantile(q).unwrap();
             let v_direct = direct.quantile(q).unwrap();
-            assert!(
-                (v1 - v2).abs() <= 5.0,
-                "associativity drift at q={q}: ab_c={v1}, a_bc={v2}"
-            );
-            assert!(
-                (v1 - v_direct).abs() <= 10.0,
-                "merged vs direct drift at q={q}: merged={v1}, direct={v_direct}"
-            );
+            assert!((v1 - v2).abs() <= 5.0);
+            assert!((v1 - v_direct).abs() <= 10.0);
         }
     }
 
@@ -808,8 +796,8 @@ mod tests {
 
     #[test]
     fn hll_try_merge_succeeds_on_matching_and_fails_closed_on_mismatched_precision() {
-        let mut a = HyperLogLog::with_precision(12).expect("invariant: precision 12 is valid");
-        let mut b = HyperLogLog::with_precision(12).expect("invariant: precision 12 is valid");
+        let mut a = HyperLogLog::with_precision(12).expect("");
+        let mut b = HyperLogLog::with_precision(12).expect("");
         for i in 0..400u64 {
             a.add(format!("org-{i}").as_bytes());
         }
@@ -818,14 +806,13 @@ mod tests {
         }
         let mut expected = a.clone();
         expected.merge(&b);
-        a.try_merge(&b)
-            .expect("invariant: matching HLL precisions merge cleanly");
+        a.try_merge(&b).expect("");
         assert_eq!(a, expected);
 
-        let mut p10 = HyperLogLog::with_precision(10).expect("invariant: precision 10 is valid");
+        let mut p10 = HyperLogLog::with_precision(10).expect("");
         p10.add(b"region-a");
         let before = p10.clone();
-        let mut p12 = HyperLogLog::with_precision(12).expect("invariant: precision 12 is valid");
+        let mut p12 = HyperLogLog::with_precision(12).expect("");
         p12.add(b"region-b");
 
         let err = p10
@@ -841,9 +828,8 @@ mod tests {
         assert_eq!(p10, before);
         assert!(err.to_string().contains("left=10"));
         assert!(err.to_string().contains("right=12"));
-        let mut empty_p10 =
-            HyperLogLog::with_precision(10).expect("invariant: precision 10 is valid");
-        let empty_p12 = HyperLogLog::with_precision(12).expect("invariant: precision 12 is valid");
+        let mut empty_p10 = HyperLogLog::with_precision(10).expect("");
+        let empty_p12 = HyperLogLog::with_precision(12).expect("");
         assert_eq!(
             empty_p10.try_merge(&empty_p12),
             Err(SketchMergeError::IncompatiblePrecision {

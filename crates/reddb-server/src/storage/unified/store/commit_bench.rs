@@ -247,13 +247,13 @@ fn persistent_commit_matrix() {
         child(Path::new(&case_path));
     }
     let operations = std::env::var(OPERATIONS)
-        .map(|value| value.parse().expect("positive diagnostic operation count"))
+        .map(|value| value.parse().expect(""))
         .unwrap_or(46_000);
     assert!(operations > 0);
     let filter = std::env::var(CASE_FILTER).ok();
     let report = std::env::var_os(REPORT);
     let mut measurements = Vec::new();
-    let directory = tempfile::tempdir().expect("commit benchmark workspace");
+    let directory = tempfile::tempdir().expect("");
     for writers in [1, 8, 32, 64] {
         for (shared_key, independent_tables) in [(false, false), (true, false), (false, true)] {
             if writers == 1 && (shared_key || independent_tables) {
@@ -271,28 +271,22 @@ fn persistent_commit_matrix() {
             }
             println!("commit diagnostic starting {label}");
             let folder = directory.path().join(&label);
-            std::fs::create_dir(&folder).expect("create case directory");
+            std::fs::create_dir(&folder).expect("");
             std::fs::write(
                 folder.join("case.json"),
-                serde_json::to_vec(&case).expect("encode case"),
+                serde_json::to_vec(&case).expect(""),
             )
-            .expect("save case configuration");
-            let status =
-                std::process::Command::new(std::env::current_exe().expect("test executable"))
-                    .args(["--exact", TEST_NAME, "--ignored", "--nocapture"])
-                    .env(CASE_PATH, &folder)
-                    .env("REDDB_RUNTIME_RESULT_CACHE_ENABLED", "false")
-                    .status()
-                    .expect("run durable workload child");
-            assert_eq!(
-                status.code(),
-                Some(CRASH_EXIT),
-                "{label} child did not reach abrupt exit"
-            );
-            let sample: Measurement = serde_json::from_slice(
-                &std::fs::read(folder.join("measurement.json")).expect("read measurement"),
-            )
-            .expect("parse measurement");
+            .expect("");
+            let status = std::process::Command::new(std::env::current_exe().expect(""))
+                .args(["--exact", TEST_NAME, "--ignored", "--nocapture"])
+                .env(CASE_PATH, &folder)
+                .env("REDDB_RUNTIME_RESULT_CACHE_ENABLED", "false")
+                .status()
+                .expect("");
+            assert_eq!(status.code(), Some(CRASH_EXIT));
+            let sample: Measurement =
+                serde_json::from_slice(&std::fs::read(folder.join("measurement.json")).expect(""))
+                    .expect("");
             assert_eq!(
                 sample.acknowledged_per_key.iter().sum::<usize>(),
                 operations
@@ -301,21 +295,15 @@ fn persistent_commit_matrix() {
             let path = folder.join("data.rdb");
             let recovered = open(&path);
             verify(&recovered, case, &sample.acknowledged_per_key);
-            recovered
-                .checkpoint()
-                .expect("checkpoint restored counters");
+            recovered.checkpoint().expect("");
             drop(recovered);
             verify(&open(&path), case, &sample.acknowledged_per_key);
             println!("commit diagnostic verified {label} after exit and reopen");
             measurements.push(sample);
             if let Some(report) = &report {
-                std::fs::write(
-                    report,
-                    serde_json::to_vec(&measurements).expect("encode report"),
-                )
-                .expect("save recovered cases");
+                std::fs::write(report, serde_json::to_vec(&measurements).expect("")).expect("");
             }
         }
     }
-    assert!(!measurements.is_empty(), "select an existing case");
+    assert!(!measurements.is_empty());
 }

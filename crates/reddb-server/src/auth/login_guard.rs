@@ -1312,12 +1312,12 @@ mod tests {
     }
 
     fn fail(guard: &LoginGuard, principal: &str, source: Option<IpAddr>) -> Vec<LoginBan> {
-        let reservation = guard.check(principal, source).expect("admitted");
+        let reservation = guard.check(principal, source).expect("");
         guard.record_failure(principal, source, reservation)
     }
 
     fn succeed(guard: &LoginGuard, principal: &str, source: Option<IpAddr>) {
-        let reservation = guard.check(principal, source).expect("admitted");
+        let reservation = guard.check(principal, source).expect("");
         guard.record_success(principal, source, reservation);
     }
 
@@ -1334,9 +1334,7 @@ mod tests {
             guard.record_failure("svc", ip(1), Reservation::NONE);
             guard.record_failure(&format!("junk-{i}"), ip(1), Reservation::NONE);
         }
-        guard
-            .check("svc", ip(1))
-            .expect("gateway address not banned");
+        guard.check("svc", ip(1)).expect("");
         assert_eq!(guard.tracked_keys(), (0, 0));
     }
 
@@ -1354,9 +1352,9 @@ mod tests {
         let refused = guard.check("anyone", ip(1)).unwrap_err();
         assert_eq!(refused.scope, LoginRateScope::SourceBan);
         assert_eq!(refused.retry_after_secs, 600);
-        guard.check("anyone", ip(2)).expect("other source admitted");
+        guard.check("anyone", ip(2)).expect("");
         clock.advance(Duration::from_secs(600));
-        guard.check("anyone", ip(1)).expect("ban expired");
+        guard.check("anyone", ip(1)).expect("");
         assert_eq!(guard.counter(LoginGuardCounter::SourceBans), 1);
         assert_eq!(guard.counter(LoginGuardCounter::RefusedSourceBan), 1);
     }
@@ -1370,7 +1368,7 @@ mod tests {
             fail(&guard, "a", ip(1));
             clock.advance(Duration::from_secs(601));
         }
-        guard.check("a", ip(1)).expect("never 3 failures in 10 min");
+        guard.check("a", ip(1)).expect("");
         assert_eq!(guard.counter(LoginGuardCounter::SourceBans), 0);
     }
 
@@ -1395,7 +1393,7 @@ mod tests {
         let mut durations = Vec::new();
         for _ in 0..4 {
             fail(&guard, "x", ip(7));
-            let ban = fail(&guard, "x", ip(7)).pop().expect("ban");
+            let ban = fail(&guard, "x", ip(7)).pop().expect("");
             durations.push((ban.duration.as_secs(), ban.ban_number, ban.recidive));
             clock.advance(ban.duration);
         }
@@ -1421,7 +1419,7 @@ mod tests {
         let first = fail(&guard, "x", ip(1)).pop().unwrap();
         clock.advance(first.duration);
         let second = fail(&guard, "x", ip(1)).pop().unwrap();
-        assert_eq!(second.duration.as_secs(), 1_000, "1200 s capped");
+        assert_eq!(second.duration.as_secs(), 1_000);
         clock.advance(Duration::from_secs(24 * 3600));
         let fresh = fail(&guard, "x", ip(1)).pop().unwrap();
         assert_eq!((fresh.duration.as_secs(), fresh.ban_number), (600, 1));
@@ -1478,7 +1476,7 @@ mod tests {
             .is_err());
         guard
             .check("x", Some(IpAddr::V6(Ipv6Addr::from(base + (1 << 64)))))
-            .expect("next /64 is a different source");
+            .expect("");
     }
 
     #[test]
@@ -1499,10 +1497,10 @@ mod tests {
             fail(&guard, "alice", None);
         }
         assert_eq!(waits, vec![1, 2, 3, 4, 5, 5, 5, 5]);
-        guard.check("bob", None).expect("bob admitted");
+        guard.check("bob", None).expect("");
         clock.advance(Duration::from_secs(5));
         succeed(&guard, "alice", None);
-        guard.check("alice", None).expect("reset by success");
+        guard.check("alice", None).expect("");
     }
 
     #[test]
@@ -1511,9 +1509,7 @@ mod tests {
         let guard = LoginGuard::with_clock(account_config(1, 0), clock.clone());
         fail(&guard, "alice", None);
         clock.advance(Duration::from_secs(1));
-        guard
-            .check("alice", None)
-            .expect("first attempt after the wait");
+        guard.check("alice", None).expect("");
         for _ in 0..50 {
             assert_eq!(
                 guard.check("alice", None).unwrap_err().scope,
@@ -1529,12 +1525,10 @@ mod tests {
         fail(&guard, "alice", None);
         let first = guard.check("alice", None).unwrap();
         let second = guard.check("alice", None).unwrap();
-        assert!(guard.check("alice", None).is_err(), "presumed failures");
+        assert!(guard.check("alice", None).is_err());
         guard.release(first);
         guard.release(second);
-        guard
-            .check("alice", None)
-            .expect("only the real failure counts");
+        guard.check("alice", None).expect("");
     }
 
     #[test]
@@ -1543,17 +1537,15 @@ mod tests {
         trusted.account.delay_threshold = 2;
         let guard = LoginGuard::new(trusted.clone());
         fail(&guard, "alice", ip(66));
-        let reservation = guard.check("alice", ip(66)).expect("second attempt");
-        assert!(guard.check("alice", ip(66)).is_err(), "in flight");
+        let reservation = guard.check("alice", ip(66)).expect("");
+        assert!(guard.check("alice", ip(66)).is_err());
         let mut untrusted = trusted.clone();
         untrusted.source.enabled = false;
         untrusted.account.delay_mode = AccountDelayMode::On;
         guard.reconfigure(untrusted);
         guard.release(reservation);
         guard.reconfigure(trusted);
-        guard
-            .check("alice", ip(66))
-            .expect("the in-flight count was released where it was taken");
+        guard.check("alice", ip(66)).expect("");
     }
 
     #[test]
@@ -1573,7 +1565,7 @@ mod tests {
         fail(&guard, "alice", None);
         clock.advance(Duration::from_secs(900));
         fail(&guard, "alice", None);
-        guard.check("alice", None).expect("only one recent failure");
+        guard.check("alice", None).expect("");
     }
 
     #[test]
@@ -1589,13 +1581,11 @@ mod tests {
         assert_eq!(refused.scope, LoginRateScope::AccountLock);
         assert_eq!(refused.retry_after_secs, 300);
         clock.advance(Duration::from_secs(300));
-        guard.check("alice", None).expect("lock served");
+        guard.check("alice", None).expect("");
         assert!(guard
             .record_failure("alice", None, Reservation::NONE)
             .is_empty());
-        guard
-            .check("alice", None)
-            .expect("one failure after the lock");
+        guard.check("alice", None).expect("");
         assert_eq!(guard.counter(LoginGuardCounter::AccountLocks), 1);
     }
 
@@ -1647,11 +1637,10 @@ mod tests {
         }
         assert_eq!(
             guard.check("alice", ip(99)).unwrap_err().scope,
-            LoginRateScope::AccountDelay,
-            "unknown source delayed"
+            LoginRateScope::AccountDelay
         );
         succeed(&guard, "alice", ip(7));
-        guard.check("alice", ip(99)).expect("cleared");
+        guard.check("alice", ip(99)).expect("");
     }
 
     #[test]
@@ -1679,7 +1668,7 @@ mod tests {
             }
         }
         let (sources, accounts) = guard.tracked_keys();
-        assert!(sources <= 256 && accounts <= 512, "{sources} {accounts}");
+        assert!(sources <= 256 && accounts <= 512);
         let guard = LoginGuard::with_clock(source_config(1), clock.clone());
         fail(&guard, "victim", ip(200));
         for i in 0..50_000u32 {
@@ -1705,7 +1694,7 @@ mod tests {
             );
         }
         assert!(guard.tracked_keys().0 <= 64);
-        assert!(guard.check("x", ip(200)).is_err(), "ban kept");
+        assert!(guard.check("x", ip(200)).is_err());
     }
 
     #[test]
@@ -1748,14 +1737,11 @@ mod tests {
         let (sources, accounts) = guard.snapshot();
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].banned_for_secs, Some(600));
-        let pair = accounts
-            .iter()
-            .find(|view| view.source == ip(9))
-            .expect("pair entry");
+        let pair = accounts.iter().find(|view| view.source == ip(9)).expect("");
         assert_eq!(pair.key, hex::encode(principal_key("alice")));
         assert!(guard.release_source(ip(9).unwrap()));
         assert!(guard.release_account("alice") >= 1);
-        guard.check("alice", ip(9)).expect("released");
+        guard.check("alice", ip(9)).expect("");
         fail(&guard, "bob", ip(10));
         assert!(guard.release_all() >= 2);
     }
@@ -1773,7 +1759,7 @@ mod tests {
         let mut off = source_config(1);
         off.source.enabled = false;
         guard.reconfigure(off);
-        guard.check("x", ip(1)).expect("bans off");
+        guard.check("x", ip(1)).expect("");
         guard.reconfigure(source_config(1));
         assert!(guard.check("x", ip(1)).is_err());
         assert_eq!(guard.tracked_keys().0, 1);
@@ -1857,7 +1843,7 @@ mod tests {
                     g.record_failure("alice", None, *reservation);
                 }
                 guesses += 1 + reservations.len() as u64;
-                assert!(g.check("alice", None).is_err(), "delay after the burst");
+                assert!(g.check("alice", None).is_err());
                 clock.advance(DEFAULT_ACCOUNT_FAILURE_RESET + Duration::from_secs(1));
             }
             assert_eq!(guesses, 4 * u64::from(DEFAULT_ACCOUNT_DELAY_THRESHOLD));
@@ -1933,7 +1919,7 @@ mod tests {
                     g.record_failure(&name, None, Reservation::NONE);
                 }
             }
-            assert!(g.check("victim", None).is_err(), "victim's delay kept");
+            assert!(g.check("victim", None).is_err());
         }
 
         #[test]
@@ -1950,7 +1936,7 @@ mod tests {
             }
             assert!(g.check(&tenant, None).is_err());
             g.record_success(&platform, None, Reservation::NONE);
-            assert!(g.check(&tenant, None).is_err(), "victim delay kept");
+            assert!(g.check(&tenant, None).is_err());
         }
 
         #[test]
@@ -2007,12 +1993,8 @@ mod tests {
                     g.record_failure("p:victim", nth(n), reservation);
                 }
             }
-            assert!(
-                g.check("p:victim", nth(n + 1)).is_err(),
-                "unknown sources are delayed"
-            );
-            g.check("p:victim", victim_ip)
-                .expect("the owner's known source survived the spray");
+            assert!(g.check("p:victim", nth(n + 1)).is_err());
+            g.check("p:victim", victim_ip).expect("");
         }
 
         #[test]

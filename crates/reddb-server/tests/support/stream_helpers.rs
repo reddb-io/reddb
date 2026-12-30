@@ -13,10 +13,10 @@ pub struct ServerHandle {
 }
 
 pub fn start_server() -> ServerHandle {
-    let runtime = RedDBRuntime::in_memory().expect("runtime boots");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let server = RedDBServer::new(runtime);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let addr = listener.local_addr().expect("server addr");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("");
     let join = server.serve_in_background_on(listener);
     ServerHandle {
         addr,
@@ -60,17 +60,17 @@ pub fn request_raw(
         body.len(),
         body
     );
-    let mut stream = TcpStream::connect(addr).expect("connect");
+    let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("set read timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.shutdown(Shutdown::Write).expect("shutdown write");
+        .expect("");
+    stream.write_all(request.as_bytes()).expect("");
+    stream.shutdown(Shutdown::Write).expect("");
 
     let mut out = Vec::new();
     match read_chunk_size {
         None => {
-            stream.read_to_end(&mut out).expect("read response");
+            stream.read_to_end(&mut out).expect("");
         }
         Some(size) => {
             let mut buf = vec![0u8; size];
@@ -83,7 +83,7 @@ pub fn request_raw(
                             thread::sleep(delay);
                         }
                     }
-                    Err(err) => panic!("read error: {err}"),
+                    Err(err) => panic!("{err}"),
                 }
             }
         }
@@ -100,13 +100,13 @@ pub fn request_collect(
 ) -> (u16, String) {
     let raw = request_raw(addr, method, path, extra_headers, body, None, None);
     let response = String::from_utf8_lossy(&raw).into_owned();
-    let (head, body) = response.split_once("\r\n\r\n").expect("http framing");
+    let (head, body) = response.split_once("\r\n\r\n").expect("");
     let status: u16 = head
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
-        .expect("parse status");
+        .expect("");
     (status, body.to_string())
 }
 
@@ -126,10 +126,7 @@ pub fn post_cancel(addr: SocketAddr, body: &str, extra_headers: &[(&str, &str)])
 
 pub fn split_head_body(raw: &[u8]) -> (String, Vec<u8>) {
     let sep = b"\r\n\r\n";
-    let pos = raw
-        .windows(sep.len())
-        .position(|w| w == sep)
-        .expect("http header/body separator");
+    let pos = raw.windows(sep.len()).position(|w| w == sep).expect("");
     let head = String::from_utf8_lossy(&raw[..pos]).into_owned();
     let body = raw[pos + sep.len()..].to_vec();
     (head, body)
@@ -140,13 +137,9 @@ pub fn dechunk_with_count(body: &[u8]) -> (Vec<u8>, usize) {
     let mut chunks = 0usize;
     let mut i = 0usize;
     loop {
-        let line_end = body[i..]
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .expect("chunk size line")
-            + i;
+        let line_end = body[i..].windows(2).position(|w| w == b"\r\n").expect("") + i;
         let size_str = String::from_utf8_lossy(&body[i..line_end]);
-        let size = usize::from_str_radix(size_str.trim(), 16).expect("hex chunk size");
+        let size = usize::from_str_radix(size_str.trim(), 16).expect("");
         i = line_end + 2;
         if size == 0 {
             break;
@@ -161,7 +154,7 @@ pub fn dechunk_with_count(body: &[u8]) -> (Vec<u8>, usize) {
 pub fn stream_lines_with_count(raw: &[u8]) -> (String, Vec<String>, usize) {
     let (head, body) = split_head_body(raw);
     let (payload, chunks) = dechunk_with_count(&body);
-    let text = String::from_utf8(payload).expect("utf8 ndjson");
+    let text = String::from_utf8(payload).expect("");
     let lines = text
         .split('\n')
         .map(str::trim)
@@ -180,20 +173,20 @@ pub fn cursor_token(lines: &[String]) -> String {
     let frame = lines
         .iter()
         .find(|l| l.starts_with("{\"cursor\":"))
-        .expect("a cursor control frame must be present");
+        .expect("");
     let needle = "\"token\":\"";
-    let start = frame.find(needle).expect("cursor frame carries a token") + needle.len();
+    let start = frame.find(needle).expect("") + needle.len();
     let rest = &frame[start..];
-    let end = rest.find('"').expect("token string terminator");
+    let end = rest.find('"').expect("");
     rest[..end].to_string()
 }
 
 pub fn seed_users(addr: SocketAddr) {
     let (s, b) = post_query(addr, "CREATE TABLE users (id INT, name TEXT)");
-    assert_eq!(s, 200, "create table: {b}");
+    assert_eq!(s, 200);
     let (s, b) = post_query(
         addr,
         "INSERT INTO users (id, name) VALUES (1, 'alice'), (2, 'bob')",
     );
-    assert_eq!(s, 200, "insert: {b}");
+    assert_eq!(s, 200);
 }

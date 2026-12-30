@@ -4390,7 +4390,7 @@ mod tests {
     use crate::RedDBRuntime;
 
     fn boot() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("runtime boots")
+        RedDBRuntime::in_memory().expect("")
     }
 
     fn push(rt: &RedDBRuntime, queue: &str, payload: &str) {
@@ -4414,7 +4414,7 @@ mod tests {
         .iter()
         .map(|row| {
             let Some(Value::Text(id)) = row.get("message_id") else {
-                panic!("message id")
+                panic!()
             };
             format!("'{id}'")
         })
@@ -4424,10 +4424,10 @@ mod tests {
     #[cfg(unix)]
     fn committed_queue_batches(path: &std::path::Path) -> usize {
         crate::storage::wal::WalReader::open(reddb_file::unified_wal_path(path))
-            .expect("WAL")
+            .expect("")
             .iter()
             .collect::<std::io::Result<Vec<_>>>()
-            .expect("records")
+            .expect("")
             .into_iter()
             .filter(|(_, record)| {
                 matches!(record, crate::storage::wal::WalRecord::TxCommitBatch { .. })
@@ -4441,7 +4441,7 @@ mod tests {
         const CONSUMERS: usize = 8;
         const PER_CONSUMER: usize = 4;
         for bounded in [false, true] {
-            let directory = tempfile::tempdir().expect("directory");
+            let directory = tempfile::tempdir().expect("");
             let path = directory.path().join("concurrent.rdb");
             let options = || {
                 RedDBOptions::persistent(&path)
@@ -4451,13 +4451,13 @@ mod tests {
                     .with_group_commit_window_ms(20)
                     .with_group_commit_max_statements(CONSUMERS)
             };
-            let runtime = RedDBRuntime::with_options(options()).expect("runtime");
+            let runtime = RedDBRuntime::with_options(options()).expect("");
             runtime.exec("CREATE QUEUE competing");
             runtime.exec("QUEUE GROUP CREATE competing workers");
             for message in 0..CONSUMERS * PER_CONSUMER {
                 push(&runtime, "competing", &format!("message-{message}"));
             }
-            runtime.checkpoint().expect("cold source rows");
+            runtime.checkpoint().expect("");
             let before_delivery = bounded.then(|| committed_queue_batches(&path));
             let start = Arc::new(std::sync::Barrier::new(CONSUMERS));
             let deliveries = std::thread::scope(|scope| {
@@ -4477,7 +4477,7 @@ mod tests {
                             assert_eq!(result.result.records.len(), PER_CONSUMER);
                             result.result.records.into_iter().map(|row| {
                                 let Some(Value::Text(id)) = row.get("message_id") else {
-                                    panic!("message id")
+                                    panic!()
                                 };
                                 id.to_string()
                             }).collect::<Vec<_>>()
@@ -4486,21 +4486,14 @@ mod tests {
                     .collect();
                 readers
                     .into_iter()
-                    .map(|reader| reader.join().expect("reader"))
+                    .map(|reader| reader.join().expect(""))
                     .collect::<Vec<_>>()
             });
             let unique: std::collections::HashSet<_> = deliveries.iter().flatten().collect();
-            assert_eq!(
-                unique.len(),
-                CONSUMERS * PER_CONSUMER,
-                "exclusive ownership"
-            );
+            assert_eq!(unique.len(), CONSUMERS * PER_CONSUMER);
             if let Some(before) = before_delivery {
                 let delivery_batches = committed_queue_batches(&path) - before;
-                assert!(
-                    delivery_batches > 0 && delivery_batches < CONSUMERS,
-                    "concurrent READs must share durable publications: {delivery_batches}"
-                );
+                assert!(delivery_batches > 0 && delivery_batches < CONSUMERS);
             }
             assert!(batch_ids(&runtime, "competing", "workers", 1).is_empty());
             let start = Arc::new(std::sync::Barrier::new(CONSUMERS + 1));
@@ -4531,21 +4524,18 @@ mod tests {
                     .collect();
                 let successes: Vec<_> = writers
                     .into_iter()
-                    .map(|writer| writer.join().expect("writer"))
+                    .map(|writer| writer.join().expect(""))
                     .collect();
-                assert_ne!(successes[0], successes[CONSUMERS], "one ACK wins");
+                assert_ne!(successes[0], successes[CONSUMERS]);
                 assert!(successes[1..CONSUMERS].iter().all(|success| *success));
             });
             if let Some(before) = before_ack {
                 let ack_batches = committed_queue_batches(&path) - before;
-                assert!(
-                    ack_batches > 0 && ack_batches < CONSUMERS,
-                    "concurrent ACKs must share durable publications: {ack_batches}"
-                );
+                assert!(ack_batches > 0 && ack_batches < CONSUMERS);
             }
             drop(runtime);
             for _ in 0..3 {
-                let runtime = RedDBRuntime::with_options(options()).expect("cold boot");
+                let runtime = RedDBRuntime::with_options(options()).expect("");
                 assert!(
                     batch_ids(&runtime, "competing", "workers", CONSUMERS * PER_CONSUMER)
                         .is_empty()
@@ -4560,7 +4550,7 @@ mod tests {
                     .result
                     .records
                     .is_empty());
-                runtime.checkpoint().expect("checkpoint");
+                runtime.checkpoint().expect("");
             }
         }
     }
@@ -4665,7 +4655,7 @@ mod tests {
             crate::api::DurabilityMode::WalDurableGrouped,
         ] {
             for count in [3usize, 257] {
-                let directory = tempfile::tempdir().expect("directory");
+                let directory = tempfile::tempdir().expect("");
                 let path = directory.path().join("data.rdb");
                 let rt = RedDBRuntime::with_options(
                     crate::RedDBOptions::persistent(&path)
@@ -4673,19 +4663,19 @@ mod tests {
                         .with_bounded_disk_residency(true)
                         .with_durability_mode(mode),
                 )
-                .expect("runtime");
+                .expect("");
                 rt.exec("CREATE QUEUE batches");
                 rt.exec("QUEUE GROUP CREATE batches workers");
                 for _ in 0..count {
                     push(&rt, "batches", "payload");
                 }
-                rt.checkpoint().expect("base checkpoint");
+                rt.checkpoint().expect("");
                 let batches = || {
                     crate::storage::wal::WalReader::open(reddb_file::unified_wal_path(&path))
-                        .expect("WAL")
+                        .expect("")
                         .iter()
                         .collect::<std::io::Result<Vec<_>>>()
-                        .expect("records")
+                        .expect("")
                         .into_iter()
                         .filter(|(_, record)| {
                             matches!(record, crate::storage::wal::WalRecord::TxCommitBatch { .. })
@@ -4696,11 +4686,7 @@ mod tests {
                 let result = rt.exec(&format!(
                     "QUEUE READ batches GROUP workers CONSUMER c COUNT {count}"
                 ));
-                assert_eq!(
-                    batches() - before,
-                    count.div_ceil(256),
-                    "bounded reservation and attempt batches"
-                );
+                assert_eq!(batches() - before, count.div_ceil(256));
                 assert_eq!(result.result.records.len(), count);
                 let before = batches();
                 for chunk in result.result.records.chunks(256) {
@@ -4708,7 +4694,7 @@ mod tests {
                         .iter()
                         .map(|row| {
                             let Some(Value::Text(id)) = row.get("message_id") else {
-                                panic!("message id")
+                                panic!()
                             };
                             format!("'{id}'")
                         })
@@ -4716,11 +4702,7 @@ mod tests {
                         .join(",");
                     rt.exec(&format!("QUEUE ACK batches BATCH GROUP workers ({ids})"));
                 }
-                assert_eq!(
-                    batches() - before,
-                    count.div_ceil(256),
-                    "bounded message and metadata retirement batches"
-                );
+                assert_eq!(batches() - before, count.div_ceil(256));
             }
         }
     }
@@ -4762,7 +4744,7 @@ mod tests {
                 Instant::now() + Duration::from_secs(60),
                 true,
             )
-            .expect("reserve");
+            .expect("");
         assert_eq!(attempts, 1);
         store
             .test_fail_deferred_wal_append
@@ -4774,7 +4756,7 @@ mod tests {
             Some(delivery.clone())
         );
         assert_eq!(ps.read_attempts("publication_queue", message, "workers"), 1);
-        ps.ack_pending(&txn, &delivery).expect("retry ACK");
+        ps.ack_pending(&txn, &delivery).expect("");
         assert!(ps.read_message("publication_queue", message).is_none());
         assert!(ps
             .find_pending_by_key("publication_queue", message, "workers")
@@ -4787,7 +4769,7 @@ mod tests {
             RedDBOptions::in_memory()
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
-        .expect("primary");
+        .expect("");
         let ps = PrimaryQueueStore::new(rt.clone());
         rt.db()
             .store()
@@ -4804,7 +4786,7 @@ mod tests {
             ps.emit_meta_cdc(&changes),
             Err(QueueStoreError::NotRecorded)
         ));
-        ps.emit_meta_cdc(&changes).expect("the record is stored");
+        ps.emit_meta_cdc(&changes).expect("");
     }
 
     #[test]
@@ -4828,26 +4810,18 @@ mod tests {
         );
         let ps = PrimaryQueueStore::new(rt.clone());
         let txn = ps.new_txn();
-        let first = jobs
-            .group_read(&txn, "jobs", "workers", "c", 1)
-            .expect("the only attempt of the first message");
-        ps.release_pending(&txn, &first[0].delivery_id)
-            .expect("back in the queue");
-        let second = jobs
-            .group_read(&txn, "jobs", "workers", "c", 2)
-            .expect("the dead letter queue is full, the second message is not affected");
+        let first = jobs.group_read(&txn, "jobs", "workers", "c", 1).expect("");
+        ps.release_pending(&txn, &first[0].delivery_id).expect("");
+        let second = jobs.group_read(&txn, "jobs", "workers", "c", 2).expect("");
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].payload, Value::text("new"));
         ps.release_pending(
             &txn,
             &ps.find_pending_by_key("jobs", first[0].message_id, "workers")
-                .expect("still in the queue"),
+                .expect(""),
         )
-        .expect("back in the queue");
-        assert!(
-            jobs.group_read(&txn, "jobs", "workers", "c", 2).is_err(),
-            "with nothing to hand over, the reader learns why"
-        );
+        .expect("");
+        assert!(jobs.group_read(&txn, "jobs", "workers", "c", 2).is_err());
     }
 
     #[test]
@@ -4891,7 +4865,7 @@ mod tests {
                 Instant::now() + Duration::from_secs(60),
                 true,
             )
-            .expect("reserve")
+            .expect("")
             .into_iter()
             .map(|(delivery, attempts)| {
                 assert_eq!(attempts, 1);
@@ -4910,7 +4884,7 @@ mod tests {
             );
             assert_eq!(ps.read_attempts("batch_failure", message, "workers"), 1);
         }
-        ps.ack_many(&txn, &deliveries, false).expect("retry ack");
+        ps.ack_many(&txn, &deliveries, false).expect("");
         assert!(list_message_ids(&ps, "batch_failure").is_empty());
     }
 
@@ -4938,14 +4912,14 @@ mod tests {
                             acked: id == 64,
                         })),
                     ))
-                    .expect("queue message");
+                    .expect("");
             }
             let adapter = PrimaryQueueStore::new(runtime);
             let ((left, right, next), allocations) = measure_allocations(|| {
                 (
                     adapter.available_messages("projection", QueueSide::Left),
                     adapter.available_messages("projection", QueueSide::Right),
-                    adapter.next_position("projection").expect("position"),
+                    adapter.next_position("projection").expect(""),
                 )
             });
             let expected: Vec<_> = (1..=128).filter(|id| *id != 64).collect();
@@ -4956,10 +4930,7 @@ mod tests {
         };
         let empty = observe(0);
         let large = observe(32 * 1024);
-        assert!(
-            large.allocated_bytes <= empty.allocated_bytes + 64 * 1024,
-            "queue selection copied payloads: {empty:?} -> {large:?}"
-        );
+        assert!(large.allocated_bytes <= empty.allocated_bytes + 64 * 1024);
         eprintln!(
             "queue selection allocated bytes, empty/32 KiB payload: {} / {}",
             empty.allocated_bytes, large.allocated_bytes
@@ -4979,11 +4950,7 @@ mod tests {
 
         let msgs = ps.list_queue_messages("qcfg");
         assert_eq!(msgs.len(), 1);
-        assert_eq!(
-            ps.read_max_attempts("qcfg", msgs[0].id.raw()),
-            7,
-            "per-message max_attempts must match the descriptor's value",
-        );
+        assert_eq!(ps.read_max_attempts("qcfg", msgs[0].id.raw()), 7);
     }
 
     #[test]
@@ -5005,17 +4972,13 @@ mod tests {
                 format!("QUEUE ACK hot_queue GROUP workers {}", ids[0])
             };
             rt.exec(&sql);
-            assert_eq!(
-                crate::catalog::take_observed_entities_for_test(),
-                0,
-                "delivery/ACK must not inspect unrelated collection payloads"
-            );
+            assert_eq!(crate::catalog::take_observed_entities_for_test(), 0);
         }
     }
 
     #[test]
     fn queue_lifecycle_policy_tracks_alter_and_cold_boot() {
-        let directory = tempfile::tempdir().expect("fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("data.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
@@ -5023,7 +4986,7 @@ mod tests {
             let rt = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
                 RedDBRuntime::with_options(options.clone())
             })
-            .expect("runtime");
+            .expect("");
             if boot_index == 0 {
                 rt.exec("CREATE QUEUE policies FANOUT LOCK_DEADLINE_MS 4000 WITH DLQ failures");
             }
@@ -5058,7 +5021,7 @@ mod tests {
                 assert_eq!(updated.lock_duration, Duration::from_millis(9000));
                 assert_eq!(updated.dlq_target.as_deref(), Some("other_failures"));
             }
-            rt.checkpoint().expect("checkpoint policy");
+            rt.checkpoint().expect("");
         }
     }
 
@@ -5091,24 +5054,22 @@ mod tests {
 
         let first = lc
             .deliver(&QueueTxn::new(), "qround", "workers", 1)
-            .expect("deliver");
+            .expect("");
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].payload, Value::text("alpha"));
         assert!(!first[0].delivery_id.is_empty());
         let second = lc
             .deliver(&QueueTxn::new(), "qround", "workers", 1)
-            .expect("deliver-2");
+            .expect("");
         assert_eq!(second.len(), 1);
         assert_ne!(second[0].delivery_id, first[0].delivery_id);
         assert_eq!(second[0].payload, Value::text("beta"));
 
-        lc.ack(&QueueTxn::new(), &first[0].delivery_id)
-            .expect("ack");
+        lc.ack(&QueueTxn::new(), &first[0].delivery_id).expect("");
         let remaining = list_message_ids(&lc.store_ref(), "qround");
         assert_eq!(remaining.len(), 1);
 
-        lc.ack(&QueueTxn::new(), &second[0].delivery_id)
-            .expect("ack-2");
+        lc.ack(&QueueTxn::new(), &second[0].delivery_id).expect("");
         assert!(list_message_ids(&lc.store_ref(), "qround").is_empty());
     }
 
@@ -5123,16 +5084,14 @@ mod tests {
         let lc = QueueLifecycle::new(ps, cfg);
         let a = lc
             .deliver(&QueueTxn::new(), "qdlq", "workers", 1)
-            .expect("deliver-a");
+            .expect("");
         assert_eq!(a[0].payload, Value::text("payload"));
-        lc.nack(&QueueTxn::new(), &a[0].delivery_id)
-            .expect("nack-a");
+        lc.nack(&QueueTxn::new(), &a[0].delivery_id).expect("");
         let b = lc
             .deliver(&QueueTxn::new(), "qdlq", "workers", 1)
-            .expect("deliver-b");
-        assert_eq!(b[0].payload, Value::text("payload"), "redelivered original");
-        lc.nack(&QueueTxn::new(), &b[0].delivery_id)
-            .expect("nack-b");
+            .expect("");
+        assert_eq!(b[0].payload, Value::text("payload"));
+        lc.nack(&QueueTxn::new(), &b[0].delivery_id).expect("");
 
         assert_eq!(
             lc.recorded_outcomes(),
@@ -5169,16 +5128,13 @@ mod tests {
         let t = QueueTxn::new();
         let id = ps
             .mark_pending(&t, "qpersist", mid, "g", "c", deadline)
-            .expect("mark");
+            .expect("");
         assert!(!id.is_empty());
         assert!(id.chars().all(|c| matches!(c, 'a'..='z' | '2'..='7')));
-        let observed = ps.read_lock_deadline(&id).expect("deadline");
+        let observed = ps.read_lock_deadline(&id).expect("");
         let now = Instant::now();
-        assert!(observed >= now, "deadline must be in the future");
-        assert!(
-            observed - now <= Duration::from_millis(2500),
-            "deadline should be within original window"
-        );
+        assert!(observed >= now);
+        assert!(observed - now <= Duration::from_millis(2500));
         let id2 = ps
             .mark_pending(
                 &t,
@@ -5188,7 +5144,7 @@ mod tests {
                 "c",
                 deadline + Duration::from_millis(500),
             )
-            .expect("mark-2");
+            .expect("");
         assert_eq!(id, id2);
     }
 
@@ -5212,15 +5168,15 @@ mod tests {
 
     #[test]
     fn cold_reopen_uses_persisted_queue_indices_without_changing_ack_retry() {
-        let directory = tempfile::tempdir().expect("queue index fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("queues.rdb");
         let options = RedDBOptions::persistent(path.clone())
             .with_memory_budget(64 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
+            .expect("");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
         runtime.exec("CREATE QUEUE indexed_queue MAX_ATTEMPTS 7");
         push(&runtime, "indexed_queue", "first");
         push(&runtime, "indexed_queue", "second");
@@ -5236,30 +5192,30 @@ mod tests {
                 "worker-1",
                 Instant::now() + Duration::from_secs(30),
             )
-            .expect("pending");
+            .expect("");
         assert_eq!(
             seed.bump_attempt(&transaction, &delivery_id)
-                .expect("attempt")
+                .expect("")
                 .attempts,
             1
         );
         assert!(runtime.result_cache_snapshot().0.is_some());
-        runtime.flush().expect("queue checkpoint");
+        runtime.flush().expect("");
         drop(seed);
         drop(runtime);
 
         let reopened = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options.clone())
         })
-        .expect("cold runtime");
+        .expect("");
         assert!(
             crate::runtime::queue_storage_index::ordered_messages(&reopened, "indexed_queue")
-                .expect("position index")
+                .expect("")
                 .is_some()
         );
         assert!(
             crate::runtime::queue_storage_index::delivery_rows(&reopened, &delivery_id)
-                .expect("delivery index")
+                .expect("")
                 .is_some()
         );
         let store = PrimaryQueueStore::new(reopened);
@@ -5268,33 +5224,28 @@ mod tests {
             Some(Value::text("first"))
         );
         assert_eq!(store.read_max_attempts("indexed_queue", message_id), 7);
-        let restored = store
-            .read_pending_attempt(&delivery_id)
-            .expect("pending after reopen");
+        let restored = store.read_pending_attempt(&delivery_id).expect("");
         assert_eq!(restored.message_id, message_id);
         assert_eq!(restored.attempts, 1);
-        store
-            .ack_pending(&QueueTxn::new(), &delivery_id)
-            .expect("ack after reopen");
+        store.ack_pending(&QueueTxn::new(), &delivery_id).expect("");
         assert_eq!(
             store
                 .available_messages("indexed_queue", QueueSide::Left)
                 .len(),
             1
         );
-        store.runtime.flush().expect("ack checkpoint");
+        store.runtime.flush().expect("");
         assert!(
             store
                 .runtime
                 .db()
                 .store()
                 .pager()
-                .expect("paged queue store")
+                .expect("")
                 .header()
-                .expect("queue file header")
+                .expect("")
                 .version
-                >= reddb_file::file_format::PAGE_RESULT_CACHE_DISK_FILE_VERSION,
-            "disk-resident checkpoint must promote the cache-aware file format"
+                >= reddb_file::file_format::PAGE_RESULT_CACHE_DISK_FILE_VERSION
         );
         drop(store);
 
@@ -5305,46 +5256,37 @@ mod tests {
             let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
                 RedDBRuntime::with_options(options.clone())
             })
-            .expect("repeat cold runtime");
+            .expect("");
             assert!(crate::runtime::queue_storage_index::ordered_messages(
                 &runtime,
                 "indexed_queue"
             )
-            .expect("published queue position index")
+            .expect("")
             .is_some());
-            runtime.flush().expect("repeat cold checkpoint");
+            runtime.flush().expect("");
             let roots = crate::runtime::queue_storage_index::published_roots(
                 runtime.db().store().as_ref(),
                 "indexed_queue",
             )
-            .expect("all queue index roots published");
+            .expect("");
             match &published_roots {
-                Some(expected) => assert_eq!(
-                    &roots, expected,
-                    "unchanged queue cold boot replaced a published index root at boot {boot}"
-                ),
+                Some(expected) => assert_eq!(&roots, expected),
                 None => published_roots = Some(roots),
             }
             let pages = runtime
                 .db()
                 .store()
                 .pager()
-                .expect("paged queue store")
+                .expect("")
                 .page_count()
-                .expect("queue page count");
-            let bytes = std::fs::metadata(&path).expect("queue database file").len();
+                .expect("");
+            let bytes = std::fs::metadata(&path).expect("").len();
             if boot == 1 {
                 warmed_pages = pages;
                 warmed_bytes = bytes;
             } else if boot > 1 {
-                assert!(
-                    pages <= warmed_pages + 32,
-                    "unchanged queue cold boot grew from {warmed_pages} to {pages} pages at boot {boot}"
-                );
-                assert!(
-                    bytes <= warmed_bytes + 32 * crate::storage::engine::PAGE_SIZE as u64,
-                    "unchanged queue cold boot grew from {warmed_bytes} to {bytes} bytes at boot {boot}"
-                );
+                assert!(pages <= warmed_pages + 32);
+                assert!(bytes <= warmed_bytes + 32 * crate::storage::engine::PAGE_SIZE as u64);
             }
             drop(runtime);
         }
@@ -5373,7 +5315,7 @@ mod tests {
         let mid = msgs[0].id.raw();
         let delivery_id = ps
             .find_pending_by_key("qlegacy", mid, WORK_DEFAULT_GROUP)
-            .expect("legacy-reserved message must resolve through the lifecycle adapter");
+            .expect("");
         assert!(!delivery_id.is_empty());
         assert_eq!(
             ps.find_pending_by_key("qlegacy", mid, WORK_DEFAULT_GROUP)
@@ -5381,12 +5323,8 @@ mod tests {
             Some(delivery_id.as_str()),
         );
         let t = QueueTxn::new();
-        ps.ack_pending(&t, &delivery_id)
-            .expect("ack legacy-reserved message via lifecycle adapter");
-        assert!(
-            ps.list_queue_messages("qlegacy").is_empty(),
-            "message must be gone after lifecycle ack",
-        );
+        ps.ack_pending(&t, &delivery_id).expect("");
+        assert!(ps.list_queue_messages("qlegacy").is_empty());
     }
 
     #[test]
@@ -5398,24 +5336,13 @@ mod tests {
 
         let ps = PrimaryQueueStore::new(rt);
         let mid = ps.list_queue_messages("qcount")[0].id.raw();
-        assert!(
-            ps.available_messages("qcount", QueueSide::Left).is_empty(),
-            "legacy-pending message must not appear available to the lifecycle adapter",
-        );
+        assert!(ps.available_messages("qcount", QueueSide::Left).is_empty());
         let _ = ps
             .find_pending_by_key("qcount", mid, WORK_DEFAULT_GROUP)
-            .expect("resolve");
-        assert_eq!(
-            ps.read_attempts("qcount", mid, WORK_DEFAULT_GROUP),
-            1,
-            "lifecycle attempts must match the legacy delivery_count",
-        );
+            .expect("");
+        assert_eq!(ps.read_attempts("qcount", mid, WORK_DEFAULT_GROUP), 1);
         let pending = ps.pending_message_ids("qcount", None);
-        assert_eq!(
-            pending.iter().filter(|&&m| m == mid).count(),
-            1,
-            "message must be pending in exactly one representation",
-        );
+        assert_eq!(pending.iter().filter(|&&m| m == mid).count(), 1);
     }
 
     #[test]
@@ -5436,18 +5363,14 @@ mod tests {
                 "c",
                 Instant::now() + Duration::from_secs(30),
             )
-            .expect("reserve");
+            .expect("");
 
         rt.exec("BEGIN");
-        ps.ack_pending(&txn, &did).expect("ack inside txn");
+        ps.ack_pending(&txn, &did).expect("");
         rt.exec("ROLLBACK");
 
         let read = rt.exec("QUEUE READ qrollback CONSUMER c COUNT 5");
-        assert_eq!(
-            read.result.len(),
-            1,
-            "rolled-back lifecycle ack must leave the message visible again",
-        );
+        assert_eq!(read.result.len(), 1);
     }
 
     #[test]
@@ -5468,18 +5391,14 @@ mod tests {
                 "c",
                 Instant::now() + Duration::from_secs(30),
             )
-            .expect("reserve");
+            .expect("");
 
         rt.exec("BEGIN");
-        ps.ack_pending(&txn, &did).expect("ack inside txn");
+        ps.ack_pending(&txn, &did).expect("");
         rt.exec("COMMIT");
 
         let read = rt.exec("QUEUE READ qcommit CONSUMER c COUNT 5");
-        assert!(
-            read.result.is_empty(),
-            "committed lifecycle ack must remove the message \
-             (parity with delete_message_with_state)",
-        );
+        assert!(read.result.is_empty());
         assert_eq!(
             txn.recorded_tombstones(),
             vec![crate::storage::queue::lifecycle::TombstoneRecord {
@@ -5499,22 +5418,18 @@ mod tests {
         let cfg = ps.lifecycle_config("qfan");
         assert_eq!(cfg.mode, QueueMode::Fanout);
         let lc = QueueLifecycle::new(ps, cfg);
-        let a = lc
-            .deliver(&QueueTxn::new(), "qfan", "subs.a", 1)
-            .expect("deliver-a");
-        let b = lc
-            .deliver(&QueueTxn::new(), "qfan", "subs.b", 1)
-            .expect("deliver-b");
+        let a = lc.deliver(&QueueTxn::new(), "qfan", "subs.a", 1).expect("");
+        let b = lc.deliver(&QueueTxn::new(), "qfan", "subs.b", 1).expect("");
         assert_eq!(a[0].payload, Value::text("shared"));
         assert_eq!(b[0].payload, Value::text("shared"));
         assert_ne!(a[0].delivery_id, b[0].delivery_id);
 
-        lc.ack(&QueueTxn::new(), &a[0].delivery_id).expect("ack-a");
+        lc.ack(&QueueTxn::new(), &a[0].delivery_id).expect("");
         assert!(lc
             .deliver(&QueueTxn::new(), "qfan", "subs.a", 1)
             .unwrap()
             .is_empty());
-        lc.ack(&QueueTxn::new(), &b[0].delivery_id).expect("ack-b");
+        lc.ack(&QueueTxn::new(), &b[0].delivery_id).expect("");
     }
 
     #[test]
@@ -5540,11 +5455,9 @@ mod tests {
             assert_eq!(rec.get("delivery_count"), Some(&Value::UnsignedInteger(1)));
         }
         let ps = PrimaryQueueStore::new(rt.clone());
-        assert!(
-            ps.subject_rows(KIND_ATTEMPTS_LC, "qbatch", None, None)
-                .is_empty(),
-            "first delivery should embed attempts on queue_pending_lc without extra queue_attempts_lc rows"
-        );
+        assert!(ps
+            .subject_rows(KIND_ATTEMPTS_LC, "qbatch", None, None)
+            .is_empty());
         assert_eq!(
             ps.subject_rows(KIND_PENDING_LC, "qbatch", None, None).len(),
             32
@@ -5556,7 +5469,7 @@ mod tests {
             .iter()
             .map(|r| match r.get("message_id") {
                 Some(Value::Text(s)) => format!("'{s}'"),
-                other => panic!("unexpected message_id: {other:?}"),
+                other => panic!("{other:?}"),
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -5574,10 +5487,10 @@ mod tests {
 
     #[test]
     fn merged_attempts_persist_across_reopen_and_nack_reaches_dlq() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("queue_attempts_reopen.rdb");
         let options = RedDBOptions::persistent(path.clone());
-        let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+        let rt = RedDBRuntime::with_options(options.clone()).expect("");
         rt.exec("CREATE QUEUE qretry MAX_ATTEMPTS 2 WITH DLQ qretry_dlq");
         rt.exec("QUEUE GROUP CREATE qretry workers");
         rt.exec("QUEUE PUSH qretry 'job-1'");
@@ -5590,21 +5503,18 @@ mod tests {
         );
         let did1 = match first.result.records[0].get("delivery_id") {
             Some(Value::Text(s)) => s.to_string(),
-            other => panic!("expected delivery_id, got {other:?}"),
+            other => panic!("{other:?}"),
         };
         let mid = match first.result.records[0].get("message_id") {
             Some(Value::Text(s)) => s.trim_start_matches('e').parse::<u64>().unwrap(),
-            other => panic!("expected message_id, got {other:?}"),
+            other => panic!("{other:?}"),
         };
-        rt.flush().expect("flush");
+        rt.flush().expect("");
         drop(rt);
-        let rt2 = RedDBRuntime::with_options(options).expect("reopen");
+        let rt2 = RedDBRuntime::with_options(options).expect("");
         let ps2 = PrimaryQueueStore::new(rt2.clone());
         assert_eq!(ps2.read_attempts("qretry", mid, "workers"), 1);
-        assert_eq!(
-            ps2.read_pending_attempt(&did1).expect("pending").attempts,
-            1
-        );
+        assert_eq!(ps2.read_pending_attempt(&did1).expect("").attempts, 1);
         rt2.exec(&format!("QUEUE NACK qretry WITH delivery_id = '{did1}'"));
         let second = rt2.exec("QUEUE READ qretry GROUP workers CONSUMER c0 COUNT 1");
         assert_eq!(second.result.records.len(), 1);
@@ -5614,7 +5524,7 @@ mod tests {
         );
         let did2 = match second.result.records[0].get("delivery_id") {
             Some(Value::Text(s)) => s.to_string(),
-            other => panic!("expected delivery_id, got {other:?}"),
+            other => panic!("{other:?}"),
         };
         rt2.exec(&format!("QUEUE NACK qretry WITH delivery_id = '{did2}'"));
         let dlq = rt2.exec("QUEUE POP qretry_dlq COUNT 5");
@@ -5644,8 +5554,7 @@ mod tests {
         assert_eq!(r2.result.records.len(), 1);
         assert_eq!(
             r2.result.records[0].get("delivery_count"),
-            Some(&Value::UnsignedInteger(2)),
-            "reclaimed expired first delivery must advance delivery_count to 2"
+            Some(&Value::UnsignedInteger(2))
         );
     }
 
@@ -5738,7 +5647,7 @@ mod tests {
                         .iter()
                         .map(|r| match r.get("message_id") {
                             Some(Value::Text(s)) => format!("'{s}'"),
-                            other => panic!("unexpected id: {other:?}"),
+                            other => panic!("{other:?}"),
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
@@ -5756,16 +5665,16 @@ mod tests {
         }
 
         for h in p_handles {
-            h.join().expect("producer joined");
+            h.join().expect("");
         }
         prod_done.store(true, Ordering::Release);
         for h in c_handles {
-            h.join().expect("consumer joined");
+            h.join().expect("");
         }
 
         assert!(
             dups.lock().unwrap().is_empty(),
-            "duplicate deliveries detected: {:?}",
+            "{:?}",
             dups.lock().unwrap()
         );
         assert_eq!(seen.lock().unwrap().len(), total);
@@ -5794,7 +5703,7 @@ mod tests {
                 let read = "QUEUE READ jobs GROUP workers CONSUMER c COUNT 1";
                 let result = rt.exec(read);
                 let Some(Value::Text(id)) = result.result.records[0].get("delivery_id") else {
-                    panic!("missing handle")
+                    panic!()
                 };
                 let ps = PrimaryQueueStore::new(rt.clone());
                 if expire {
@@ -5821,7 +5730,7 @@ mod tests {
                 }
                 assert!(list_message_ids(&ps, "jobs").is_empty());
                 let ids = list_message_ids(&ps, "dead");
-                assert_eq!(ids.len(), 1, "{durability}, expire={expire}");
+                assert_eq!(ids.len(), 1);
                 assert_eq!(ps.read_max_attempts("dead", ids[0]), 7);
                 drop(ps);
                 let rt = if reopen {
@@ -5832,11 +5741,7 @@ mod tests {
                     rt
                 };
                 let promoted = rt.exec("QUEUE READ dead GROUP readers CONSUMER d COUNT 1");
-                assert_eq!(
-                    promoted.result.records.len(),
-                    1,
-                    "{durability}, expire={expire}"
-                );
+                assert_eq!(promoted.result.records.len(), 1);
                 assert_eq!(
                     promoted.result.records[0].get("payload"),
                     Some(&Value::text("poison"))
@@ -5866,7 +5771,7 @@ mod tests {
             for _ in 0..2 {
                 let result = rt.exec(read);
                 let Some(Value::Text(id)) = result.result.records[0].get("delivery_id") else {
-                    panic!("missing handle")
+                    panic!()
                 };
                 if durability == "VOLATILE" {
                     rt.queue_hot_index()
@@ -5904,7 +5809,7 @@ mod tests {
                     .iter()
                     .map(|row| {
                         let Some(Value::Text(id)) = row.get("delivery_id") else {
-                            panic!("delivery handle missing")
+                            panic!()
                         };
                         id.to_string()
                     })
@@ -5927,7 +5832,7 @@ mod tests {
                 assert!(!live.contains(id));
                 for verb in ["ACK", "NACK", "EXTEND"] {
                     let sql = format!("QUEUE {verb} jobs WITH delivery_id = '{id}'");
-                    assert!(rt.execute_query(&sql).is_err(), "{mode}: {sql}");
+                    assert!(rt.execute_query(&sql).is_err());
                 }
             }
             let batch = |second: &str| {
@@ -5952,10 +5857,10 @@ mod tests {
 
     #[test]
     fn volatile_lease_queue_writes_zero_pending_meta_and_survives_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("queue_volatile_crash.rdb");
         let options = RedDBOptions::persistent(path);
-        let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+        let rt = RedDBRuntime::with_options(options.clone()).expect("");
         rt.exec("CREATE QUEUE qvol LEASE_DURABILITY VOLATILE");
         rt.exec("QUEUE GROUP CREATE qvol workers");
 
@@ -5981,7 +5886,7 @@ mod tests {
             .iter()
             .map(|r| match r.get("message_id") {
                 Some(Value::Text(s)) => format!("'{s}'"),
-                other => panic!("unexpected id: {other:?}"),
+                other => panic!("{other:?}"),
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -5991,10 +5896,10 @@ mod tests {
         let pending_view = rt.exec("QUEUE PENDING qvol GROUP workers");
         assert_eq!(pending_view.result.records.len(), 10);
 
-        rt.flush().expect("flush");
+        rt.flush().expect("");
         drop(ps);
         drop(rt);
-        let rt2 = RedDBRuntime::with_options(options).expect("reopen");
+        let rt2 = RedDBRuntime::with_options(options).expect("");
         let recovered = rt2.exec("QUEUE READ qvol GROUP workers CONSUMER c1 COUNT 50");
         assert_eq!(recovered.result.records.len(), 25);
         let mut got: Vec<String> = recovered
@@ -6027,7 +5932,7 @@ mod tests {
         );
         let did1 = match r1.result.records[0].get("delivery_id") {
             Some(Value::Text(s)) => s.to_string(),
-            other => panic!("expected delivery_id: {other:?}"),
+            other => panic!("{other:?}"),
         };
         rt.exec(&format!(
             "QUEUE EXTEND qvol_dlq WITH delivery_id = '{did1}'"
@@ -6041,7 +5946,7 @@ mod tests {
         );
         let did2 = match r2.result.records[0].get("delivery_id") {
             Some(Value::Text(s)) => s.to_string(),
-            other => panic!("expected delivery_id: {other:?}"),
+            other => panic!("{other:?}"),
         };
         rt.exec(&format!("QUEUE NACK qvol_dlq WITH delivery_id = '{did2}'"));
         let dlq = rt.exec("QUEUE POP qvol_failed COUNT 5");
@@ -6114,7 +6019,7 @@ mod tests {
                         .iter()
                         .map(|r| match r.get("message_id") {
                             Some(Value::Text(s)) => format!("'{s}'"),
-                            other => panic!("unexpected id: {other:?}"),
+                            other => panic!("{other:?}"),
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
@@ -6132,11 +6037,11 @@ mod tests {
         }
 
         for h in p_handles {
-            h.join().expect("prod joined");
+            h.join().expect("");
         }
         prod_done.store(true, Ordering::Release);
         for h in c_handles {
-            h.join().expect("cons joined");
+            h.join().expect("");
         }
 
         assert!(dups.lock().unwrap().is_empty());
@@ -6174,18 +6079,16 @@ mod tests {
                 .iter()
                 .map(|r| match r.get("message_id") {
                     Some(Value::Text(s)) => format!("'{s}'"),
-                    other => panic!("unexpected id: {other:?}"),
+                    other => panic!("{other:?}"),
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
             rt.exec(&format!("QUEUE ACK ev_o1 BATCH GROUP analytics ({ids})"));
         }
         let ps = PrimaryQueueStore::new(rt.clone());
-        assert!(
-            ps.subject_rows(KIND_ACKED_LC, "ev_o1", Some("analytics"), None)
-                .is_empty(),
-            "contiguous fanout ACKs must not accumulate queue_acked_lc rows"
-        );
+        assert!(ps
+            .subject_rows(KIND_ACKED_LC, "ev_o1", Some("analytics"), None)
+            .is_empty());
         assert_eq!(
             ps.subject_rows(KIND_GROUP_OFFSET_LC, "ev_o1", Some("analytics"), None)
                 .len(),
@@ -6213,7 +6116,7 @@ mod tests {
             .iter()
             .map(|r| match r.get("delivery_id") {
                 Some(Value::Text(s)) => s.to_string(),
-                other => panic!("expected delivery_id: {other:?}"),
+                other => panic!("{other:?}"),
             })
             .collect();
         rt.exec(&format!(
@@ -6237,11 +6140,9 @@ mod tests {
             "QUEUE ACK ev_ooo WITH delivery_id = '{}'",
             dids[0]
         ));
-        assert!(
-            ps.subject_rows(KIND_ACKED_LC, "ev_ooo", Some("g1"), None)
-                .is_empty(),
-            "closing out-of-order gap must compact absorbed queue_acked_lc rows"
-        );
+        assert!(ps
+            .subject_rows(KIND_ACKED_LC, "ev_ooo", Some("g1"), None)
+            .is_empty());
         assert_eq!(
             ps.subject_rows(KIND_GROUP_OFFSET_LC, "ev_ooo", Some("g1"), None)
                 .len(),
@@ -6262,18 +6163,16 @@ mod tests {
 
     #[test]
     fn fanout_group_seek_earliest_latest_offset_position_and_cold_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("fanout_seek_reopen.rdb");
         let options = RedDBOptions::persistent(path);
-        let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+        let rt = RedDBRuntime::with_options(options.clone()).expect("");
 
         rt.exec("CREATE QUEUE work_only");
         rt.exec("QUEUE GROUP CREATE work_only wg");
-        assert!(
-            rt.execute_query("QUEUE GROUP SEEK work_only wg TO EARLIEST")
-                .is_err(),
-            "QUEUE GROUP SEEK must reject WORK queues"
-        );
+        assert!(rt
+            .execute_query("QUEUE GROUP SEEK work_only wg TO EARLIEST")
+            .is_err());
 
         rt.exec("CREATE QUEUE ev_seek FANOUT");
         rt.exec("QUEUE GROUP CREATE ev_seek g1");
@@ -6320,7 +6219,7 @@ mod tests {
         );
         let mid_pos = match seek_off.result.records[0].get("committed_position") {
             Some(Value::UnsignedInteger(p)) => *p,
-            other => panic!("expected committed_position: {other:?}"),
+            other => panic!("{other:?}"),
         };
 
         let r_mid = rt.exec("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 5");
@@ -6351,9 +6250,9 @@ mod tests {
             .collect::<Vec<_>>()
             .join(", ");
         rt.exec(&format!("QUEUE ACK ev_seek BATCH GROUP g1 ({mid_ids})"));
-        rt.flush().expect("flush");
+        rt.flush().expect("");
         drop(rt);
-        let rt2 = RedDBRuntime::with_options(options).expect("reopen");
+        let rt2 = RedDBRuntime::with_options(options).expect("");
 
         let g1_tail = rt2.exec("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 10");
         let g1_tail_payloads: Vec<_> = g1_tail
@@ -6420,9 +6319,9 @@ mod tests {
     #[test]
     fn failed_volatile_fanout_ack_preserves_live_handles_and_the_gap() {
         const Q: &str = "fanout_failure";
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(dir.path().join("fanout_failure.rdb"));
-        let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+        let rt = RedDBRuntime::with_options(options.clone()).expect("");
         rt.exec(
             "CREATE QUEUE fanout_failure FANOUT LEASE_DURABILITY VOLATILE LOCK_DEADLINE_MS 600000",
         );
@@ -6440,12 +6339,12 @@ mod tests {
                 .iter()
                 .map(|row| {
                     let Some(Value::Text(id)) = row.get("delivery_id") else {
-                        panic!("missing delivery id")
+                        panic!()
                     };
                     rt.queue_hot_index()
                         .volatile()
                         .fanout_resolve_delivery(Q, id.as_ref(), now_unix_ns())
-                        .expect("live delivery")
+                        .expect("")
                 })
                 .collect::<Vec<_>>()
         };
@@ -6453,8 +6352,8 @@ mod tests {
         let other = read("g2");
         for handles in [&first, &other] {
             ps.ack_volatile_fanout_delivery(Q, &handles[0].delivery_id)
-                .expect("commit first")
-                .expect("first lease");
+                .expect("")
+                .expect("");
         }
         rt.db()
             .store()
@@ -6474,7 +6373,7 @@ mod tests {
             for original in &handles[1..] {
                 let live = volatile
                     .fanout_resolve_delivery(Q, &original.delivery_id, now_unix_ns())
-                    .expect("original lease");
+                    .expect("");
                 assert_eq!(live.group, original.group);
                 assert_eq!(live.message_id, original.message_id);
                 assert_eq!(live.consumer, original.consumer);
@@ -6489,13 +6388,13 @@ mod tests {
         ));
         for lease in [&other[1], &first[2]] {
             ps.ack_volatile_fanout_delivery(Q, &lease.delivery_id)
-                .expect("independent ack")
-                .expect("original handle");
+                .expect("")
+                .expect("");
         }
         drop(ps);
-        rt.checkpoint().expect("checkpoint");
+        rt.checkpoint().expect("");
         drop(rt);
-        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        let reopened = RedDBRuntime::with_options(options).expect("");
         assert_eq!(
             batch_ids(&reopened, Q, "g1", 3),
             [format!("'{}'", first[1].message_id)]
@@ -6508,10 +6407,10 @@ mod tests {
 
     #[test]
     fn volatile_fanout_leases_zero_pending_meta_watermark_ack_and_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("fanout_volatile_reopen.rdb");
         let options = RedDBOptions::persistent(path);
-        let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+        let rt = RedDBRuntime::with_options(options.clone()).expect("");
 
         rt.exec(
             "CREATE QUEUE ev_vol FANOUT LEASE_DURABILITY VOLATILE MAX_ATTEMPTS 2 WITH DLQ ev_vol_dlq",
@@ -6535,7 +6434,7 @@ mod tests {
         assert_eq!(pend.result.records.len(), 15);
         let did0 = match r1.result.records[0].get("delivery_id") {
             Some(Value::Text(s)) => s.to_string(),
-            other => panic!("expected delivery_id: {other:?}"),
+            other => panic!("{other:?}"),
         };
         assert!(did0.starts_with("vf_"));
         rt.exec(&format!("QUEUE EXTEND ev_vol WITH delivery_id = '{did0}'"));
@@ -6574,10 +6473,10 @@ mod tests {
             dlq.result.records[0].get("payload"),
             Some(&Value::text("vf-00"))
         );
-        rt.flush().expect("flush");
+        rt.flush().expect("");
         drop(ps);
         drop(rt);
-        let rt2 = RedDBRuntime::with_options(options).expect("reopen");
+        let rt2 = RedDBRuntime::with_options(options).expect("");
 
         let g1_rec = rt2.exec("QUEUE READ ev_vol GROUP g1 CONSUMER c1 COUNT 30");
         assert_eq!(g1_rec.result.records.len(), 15);
@@ -6607,7 +6506,7 @@ mod tests {
                 .map(|record| {
                     let text = |name: &str| match record.get(name) {
                         Some(Value::Text(text)) => text.to_string(),
-                        other => panic!("unexpected {name}: {other:?}"),
+                        other => panic!("{name} {other:?}"),
                     };
                     (text("payload"), text("message_id"), text("delivery_id"))
                 })
@@ -6625,19 +6524,19 @@ mod tests {
                 push(&rt, "switched", payload);
             }
             let held = read("before");
-            assert_eq!(held.len(), 4, "{kind}");
+            assert_eq!(held.len(), 4);
             rt.exec("ALTER QUEUE switched SET LEASE_DURABILITY VOLATILE");
             rt.exec(&format!(
                 "QUEUE ACK switched WITH delivery_id = '{}'",
                 held[0].2
             ));
-            assert!(ack(&held[1].1), "{kind}: ACK by message");
-            assert!(!ack(&held[1].1), "{kind}: a second ACK is refused");
-            assert!(read("other").is_empty(), "{kind}: c and d are held");
+            assert!(ack(&held[1].1));
+            assert!(!ack(&held[1].1));
+            assert!(read("other").is_empty());
 
             push(&rt, "switched", "later");
             let later = read("other");
-            assert_eq!(later.len(), 1, "{kind}");
+            assert_eq!(later.len(), 1);
 
             std::thread::sleep(Duration::from_millis(1100));
             rt.exec(&format!(
@@ -6648,9 +6547,9 @@ mod tests {
             let back = read("after");
             let mut payloads: Vec<_> = back.iter().map(|m| m.0.as_str()).collect();
             payloads.sort_unstable();
-            assert_eq!(payloads, ["c", "d"], "{kind}: they come back once");
+            assert_eq!(payloads, ["c", "d"]);
             for message in back.iter().chain(&later) {
-                assert!(ack(&message.1), "{kind}: {}", message.0);
+                assert!(ack(&message.1));
             }
         }
     }
@@ -6688,18 +6587,17 @@ mod tests {
             assert!(
                 !hot.is_pending_seeded("first_read")
                     && !hot.is_ready_seeded(store.as_ref(), "first_read")
-                    && !hot.volatile().is_seeded(store.as_ref(), "first_read"),
-                "{kind} {durability}: the lists were loaded during a write"
+                    && !hot.volatile().is_seeded(store.as_ref(), "first_read")
             );
             push(&rt, "first_read", "during");
             drop(publication);
-            let mut seen = reader.join().expect("reader");
+            let mut seen = reader.join().expect("");
             seen += rt
                 .exec("QUEUE READ first_read GROUP g CONSUMER c COUNT 50")
                 .result
                 .records
                 .len();
-            assert_eq!(seen, 21, "{kind} {durability}");
+            assert_eq!(seen, 21);
         }
     }
 
@@ -6710,7 +6608,7 @@ mod tests {
         let mut wrong = Vec::new();
         for kind in ["WORK", "FANOUT"] {
             for durability in ["DURABLE", "VOLATILE"] {
-                let rt = RedDBRuntime::in_memory().expect("runtime");
+                let rt = RedDBRuntime::in_memory().expect("");
                 let run = |connection: u64, sql: &str| {
                     set_current_connection_id(connection);
                     let result = rt.execute_query(sql);
@@ -6748,7 +6646,7 @@ mod tests {
                 }
             }
         }
-        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert!(wrong.is_empty());
     }
 
     #[test]
@@ -6820,7 +6718,7 @@ mod tests {
                             .iter()
                             .map(|r| match r.get("message_id") {
                                 Some(Value::Text(s)) => format!("'{s}'"),
-                                other => panic!("unexpected id: {other:?}"),
+                                other => panic!("{other:?}"),
                             })
                             .collect::<Vec<_>>()
                             .join(", ");
@@ -6839,23 +6737,16 @@ mod tests {
         }
 
         for h in p_handles {
-            h.join().expect("prod joined");
+            h.join().expect("");
         }
         prod_done.store(true, Ordering::Release);
         for h in c_handles {
-            h.join().expect("cons joined");
+            h.join().expect("");
         }
 
         for (idx, grp) in groups.iter().enumerate() {
-            assert!(
-                group_dups[idx].lock().unwrap().is_empty(),
-                "group {grp} observed duplicate deliveries"
-            );
-            assert_eq!(
-                group_seen[idx].lock().unwrap().len(),
-                total,
-                "group {grp} missed messages"
-            );
+            assert!(group_dups[idx].lock().unwrap().is_empty());
+            assert_eq!(group_seen[idx].lock().unwrap().len(), total);
         }
         let ps = PrimaryQueueStore::new(rt.clone());
         assert!(ps
@@ -6867,12 +6758,11 @@ mod tests {
             .map(|message| (message.id.raw(), message.position))
             .collect();
         for (_, row) in ps.subject_rows(KIND_ACKED_LC, "ev_conc", None, None) {
-            let group = row_text(&row, "group").expect("group");
-            let message = row_u64(&row, "message_id").expect("message");
+            let group = row_text(&row, "group").expect("");
+            let message = row_u64(&row, "message_id").expect("");
             assert!(
                 Some((positions[&message], message))
-                    <= ps.group_offset_watermark("ev_conc", &group),
-                "group {group} has not finished message {message}"
+                    <= ps.group_offset_watermark("ev_conc", &group)
             );
         }
         let len = rt.exec("QUEUE LEN ev_conc");
@@ -6884,9 +6774,9 @@ mod tests {
 
     fn take_one(rt: &RedDBRuntime, queue: &str, group: &str) {
         let read = rt.exec(&format!("QUEUE READ {queue} GROUP {group} CONSUMER c"));
-        assert_eq!(read.result.records.len(), 1, "{queue} {group}");
+        assert_eq!(read.result.records.len(), 1);
         let Some(Value::Text(id)) = read.result.records[0].get("message_id") else {
-            panic!("no message ID: {:?}", read.result.records);
+            panic!("{:?}", read.result.records);
         };
         rt.exec(&format!("QUEUE ACK {queue} BATCH GROUP {group} ('{id}')"));
     }
@@ -6921,17 +6811,17 @@ mod tests {
                     ("group".into(), Value::text(group)),
                     ("message_id".into(), Value::UnsignedInteger(message_id)),
                 ]))
-                .expect("record");
+                .expect("");
             }
             rt.queue_hot_index().invalidate_queue("q");
 
             rt.exec("QUEUE PUSH q '4'");
             take_one(&rt, "q", "g");
             let left = |group| ps.subject_rows(KIND_ACKED_LC, "q", Some(group), None).len();
-            assert_eq!(left("g"), 0, "{lease}");
-            assert_eq!(left("other"), 1, "{lease}: it still counts");
+            assert_eq!(left("g"), 0);
+            assert_eq!(left("other"), 1);
             let read = rt.exec("QUEUE READ q GROUP other CONSUMER c COUNT 10");
-            assert_eq!(read.result.records.len(), 3, "{lease}: 1, 3 and 4");
+            assert_eq!(read.result.records.len(), 3);
         }
     }
 }

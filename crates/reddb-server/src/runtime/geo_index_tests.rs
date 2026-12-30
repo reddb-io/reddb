@@ -92,7 +92,7 @@ fn places(
     saved: bool,
     pad: &str,
 ) -> (tempfile::TempDir, RedDBRuntime) {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = tempfile::tempdir().expect("");
     let fill = |runtime: &RedDBRuntime| {
         run(runtime, "CREATE DOCUMENT places");
         insert(runtime, points, pad);
@@ -106,13 +106,13 @@ fn places(
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0);
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("open");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
         fill(&runtime);
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         drop(runtime);
-        RedDBRuntime::with_options(options).expect("open again")
+        RedDBRuntime::with_options(options).expect("")
     } else {
-        let runtime = RedDBRuntime::in_memory().expect("open");
+        let runtime = RedDBRuntime::in_memory().expect("");
         fill(&runtime);
         runtime
     };
@@ -126,13 +126,7 @@ fn numbers(runtime: &RedDBRuntime, sql: &str) -> Vec<i64> {
         .result
         .records
         .iter()
-        .map(|row| {
-            row.get("n")
-                .expect("n")
-                .to_string()
-                .parse()
-                .expect("number")
-        })
+        .map(|row| row.get("n").expect("").to_string().parse().expect(""))
         .collect();
     numbers.sort_unstable();
     numbers
@@ -162,12 +156,12 @@ fn check_filter(
         .map(|(n, _)| *n)
         .collect();
     let rows = numbers(runtime, &format!("SELECT n FROM places WHERE {filter}"));
-    assert_eq!(rows, right, "SELECT WHERE {filter}");
+    assert_eq!(rows, right);
     let count = numbers(
         runtime,
         &format!("SELECT COUNT(*) AS n FROM places WHERE {filter}"),
     );
-    assert_eq!(count, [right.len() as i64], "COUNT WHERE {filter}");
+    assert_eq!(count, [right.len() as i64]);
 }
 
 fn check_circle(runtime: &RedDBRuntime, points: &Points, center: (f64, f64), radius: f64) {
@@ -199,7 +193,7 @@ fn check_circle(runtime: &RedDBRuntime, points: &Points, center: (f64, f64), rad
     let sql = format!(
         "SEARCH SPATIAL RADIUS {lat} {lon} {radius_text} COLLECTION places COLUMN loc LIMIT 100000"
     );
-    assert_eq!(distances(runtime, &sql), right, "{sql}");
+    assert_eq!(distances(runtime, &sql), right);
 }
 
 fn check_nearest(runtime: &RedDBRuntime, points: &Points, center: (f64, f64), k: usize) {
@@ -214,7 +208,7 @@ fn check_nearest(runtime: &RedDBRuntime, points: &Points, center: (f64, f64), k:
         number(center.0),
         number(center.1)
     );
-    assert_eq!(distances(runtime, &sql), right, "{sql}");
+    assert_eq!(distances(runtime, &sql), right);
 }
 
 fn check_areas(runtime: &RedDBRuntime, points: &Points, center: (f64, f64), half: f64) {
@@ -231,7 +225,7 @@ fn check_areas(runtime: &RedDBRuntime, points: &Points, center: (f64, f64), half
         number(high),
         number(right)
     );
-    assert_eq!(run(runtime, &sql).result.records.len(), inside, "{sql}");
+    assert_eq!(run(runtime, &sql).result.records.len(), inside);
 
     if center.0.abs() > 80.0 {
         return;
@@ -316,7 +310,7 @@ fn check_all(runtime: &RedDBRuntime, points: &Points) {
         ] {
             let short = select.replace("{}", &filter.replace("{}", distance));
             let long = select.replace("{}", &filter.replace("{}", &format!("({distance} + 0)")));
-            assert_eq!(values(short.clone()), values(long), "{short}");
+            assert_eq!(values(short.clone()), values(long));
         }
     }
     let some: Points = points
@@ -381,7 +375,7 @@ fn change(runtime: &RedDBRuntime, points: &mut Points, seed: u64) {
         run(runtime, &format!("DELETE FROM places WHERE n = {n}"));
         points.remove(n);
     }
-    let first = points.keys().last().expect("points") + 1;
+    let first = points.keys().last().expect("") + 1;
     let new: Points = (first..first + 30).map(|n| (n, new_place(n).0)).collect();
     insert(runtime, &new, "");
     points.extend(new);
@@ -395,7 +389,7 @@ fn check_through_changes(resolution: u8, saved: bool) {
     change(&runtime, &mut points, 11);
     check_all(&runtime, &points);
     if saved {
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         check_all(&runtime, &points);
     }
 }
@@ -432,12 +426,12 @@ fn change_near_centers(points: &mut Points, mut write: impl FnMut(String)) {
             .map(|(n, _)| *n)
             .collect();
         let [away, removed, empty, ..] = near[..] else {
-            panic!("too few points near {center:?}");
+            panic!("{center:?}");
         };
         let far = *points
             .iter()
             .find(|(_, (lat, lon))| haversine_km(*lat, *lon, center.0, center.1) > 1_000.0)
-            .expect("a far point")
+            .expect("")
             .0;
         for (n, place) in [(away, (12.5, 77.5)), (far, random.near(center, 0.01))] {
             write(format!(
@@ -451,7 +445,7 @@ fn change_near_centers(points: &mut Points, mut write: impl FnMut(String)) {
         points.remove(&removed);
         write(format!("UPDATE places SET loc = NULL WHERE n = {empty}"));
         points.remove(&empty);
-        let new = points.keys().last().expect("points") + 1;
+        let new = points.keys().last().expect("") + 1;
         let (lat, lon) = random.near(center, 0.01);
         write(format!(
             r#"INSERT INTO places DOCUMENT VALUES ({{"n":{new},"loc":{{"lat":{},"lon":{}}}}})"#,
@@ -489,7 +483,7 @@ fn check_open_transaction(saved: bool) {
         .find(|(n, place)| {
             new.get(n) == Some(place) && haversine_km(place.0, place.1, 0.0, 0.0) > 500.0
         })
-        .expect("a row that did not change")
+        .expect("")
         .0;
     let (mut old_moved, mut both) = (old.clone(), new.clone());
     old_moved.insert(moved, (0.001, 0.001));
@@ -527,7 +521,7 @@ fn an_open_transaction_sees_its_own_places_from_disk() {
 
 #[test]
 fn rows_of_a_table_are_the_same_with_and_without_the_index() {
-    let runtime = RedDBRuntime::in_memory().expect("open");
+    let runtime = RedDBRuntime::in_memory().expect("");
     run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
     run(&runtime, "CREATE TABLE places (n INT, loc GEOPOINT)");
     let points = points();
@@ -567,8 +561,8 @@ fn rows_of_a_table_are_the_same_with_and_without_the_index() {
         &runtime,
         "CREATE INDEX places_loc ON places (loc) USING H3 (7)",
     );
-    assert_eq!(read(false), without_index, "with the index");
-    assert_eq!(read(true), without_index, "a form that no index knows");
+    assert_eq!(read(false), without_index);
+    assert_eq!(read(true), without_index);
 
     let mut inside = Vec::new();
     as_connection(81_103, || {
@@ -582,19 +576,19 @@ fn rows_of_a_table_are_the_same_with_and_without_the_index() {
             run(&runtime, sql);
         }
         inside = read(false);
-        assert_eq!(read(true), inside, "inside the transaction");
+        assert_eq!(read(true), inside);
     });
     assert_ne!(inside, without_index);
-    assert_eq!(read(false), without_index, "outside the transaction");
+    assert_eq!(read(false), without_index);
     as_connection(81_103, || {
         run(&runtime, "COMMIT");
     });
-    assert_eq!(read(false), inside, "after the commit");
+    assert_eq!(read(false), inside);
 }
 
 #[test]
 fn documents_saved_as_text_are_found_through_the_index() {
-    let runtime = RedDBRuntime::in_memory().expect("open");
+    let runtime = RedDBRuntime::in_memory().expect("");
     run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
     run(&runtime, "SET CONFIG storage.binary_document_body = false");
     run(&runtime, "CREATE DOCUMENT places");
@@ -632,12 +626,12 @@ fn documents_saved_as_text_are_found_through_the_index() {
     let uses = || crate::storage::geo_envelope::geo_envelope_stats_snapshot().h3_reuses_total;
     let before = uses();
     check(&points);
-    assert!(uses() > before, "the index is not used");
+    assert!(uses() > before);
 }
 
 #[test]
 fn counts_of_a_table_use_the_index() {
-    let runtime = RedDBRuntime::in_memory().expect("open");
+    let runtime = RedDBRuntime::in_memory().expect("");
     run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
     run(
         &runtime,
@@ -697,19 +691,13 @@ fn rows_near_a_point_do_not_read_the_whole_table() {
     let near = "GEO_DISTANCE(loc, 48.8566, 2.3522)";
     let (rows, reads) = pages(&format!("SELECT n FROM places WHERE {near} <= 1.0"));
     let (all, all_reads) = pages(&format!("SELECT n FROM places WHERE {near} <= 100.0"));
-    assert!(rows > 0 && all == points.len(), "{rows} of {all} rows");
+    assert!(rows > 0 && all == points.len());
     for end in [
         "ORDER BY n",
         "ORDER BY GEO_DISTANCE(loc, 48.8566, 2.3522) LIMIT 2",
     ] {
         let (_, reads) = pages(&format!("SELECT n FROM places WHERE {near} <= 1.0 {end}"));
-        assert!(
-            reads * 3 < all_reads,
-            "{end}: {reads} of {all_reads} page reads"
-        );
+        assert!(reads * 3 < all_reads);
     }
-    assert!(
-        reads * 3 < all_reads,
-        "{reads} of {all_reads} page reads for {rows} of {all} rows"
-    );
+    assert!(reads * 3 < all_reads);
 }

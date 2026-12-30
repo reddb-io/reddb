@@ -140,19 +140,19 @@ type Answer = Result<String, String>;
 
 impl Server {
     async fn start(policies: bool) -> Self {
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(folder.path().join("statements.rdb"))
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
-            .expect("storage profile");
-        let runtime = RedDBRuntime::with_options(options).expect("runtime");
-        let pager = runtime.db().store().pager().cloned().expect("pager");
+            .expect("");
+        let runtime = RedDBRuntime::with_options(options).expect("");
+        let pager = runtime.db().store().pager().cloned().expect("");
         let config = AuthConfig {
             enabled: true,
             require_auth: true,
             ..AuthConfig::default()
         };
         let certificate = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
-        let users = AuthStore::with_vault_certificate(config, pager, certificate).expect("users");
+        let users = AuthStore::with_vault_certificate(config, pager, certificate).expect("");
         let users = Arc::new(users);
         users.ensure_vault_secret_key();
         for (tenant, name, role) in [
@@ -170,19 +170,19 @@ impl Server {
             let everything = r#"{"id":"everything","version":1,"statements":[
                 {"effect":"allow","actions":["*"],"resources":["*"]}]}"#;
             users
-                .put_policy(Policy::from_json_str(everything).expect("policy"))
-                .expect("store the policy");
+                .put_policy(Policy::from_json_str(everything).expect(""))
+                .expect("");
             for user in [UserId::platform("root"), UserId::scoped("acme", "boss")] {
                 users
                     .attach_policy(PrincipalRef::User(user), "everything")
-                    .expect("attach the policy");
+                    .expect("");
             }
             users.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
         }
         runtime.set_auth_store(Arc::clone(&users));
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
-        let address = listener.local_addr().expect("address").to_string();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let address = listener.local_addr().expect("").to_string();
         let options = GrpcServerOptions {
             bind_addr: address.clone(),
             tls: None,
@@ -193,7 +193,7 @@ impl Server {
         });
         let client = RedDbClient::connect(format!("http://{address}"))
             .await
-            .expect("connect");
+            .expect("");
         Self {
             client,
             runtime,
@@ -244,7 +244,7 @@ struct User {
 impl User {
     fn ask<T>(&self, message: T) -> (RedDbClient<Channel>, Request<T>) {
         let mut request = Request::new(message);
-        let token = format!("Bearer {}", self.token).parse().expect("header");
+        let token = format!("Bearer {}", self.token).parse().expect("");
         request.metadata_mut().insert("authorization", token);
         (self.client.clone(), request)
     }
@@ -393,12 +393,7 @@ async fn each_statement_needs_a_right_over_grpc() {
     if before != after {
         wrong.push(format!("changed:\n{before:?}\n{after:?}"));
     }
-    assert!(
-        wrong.is_empty(),
-        "{} faults\n{}",
-        wrong.len(),
-        wrong.join("\n")
-    );
+    assert!(wrong.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -450,21 +445,14 @@ async fn the_read_role_changes_nothing_without_policies() {
             wrong.push(format!("writer: {sql}: {error}"));
         }
     }
-    assert!(
-        wrong.is_empty(),
-        "{} faults\n{}",
-        wrong.len(),
-        wrong.join("\n")
-    );
+    assert!(wrong.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prepared_statement_belongs_to_the_user_who_prepared_it() {
     let server = Server::start(false).await;
     let root = server.login(None, "root");
-    root.query("CREATE TABLE plain (id INT)")
-        .await
-        .expect("table");
+    root.query("CREATE TABLE plain (id INT)").await.expect("");
     let run = |user: &User, prepared_id: u64| {
         let (mut client, request) = user.ask(ExecutePreparedRequest {
             prepared_id,
@@ -478,20 +466,18 @@ async fn a_prepared_statement_belongs_to_the_user_who_prepared_it() {
     let id = client
         .prepare_query(request)
         .await
-        .expect("prepare")
+        .expect("")
         .into_inner()
         .prepared_id;
     for name in ["reader", "root"] {
         let other = server.login(None, name);
         let refused = run(&other, id).await.expect_err(name);
-        assert_eq!(refused.code(), tonic::Code::NotFound, "{name}: {refused}");
-        assert!(!refused.message().contains("marked"), "{name}: {refused}");
+        assert_eq!(refused.code(), tonic::Code::NotFound);
+        assert!(!refused.message().contains("marked"));
     }
-    root.query("CREATE TABLE another (id INT)")
-        .await
-        .expect("table");
+    root.query("CREATE TABLE another (id INT)").await.expect("");
     for user in [&writer, &server.login(None, "writer")] {
-        run(user, id).await.expect("the owner runs it");
+        run(user, id).await.expect("");
     }
 }
 
@@ -606,7 +592,7 @@ fn steady(answer: &Answer) -> Answer {
 
 #[test]
 fn steady_compares_json_content_independently_of_key_order() {
-    let answer = |text: &str| steady(&Ok(text.to_owned())).expect("normalize answer");
+    let answer = |text: &str| steady(&Ok(text.to_owned())).expect("");
     let expected = answer(r#"{"records":[{"id":2,"name":"a"},{"id":1,"name":"b"}]}"#);
     assert_eq!(
         expected,
@@ -628,13 +614,13 @@ async fn no_statement_tells_about_hidden_rows() {
             server
                 .users
                 .create_user_in_tenant(tenant, "looker", "p", Role::Read)
-                .expect("looker");
+                .expect("");
             let reads = r#"{"id":"reads","version":1,"statements":[{"effect":"allow","resources":["*"],
                 "actions":["select","graph:*","vector:*","queue:peek","config:read"]}]}"#;
             server
                 .users
-                .put_policy(Policy::from_json_str(reads).expect("policy"))
-                .expect("store the policy");
+                .put_policy(Policy::from_json_str(reads).expect(""))
+                .expect("");
             let user = match tenant {
                 Some(tenant) => UserId::scoped(tenant, "looker"),
                 None => UserId::platform("looker"),
@@ -642,7 +628,7 @@ async fn no_statement_tells_about_hidden_rows() {
             server
                 .users
                 .attach_policy(PrincipalRef::User(user), "reads")
-                .expect("attach the policy");
+                .expect("");
             let root = server.login(None, "root");
             let looker = server.login(tenant, "looker");
             let mut run = async |statements: &[&str]| {
@@ -659,8 +645,8 @@ async fn no_statement_tells_about_hidden_rows() {
                 let found = server
                     .runtime
                     .execute_query("SELECT rid FROM kept WHERE id = 1");
-                let found = found.expect("the row");
-                row = found.result.records[0].get("rid").expect("rid").to_string();
+                let found = found.expect("");
+                row = found.result.records[0].get("rid").expect("").to_string();
                 answers.push(ask_all(&looker, &row).await);
             }
             run(hide).await;
@@ -685,12 +671,7 @@ async fn no_statement_tells_about_hidden_rows() {
             }
         }
     }
-    assert!(
-        wrong.is_empty(),
-        "{} faults\n{}",
-        wrong.len(),
-        wrong.join("\n")
-    );
+    assert!(wrong.is_empty());
 }
 
 async fn ask_all(user: &User, row: &str) -> Vec<(&'static str, Answer)> {

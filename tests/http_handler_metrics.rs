@@ -14,7 +14,7 @@ fn boot(cap: usize, handler_timeout: Duration) -> (support::TempDbFile, String, 
         .with_http_limiter_cap(cap)
         .with_http_execution_workers(1)
         .with_handler_timeout(handler_timeout);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().unwrap().to_string();
     let server_clone = server.clone();
     thread::spawn(move || {
@@ -25,7 +25,7 @@ fn boot(cap: usize, handler_timeout: Duration) -> (support::TempDbFile, String, 
 }
 
 fn send_request(addr: &str, path: &str) -> String {
-    let mut tcp = TcpStream::connect(addr).expect("connect");
+    let mut tcp = TcpStream::connect(addr).expect("");
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
     let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
@@ -44,24 +44,24 @@ fn metric_value(body: &str, line_prefix: &str) -> u64 {
     for line in body.lines() {
         if let Some(rest) = line.strip_prefix(line_prefix) {
             let value = rest.trim();
-            return value.parse::<u64>().unwrap_or_else(|_| {
-                panic!("could not parse metric value for {line_prefix:?}: {rest:?}")
-            });
+            return value
+                .parse::<u64>()
+                .unwrap_or_else(|_| panic!("{line_prefix:?} {rest:?}"));
         }
     }
-    panic!("metric line not found: {line_prefix:?}\nbody:\n{body}")
+    panic!("{line_prefix:?} {body}")
 }
 
 fn metric_value_f64(body: &str, line_prefix: &str) -> f64 {
     for line in body.lines() {
         if let Some(rest) = line.strip_prefix(line_prefix) {
             let value = rest.trim();
-            return value.parse::<f64>().unwrap_or_else(|_| {
-                panic!("could not parse metric value for {line_prefix:?}: {rest:?}")
-            });
+            return value
+                .parse::<f64>()
+                .unwrap_or_else(|_| panic!("{line_prefix:?} {rest:?}"));
         }
     }
-    panic!("metric line not found: {line_prefix:?}\nbody:\n{body}")
+    panic!("{line_prefix:?} {body}")
 }
 
 #[test]
@@ -70,10 +70,7 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
     let handler_timeout = Duration::from_millis(3_000);
     let (_db, addr, server) = boot(cap, handler_timeout);
     let happy = send_request(&addr, "/");
-    assert!(
-        happy.starts_with("HTTP/1.1 2"),
-        "happy-path root request should succeed: {happy:?}"
-    );
+    assert!(happy.starts_with("HTTP/1.1 2"));
     server.set_test_slow_inject_ms(2_000);
     let mut held = Vec::new();
     for _ in 0..cap {
@@ -85,23 +82,13 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
         }
         thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(
-        server.http_limiter().current(),
-        cap,
-        "limiter should be saturated by held connections"
-    );
+    assert_eq!(server.http_limiter().current(), cap);
     let rejected = send_request(&addr, "/__test/rejected-query");
-    assert!(
-        rejected.starts_with("HTTP/1.1 503"),
-        "expected limiter 503, got: {rejected:?}"
-    );
+    assert!(rejected.starts_with("HTTP/1.1 503"));
     server.set_test_slow_inject_ms(0);
     for handle in held {
-        let body = handle.join().expect("held request thread");
-        assert!(
-            body.starts_with("HTTP/1.1 404"),
-            "held request should complete normally: {body:?}"
-        );
+        let body = handle.join().expect("");
+        assert!(body.starts_with("HTTP/1.1 404"));
     }
     for _ in 0..100 {
         if server.http_limiter().current() == 0 {
@@ -112,10 +99,7 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
     thread::sleep(Duration::from_millis(100));
     server.set_test_slow_inject_ms(4_000);
     let timed_out = send_request(&addr, "/__test/timed-out-query");
-    assert!(
-        timed_out.starts_with("HTTP/1.1 503"),
-        "expected deadline 503, got: {timed_out:?}"
-    );
+    assert!(timed_out.starts_with("HTTP/1.1 503"));
     server.set_test_slow_inject_ms(0);
     for _ in 0..100 {
         if server.http_limiter().current() == 0 {
@@ -124,10 +108,7 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
         thread::sleep(Duration::from_millis(20));
     }
     let metrics = send_request(&addr, "/metrics");
-    assert!(
-        metrics.starts_with("HTTP/1.1 200"),
-        "scrape should succeed: {metrics:?}"
-    );
+    assert!(metrics.starts_with("HTTP/1.1 200"));
     let body = metrics.split("\r\n\r\n").nth(1).unwrap_or("");
     assert_eq!(
         metric_value(body, "http_handler_cap{transport=\"http\"} "),
@@ -154,18 +135,12 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
         body,
         "http_handler_rejected_total{transport=\"http\",reason=\"cap_exhausted\"} ",
     );
-    assert!(
-        http_cap_rejected >= 1,
-        "expected http cap_exhausted >= 1, got {http_cap_rejected}"
-    );
+    assert!(http_cap_rejected >= 1);
     let http_timeout_rejected = metric_value(
         body,
         "http_handler_rejected_total{transport=\"http\",reason=\"handler_timeout\"} ",
     );
-    assert!(
-        http_timeout_rejected >= 1,
-        "expected http handler_timeout >= 1, got {http_timeout_rejected}"
-    );
+    assert!(http_timeout_rejected >= 1);
     assert_eq!(
         metric_value(
             body,
@@ -184,10 +159,7 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
         body,
         "http_handler_duration_seconds_count{transport=\"http\"} ",
     );
-    assert!(
-        http_count >= 1,
-        "expected http duration count >= 1, got {http_count}"
-    );
+    assert!(http_count >= 1);
     assert_eq!(
         metric_value(
             body,
@@ -206,16 +178,13 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
         body,
         "http_handler_duration_seconds_sum{transport=\"http\"} ",
     );
-    assert!(sum >= 0.0, "duration sum should be non-negative: {sum}");
+    assert!(sum >= 0.0);
 
     let queue_wait_count = metric_value(
         body,
         "http_execution_queue_wait_seconds_count{transport=\"http\"} ",
     );
-    assert!(
-        queue_wait_count >= 1,
-        "expected at least one execution-admission sample, got {queue_wait_count}"
-    );
+    assert!(queue_wait_count >= 1);
     assert_eq!(
         metric_value(
             body,

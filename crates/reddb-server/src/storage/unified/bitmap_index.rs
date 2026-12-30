@@ -426,11 +426,11 @@ mod tests {
         mgr.create_index("users", "status");
 
         mgr.insert("users", "status", EntityId::new(1), b"active")
-            .expect("bitmap insert should succeed");
+            .expect("");
         mgr.insert("users", "status", EntityId::new(2), b"active")
-            .expect("bitmap insert should succeed");
+            .expect("");
         mgr.insert("users", "status", EntityId::new(3), b"banned")
-            .expect("bitmap insert should succeed");
+            .expect("");
 
         assert_eq!(mgr.count("users", "status", b"active").unwrap(), 2);
         assert_eq!(mgr.count("users", "status", b"banned").unwrap(), 1);
@@ -450,11 +450,11 @@ mod tests {
 
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = mgr.indices.write();
-            panic!("poison bitmap index manager");
+            panic!();
         }));
 
         mgr.insert("users", "status", EntityId::new(1), b"active")
-            .expect("bitmap insert should recover after poison");
+            .expect("");
 
         assert_eq!(
             mgr.lookup("users", "status", b"active").unwrap(),

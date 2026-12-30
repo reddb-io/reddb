@@ -54,7 +54,7 @@ fn restore_fails_closed_on_missing_middle_segment() {
             prev.clone(),
         )
         .unwrap()
-        .expect("archived");
+        .expect("");
         prev = m.sha256.clone();
         metas.push(m);
     }
@@ -72,8 +72,5 @@ fn restore_fails_closed_on_missing_middle_segment() {
         .restore_to(0, &restore_path)
         .expect_err("missing middle segment must fail closed");
     let msg = err.to_string().to_lowercase();
-    assert!(
-        msg.contains("chain"),
-        "error must mention chain; got: {msg}"
-    );
+    assert!(msg.contains("chain"));
 }

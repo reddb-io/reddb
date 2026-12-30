@@ -81,7 +81,7 @@ impl RuntimeExpressionHost for Host {
             "CONFIG" => arguments.get(1).and_then(evaluate).or(Some(Value::Null)),
             "KV" => arguments.get(2).and_then(evaluate).or(Some(Value::Null)),
             "__SECRET_REF" | "__KV_REF" => Some(Value::Null),
-            _ => panic!("only canonical special functions may reach this callback"),
+            _ => panic!(),
         }
     }
     fn evaluate_function(&self, name: &str, arguments: &[Value]) -> Option<Value> {
@@ -213,7 +213,7 @@ fn native_values_and_casts() {
         (unary(UnaryOp::Neg, literal(Value::BigInt(i64::MIN))), None),
         (unary(UnaryOp::Neg, integer(3)), Some(Value::Integer(-3))),
     ] {
-        assert_eq!(evaluate(&host, &expression), expected, "{expression:?}");
+        assert_eq!(evaluate(&host, &expression), expected);
     }
 }
 
@@ -255,8 +255,7 @@ fn lazy_boolean_and_case() {
                 literal(Value::Boolean(false))
             )
         ),
-        None,
-        "preserve native optional-value logic rather than typed three-valued logic"
+        None
     );
     let expression = Expr::Case {
         branches: vec![],
@@ -319,10 +318,7 @@ fn eager_functions_and_raw_specials() {
             *host.events.borrow(),
             [format!("special:{}", name.to_uppercase())]
         );
-        assert!(
-            host.calls.borrow().is_empty(),
-            "special raw arguments must not be pre-evaluated"
-        );
+        assert!(host.calls.borrow().is_empty());
     }
     let host = Host::default();
     assert_eq!(
@@ -422,17 +418,13 @@ fn secret_policy_and_depth() {
     let host = Host::default();
     let too_deep = unary(UnaryOp::Not, expression);
     assert_eq!(evaluate(&host, &too_deep), None);
-    assert!(
-        host.events.borrow().is_empty(),
-        "depth rejection precedes host effects"
-    );
+    assert!(host.events.borrow().is_empty());
     assert_eq!(
         evaluate(
             &host,
             &binary(BinOp::And, literal(Value::Boolean(false)), too_deep)
         ),
-        Some(Value::Boolean(false)),
-        "unvisited branches stay lazy"
+        Some(Value::Boolean(false))
     );
     let mut expression = function("unvisited", vec![]);
     for _ in 0..=reddb_rql::limits::JSON_LITERAL_MAX_DEPTH {
@@ -615,11 +607,7 @@ fn fallible_error_propagation() {
     ] {
         let host = FallibleProbe::default();
         assert_eq!(try_evaluate(&host, &expression), Err("read failed"));
-        assert_eq!(
-            host.functions.get(),
-            0,
-            "no scalar effect after an argument read failure"
-        );
+        assert_eq!(host.functions.get(), 0);
     }
     assert_eq!(
         try_evaluate(&FallibleProbe::default(), &field("fault")),
@@ -651,11 +639,7 @@ fn fallible_lazy_branches() {
     ] {
         let host = FallibleProbe::default();
         assert_eq!(try_evaluate(&host, &expression), Ok(Some(expected)));
-        assert_eq!(
-            host.reads.get(),
-            0,
-            "an unselected branch must perform no read"
-        );
+        assert_eq!(host.reads.get(), 0);
     }
     let host = FallibleProbe::default();
     assert_eq!(
@@ -668,11 +652,7 @@ fn fallible_lazy_branches() {
         ),
         Ok(Some(Value::Integer(7)))
     );
-    assert_eq!(
-        host.reads.get(),
-        1,
-        "an existing value must not evaluate its default"
-    );
+    assert_eq!(host.reads.get(), 1);
 }
 fn fallible_missing_values() {
     let host = FallibleProbe::default();

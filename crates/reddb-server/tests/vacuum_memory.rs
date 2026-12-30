@@ -14,7 +14,7 @@ static ALLOCATOR: TrackedAllocator = TrackedAllocator;
 
 #[test]
 fn vacuum_does_not_materialize_wide_live_payloads() {
-    let runtime = RedDBRuntime::in_memory().expect("in-memory fixture opens");
+    let runtime = RedDBRuntime::in_memory().expect("");
     runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
     runtime.exec("CREATE TABLE wide_rows (id INTEGER, payload JSON)");
     let payload = format!("{{\"value\":\"{}\"}}", "x".repeat(16 * 1024)).into_bytes();
@@ -43,16 +43,10 @@ fn vacuum_does_not_materialize_wide_live_payloads() {
     runtime.exec("VACUUM wide_rows");
     let extra_peak = PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(baseline);
     eprintln!("vacuum_extra_peak_bytes={extra_peak}");
-    assert!(
-        extra_peak < 16 * 1024 * 1024,
-        "header inspection allocated {extra_peak} extra bytes"
-    );
+    assert!(extra_peak < 16 * 1024 * 1024);
     let count = runtime.exec("SELECT COUNT(*) AS total FROM wide_rows");
     assert_eq!(
-        count.result.records[0]
-            .get("total")
-            .expect("count exists")
-            .to_string(),
+        count.result.records[0].get("total").expect("").to_string(),
         "5000"
     );
 }

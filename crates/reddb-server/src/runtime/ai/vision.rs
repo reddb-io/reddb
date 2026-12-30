@@ -287,20 +287,14 @@ mod tests {
             "relative/image.png",
         ] {
             let err = fetch_image_bytes(reference).expect_err(reference);
-            assert!(
-                err.to_string().contains(LOCAL_FILES_ENV),
-                "{reference}: {err}"
-            );
+            assert!(err.to_string().contains(LOCAL_FILES_ENV));
         }
         for reference in [
             "http://169.254.169.254/latest/meta-data/",
             "http://10.0.0.8/internal.png",
             "http://example.com/plaintext.png",
         ] {
-            assert!(
-                fetch_image_bytes(reference).is_err(),
-                "{reference} must be refused"
-            );
+            assert!(fetch_image_bytes(reference).is_err());
         }
     }
 
@@ -312,9 +306,9 @@ mod tests {
             want_detections: true,
             want_embedding: true,
         };
-        let a = DeterministicFakeVisionBackend.analyze(&req).expect("a");
-        let b = DeterministicFakeVisionBackend.analyze(&req).expect("b");
-        assert_eq!(a, b, "fake vision backend must be pure");
+        let a = DeterministicFakeVisionBackend.analyze(&req).expect("");
+        let b = DeterministicFakeVisionBackend.analyze(&req).expect("");
+        assert_eq!(a, b);
         assert_eq!(a.detections.len(), 2);
         assert_eq!(a.embedding.as_ref().map(Vec::len), Some(FAKE_EMBEDDING_DIM));
     }
@@ -326,7 +320,7 @@ mod tests {
             image_bytes: b"img".to_vec(),
             ..Default::default()
         };
-        let none = DeterministicFakeVisionBackend.analyze(&base).expect("none");
+        let none = DeterministicFakeVisionBackend.analyze(&base).expect("");
         assert!(none.detections.is_empty());
         assert!(none.embedding.is_none());
 
@@ -335,7 +329,7 @@ mod tests {
                 want_detections: true,
                 ..base.clone()
             })
-            .expect("detect");
+            .expect("");
         assert!(!detect_only.detections.is_empty());
         assert!(detect_only.embedding.is_none());
     }
@@ -344,9 +338,9 @@ mod tests {
     fn local_reads_honour_the_size_limit() {
         let dir = std::env::temp_dir();
         let path = dir.join("reddb_vision_fetch_fixture.bin");
-        std::fs::write(&path, b"\x89PNG fixture").expect("write fixture");
+        std::fs::write(&path, b"\x89PNG fixture").expect("");
 
-        let bytes = read_local_image(path.to_str().expect("utf8 path")).expect("read");
+        let bytes = read_local_image(path.to_str().expect("")).expect("");
         assert_eq!(bytes, b"\x89PNG fixture");
         assert!(read_local_image("/definitely/missing/image.png").is_err());
 

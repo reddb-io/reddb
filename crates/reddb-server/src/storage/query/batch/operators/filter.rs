@@ -602,7 +602,7 @@ mod tests {
             },
         ]);
         assert_eq!(pred.referenced_columns(), vec![1]);
-        let remapped = pred.remap_columns(&[None, Some(0)]).expect("remap ok");
+        let remapped = pred.remap_columns(&[None, Some(0)]).expect("");
         let sub_schema = Arc::new(b.schema.with_subset(&[1]));
         let sub_batch = ColumnBatch::new(sub_schema, vec![b.columns[1].clone()]);
 

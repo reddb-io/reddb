@@ -28,9 +28,7 @@ fn backups_stay_in_the_configured_folder_of_a_file_store() {
                     format!("{folder}/snapshots/"),
                     format!("{folder}/wal/"),
                     format!("{folder}/manifests/head.json"),
-                ],
-                "{}",
-                backend.name()
+                ]
             );
         }
     }
@@ -48,8 +46,7 @@ fn keys_of_an_object_store_do_not_change() {
                 "clusters/dev/snapshots/",
                 "clusters/dev/wal/",
                 "clusters/dev/manifests/head.json",
-            ],
-            "{key}"
+            ]
         );
     }
 }

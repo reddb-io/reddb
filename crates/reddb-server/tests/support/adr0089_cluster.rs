@@ -1,11 +1,10 @@
 use std::ffi::OsStr;
-use std::fs;
-use std::io;
 use std::net::{Ipv4Addr, TcpListener};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::{fs, io};
 
 pub const LOOPBACK_HOST: &str = "127.0.0.1";
 
@@ -37,9 +36,7 @@ pub fn reserve_ports(count: usize) -> io::Result<Vec<u16>> {
 }
 
 pub fn reserve_node_ports(node_count: usize) -> io::Result<Vec<NodePorts>> {
-    let total_port_count = node_count
-        .checked_mul(3)
-        .expect("invariant: node port count overflow");
+    let total_port_count = node_count.checked_mul(3).expect("");
     let ports = reserve_ports(total_port_count)?;
     let mut allocated = Vec::with_capacity(node_count);
     for triple in ports.chunks_exact(3) {
@@ -59,15 +56,12 @@ pub struct TempDirGuard {
 
 impl TempDirGuard {
     pub fn new(prefix: &str) -> io::Result<Self> {
-        assert!(
-            !prefix.is_empty(),
-            "invariant: temp directory prefix must not be empty"
-        );
+        assert!(!prefix.is_empty());
         let base = std::env::temp_dir();
         let process_id = std::process::id();
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("invariant: system clock must be after UNIX_EPOCH")
+            .expect("")
             .as_nanos();
         for _ in 0..64 {
             let sequence = TEMP_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);

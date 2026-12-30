@@ -22,18 +22,18 @@ fn reply(frame: Frame, node: &str, topology: &Topology) -> Frame {
     let (kind, payload) = match frame.kind {
         MessageKind::Hello => (MessageKind::HelloAck, redwire::build_hello_ack(1, "bearer", features, None)),
         MessageKind::AuthResponse => {
-            let auth: serde_json::Value = serde_json::from_slice(&frame.payload).expect("auth JSON");
+            let auth: serde_json::Value = serde_json::from_slice(&frame.payload).expect("");
             assert_eq!(auth["token"], "test-token");
             (MessageKind::AuthOk, redwire::build_auth_ok_payload("test-session", "reader", "read", features))
         }
         MessageKind::Topology => (MessageKind::Result, reddb_wire::encode_topology(topology)),
         MessageKind::Query | MessageKind::QueryWithParams => (MessageKind::Result, serde_json::to_vec(&serde_json::json!({
             "statement": "select", "columns": ["node"], "records": [{ "node": node }], "affected": 0,
-        })).expect("query result JSON")),
+        })).expect("")),
         MessageKind::Bye => (MessageKind::Bye, Vec::new()),
-        _ => panic!("unexpected mock request {:?}", frame.kind),
+        _ => panic!("{:?}", frame.kind),
     };
-    redwire::build_reply_frame(frame.correlation_id, kind, payload).expect("mock frame")
+    redwire::build_reply_frame(frame.correlation_id, kind, payload).expect("")
 }
 
 async fn serve_wire<S>(mut stream: S, node: &str, topology: Membership)
@@ -68,9 +68,7 @@ where
             assert_eq!(request.uri().path(), "/cluster-a/socket");
             response.headers_mut().insert(
                 "sec-websocket-protocol",
-                redwire::REDWIRE_WS_SUBPROTOCOL
-                    .parse()
-                    .expect("test subprotocol"),
+                redwire::REDWIRE_WS_SUBPROTOCOL.parse().expect(""),
             );
             Ok(response)
         },
@@ -91,11 +89,11 @@ where
             preface = true;
         }
         while bytes.len() >= 16 {
-            let length = u32::from_le_bytes(bytes[..4].try_into().expect("frame length")) as usize;
+            let length = u32::from_le_bytes(bytes[..4].try_into().expect("")) as usize;
             if bytes.len() < length {
                 break;
             }
-            let (frame, _) = redwire::decode_frame(&bytes[..length]).expect("mock request frame");
+            let (frame, _) = redwire::decode_frame(&bytes[..length]).expect("");
             let bye = frame.kind == MessageKind::Bye;
             let response = redwire::encode_frame(&reply(frame, node, &*topology.read().await));
             bytes.drain(..length);
@@ -118,12 +116,8 @@ where
         }
         request.push(byte[0]);
     }
-    let headers = String::from_utf8(request).expect("HTTP headers");
-    assert!(headers
-        .lines()
-        .next()
-        .expect("request line")
-        .contains(" /cluster-a/"));
+    let headers = String::from_utf8(request).expect("");
+    assert!(headers.lines().next().expect("").contains(" /cluster-a/"));
     let headers = headers.replace(" /cluster-a/", " /");
     assert!(
         headers
@@ -161,13 +155,8 @@ async fn start_node(
     topology: Membership,
     tls: Arc<rustls::ServerConfig>,
 ) -> (String, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("test listener");
-    let address = format!(
-        "{protocol}://{}",
-        listener.local_addr().expect("listener address")
-    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+    let address = format!("{protocol}://{}", listener.local_addr().expect(""));
     let protocol = protocol.to_string();
     let task = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
@@ -202,7 +191,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> TestStream for T {}
 async fn high_level_client_routes_over_tcp_http_websocket_and_tls() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("test certificate");
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("");
     let tls = Arc::new(
         rustls::ServerConfig::builder()
             .with_no_client_auth()
@@ -210,11 +199,11 @@ async fn high_level_client_routes_over_tcp_http_websocket_and_tls() {
                 vec![cert.der().clone()],
                 rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
             )
-            .expect("TLS server"),
+            .expect(""),
     );
-    let directory = tempfile::tempdir().expect("certificate directory");
+    let directory = tempfile::tempdir().expect("");
     let certificate = directory.path().join("ca.pem");
-    std::fs::write(&certificate, cert.pem()).expect("write test CA");
+    std::fs::write(&certificate, cert.pem()).expect("");
     for protocol in ["red", "reds", "http", "https", "ws", "wss"] {
         let topology = Arc::new(RwLock::new(Topology {
             epoch: 1,
@@ -245,7 +234,7 @@ async fn high_level_client_routes_over_tcp_http_websocket_and_tls() {
                 ..Default::default()
             });
         }
-        let mut uri = url::Url::parse(&primary).expect("test URI");
+        let mut uri = url::Url::parse(&primary).expect("");
         if matches!(protocol, "reds" | "https" | "wss") {
             uri.query_pairs_mut()
                 .append_pair("ca", &certificate.to_string_lossy());
@@ -255,33 +244,27 @@ async fn high_level_client_routes_over_tcp_http_websocket_and_tls() {
         let read = db
             .query_with_options("SELECT node FROM users", QueryOptions::local())
             .await
-            .expect("replica read");
+            .expect("");
         assert_eq!(
             read.rows[0][0].1,
-            reddb_client::ValueOut::String("replica".into()),
-            "{protocol}"
+            reddb_client::ValueOut::String("replica".into())
         );
         let strong = db
             .query_with_options("SELECT node FROM users", QueryOptions::strong())
             .await
-            .expect("strong read");
+            .expect("");
         assert_eq!(
             strong.rows[0][0].1,
-            reddb_client::ValueOut::String("primary".into()),
-            "{protocol}"
+            reddb_client::ValueOut::String("primary".into())
         );
-        db.query("/* transaction */ BEGIN").await.expect("begin");
-        let transaction = db
-            .query("SELECT node FROM users")
-            .await
-            .expect("transaction read");
+        db.query("/* transaction */ BEGIN").await.expect("");
+        let transaction = db.query("SELECT node FROM users").await.expect("");
         assert_eq!(
             transaction.rows[0][0].1,
-            reddb_client::ValueOut::String("primary".into()),
-            "{protocol}"
+            reddb_client::ValueOut::String("primary".into())
         );
-        db.query("ROLLBACK").await.expect("rollback");
-        db.close().await.expect("close");
+        db.query("ROLLBACK").await.expect("");
+        db.close().await.expect("");
         let closed = db.query_with_options(
             "SELECT node FROM users",
             QueryOptions::causal(
@@ -291,7 +274,7 @@ async fn high_level_client_routes_over_tcp_http_websocket_and_tls() {
         );
         let error = tokio::time::timeout(std::time::Duration::from_millis(100), closed)
             .await
-            .expect("closed client must not wait for replication")
+            .expect("")
             .expect_err("closed client");
         assert_eq!(error.code, reddb_client::ErrorCode::ClientClosed);
         primary_task.abort();
@@ -352,9 +335,7 @@ async fn serve_websocket_counted<S>(
             assert_eq!(request.uri().path(), "/cluster-a/socket");
             response.headers_mut().insert(
                 "sec-websocket-protocol",
-                redwire::REDWIRE_WS_SUBPROTOCOL
-                    .parse()
-                    .expect("test subprotocol"),
+                redwire::REDWIRE_WS_SUBPROTOCOL.parse().expect(""),
             );
             Ok(response)
         },
@@ -375,11 +356,11 @@ async fn serve_websocket_counted<S>(
             preface = true;
         }
         while bytes.len() >= 16 {
-            let length = u32::from_le_bytes(bytes[..4].try_into().expect("frame length")) as usize;
+            let length = u32::from_le_bytes(bytes[..4].try_into().expect("")) as usize;
             if bytes.len() < length {
                 break;
             }
-            let (frame, _) = redwire::decode_frame(&bytes[..length]).expect("mock request frame");
+            let (frame, _) = redwire::decode_frame(&bytes[..length]).expect("");
             let bye = frame.kind == MessageKind::Bye;
             if matches!(
                 frame.kind,
@@ -413,7 +394,7 @@ async fn serve_http_counted<S>(
         }
         request.push(byte[0]);
     }
-    let headers = String::from_utf8(request).expect("HTTP headers");
+    let headers = String::from_utf8(request).expect("");
     let headers = headers.replace(" /cluster-a/", " /");
     let length = headers
         .lines()
@@ -457,13 +438,8 @@ async fn start_counted_node(
     tls: Arc<rustls::ServerConfig>,
     drop_writes: bool,
 ) -> (String, Arc<AtomicU64>, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("test listener");
-    let address = format!(
-        "{protocol}://{}",
-        listener.local_addr().expect("listener address")
-    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+    let address = format!("{protocol}://{}", listener.local_addr().expect(""));
     let protocol = protocol.to_string();
     let queries = Arc::new(AtomicU64::new(0));
     let counter = Arc::clone(&queries);
@@ -500,7 +476,7 @@ async fn start_counted_node(
 async fn b60_a_non_grpc_sdks_fail_closed_for_causal_even_with_higher_lsn_after_promotion() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("test certificate");
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("");
     let tls = Arc::new(
         rustls::ServerConfig::builder()
             .with_no_client_auth()
@@ -508,11 +484,11 @@ async fn b60_a_non_grpc_sdks_fail_closed_for_causal_even_with_higher_lsn_after_p
                 vec![cert.der().clone()],
                 rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
             )
-            .expect("TLS server"),
+            .expect(""),
     );
-    let directory = tempfile::tempdir().expect("certificate directory");
+    let directory = tempfile::tempdir().expect("");
     let certificate = directory.path().join("ca.pem");
-    std::fs::write(&certificate, cert.pem()).expect("write test CA");
+    std::fs::write(&certificate, cert.pem()).expect("");
     let stale_term_bookmark = CausalBookmark::new(7, 100);
     let causal = QueryOptions::causal(
         stale_term_bookmark,
@@ -561,7 +537,7 @@ async fn b60_a_non_grpc_sdks_fail_closed_for_causal_even_with_higher_lsn_after_p
                 ..Default::default()
             });
         }
-        let mut uri = url::Url::parse(&primary).expect("test URI");
+        let mut uri = url::Url::parse(&primary).expect("");
         if matches!(protocol, "reds" | "https" | "wss") {
             uri.query_pairs_mut()
                 .append_pair("ca", &certificate.to_string_lossy());
@@ -573,11 +549,7 @@ async fn b60_a_non_grpc_sdks_fail_closed_for_causal_even_with_higher_lsn_after_p
             .query_with_options("SELECT node FROM users", causal.clone())
             .await
             .expect_err("non-gRPC query_with_options must fail closed for Causal");
-        assert_eq!(
-            err.code,
-            ErrorCode::ConsistencyUnsupported,
-            "{protocol}: {err}"
-        );
+        assert_eq!(err.code, ErrorCode::ConsistencyUnsupported);
 
         let err_params = db
             .query_with_params_and_options(
@@ -587,11 +559,7 @@ async fn b60_a_non_grpc_sdks_fail_closed_for_causal_even_with_higher_lsn_after_p
             )
             .await
             .expect_err("non-gRPC query_with_params_and_options must fail closed for Causal");
-        assert_eq!(
-            err_params.code,
-            ErrorCode::ConsistencyUnsupported,
-            "{protocol}: {err_params}"
-        );
+        assert_eq!(err_params.code, ErrorCode::ConsistencyUnsupported);
 
         let err_json = db
             .query_json(
@@ -601,29 +569,17 @@ async fn b60_a_non_grpc_sdks_fail_closed_for_causal_even_with_higher_lsn_after_p
             )
             .await
             .expect_err("non-gRPC query_json must fail closed for Causal");
-        assert_eq!(
-            err_json.code,
-            ErrorCode::ConsistencyUnsupported,
-            "{protocol}: {err_json}"
-        );
+        assert_eq!(err_json.code, ErrorCode::ConsistencyUnsupported);
 
-        assert_eq!(
-            primary_queries.load(Ordering::SeqCst),
-            0,
-            "{protocol} must not execute unverified causal SQL on primary"
-        );
-        assert_eq!(
-            replica_queries.load(Ordering::SeqCst),
-            0,
-            "{protocol} must not execute unverified causal SQL on replica"
-        );
+        assert_eq!(primary_queries.load(Ordering::SeqCst), 0);
+        assert_eq!(replica_queries.load(Ordering::SeqCst), 0);
 
         if protocol == "http" {
             let direct = Reddb::Http(
                 reddb_client::http::HttpClient::new(
                     reddb_client::http::HttpOptions::new(&primary).with_token("test-token"),
                 )
-                .expect("direct http"),
+                .expect(""),
             );
             let direct_err = direct
                 .query_json("SELECT node FROM users", &[], Some(causal.clone()))
@@ -633,7 +589,7 @@ async fn b60_a_non_grpc_sdks_fail_closed_for_causal_even_with_higher_lsn_after_p
             assert_eq!(primary_queries.load(Ordering::SeqCst), 0);
         }
 
-        db.close().await.expect("close");
+        db.close().await.expect("");
         primary_task.abort();
         replica_task.abort();
     }
@@ -643,7 +599,7 @@ async fn b60_a_non_grpc_sdks_fail_closed_for_causal_even_with_higher_lsn_after_p
 async fn b60_ambiguous_writes_are_never_auto_retried_on_connection_drop() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("test certificate");
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("");
     let tls = Arc::new(
         rustls::ServerConfig::builder()
             .with_no_client_auth()
@@ -651,7 +607,7 @@ async fn b60_ambiguous_writes_are_never_auto_retried_on_connection_drop() {
                 vec![cert.der().clone()],
                 rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
             )
-            .expect("TLS server"),
+            .expect(""),
     );
     for protocol in ["red", "http"] {
         let topology = Arc::new(RwLock::new(Topology {
@@ -674,7 +630,7 @@ async fn b60_ambiguous_writes_are_never_auto_retried_on_connection_drop() {
             primary.push_str("/cluster-a");
         }
         topology.write().await.primary.addr = primary.clone();
-        let mut uri = url::Url::parse(&primary).expect("test URI");
+        let mut uri = url::Url::parse(&primary).expect("");
         uri.query_pairs_mut().append_pair("token", "test-token");
         let db = Reddb::connect(uri.as_str()).await.expect(protocol);
 
@@ -682,16 +638,9 @@ async fn b60_ambiguous_writes_are_never_auto_retried_on_connection_drop() {
             .query("INSERT INTO users (id) VALUES (1)")
             .await
             .expect_err("dropped write must report network error");
-        assert!(
-            matches!(err.code, ErrorCode::Network | ErrorCode::IoError),
-            "{protocol}: unexpected error {err}"
-        );
-        assert_eq!(
-            primary_queries.load(Ordering::SeqCst),
-            1,
-            "{protocol}: ambiguous write must never be auto-retried"
-        );
-        db.close().await.expect("close");
+        assert!(matches!(err.code, ErrorCode::Network | ErrorCode::IoError));
+        assert_eq!(primary_queries.load(Ordering::SeqCst), 1);
+        db.close().await.expect("");
         primary_task.abort();
     }
 }
@@ -700,7 +649,7 @@ async fn b60_ambiguous_writes_are_never_auto_retried_on_connection_drop() {
 async fn b61_remote_routing_eligible_subset_and_multi_client_phase_offset() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("test certificate");
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("");
     let tls = Arc::new(
         rustls::ServerConfig::builder()
             .with_no_client_auth()
@@ -708,7 +657,7 @@ async fn b61_remote_routing_eligible_subset_and_multi_client_phase_offset() {
                 vec![cert.der().clone()],
                 rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
             )
-            .expect("TLS server"),
+            .expect(""),
     );
 
     let topology = Arc::new(RwLock::new(Topology {
@@ -762,24 +711,21 @@ async fn b61_remote_routing_eligible_subset_and_multi_client_phase_offset() {
         });
     }
 
-    let mut uri = url::Url::parse(&primary).expect("test URI");
+    let mut uri = url::Url::parse(&primary).expect("");
     uri.query_pairs_mut().append_pair("token", "test-token");
-    let db = Reddb::connect(uri.as_str()).await.expect("connect red");
+    let db = Reddb::connect(uri.as_str()).await.expect("");
     let bounded = QueryOptions::bounded_staleness(Duration::from_millis(50));
     let mut seq = Vec::with_capacity(120);
     for _ in 0..120 {
         let res = db
             .query_with_options("SELECT node FROM users", bounded.clone())
             .await
-            .expect("bounded staleness read");
+            .expect("");
         let node = match &res.rows[0][0].1 {
             reddb_client::ValueOut::String(s) => s.clone(),
-            other => panic!("unexpected node value: {other:?}"),
+            other => panic!("{other:?}"),
         };
-        assert!(
-            node == "r1" || node == "r2",
-            "excluded r3 or primary served bounded read: {node}"
-        );
+        assert!(node == "r1" || node == "r2");
         seq.push(node);
     }
     assert_eq!(primary_queries.load(Ordering::SeqCst), 0);
@@ -787,10 +733,7 @@ async fn b61_remote_routing_eligible_subset_and_multi_client_phase_offset() {
     let c1 = r1_queries.load(Ordering::SeqCst);
     let c2 = r2_queries.load(Ordering::SeqCst);
     assert_eq!(c1 + c2, 120);
-    assert!(
-        c1 >= 25 && c2 >= 25,
-        "two_of_three must balance across both eligible replicas (r1={c1}, r2={c2})"
-    );
+    assert!(c1 >= 25 && c2 >= 25);
     let mut last = String::new();
     let mut run = 0usize;
     let mut max_run = 0usize;
@@ -799,44 +742,38 @@ async fn b61_remote_routing_eligible_subset_and_multi_client_phase_offset() {
         last = node.clone();
         max_run = max_run.max(run);
     }
-    assert!(
-        max_run <= 20,
-        "smooth routing must avoid burst runs (got max_run={max_run}, r1={c1}, r2={c2})"
-    );
+    assert!(max_run <= 20);
     let zero_eligible = QueryOptions::bounded_staleness(Duration::from_millis(1));
     let res = db
         .query_with_options("SELECT node FROM users", zero_eligible)
         .await
-        .expect("zero_eligible fallback");
+        .expect("");
     assert_eq!(
         res.rows[0][0].1,
         reddb_client::ValueOut::String("primary".into())
     );
     assert_eq!(primary_queries.load(Ordering::SeqCst), 1);
-    db.close().await.expect("close");
+    db.close().await.expect("");
     {
         let mut membership = topology.write().await;
         membership.replicas.truncate(2);
     }
     let mut first_hits = [0usize; 2];
     for _ in 0..8 {
-        let client = Reddb::connect(uri.as_str()).await.expect("connect client");
+        let client = Reddb::connect(uri.as_str()).await.expect("");
         let res = client
             .query_with_options("SELECT node FROM users", QueryOptions::local())
             .await
-            .expect("first local read");
+            .expect("");
         match &res.rows[0][0].1 {
             reddb_client::ValueOut::String(s) if s == "r1" => first_hits[0] += 1,
             reddb_client::ValueOut::String(s) if s == "r2" => first_hits[1] += 1,
-            other => panic!("unexpected first read node: {other:?}"),
+            other => panic!("{other:?}"),
         }
-        client.close().await.expect("close client");
+        client.close().await.expect("");
     }
     assert_eq!(first_hits[0] + first_hits[1], 8);
-    assert!(
-        first_hits[0] >= 2 && first_hits[1] >= 2,
-        "8 independent clients must phase-offset initial picks across both r1 & r2 (got {first_hits:?})"
-    );
+    assert!(first_hits[0] >= 2 && first_hits[1] >= 2);
 
     primary_task.abort();
     r1_task.abort();
@@ -868,8 +805,8 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
         query_count: Arc<AtomicU64>,
         saw_ro_hello: Arc<AtomicBool>,
     ) -> (String, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = format!("red://{}", listener.local_addr().expect("addr"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+        let addr = format!("red://{}", listener.local_addr().expect(""));
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -890,13 +827,11 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
                         let bye = frame.kind == MessageKind::Bye;
                         let (kind, payload) = match frame.kind {
                             MessageKind::Hello => {
-                                let hello =
-                                    redwire::Hello::from_payload(&frame.payload).expect("hello");
+                                let hello = redwire::Hello::from_payload(&frame.payload).expect("");
                                 if hello.read_only {
                                     assert_ne!(
                                         hello.features & reddb_wire::redwire::FEATURE_READ_ONLY,
-                                        0,
-                                        "read_only Hello must set FEATURE_READ_ONLY"
+                                        0
                                     );
                                     saw_ro_hello.store(true, Ordering::SeqCst);
                                 }
@@ -932,10 +867,10 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
                                 )
                             }
                             MessageKind::Bye => (MessageKind::Bye, Vec::new()),
-                            other => panic!("unexpected frame {other:?}"),
+                            other => panic!("{other:?}"),
                         };
                         let resp = redwire::build_reply_frame(frame.correlation_id, kind, payload)
-                            .expect("reply");
+                            .expect("");
                         if redwire::write_frame_async(&mut stream, &resp)
                             .await
                             .is_err()
@@ -981,10 +916,10 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
         "{primary_addr}?mode=read-only&routing=direct&maxLagMs=50"
     ))
     .await
-    .expect("connect ro");
+    .expect("");
     assert_eq!(db.connection_mode(), ConnectionMode::ReadOnly);
     assert_eq!(db.effective_routing_mode(), Some(RoutingMode::Direct));
-    let row = db.query("SELECT node FROM t").await.expect("ro select");
+    let row = db.query("SELECT node FROM t").await.expect("");
     assert_eq!(
         row.rows[0][0].1,
         reddb_client::ValueOut::String("replica".into())
@@ -1008,23 +943,19 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
         .expect_err("ro delete helper must fail");
     assert_eq!(del_err.code, ErrorCode::ReadOnly);
     assert_eq!(primary_queries.load(Ordering::SeqCst), 0);
-    db.close().await.expect("close");
+    db.close().await.expect("");
     let strict_db = Reddb::connect(&format!(
         "{primary_addr}?mode=read-only&routing=direct&maxLagMs=10"
     ))
     .await
-    .expect("connect strict lag");
+    .expect("");
     let err = strict_db
         .query("SELECT node FROM t")
         .await
         .expect_err("must fail closed when no replica meets maxLagMs");
     assert_eq!(err.code, ErrorCode::ReadOnly);
-    assert_eq!(
-        primary_queries.load(Ordering::SeqCst),
-        0,
-        "primary MUST NEVER be hit when allowPrimaryFallback=false"
-    );
-    strict_db.close().await.expect("close");
+    assert_eq!(primary_queries.load(Ordering::SeqCst), 0);
+    strict_db.close().await.expect("");
     let fallback_db = Reddb::connect_with_options(
         &primary_addr,
         ClientConnectOptions::new()
@@ -1034,18 +965,15 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
             .with_allow_primary_fallback(true),
     )
     .await
-    .expect("connect explicit fallback");
-    let res = fallback_db
-        .query("SELECT node FROM t")
-        .await
-        .expect("explicit fallback succeeds");
+    .expect("");
+    let res = fallback_db.query("SELECT node FROM t").await.expect("");
     assert_eq!(
         res.rows[0][0].1,
         reddb_client::ValueOut::String("primary".into())
     );
     assert!(saw_ro_hello_primary.load(Ordering::SeqCst));
     assert_eq!(primary_queries.load(Ordering::SeqCst), 1);
-    fallback_db.close().await.expect("close");
+    fallback_db.close().await.expect("");
 
     primary_task.abort();
     replica_task.abort();
@@ -1067,8 +995,8 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
         hits: Arc<AtomicU64>,
         saw_ro: Arc<AtomicBool>,
     ) -> (String, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = format!("http://{}", listener.local_addr().expect("addr"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+        let addr = format!("http://{}", listener.local_addr().expect(""));
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -1167,8 +1095,8 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
         "{hp_addr}?mode=read-only&routing=direct&maxLagMs=30"
     ))
     .await
-    .expect("http ro");
-    let res = http_ro.query("SELECT 1").await.expect("http ro select");
+    .expect("");
+    let res = http_ro.query("SELECT 1").await.expect("");
     assert_eq!(
         res.rows[0][0].1,
         reddb_client::ValueOut::String("http-replica".into())
@@ -1176,7 +1104,7 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
     assert!(http_saw_ro_header.load(Ordering::SeqCst));
     assert_eq!(http_primary_hits.load(Ordering::SeqCst), 0);
     assert_eq!(http_replica_hits.load(Ordering::SeqCst), 1);
-    http_ro.close().await.expect("close");
+    http_ro.close().await.expect("");
 
     hp_task.abort();
     hr_task.abort();
@@ -1185,7 +1113,7 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
 fn dummy_tls_server_config() -> Arc<rustls::ServerConfig> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("test certificate");
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("");
     Arc::new(
         rustls::ServerConfig::builder()
             .with_no_client_auth()
@@ -1193,7 +1121,7 @@ fn dummy_tls_server_config() -> Arc<rustls::ServerConfig> {
                 vec![cert.der().clone()],
                 rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
             )
-            .expect("TLS server"),
+            .expect(""),
     )
 }
 
@@ -1202,8 +1130,8 @@ async fn b118c_single_endpoint_never_dials_advertised_peers_and_pins_to_seed() {
     use reddb_client::RoutingMode;
 
     let peer_dials = Arc::new(AtomicU64::new(0));
-    let peer_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind peer");
-    let peer_wire_addr = format!("red://{}", peer_listener.local_addr().expect("peer addr"));
+    let peer_listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+    let peer_wire_addr = format!("red://{}", peer_listener.local_addr().expect(""));
     let peer_dials_c = Arc::clone(&peer_dials);
     let peer_task = tokio::spawn(async move {
         loop {
@@ -1239,24 +1167,20 @@ async fn b118c_single_endpoint_never_dials_advertised_peers_and_pins_to_seed() {
         "{seed_addr}?token=test-token&routing=single-endpoint&mode=read-only"
     ))
     .await
-    .expect("connect single-endpoint");
+    .expect("");
     assert_eq!(
         db.effective_routing_mode(),
         Some(RoutingMode::SingleEndpoint)
     );
     for _ in 0..10 {
-        let res = db.query("SELECT node FROM t").await.expect("seed read");
+        let res = db.query("SELECT node FROM t").await.expect("");
         assert_eq!(
             res.rows[0][0].1,
             reddb_client::ValueOut::String("seed-only".into())
         );
     }
-    assert_eq!(
-        peer_dials.load(Ordering::SeqCst),
-        0,
-        "single-endpoint MUST NEVER dial advertised peer addresses"
-    );
-    db.close().await.expect("close");
+    assert_eq!(peer_dials.load(Ordering::SeqCst), 0);
+    db.close().await.expect("");
     seed_task.abort();
     peer_task.abort();
 }
@@ -1267,11 +1191,11 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
     let key_range1 = (0..1000u32)
         .map(|i| format!("k1-{i}"))
         .find(|k| reddb_wire::routing::hash_shard_key_to_slot(k.as_bytes()) < 8192)
-        .expect("key in 0..8192");
+        .expect("");
     let key_range2 = (0..1000u32)
         .map(|i| format!("k2-{i}"))
         .find(|k| reddb_wire::routing::hash_shard_key_to_slot(k.as_bytes()) >= 8192)
-        .expect("key in 8192..16384");
+        .expect("");
 
     let owner_a_hits = Arc::new(AtomicU64::new(0));
     let owner_b_hits = Arc::new(AtomicU64::new(0));
@@ -1289,8 +1213,8 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
         moved_target: Arc<RwLock<String>>,
         drop_write: Arc<std::sync::atomic::AtomicBool>,
     ) -> (String, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr").to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+        let addr = listener.local_addr().expect("").to_string();
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -1333,7 +1257,7 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
                                     reddb_wire::query_with_params::decode_query_with_params_request(
                                         &frame.payload,
                                     )
-                                    .expect("qwp");
+                                    .expect("");
                                 if req
                                     .sql
                                     .trim_start()
@@ -1386,7 +1310,7 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
                                 Vec::new(),
                             )
                             .unwrap(),
-                            other => panic!("unexpected frame {other:?}"),
+                            other => panic!("{other:?}"),
                         };
                         if redwire::write_frame_async(&mut stream, &reply)
                             .await
@@ -1431,7 +1355,7 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
     )
     .await;
-    let topo_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind topo");
+    let topo_listener = TcpListener::bind("127.0.0.1:0").await.expect("");
     let topo_http_url = format!("http://{}", topo_listener.local_addr().unwrap());
     let topo_json = serde_json::json!({
         "cluster_id": "b118c-test",
@@ -1495,7 +1419,7 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
         "red://{owner_a_addr}?routing=direct&clusterHttpSeed={topo_http_url}"
     ))
     .await
-    .expect("connect rw direct");
+    .expect("");
     assert_eq!(rw_db.effective_routing_mode(), Some(RoutingMode::Direct));
     let res = rw_db
         .query_for_key(
@@ -1505,7 +1429,7 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
             vec![Value::Text(key_range2.clone())],
         )
         .await
-        .expect("1-hop owner-b");
+        .expect("");
     assert_eq!(
         res.rows[0][0].1,
         reddb_client::ValueOut::String("owner-b".into())
@@ -1521,7 +1445,7 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
             vec![Value::Text(key_range2.clone())],
         )
         .await
-        .expect("0x31 MOVED retry succeeds");
+        .expect("");
     assert_eq!(
         moved_res.rows[0][0].1,
         reddb_client::ValueOut::String("owner-a".into())
@@ -1538,17 +1462,13 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
         .await
         .expect_err("dropped write must return error");
     assert_eq!(write_err.code, ErrorCode::Network);
-    assert_eq!(
-        write_attempts_a.load(Ordering::SeqCst),
-        1,
-        "ambiguous write must NEVER be auto-retried"
-    );
-    rw_db.close().await.expect("close rw");
+    assert_eq!(write_attempts_a.load(Ordering::SeqCst), 1);
+    rw_db.close().await.expect("");
     let ro_db = Reddb::connect(&format!(
         "red://{owner_a_addr}?mode=read-only&routing=direct&clusterHttpSeed={topo_http_url}"
     ))
     .await
-    .expect("connect ro direct");
+    .expect("");
     let mirror_res = ro_db
         .query_for_key(
             "orders",
@@ -1557,7 +1477,7 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
             vec![Value::Text(key_range2.clone())],
         )
         .await
-        .expect("ro hot_mirror_replicas");
+        .expect("");
     assert_eq!(
         mirror_res.rows[0][0].1,
         reddb_client::ValueOut::String("mirror-b".into())
@@ -1577,12 +1497,8 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
             "range with zero hot_mirror_replicas must fail closed when allowPrimaryFallback=false",
         );
     assert_eq!(no_mirror_err.code, ErrorCode::ReadOnly);
-    assert_eq!(
-        owner_a_hits.load(Ordering::SeqCst),
-        hits_a_before,
-        "range owner MUST NOT be hit when hot_mirror_replicas is empty and allowPrimaryFallback=false"
-    );
-    ro_db.close().await.expect("close ro");
+    assert_eq!(owner_a_hits.load(Ordering::SeqCst), hits_a_before);
+    ro_db.close().await.expect("");
 
     task_a.abort();
     task_b.abort();
@@ -1595,7 +1511,7 @@ async fn b118c_auto_routing_degrades_to_single_endpoint_when_peers_unreachable()
     use reddb_client::RoutingMode;
     let dead_port = TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind ephemeral")
+        .expect("")
         .local_addr()
         .unwrap()
         .port();
@@ -1625,23 +1541,19 @@ async fn b118c_auto_routing_degrades_to_single_endpoint_when_peers_unreachable()
 
     let db = Reddb::connect(&format!("{seed_addr}?token=test-token&routing=auto"))
         .await
-        .expect("connect auto");
+        .expect("");
     assert_eq!(
         db.effective_routing_mode(),
-        Some(RoutingMode::SingleEndpoint),
-        "auto routing must degrade to SingleEndpoint when all advertised remote peers are unreachable"
+        Some(RoutingMode::SingleEndpoint)
     );
     for _ in 0..5 {
-        let res = db
-            .query("SELECT node FROM t")
-            .await
-            .expect("degraded seed query");
+        let res = db.query("SELECT node FROM t").await.expect("");
         assert_eq!(
             res.rows[0][0].1,
             reddb_client::ValueOut::String("auto-seed".into())
         );
     }
-    db.close().await.expect("close");
+    db.close().await.expect("");
     seed_task.abort();
 }
 
@@ -1656,6 +1568,6 @@ async fn b118c_invalid_uri_routing_and_mode_options_fail_closed() {
         let err = Reddb::connect(bad_uri)
             .await
             .expect_err(&format!("expected InvalidUri for {bad_uri}"));
-        assert_eq!(err.code, ErrorCode::InvalidUri, "for {bad_uri}");
+        assert_eq!(err.code, ErrorCode::InvalidUri);
     }
 }

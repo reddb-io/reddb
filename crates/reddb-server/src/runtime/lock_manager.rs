@@ -865,13 +865,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(50));
             }
             stop.store(1, Ordering::Release);
-            let (reads, longest) = reads.join().expect("reads");
-            assert!(
-                waits
-                    .iter()
-                    .all(|(result, _)| *result == LockResult::Granted),
-                "{waits:?} beside {reads} reads"
-            );
+            let (reads, longest) = reads.join().expect("");
+            assert!(waits
+                .iter()
+                .all(|(result, _)| *result == LockResult::Granted));
             println!("waits of the changes {waits:?}, {reads} reads, longest wait {longest:?}");
         });
     }
@@ -888,11 +885,11 @@ mod tests {
             let reads = scope.spawn(|| read_until(&lm, 1, &stop));
             std::thread::sleep(Duration::from_secs(3));
             stop.store(1, Ordering::Release);
-            let (reads, longest) = reads.join().expect("reads");
-            assert!(reads > 40, "{reads} reads in 3 s, longest wait {longest:?}");
-            assert_eq!(lm.holds_lock(2, b"table"), None, "the long read still runs");
+            let (reads, longest) = reads.join().expect("");
+            assert!(reads > 40);
+            assert_eq!(lm.holds_lock(2, b"table"), None);
             lm.release(1, b"table");
-            assert_eq!(change.join().expect("change"), LockResult::Granted);
+            assert_eq!(change.join().expect(""), LockResult::Granted);
         });
     }
 

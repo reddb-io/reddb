@@ -4,12 +4,12 @@ fn count(runtime: &RedDBRuntime, sql: &str) -> Result<String, String> {
     let result = runtime
         .execute_query(sql)
         .map_err(|error| error.to_string())?;
-    let value = result.result.records[0].get("c").expect("c");
+    let value = result.result.records[0].get("c").expect("");
     Ok(value.to_string())
 }
 
 fn runtime_with_rows() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     run(&runtime, "CREATE TABLE big (id INT, n INT)");
     for part in 0..40 {
         let rows: Vec<String> = (part * 500..(part + 1) * 500)
@@ -67,11 +67,11 @@ fn an_aggregate_over_a_view_keeps_the_row_and_time_limits() {
     assert_eq!(count(&runtime, few), Ok("12".into()));
     let error =
         count(&runtime, "SELECT n AS c FROM v_twice ORDER BY n").expect_err("too many rows");
-    assert!(error.contains("1000"), "{error}");
+    assert!(error.contains("1000"));
     drop(runtime);
 
     std::env::set_var("RED_MAX_QUERY_DURATION_MS", "1");
     let runtime = runtime_with_rows();
     let error = count(&runtime, "SELECT MAX(n) AS c FROM v_twice").expect_err("too slow");
-    assert!(error.contains("query_ms"), "{error}");
+    assert!(error.contains("query_ms"));
 }

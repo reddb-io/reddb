@@ -802,10 +802,7 @@ mod tests {
         }
 
         assert_eq!(plane.members_with_signal(&observation).len(), 4);
-        assert!(
-            plane.round() <= bound,
-            "liveness observation did not converge within {bound} rounds"
-        );
+        assert!(plane.round() <= bound);
     }
 
     #[test]

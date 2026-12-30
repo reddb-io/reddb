@@ -20,14 +20,11 @@ fn create_table_with_tenant_by_creates_auto_index() {
         "CREATE TABLE orders (id INT, amount DECIMAL, client_id TEXT) \
          TENANT BY (client_id)",
     );
-    assert!(
-        has_index(&rt, "orders", &auto_idx_name("orders")),
-        "auto tenant index missing after CREATE TABLE"
-    );
+    assert!(has_index(&rt, "orders", &auto_idx_name("orders")));
     let idx = rt
         .index_store_ref()
         .find_index_for_column("orders", "client_id")
-        .expect("registry should contain the auto index");
+        .expect("");
     assert_eq!(idx.columns, vec!["client_id".to_string()]);
 }
 
@@ -89,10 +86,6 @@ fn user_index_on_tenant_column_prevents_duplicate() {
         .into_iter()
         .map(|i| i.name)
         .collect();
-    assert!(
-        !names.contains(&auto_idx_name("leads")),
-        "auto index should be skipped when user index already covers column, got {:?}",
-        names
-    );
+    assert!(!names.contains(&auto_idx_name("leads")));
     assert!(names.contains(&"idx_leads_owner".to_string()));
 }

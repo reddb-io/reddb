@@ -520,7 +520,7 @@ mod tests {
         if let TraverserValue::List(list) = result[0].value() {
             assert_eq!(list.len(), 3);
         } else {
-            panic!("Expected list");
+            panic!();
         }
     }
 

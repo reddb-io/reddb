@@ -27,11 +27,7 @@ fn within_filters_queue_messages() {
         .and_then(|r| r.get("len"))
         .cloned()
         .unwrap();
-    assert_eq!(
-        n,
-        reddb_types::Value::UnsignedInteger(2),
-        "acme should see 2 messages"
-    );
+    assert_eq!(n, reddb_types::Value::UnsignedInteger(2));
 
     let globex = rt.exec("WITHIN TENANT 'globex' QUEUE LEN jobs");
     let n = globex
@@ -41,11 +37,7 @@ fn within_filters_queue_messages() {
         .and_then(|r| r.get("len"))
         .cloned()
         .unwrap();
-    assert_eq!(
-        n,
-        reddb_types::Value::UnsignedInteger(1),
-        "globex should see 1 message"
-    );
+    assert_eq!(n, reddb_types::Value::UnsignedInteger(1));
     let unbound = rt.exec("QUEUE LEN jobs");
     let n = unbound
         .result
@@ -89,12 +81,7 @@ fn within_filters_timeseries_points() {
     set_current_connection_id(804);
 
     let acme = rt.exec("WITHIN TENANT 'acme' SELECT metric, value FROM metrics");
-    assert_eq!(
-        acme.result.records.len(),
-        2,
-        "acme should see 2 points, got {:?}",
-        acme.result.records
-    );
+    assert_eq!(acme.result.records.len(), 2);
 
     let globex = rt.exec("WITHIN TENANT 'globex' SELECT metric, value FROM metrics");
     assert_eq!(globex.result.records.len(), 1);

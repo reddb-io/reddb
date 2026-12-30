@@ -349,17 +349,14 @@ mod tests {
             "https://replica:8443".to_string(),
         )]);
         let advertised = open.encode_json_with_endpoints(Some(&endpoints));
+        assert_eq!(WalStreamOpen::decode_json(&advertised).expect(""), open);
         assert_eq!(
-            WalStreamOpen::decode_json(&advertised).expect("legacy fields"),
-            open
-        );
-        assert_eq!(
-            WalStreamOpen::decode_json_with_endpoints(&advertised).expect("endpoint metadata"),
+            WalStreamOpen::decode_json_with_endpoints(&advertised).expect(""),
             (open.clone(), Some(endpoints))
         );
         assert_eq!(
             WalStreamOpen::decode_json_with_endpoints(&open.encode_json())
-                .expect("old peer")
+                .expect("")
                 .1,
             None
         );
@@ -404,17 +401,14 @@ mod tests {
             "grpc://primary:55055".to_string(),
         )]);
         let advertised = chunk.encode_json_with_endpoints(Some(&endpoints));
+        assert_eq!(WalStreamChunk::decode_json(&advertised).expect(""), chunk);
         assert_eq!(
-            WalStreamChunk::decode_json(&advertised).expect("legacy fields"),
-            chunk
-        );
-        assert_eq!(
-            WalStreamChunk::decode_json_with_endpoints(&advertised).expect("endpoint metadata"),
+            WalStreamChunk::decode_json_with_endpoints(&advertised).expect(""),
             (chunk.clone(), Some(endpoints))
         );
         assert_eq!(
             WalStreamChunk::decode_json_with_endpoints(&chunk.encode_json())
-                .expect("old peer")
+                .expect("")
                 .1,
             None
         );

@@ -6,9 +6,9 @@ fn run_with_large_stack(name: &str, f: fn()) {
         .name(name.to_string())
         .stack_size(16 * 1024 * 1024)
         .spawn(f)
-        .expect("spawn view e2e test")
+        .expect("")
         .join()
-        .expect("view e2e test panicked");
+        .expect("");
 }
 
 #[test]
@@ -116,9 +116,5 @@ fn view_chain_resolves_recursively_impl() {
         "CREATE VIEW auth_errors AS SELECT * FROM error_events WHERE module = 'auth'",
     );
     let result = exec(&rt, "SELECT * FROM auth_errors");
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "stacked view should filter recursively (only id=3)"
-    );
+    assert_eq!(result.result.records.len(), 1);
 }

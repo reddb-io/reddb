@@ -277,21 +277,12 @@ mod tests {
 
     #[test]
     fn replacement_refuses_changed_contract_without_deleting_previous() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.exec("KV PUT changed.item = 'original'");
-        let (_, previous) = runtime
-            .get_kv("changed", "item")
-            .expect("read")
-            .expect("previous");
-        let mut contract = runtime
-            .db()
-            .collection_contract("changed")
-            .expect("contract");
+        let (_, previous) = runtime.get_kv("changed", "item").expect("").expect("");
+        let mut contract = runtime.db().collection_contract("changed").expect("");
         contract.declared_model = CollectionModel::TABLE;
-        runtime
-            .db()
-            .save_collection_contract(contract)
-            .expect("change contract");
+        runtime.db().save_collection_contract(contract).expect("");
         let result = create(
             &runtime,
             CreateKvInput {
@@ -330,7 +321,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(name, options)| {
-            let runtime = RedDBRuntime::with_options(options).expect("open");
+            let runtime = RedDBRuntime::with_options(options).expect("");
             runtime.exec("CREATE KV pairs");
             (name, runtime)
         })
@@ -348,14 +339,14 @@ mod tests {
             .result
             .records
             .iter()
-            .map(|record| record.get("value").expect("value").clone())
+            .map(|record| record.get("value").expect("").clone())
             .collect()
     }
 
     fn value_of(runtime: &RedDBRuntime, key: &str) -> Option<Value> {
         KvAtomicOps::new(runtime)
             .get(CollectionModel::KV, "pairs", key)
-            .expect("read")
+            .expect("")
     }
 
     fn store_rows(runtime: &RedDBRuntime, key: &str, values: &[i64]) {
@@ -374,7 +365,7 @@ mod tests {
                         vector_links: Vec::new(),
                     }],
                 )
-                .expect("a row of its own");
+                .expect("");
         }
         assert_eq!(rows_of(runtime, key).len(), values.len());
     }
@@ -391,9 +382,9 @@ mod tests {
                 for idle in [false, true] {
                     round += 1;
                     let place = format!("{server}, {sql}, idle transaction {idle}");
-                    run_as(1, &runtime, "DELETE FROM pairs").expect("start empty");
+                    run_as(1, &runtime, "DELETE FROM pairs").expect("");
                     if idle {
-                        run_as(2, &runtime, "BEGIN").expect("idle transaction");
+                        run_as(2, &runtime, "BEGIN").expect("");
                     }
                     let lock = runtime.inner.rmw_locks.lock_for("pairs", "b");
                     let gate = lock.lock();
@@ -408,14 +399,14 @@ mod tests {
                     set_current_connection_id(1);
                     KvAtomicOps::new(&runtime)
                         .incr_locked(CollectionModel::KV, "pairs", "b", 70, None)
-                        .expect("the writer in front");
+                        .expect("");
                     drop(gate);
-                    waiter.join().expect("thread").expect(sql);
+                    waiter.join().expect("").expect(sql);
                     if idle {
-                        run_as(2, &runtime, "COMMIT").expect("end");
+                        run_as(2, &runtime, "COMMIT").expect("");
                     }
-                    assert_eq!(rows_of(&runtime, "b"), [Value::Integer(5)], "{place}");
-                    assert_eq!(value_of(&runtime, "b"), Some(Value::Integer(5)), "{place}");
+                    assert_eq!(rows_of(&runtime, "b"), [Value::Integer(5)]);
+                    assert_eq!(value_of(&runtime, "b"), Some(Value::Integer(5)));
                 }
             }
         }
@@ -453,12 +444,12 @@ mod tests {
                 })
                 .collect();
             for writer in writers {
-                writer.join().expect("writer");
+                writer.join().expect("");
             }
             for key in keys {
                 let rows = rows_of(&runtime, key);
-                assert_eq!(rows.len(), 1, "{server}: rows of {key}: {rows:?}");
-                assert_eq!(value_of(&runtime, key).as_ref(), rows.first(), "{server}");
+                assert_eq!(rows.len(), 1);
+                assert_eq!(value_of(&runtime, key).as_ref(), rows.first());
             }
         }
     }
@@ -469,16 +460,8 @@ mod tests {
             let sql = "INSERT INTO pairs KV (key, value) VALUES ('a', 1), ('b', 2), ('a', 3)";
             for turn in 1..=2 {
                 run_as(1, &runtime, sql).expect(sql);
-                assert_eq!(
-                    rows_of(&runtime, "a"),
-                    [Value::Integer(3)],
-                    "{server} {turn}"
-                );
-                assert_eq!(
-                    rows_of(&runtime, "b"),
-                    [Value::Integer(2)],
-                    "{server} {turn}"
-                );
+                assert_eq!(rows_of(&runtime, "a"), [Value::Integer(3)]);
+                assert_eq!(rows_of(&runtime, "b"), [Value::Integer(2)]);
             }
         }
     }
@@ -492,24 +475,24 @@ mod tests {
             for in_transaction in [false, true] {
                 for sql in [put, insert, batch, "KV DELETE pairs.one"] {
                     let place = format!("{server}, {sql}, in a transaction: {in_transaction}");
-                    run_as(1, &runtime, "DELETE FROM pairs").expect("start empty");
+                    run_as(1, &runtime, "DELETE FROM pairs").expect("");
                     store_rows(&runtime, "one", &[1, 2, 3]);
                     store_rows(&runtime, "other", &[4]);
                     if in_transaction {
-                        run_as(1, &runtime, "BEGIN").expect("begin");
+                        run_as(1, &runtime, "BEGIN").expect("");
                         run_as(1, &runtime, sql).expect(sql);
-                        run_as(1, &runtime, "ROLLBACK").expect("rollback");
-                        assert_eq!(rows_of(&runtime, "one").len(), 3, "{place}, undone");
-                        run_as(1, &runtime, "BEGIN").expect("begin");
+                        run_as(1, &runtime, "ROLLBACK").expect("");
+                        assert_eq!(rows_of(&runtime, "one").len(), 3);
+                        run_as(1, &runtime, "BEGIN").expect("");
                     }
                     run_as(1, &runtime, sql).expect(sql);
                     if in_transaction {
-                        run_as(1, &runtime, "COMMIT").expect("commit");
+                        run_as(1, &runtime, "COMMIT").expect("");
                     }
                     let left = (sql != "KV DELETE pairs.one").then_some(Value::Integer(9));
-                    assert_eq!(value_of(&runtime, "one"), left, "{place}");
-                    assert_eq!(rows_of(&runtime, "one"), Vec::from_iter(left), "{place}");
-                    assert_eq!(rows_of(&runtime, "other"), [Value::Integer(4)], "{place}");
+                    assert_eq!(value_of(&runtime, "one"), left);
+                    assert_eq!(rows_of(&runtime, "one"), Vec::from_iter(left));
+                    assert_eq!(rows_of(&runtime, "other"), [Value::Integer(4)]);
                 }
             }
         }
@@ -517,22 +500,22 @@ mod tests {
 
     #[test]
     fn a_key_that_was_stored_twice_is_cleaned_after_a_restart_too() {
-        let dir = tempfile::tempdir().expect("directory");
+        let dir = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(dir.path().join("twice.rdb"))
             .with_memory_budget(128 * 1024 * 1024);
         let keys = ["put", "insert", "gone"];
         {
-            let runtime = RedDBRuntime::with_options(options.clone()).expect("open");
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("");
             runtime.exec("CREATE KV pairs");
             for key in keys {
                 store_rows(&runtime, key, &[1, 2]);
             }
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
         }
         {
-            let runtime = RedDBRuntime::with_options(options.clone()).expect("open again");
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("");
             for key in keys {
-                assert_eq!(rows_of(&runtime, key).len(), 2, "{key}");
+                assert_eq!(rows_of(&runtime, key).len(), 2);
             }
             for sql in [
                 "KV PUT pairs.put = 9",
@@ -543,14 +526,14 @@ mod tests {
             }
         }
         for checkpoint in [false, true] {
-            let runtime = RedDBRuntime::with_options(options.clone()).expect("after a restart");
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("");
             for key in ["put", "insert", "new"] {
-                assert_eq!(rows_of(&runtime, key), [Value::Integer(9)], "{key}");
+                assert_eq!(rows_of(&runtime, key), [Value::Integer(9)]);
             }
             assert!(rows_of(&runtime, "gone").is_empty());
             assert_eq!(value_of(&runtime, "gone"), None);
             if !checkpoint {
-                runtime.checkpoint().expect("checkpoint");
+                runtime.checkpoint().expect("");
             }
         }
     }
@@ -568,25 +551,25 @@ mod tests {
                             let place = format!(
                                 "{server}, key exists: {exists}, {mine}, {other}, in a transaction: {other_in_transaction}"
                             );
-                            run_as(1, &runtime, "DELETE FROM pairs").expect("start empty");
+                            run_as(1, &runtime, "DELETE FROM pairs").expect("");
                             if exists {
-                                run_as(1, &runtime, "KV PUT pairs.one = 0").expect("known key");
+                                run_as(1, &runtime, "KV PUT pairs.one = 0").expect("");
                             }
-                            run_as(1, &runtime, "BEGIN").expect("begin");
+                            run_as(1, &runtime, "BEGIN").expect("");
                             run_as(1, &runtime, mine).expect(mine);
                             if other_in_transaction {
-                                run_as(2, &runtime, "BEGIN").expect("begin");
+                                run_as(2, &runtime, "BEGIN").expect("");
                             }
                             run_as(2, &runtime, other).expect(other);
                             if other_in_transaction {
-                                run_as(2, &runtime, "COMMIT").expect("the first commit");
+                                run_as(2, &runtime, "COMMIT").expect("");
                             }
                             let stored = value_of(&runtime, "one");
                             let error = run_as(1, &runtime, "COMMIT").expect_err(&place);
-                            assert!(error.to_string().contains("conflict"), "{place}: {error}");
-                            assert_eq!(value_of(&runtime, "one"), stored, "{place}");
-                            assert_eq!(rows_of(&runtime, "one"), Vec::from_iter(stored), "{place}");
-                            assert!(rows_of(&runtime, "m").is_empty(), "{place}");
+                            assert!(error.to_string().contains("conflict"));
+                            assert_eq!(value_of(&runtime, "one"), stored);
+                            assert_eq!(rows_of(&runtime, "one"), Vec::from_iter(stored));
+                            assert!(rows_of(&runtime, "m").is_empty());
                         }
                     }
                 }
@@ -607,13 +590,13 @@ mod tests {
             ] {
                 run_as(1, &runtime, sql).expect(sql);
             }
-            run_as(2, &runtime, "KV PUT pairs.shared = 5").expect("another writer");
-            run_as(2, &runtime, "BEGIN").expect("begin");
-            run_as(2, &runtime, "KV PUT pairs.mine = 6").expect("another transaction");
-            run_as(2, &runtime, "ROLLBACK").expect("undone");
-            run_as(1, &runtime, "COMMIT").expect("no conflict");
+            run_as(2, &runtime, "KV PUT pairs.shared = 5").expect("");
+            run_as(2, &runtime, "BEGIN").expect("");
+            run_as(2, &runtime, "KV PUT pairs.mine = 6").expect("");
+            run_as(2, &runtime, "ROLLBACK").expect("");
+            run_as(1, &runtime, "COMMIT").expect("");
             for (key, value) in [("mine", 2), ("mine2", 2), ("shared", 5)] {
-                assert_eq!(rows_of(&runtime, key), [Value::Integer(value)], "{server}");
+                assert_eq!(rows_of(&runtime, key), [Value::Integer(value)]);
             }
         }
     }
@@ -633,7 +616,7 @@ mod tests {
                                 run_as(10, &runtime, &put).expect(&put);
                                 return;
                             }
-                            run_as(10 + writer, &runtime, "BEGIN").expect("begin");
+                            run_as(10 + writer, &runtime, "BEGIN").expect("");
                             run_as(10 + writer, &runtime, &put).expect(&put);
                             gate.wait();
                             let _ = run_as(10 + writer, &runtime, "COMMIT");
@@ -641,10 +624,10 @@ mod tests {
                     })
                     .collect();
                 for writer in writers {
-                    writer.join().expect("writer");
+                    writer.join().expect("");
                 }
                 let rows = rows_of(&runtime, &format!("k{round}"));
-                assert_eq!(rows.len(), 1, "{server}, round {round}: {rows:?}");
+                assert_eq!(rows.len(), 1);
             }
         }
     }

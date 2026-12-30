@@ -535,16 +535,13 @@ mod tests {
             let db = Arc::new(Database::open(&path).unwrap());
             let poison_target = Arc::clone(&db);
             let _ = std::thread::spawn(move || {
-                let _guard = poison_target
-                    .state
-                    .write()
-                    .expect("state lock should be acquired");
-                panic!("poison database state");
+                let _guard = poison_target.state.write().expect("");
+                panic!();
             })
             .join();
 
             match db.begin() {
-                Ok(_) => panic!("begin should fail after state lock poisoning"),
+                Ok(_) => panic!(),
                 Err(err) => {
                     assert!(matches!(err, DatabaseError::LockPoisoned("database state")))
                 }

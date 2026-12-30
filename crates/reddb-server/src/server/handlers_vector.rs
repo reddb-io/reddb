@@ -295,7 +295,7 @@ mod b50_tests {
 
     #[test]
     fn b50_vector_cluster_preserves_cold_vectors_and_linked_row_metadata() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b50_cluster.rdb");
         let open_opts = || {
             let mut opts = RedDBOptions::persistent(&path).with_memory_budget(64 * 1024 * 1024);
@@ -304,7 +304,7 @@ mod b50_tests {
         };
 
         {
-            let rt = RedDBRuntime::with_options(open_opts()).expect("open");
+            let rt = RedDBRuntime::with_options(open_opts()).expect("");
             for sql in [
                 "CREATE VECTOR cluster_vecs DIM 2 METRIC cosine",
                 "INSERT INTO cluster_vecs VECTOR (dense, content) VALUES ([1.0, 0.0], 'item-a') \
@@ -314,23 +314,21 @@ mod b50_tests {
             ] {
                 rt.execute_query(sql).expect(sql);
             }
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().expect("");
         }
 
-        let rt = RedDBRuntime::with_options(open_opts()).expect("reopen");
-        assert!(
-            rt.db()
-                .store()
-                .get_collection("cluster_vecs")
-                .expect("collection")
-                .has_backing(),
-            "cluster_vecs must be cold-backed after reopen"
-        );
+        let rt = RedDBRuntime::with_options(open_opts()).expect("");
+        assert!(rt
+            .db()
+            .store()
+            .get_collection("cluster_vecs")
+            .expect("")
+            .has_backing());
 
         let body = br#"{"collection":"cluster_vecs","algorithm":"kmeans","k":2}"#.to_vec();
         let resp = handle_vector_cluster(&rt, body);
-        assert_eq!(resp.status, 200, "cold vector cluster must return 200");
-        let json: JsonValue = json_from_slice(&resp.body).expect("valid cluster json");
+        assert_eq!(resp.status, 200);
+        let json: JsonValue = json_from_slice(&resp.body).expect("");
         assert_eq!(
             json.get("total_vectors").and_then(|v| v.as_f64()),
             Some(2.0)
@@ -338,14 +336,11 @@ mod b50_tests {
         let assignments = json
             .get("assignments")
             .and_then(|v| v.as_array())
-            .expect("assignments array");
-        assert!(
-            assignments.iter().any(|a| {
-                a.get("content").and_then(|v| v.as_str()) == Some("item-b")
-                    && a.get("linked_row_id").and_then(|v| v.as_f64()) == Some(42.0)
-                    && a.get("linked_row_collection").and_then(|v| v.as_str()) == Some("items")
-            }),
-            "cold vector cluster must preserve linked_row metadata from paged backing: {json}"
-        );
+            .expect("");
+        assert!(assignments.iter().any(|a| {
+            a.get("content").and_then(|v| v.as_str()) == Some("item-b")
+                && a.get("linked_row_id").and_then(|v| v.as_f64()) == Some(42.0)
+                && a.get("linked_row_collection").and_then(|v| v.as_str()) == Some("items")
+        }));
     }
 }

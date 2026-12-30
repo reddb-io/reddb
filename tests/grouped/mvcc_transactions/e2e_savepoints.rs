@@ -17,7 +17,7 @@ fn ids(rt: &RedDBRuntime, sql: &str) -> Vec<i64> {
         .map(|row| match row.get("id") {
             Some(Value::Integer(value)) => *value,
             Some(Value::UnsignedInteger(value)) => *value as i64,
-            other => panic!("expected id integer, got {other:?}"),
+            other => panic!("{other:?}"),
         })
         .collect();
     ids.sort_unstable();
@@ -44,11 +44,7 @@ fn savepoint_release_keeps_inner_writes() {
     exec(&rt, "COMMIT");
 
     let result = rt.exec("SELECT id FROM sp_release");
-    assert_eq!(
-        result.result.records.len(),
-        2,
-        "RELEASE keeps both rows committed"
-    );
+    assert_eq!(result.result.records.len(), 2);
 
     clear_current_connection_id();
 }
@@ -73,11 +69,7 @@ fn rollback_to_savepoint_discards_inner_writes() {
     exec(&rt, "COMMIT");
 
     let result = rt.exec("SELECT id FROM sp_rollback");
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "ROLLBACK TO must discard the inner insert"
-    );
+    assert_eq!(result.result.records.len(), 1);
 
     clear_current_connection_id();
 }
@@ -100,17 +92,9 @@ fn read_committed_resnapshot_preserves_savepoint_visibility() {
     exec(&rt, "COMMIT");
 
     set_current_connection_id(1007);
-    assert_eq!(
-        ids(&rt, "SELECT id FROM sp_rc"),
-        vec![1, 2, 3],
-        "RC must see its savepoint write plus concurrent committed rows"
-    );
+    assert_eq!(ids(&rt, "SELECT id FROM sp_rc"), vec![1, 2, 3]);
     exec(&rt, "ROLLBACK TO SAVEPOINT sp1");
-    assert_eq!(
-        ids(&rt, "SELECT id FROM sp_rc"),
-        vec![1, 3],
-        "rolled-back savepoint xid stays hidden after RC re-snapshot"
-    );
+    assert_eq!(ids(&rt, "SELECT id FROM sp_rc"), vec![1, 3]);
     exec(&rt, "COMMIT");
 
     clear_current_connection_id();
@@ -130,18 +114,11 @@ fn nested_savepoints_release_pops_inner() {
     exec(&rt, "RELEASE SAVEPOINT a");
     let err =
         try_exec(&rt, "ROLLBACK TO SAVEPOINT b").expect_err("b should be gone after release a");
-    assert!(
-        err.contains("savepoint b"),
-        "error should mention savepoint b, got: {err}"
-    );
+    assert!(err.contains("savepoint b"));
     exec(&rt, "COMMIT");
 
     let result = rt.exec("SELECT id FROM sp_nested");
-    assert_eq!(
-        result.result.records.len(),
-        2,
-        "both inserts stay after RELEASE of outer"
-    );
+    assert_eq!(result.result.records.len(), 2);
 
     clear_current_connection_id();
 }
@@ -162,11 +139,7 @@ fn rollback_to_outer_savepoint_drops_inner_nested() {
     exec(&rt, "COMMIT");
 
     let result = rt.exec("SELECT id FROM sp_cascade");
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "rollback to outer must cascade through inner_sp"
-    );
+    assert_eq!(result.result.records.len(), 1);
 
     clear_current_connection_id();
 }
@@ -187,10 +160,7 @@ fn rollback_to_unknown_savepoint_errors() {
     exec(&rt, "BEGIN");
     let err = try_exec(&rt, "ROLLBACK TO SAVEPOINT does_not_exist")
         .expect_err("unknown savepoint must error");
-    assert!(
-        err.contains("does_not_exist"),
-        "error should name the missing savepoint, got: {err}"
-    );
+    assert!(err.contains("does_not_exist"));
     exec(&rt, "ROLLBACK");
     clear_current_connection_id();
 }

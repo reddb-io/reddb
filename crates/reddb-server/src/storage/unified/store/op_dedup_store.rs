@@ -413,7 +413,7 @@ mod tests {
         payload: &[u8],
     ) -> OpDedupRecord {
         OpDedupRecord {
-            operation_id: OperationId::new(op_id, created_at_ms).expect("valid test op id"),
+            operation_id: OperationId::new(op_id, created_at_ms).expect(""),
             request_fingerprint_blake3: compute_request_fingerprint(collection, range_id, payload),
             outcome: OpOutcomeSummary {
                 applied_lsn: lsn,
@@ -433,9 +433,7 @@ mod tests {
             },
             EntityData::Row(RowData::with_names(
                 vec![
-                    reddb_types::Value::Integer(
-                        i64::try_from(entity_id).expect("test id fits i64"),
-                    ),
+                    reddb_types::Value::Integer(i64::try_from(entity_id).expect("")),
                     reddb_types::Value::text(order_code),
                 ],
                 vec!["id".to_string(), "code".to_string()],
@@ -445,7 +443,7 @@ mod tests {
 
     #[test]
     fn op_dedup_store_atomic_commit_and_monotonic_floor_survive_crash_restart() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("op_dedup_crash.rdb");
         let config = UnifiedStoreConfig {
             durability_mode: DurabilityMode::WalDurableGrouped,
@@ -467,121 +465,92 @@ mod tests {
             tail: Some([0x22; 32]),
         };
         {
-            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open");
-            store.create_collection("orders").expect("create orders");
+            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("");
+            store.create_collection("orders").expect("");
 
             {
                 let _pub_lock = store.vault_publication_lock.lock();
                 let capture = StoreWalCaptureGuard::begin(None);
                 store
                     .insert("orders", make_order_row(101, "ord-101"))
-                    .expect("insert order 101");
-                store
-                    .stage_op_dedup_record("orders", 7, &rec1)
-                    .expect("stage rec1");
-                let floor = store
-                    .stage_op_dedup_floor("orders", 7, 1_500)
-                    .expect("stage floor 1500");
+                    .expect("");
+                store.stage_op_dedup_record("orders", 7, &rec1).expect("");
+                let floor = store.stage_op_dedup_floor("orders", 7, 1_500).expect("");
                 assert_eq!(floor, 1_500);
                 assert_eq!(
-                    store
-                        .stage_op_dedup_floor("orders", 7, 900)
-                        .expect("ignore lower floor"),
+                    store.stage_op_dedup_floor("orders", 7, 900).expect(""),
                     1_500
                 );
                 store
                     .stage_range_cursor_with_committed_lsn("orders", 7, Some((cursor1, 10)))
-                    .expect("stage cursor1 v2");
+                    .expect("");
                 let actions = capture.finish();
-                store
-                    .append_deferred_store_wal_actions(actions)
-                    .expect("append atomic commit");
+                store.append_deferred_store_wal_actions(actions).expect("");
             }
             {
                 let _pub_lock = store.vault_publication_lock.lock();
                 let _aborted_capture = StoreWalCaptureGuard::begin(None);
                 store
                     .insert("orders", make_order_row(102, "ord-102-aborted"))
-                    .expect("stage aborted order");
+                    .expect("");
                 store
                     .stage_op_dedup_record("orders", 7, &rec2_aborted)
-                    .expect("stage aborted op-dedup");
-                store
-                    .stage_op_dedup_floor("orders", 7, 9_999)
-                    .expect("stage aborted floor");
+                    .expect("");
+                store.stage_op_dedup_floor("orders", 7, 9_999).expect("");
                 store
                     .stage_range_cursor_with_committed_lsn("orders", 7, Some((cursor2_aborted, 11)))
-                    .expect("stage aborted cursor");
+                    .expect("");
             }
         }
-        let reopened = UnifiedStore::open_with_config(&path, config.clone()).expect("reopen 1");
-        assert!(
-            reopened.get("orders", EntityId::new(101)).is_some(),
-            "committed user row must survive crash restart"
-        );
-        assert!(
-            reopened.get("orders", EntityId::new(102)).is_none(),
-            "aborted user row must not survive crash restart"
-        );
+        let reopened = UnifiedStore::open_with_config(&path, config.clone()).expect("");
+        assert!(reopened.get("orders", EntityId::new(101)).is_some());
+        assert!(reopened.get("orders", EntityId::new(102)).is_none());
         assert_eq!(
             reopened
                 .range_cursor_with_committed_lsn("orders", 7)
-                .expect("read cursor v2"),
+                .expect(""),
             Some((cursor1, 10))
         );
-        let loaded = reopened
-            .load_range_op_dedup_table("orders", 7)
-            .expect("reload op-dedup table");
+        let loaded = reopened.load_range_op_dedup_table("orders", 7).expect("");
         assert_eq!(loaded.dedup_floor_ts_ms(), 1_500);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded.get("op-committed"), Some(&rec1));
         assert_eq!(loaded.get("op-aborted"), None);
         assert_eq!(
-            reopened
-                .stage_op_dedup_floor("orders", 7, 1_200)
-                .expect("floor must not regress after restart"),
+            reopened.stage_op_dedup_floor("orders", 7, 1_200).expect(""),
             1_500
         );
         let stale_snap = RangeOpDedupTable::with_floor(1_400)
             .encode_snapshot()
-            .expect("encode stale snapshot");
-        assert!(
-            reopened
-                .stage_op_dedup_snapshot("orders", 7, &stale_snap, 0)
-                .is_err(),
-            "stale snapshot with floor < persisted floor must fail closed"
-        );
+            .expect("");
+        assert!(reopened
+            .stage_op_dedup_snapshot("orders", 7, &stale_snap, 0)
+            .is_err());
         let mut backfill = RangeOpDedupTable::with_floor(2_500);
         let rec3 = make_record("orders", 7, "op-backfill", 2_600, 12, 2, b"credit:50");
-        backfill.record_applied(rec3.clone()).expect("insert rec3");
-        let snap_bytes = backfill.encode_snapshot().expect("encode backfill");
+        backfill.record_applied(rec3.clone()).expect("");
+        let snap_bytes = backfill.encode_snapshot().expect("");
         {
             let _pub_lock = reopened.vault_publication_lock.lock();
             let capture = StoreWalCaptureGuard::begin(None);
             let installed = reopened
                 .stage_op_dedup_snapshot("orders", 7, &snap_bytes, 1_500)
-                .expect("stage snapshot backfill");
+                .expect("");
             assert_eq!(installed.dedup_floor_ts_ms(), 2_500);
             let actions = capture.finish();
             reopened
                 .append_deferred_store_wal_actions(actions)
-                .expect("commit snapshot backfill");
+                .expect("");
         }
-        reopened.persist().expect("checkpoint to paged base");
+        reopened.persist().expect("");
         drop(reopened);
 
-        let reopened2 = UnifiedStore::open_with_config(&path, config).expect("reopen 2");
-        let reloaded = reopened2
-            .load_range_op_dedup_table("orders", 7)
-            .expect("reload from paged base");
+        let reopened2 = UnifiedStore::open_with_config(&path, config).expect("");
+        let reloaded = reopened2.load_range_op_dedup_table("orders", 7).expect("");
         assert_eq!(reloaded.dedup_floor_ts_ms(), 2_500);
         assert_eq!(reloaded.get("op-backfill"), Some(&rec3));
-        assert_eq!(
-            reloaded.get("op-committed"),
-            None,
-            "entry below advanced snapshot floor must be pruned"
-        );
-        let retry_old = OperationId::new("op-committed", 2_000).expect("valid op");
+        assert_eq!(reloaded.get("op-committed"), None);
+        let retry_old = OperationId::new("op-committed", 2_000).expect("");
         assert_eq!(
             reloaded
                 .lookup(
@@ -589,7 +558,7 @@ mod tests {
                     compute_request_fingerprint("orders", 7, b"debit:100"),
                     12
                 )
-                .expect("lookup"),
+                .expect(""),
             OpDedupLookup::WindowExpired {
                 op_created_at_ms: 2_000,
                 dedup_floor_ts_ms: 2_500,
@@ -599,16 +568,16 @@ mod tests {
 
     #[test]
     fn op_dedup_store_fails_closed_on_tampered_blake3_record_and_floor() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("op_dedup_tamper.rdb");
         let config = UnifiedStoreConfig {
             durability_mode: DurabilityMode::WalDurableGrouped,
             ..UnifiedStoreConfig::default()
         };
         {
-            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open");
+            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("");
             let rec = make_record("orders", 7, "op-bad", 5_000, 1, 1, b"payload");
-            let mut tampered = encode_record(&rec).expect("encode");
+            let mut tampered = encode_record(&rec).expect("");
             let last = tampered.len() - 1;
             tampered[last] ^= 0xFF;
             let key = op_dedup_record_key("orders", 7, "op-bad");
@@ -619,7 +588,7 @@ mod tests {
                     vec![(key.clone(), reddb_types::Value::Blob(tampered))],
                     None,
                 )
-                .expect("write tampered record");
+                .expect("");
             let mut tampered_floor = encode_floor_blob(7_777);
             let floor_last = tampered_floor.len() - 1;
             tampered_floor[floor_last] ^= 0x55;
@@ -631,22 +600,13 @@ mod tests {
                     vec![(floor_key.clone(), reddb_types::Value::Blob(tampered_floor))],
                     None,
                 )
-                .expect("write tampered floor");
+                .expect("");
         }
 
-        let reopened = UnifiedStore::open_with_config(&path, config).expect("reopen");
-        assert!(
-            reopened.load_range_op_dedup_table("orders", 7).is_err(),
-            "tampered op-dedup record BLAKE3 must fail closed on reload"
-        );
-        assert!(
-            reopened.load_range_op_dedup_table("orders", 8).is_err(),
-            "tampered op-dedup floor BLAKE3 must fail closed on reload"
-        );
-        assert!(
-            reopened.stage_op_dedup_floor("orders", 8, 9_000).is_err(),
-            "advancing over a corrupt floor row must fail closed"
-        );
+        let reopened = UnifiedStore::open_with_config(&path, config).expect("");
+        assert!(reopened.load_range_op_dedup_table("orders", 7).is_err());
+        assert!(reopened.load_range_op_dedup_table("orders", 8).is_err());
+        assert!(reopened.stage_op_dedup_floor("orders", 8, 9_000).is_err());
     }
 
     #[test]
@@ -656,25 +616,15 @@ mod tests {
         let rec_r2 = make_record("orders", 2, "op-shared-id", 1_000, 5, 1, b"debit:99");
         let conflict_r1 = make_record("orders", 1, "op-shared-id", 1_000, 6, 1, b"debit:999");
 
-        store
-            .stage_op_dedup_record("orders", 1, &rec_r1)
-            .expect("stage range 1");
-        store
-            .stage_op_dedup_record("orders", 1, &rec_r1)
-            .expect("idempotent re-stage");
-        store
-            .stage_op_dedup_record("orders", 2, &rec_r2)
-            .expect("stage range 2");
+        store.stage_op_dedup_record("orders", 1, &rec_r1).expect("");
+        store.stage_op_dedup_record("orders", 1, &rec_r1).expect("");
+        store.stage_op_dedup_record("orders", 2, &rec_r2).expect("");
         assert!(store
             .stage_op_dedup_record("orders", 1, &conflict_r1)
             .is_err());
 
-        let t1 = store
-            .load_range_op_dedup_table("orders", 1)
-            .expect("load range 1");
-        let t2 = store
-            .load_range_op_dedup_table("orders", 2)
-            .expect("load range 2");
+        let t1 = store.load_range_op_dedup_table("orders", 1).expect("");
+        let t2 = store.load_range_op_dedup_table("orders", 2).expect("");
         assert_eq!(t1.get("op-shared-id"), Some(&rec_r1));
         assert_eq!(t2.get("op-shared-id"), Some(&rec_r2));
     }

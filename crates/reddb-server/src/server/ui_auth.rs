@@ -226,10 +226,7 @@ mod tests {
         let html = b"<html><head></head><body></body></html>".to_vec();
         let out = inject_auth_mode_config(html, UiAuthMode::Injected);
         let s = String::from_utf8(out).unwrap();
-        assert!(
-            s.contains("<script>window.REDDB_AUTH_MODE=\"injected\";</script></head>"),
-            "snippet must appear before </head>: {s}"
-        );
+        assert!(s.contains("<script>window.REDDB_AUTH_MODE=\"injected\";</script></head>"));
     }
 
     #[test]
@@ -243,9 +240,9 @@ mod tests {
     fn handoff_nonce_is_32_hex_chars_and_varies() {
         let a = new_handoff_nonce();
         let b = new_handoff_nonce();
-        assert_eq!(a.len(), 32, "nonce is 16 bytes hex-encoded");
+        assert_eq!(a.len(), 32);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_ne!(a, b, "nonces must be unique per draw");
+        assert_ne!(a, b);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use reddb_types::Value;
 use runtime_ext::RuntimeTestExt;
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime boots")
+    RedDBRuntime::in_memory().expect("")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -19,7 +19,7 @@ fn delivery_ids(result: &reddb_server::RuntimeQueryResult) -> Vec<String> {
         .iter()
         .map(|rec| match rec.get("delivery_id") {
             Some(Value::Text(s)) => s.to_string(),
-            other => panic!("expected text delivery_id, got {other:?}"),
+            other => panic!("{other:?}"),
         })
         .collect()
 }
@@ -35,19 +35,12 @@ fn queue_claim_acquires_deliveries_and_locks_them() {
         "UPDATE qclaim SET status = 'processing' WHERE status = 'pending' \
              CLAIM LIMIT 2 ORDER BY enqueued_at ASC",
     );
-    assert_eq!(first.affected_rows, 2, "claims up to the requested limit");
+    assert_eq!(first.affected_rows, 2);
     let first_ids = delivery_ids(&first);
-    assert_eq!(
-        first_ids.len(),
-        2,
-        "each claimed message carries a delivery_id"
-    );
+    assert_eq!(first_ids.len(), 2);
     let second =
         rt.exec("UPDATE qclaim SET status = 'processing' CLAIM LIMIT 5 ORDER BY enqueued_at ASC");
-    assert_eq!(
-        second.affected_rows, 1,
-        "the two pending deliveries stay locked; only one message is left"
-    );
+    assert_eq!(second.affected_rows, 1);
 }
 
 #[test]
@@ -59,17 +52,14 @@ fn queue_claim_delivery_id_is_a_real_lifecycle_handle() {
     let claimed =
         rt.exec("UPDATE qack SET status = 'processing' CLAIM LIMIT 1 ORDER BY enqueued_at ASC");
     assert_eq!(claimed.affected_rows, 1);
-    let delivery_id = delivery_ids(&claimed)
-        .into_iter()
-        .next()
-        .expect("a delivery was acquired");
+    let delivery_id = delivery_ids(&claimed).into_iter().next().expect("");
     exec(
         &rt,
         &format!("QUEUE ACK qack WITH delivery_id = '{delivery_id}'"),
     );
     let empty =
         rt.exec("UPDATE qack SET status = 'processing' CLAIM LIMIT 5 ORDER BY enqueued_at ASC");
-    assert_eq!(empty.affected_rows, 0, "acked delivery is not re-claimable");
+    assert_eq!(empty.affected_rows, 0);
 }
 
 #[test]
@@ -83,10 +73,7 @@ fn queue_claim_descending_order_is_rejected() {
              CLAIM LIMIT 1 ORDER BY enqueued_at DESC",
     );
     let msg = format!("{err:?}");
-    assert!(
-        msg.contains("cannot be expressed") && msg.contains("FIFO"),
-        "expected a clear InvalidOperation about FIFO delivery order, got: {msg}"
-    );
+    assert!(msg.contains("cannot be expressed") && msg.contains("FIFO"));
 }
 
 #[test]
@@ -98,8 +85,5 @@ fn queue_claim_exact_is_rejected() {
     let err = rt
         .exec_err("UPDATE qexact SET status = 'processing' CLAIM EXACT 3 ORDER BY enqueued_at ASC");
     let msg = format!("{err:?}");
-    assert!(
-        msg.contains("CLAIM EXACT") && msg.contains("cannot be expressed"),
-        "expected a clear InvalidOperation about CLAIM EXACT, got: {msg}"
-    );
+    assert!(msg.contains("CLAIM EXACT") && msg.contains("cannot be expressed"));
 }

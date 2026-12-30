@@ -262,11 +262,11 @@ pub(super) mod tests {
         RedDBRuntime::with_options(
             crate::RedDBOptions::persistent(path)
                 .with_storage_profile(crate::StorageDeployPreset::Embedded.selection())
-                .expect("paged storage profile")
+                .expect("")
                 .with_bounded_disk_residency(true)
                 .with_memory_budget(1 << 30),
         )
-        .expect("persistent graph runtime")
+        .expect("")
     }
 
     fn execute(runtime: &RedDBRuntime, query: &str) {
@@ -304,7 +304,7 @@ pub(super) mod tests {
 
     fn route(runtime: &RedDBRuntime) -> Option<Vec<String>> {
         let (a, b) = (node_id(runtime, "a"), node_id(runtime, "b"));
-        route_between(runtime, &a, &b).expect("path query")
+        route_between(runtime, &a, &b).expect("")
     }
 
     fn route_between(
@@ -331,7 +331,7 @@ pub(super) mod tests {
         if let Some(incoming) = &mut incoming {
             incoming.reverse();
         }
-        assert_eq!(route, incoming, "both directions agree");
+        assert_eq!(route, incoming);
         Ok(route)
     }
 
@@ -349,7 +349,7 @@ pub(super) mod tests {
         execute(&runtime, "CREATE GRAPH disk");
         insert_nodes(&runtime, "disk", &["n0", "n1"]);
         insert_edges(&runtime, "disk", &[("n0", "n1")]);
-        runtime.checkpoint().expect("move the first edge to disk");
+        runtime.checkpoint().expect("");
         drop(runtime);
         let runtime = open_paged(path);
         assert!(is_paged(&runtime, "disk"));
@@ -366,14 +366,10 @@ pub(super) mod tests {
     #[test]
     fn b166_path_by_id_crosses_edges_on_disk() {
         for memory_collection in ["disk", "memory"] {
-            let directory = tempfile::tempdir().expect("temporary database");
+            let directory = tempfile::tempdir().expect("");
             let path = directory.path().join("graph.rdb");
             let runtime = bridge_through_disk(&path, memory_collection);
-            assert_eq!(
-                route(&runtime).expect("path through disk"),
-                THROUGH_DISK,
-                "{memory_collection}"
-            );
+            assert_eq!(route(&runtime).expect(""), THROUGH_DISK);
             let (a, b) = (node_id(&runtime, "a"), node_id(&runtime, "b"));
             let reply = runtime.exec(&format!(
                 "GRAPH SHORTEST_PATH '{a}' TO '{b}' ALGORITHM bidirectional_bfs DIRECTION outgoing"
@@ -383,18 +379,18 @@ pub(super) mod tests {
                 Some(&Value::Boolean(true))
             );
 
-            runtime.checkpoint().expect("move everything to disk");
-            assert_eq!(route(&runtime).expect("after checkpoint"), THROUGH_DISK);
+            runtime.checkpoint().expect("");
+            assert_eq!(route(&runtime).expect(""), THROUGH_DISK);
             drop(runtime);
             let reopened = open_paged(&path);
-            assert_eq!(route(&reopened).expect("after reopen"), THROUGH_DISK);
+            assert_eq!(route(&reopened).expect(""), THROUGH_DISK);
         }
     }
 
     #[test]
     fn b166_longer_path_in_memory_does_not_hide_a_shorter_one_on_disk() {
         for memory_collection in ["disk", "memory"] {
-            let directory = tempfile::tempdir().expect("temporary database");
+            let directory = tempfile::tempdir().expect("");
             let path = directory.path().join("graph.rdb");
             let runtime = bridge_through_disk(&path, memory_collection);
             insert_nodes(&runtime, memory_collection, &["x", "y", "z"]);
@@ -403,49 +399,42 @@ pub(super) mod tests {
                 memory_collection,
                 &[("a", "x"), ("x", "y"), ("y", "z"), ("z", "b")],
             );
-            assert_eq!(
-                route(&runtime).expect("shortest path"),
-                THROUGH_DISK,
-                "{memory_collection}"
-            );
+            assert_eq!(route(&runtime).expect(""), THROUGH_DISK);
             drop(runtime);
             let reopened = open_paged(&path);
-            assert_eq!(route(&reopened).expect("after reopen"), THROUGH_DISK);
+            assert_eq!(route(&reopened).expect(""), THROUGH_DISK);
         }
     }
 
     fn uses_indexes(runtime: &RedDBRuntime, expected: &[&str]) -> bool {
         DURING_INDEXED_SEARCH.set(Some(Box::new(|| {})));
-        assert_eq!(route(runtime).expect("path"), expected);
+        assert_eq!(route(runtime).expect(""), expected);
         DURING_INDEXED_SEARCH.take().is_none()
     }
 
     #[test]
     fn b166_only_graph_rows_on_disk_leave_the_indexes() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("graph.rdb");
         let runtime = open_paged(&path);
         execute(&runtime, "CREATE TABLE people (name TEXT)");
         execute(&runtime, "INSERT INTO people (name) VALUES ('ana')");
-        runtime.checkpoint().expect("move the table to disk");
+        runtime.checkpoint().expect("");
         drop(runtime);
         let runtime = open_paged(&path);
         assert!(is_paged(&runtime, "people"));
         execute(&runtime, "CREATE GRAPH links");
         insert_nodes(&runtime, "links", &["a", "b"]);
         insert_edges(&runtime, "links", &[("a", "b")]);
-        assert!(
-            uses_indexes(&runtime, &["a", "b"]),
-            "only table rows on disk"
-        );
+        assert!(uses_indexes(&runtime, &["a", "b"]));
 
-        runtime.checkpoint().expect("move the graph to disk");
-        assert!(!uses_indexes(&runtime, &["a", "b"]), "graph rows on disk");
+        runtime.checkpoint().expect("");
+        assert!(!uses_indexes(&runtime, &["a", "b"]));
     }
 
     #[test]
     fn b166_many_rows_on_disk_leave_the_indexes() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("graph.rdb");
         let runtime = open_paged(&path);
         execute(&runtime, "CREATE TABLE people (name TEXT)");
@@ -454,16 +443,16 @@ pub(super) mod tests {
             &runtime,
             &format!("INSERT INTO people (name) VALUES {values}"),
         );
-        runtime.checkpoint().expect("move the table to disk");
+        runtime.checkpoint().expect("");
         execute(&runtime, "CREATE GRAPH links");
         insert_nodes(&runtime, "links", &["a", "b"]);
         insert_edges(&runtime, "links", &[("a", "b")]);
-        assert!(!uses_indexes(&runtime, &["a", "b"]), "too many to check");
+        assert!(!uses_indexes(&runtime, &["a", "b"]));
     }
 
     #[test]
     fn b166_checkpoint_during_the_search_does_not_lose_edges() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let runtime = open_paged(&directory.path().join("graph.rdb"));
         execute(&runtime, "CREATE GRAPH endpoints");
         execute(&runtime, "CREATE GRAPH links");
@@ -475,20 +464,12 @@ pub(super) mod tests {
 
         let checkpointing = runtime.clone();
         DURING_INDEXED_SEARCH.set(Some(Box::new(move || {
-            checkpointing
-                .checkpoint()
-                .expect("checkpoint during search");
+            checkpointing.checkpoint().expect("");
         })));
-        let route = route_between(&runtime, &a, &b).expect("path query");
-        assert!(
-            DURING_INDEXED_SEARCH.take().is_none(),
-            "the indexed search ran"
-        );
-        assert!(
-            is_paged(&runtime, "links"),
-            "the checkpoint moved the edges"
-        );
-        assert_eq!(route.expect("path after checkpoint"), THROUGH_DISK);
+        let route = route_between(&runtime, &a, &b).expect("");
+        assert!(DURING_INDEXED_SEARCH.take().is_none());
+        assert!(is_paged(&runtime, "links"));
+        assert_eq!(route.expect(""), THROUGH_DISK);
     }
 
     #[test]
@@ -498,7 +479,7 @@ pub(super) mod tests {
         use crate::auth::{AuthConfig, AuthStore, Role, UserId};
         use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
 
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let runtime = bridge_through_disk(&directory.path().join("graph.rdb"), "memory");
         insert_nodes(&runtime, "memory", &["x", "y", "z"]);
         insert_edges(
@@ -524,16 +505,15 @@ pub(super) mod tests {
                 ),
             ),
         ] {
-            auth.create_user(user, "password", Role::Write)
-                .expect("user");
+            auth.create_user(user, "password", Role::Write).expect("");
             let policy = format!(r#"{{"id":"p_{user}","version":1,"statements":[{statements}]}}"#);
-            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-                .expect("put policy");
+            auth.put_policy(Policy::from_json_str(&policy).expect(""))
+                .expect("");
             auth.attach_policy(
                 PrincipalRef::User(UserId::platform(user)),
                 &format!("p_{user}"),
             )
-            .expect("attach policy");
+            .expect("");
         }
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
         runtime.set_auth_store(auth);
@@ -548,7 +528,7 @@ pub(super) mod tests {
         let memory_only = ["a", "x", "y", "z", "b"];
         assert_eq!(as_user("full", &a).unwrap().unwrap(), THROUGH_DISK);
         assert_eq!(as_user("no_disk", &a).unwrap().unwrap(), memory_only);
-        assert!(as_user("no_disk", &n0).is_err(), "hidden endpoint");
+        assert!(as_user("no_disk", &n0).is_err());
         for query in [
             "CREATE POLICY nodes ON NODES OF disk USING (label != 'n1')",
             "CREATE POLICY edges ON EDGES OF disk USING (true)",
@@ -561,7 +541,7 @@ pub(super) mod tests {
 
     #[test]
     fn indexed_paths_match_materialized_ones_with_policies_and_budgets() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let store = runtime.db().store();
         store.get_or_create_collection("links");
 
@@ -573,7 +553,7 @@ pub(super) mod tests {
                     "links",
                     UnifiedEntity::graph_node(id, format!("n{idx}"), "Node", HashMap::new()),
                 )
-                .expect("insert node");
+                .expect("");
             node_ids.push(id);
         }
         let add_edge = |from_idx: usize, to_idx: usize, label: &str, weight: f32| {
@@ -589,7 +569,7 @@ pub(super) mod tests {
                         HashMap::new(),
                     ),
                 )
-                .expect("insert edge");
+                .expect("");
         };
         for spoke in 6..40usize {
             add_edge(0, spoke, "SPOKE", spoke as f32 * 0.25);
@@ -628,7 +608,7 @@ pub(super) mod tests {
             };
             let indexed = runtime
                 .graph_bidirectional_shortest_path(q_src, q_dst, dir, labels.clone(), None)
-                .expect("indexed path");
+                .expect("");
             let materialized = runtime
                 .graph_bidirectional_shortest_path(
                     q_src,
@@ -637,12 +617,12 @@ pub(super) mod tests {
                     labels,
                     Some(all_collections_proj.clone()),
                 )
-                .expect("materialized path");
+                .expect("");
             assert_eq!(indexed.source, materialized.source);
             assert_eq!(indexed.target, materialized.target);
             assert_eq!(indexed.nodes_visited, materialized.nodes_visited);
-            let idx_path = indexed.path.expect("indexed path found");
-            let mat_path = materialized.path.expect("materialized path found");
+            let idx_path = indexed.path.expect("");
+            let mat_path = materialized.path.expect("");
             assert_eq!(idx_path.hop_count, mat_path.hop_count);
             assert_eq!(
                 idx_path.total_weight.to_bits(),
@@ -678,7 +658,7 @@ pub(super) mod tests {
             assert_eq!(idx_edges, mat_edges);
         }
         {
-            let _budget = function_budget::Scope::enter(2, 10_000).expect("budget");
+            let _budget = function_budget::Scope::enter(2, 10_000).expect("");
             let err = runtime
                 .graph_bidirectional_shortest_path(
                     &src,
@@ -688,10 +668,7 @@ pub(super) mod tests {
                     None,
                 )
                 .expect_err("tight work budget must fail");
-            assert!(
-                err.to_string().contains("execution work_max exceeded"),
-                "unexpected budget error: {err}"
-            );
+            assert!(err.to_string().contains("execution work_max exceeded"));
         }
         for query in [
             "CREATE POLICY nodes ON NODES OF links USING (label != 'n1')",
@@ -708,7 +685,7 @@ pub(super) mod tests {
                 None,
                 None,
             )
-            .expect("indexed rls path");
+            .expect("");
         let materialized_rls = runtime
             .graph_bidirectional_shortest_path(
                 &src,
@@ -717,9 +694,9 @@ pub(super) mod tests {
                 None,
                 Some(all_collections_proj),
             )
-            .expect("materialized rls path");
-        let idx_rls_path = indexed_rls.path.expect("indexed rls path found");
-        let mat_rls_path = materialized_rls.path.expect("materialized rls path found");
+            .expect("");
+        let idx_rls_path = indexed_rls.path.expect("");
+        let mat_rls_path = materialized_rls.path.expect("");
         let idx_rls_labels: Vec<&str> = idx_rls_path
             .nodes
             .iter()

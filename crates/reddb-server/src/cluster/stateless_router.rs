@@ -2387,8 +2387,8 @@ mod tests {
         Arc<Mutex<Vec<ClusterForwardRequest>>>,
         Arc<AtomicBool>,
     ) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = format!("http://{}", listener.local_addr().expect("addr"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+        let addr = format!("http://{}", listener.local_addr().expect(""));
         let forwards = Arc::new(Mutex::new(Vec::new()));
         let killed = Arc::new(AtomicBool::new(false));
         let svc = MockDataNode {
@@ -2498,10 +2498,8 @@ mod tests {
             topology_poll_interval: Duration::from_secs(2),
             rpc_timeout: Duration::from_secs(5),
         };
-        let err = StatelessRouterNode::new(cfg)
-            .err()
-            .expect("missing REDDB_SUPERVISOR_SHARED_SECRET must fail closed");
-        assert!(err.contains("REDDB_SUPERVISOR_SHARED_SECRET"), "err={err}");
+        let err = StatelessRouterNode::new(cfg).err().expect("");
+        assert!(err.contains("REDDB_SUPERVISOR_SHARED_SECRET"));
         let no_seeds = StatelessRouterConfig {
             node_id: "router-0".to_string(),
             seed_peers: Vec::new(),
@@ -2512,10 +2510,8 @@ mod tests {
             topology_poll_interval: Duration::from_secs(2),
             rpc_timeout: Duration::from_secs(5),
         };
-        let err = StatelessRouterNode::new(no_seeds)
-            .err()
-            .expect("missing seeds must fail closed");
-        assert!(err.contains("REDDB_CLUSTER_PEERS"), "err={err}");
+        let err = StatelessRouterNode::new(no_seeds).err().expect("");
+        assert!(err.contains("REDDB_CLUSTER_PEERS"));
     }
 
     #[tokio::test]
@@ -2586,7 +2582,7 @@ mod tests {
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
-        .expect("construct");
+        .expect("");
         assert!(bad_router.refresh_topology().await.is_err());
         assert!(!bad_router.is_ready());
         let auth_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2623,9 +2619,9 @@ mod tests {
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
-        .expect("construct");
+        .expect("");
         assert!(!router.is_ready());
-        let topo = router.refresh_topology().await.expect("refresh topology");
+        let topo = router.refresh_topology().await.expect("");
         assert!(router.is_ready());
         assert_eq!(topo.cluster_id, "test-cluster");
         let public_topology = topology_reply_to_json(&topo).to_string();
@@ -2648,7 +2644,7 @@ mod tests {
                 true,
             )
             .await
-            .expect("rw forward");
+            .expect("");
         assert_eq!(rw_reply["ok"], true);
         assert_eq!(owner_forwards.lock()[0].expected_range_id, 1);
         assert_eq!(owner_forwards.lock()[0].commit_policy, "quorum");
@@ -2668,13 +2664,13 @@ mod tests {
                 false,
             )
             .await
-            .expect("ro forward to mirror");
+            .expect("");
         assert_eq!(ro_reply["ok"], true);
         let rows = &ro_reply["rows"];
         assert_eq!(rows[0]["served_by"], "node-mirror");
         assert_eq!(rows[0]["read_only"], true);
         assert_eq!(rows[0]["read_preference"], "mirror_bounded");
-        assert_eq!(owner_forwards.lock().len(), 1, "RO read must not hit owner");
+        assert_eq!(owner_forwards.lock().len(), 1);
         assert_eq!(mirror_forwards.lock().len(), 1);
         let ro_write_err = router
             .forward_sql(
@@ -2692,14 +2688,14 @@ mod tests {
             .expect_err("write on read-only must fail closed");
         assert!(matches!(ro_write_err, StatelessRouterError::ReadOnly(_)));
         assert_eq!(owner_forwards.lock().len(), 1);
-        let wire_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind wire");
-        let wire_addr = wire_listener.local_addr().expect("wire addr");
+        let wire_listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+        let wire_addr = wire_listener.local_addr().expect("");
         let wire_router = Arc::clone(&router);
         let wire_task = tokio::spawn(async move {
             let _ = wire_router.serve_redwire(wire_listener).await;
         });
 
-        let mut sock = TcpStream::connect(wire_addr).await.expect("connect wire");
+        let mut sock = TcpStream::connect(wire_addr).await.expect("");
         sock.write_all(&[REDWIRE_MAGIC, MAX_KNOWN_MINOR_VERSION])
             .await
             .unwrap();
@@ -2758,7 +2754,7 @@ mod tests {
         let err_frame = read_redwire_frame(&mut sock).await.unwrap().unwrap();
         assert_eq!(err_frame.kind, MessageKind::Error);
         let err_text = String::from_utf8_lossy(&err_frame.payload);
-        assert!(err_text.contains("READ_ONLY"), "err_text={err_text}");
+        assert!(err_text.contains("READ_ONLY"));
         assert_eq!(owner_forwards.lock().len(), 1);
 
         wire_task.abort();
@@ -2783,11 +2779,11 @@ mod tests {
         assert_eq!(last.role, "admin");
         assert!(!last.anonymous_request);
         assert!(last.read_only);
-        assert_eq!(last.client_ip, "", "no socket address is known here");
-        let http_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
-        let http_addr = http_listener.local_addr().expect("http addr");
+        assert_eq!(last.client_ip, "");
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+        let http_addr = http_listener.local_addr().expect("");
         let http_task = tokio::spawn(Arc::clone(&router).serve_http(http_listener));
-        let mut http = TcpStream::connect(http_addr).await.expect("connect http");
+        let mut http = TcpStream::connect(http_addr).await.expect("");
         http.write_all(
             [
                 "GET /kv/orders/tenant-1 HTTP/1.1",
@@ -2805,11 +2801,7 @@ mod tests {
         .unwrap();
         let mut reply = Vec::new();
         http.read_to_end(&mut reply).await.unwrap();
-        assert!(
-            reply.starts_with(b"HTTP/1.1 200"),
-            "{}",
-            String::from_utf8_lossy(&reply)
-        );
+        assert!(reply.starts_with(b"HTTP/1.1 200"));
         assert_eq!(
             mirror_forwards.lock().last().unwrap().client_ip,
             "127.0.0.1"
@@ -2854,7 +2846,7 @@ mod tests {
             }
         })
         .await
-        .expect("watcher did not apply updated mirror state");
+        .expect("");
         watcher.abort();
         assert_eq!(owner_forwards.lock().len(), 1);
     }
@@ -2913,8 +2905,8 @@ mod tests {
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
-        .expect("construct");
-        router.refresh_topology().await.expect("refresh");
+        .expect("");
+        router.refresh_topology().await.expect("");
 
         let err = router
             .forward_sql(
@@ -2930,15 +2922,8 @@ mod tests {
             )
             .await
             .expect_err("MOVED reason=transaction must be terminal");
-        assert!(
-            matches!(err, StatelessRouterError::Moved(ref m) if m.reason == "transaction"),
-            "unexpected err: {err:?}"
-        );
-        assert_eq!(
-            owner_forwards.lock().len(),
-            1,
-            "MOVED reason=transaction must NEVER be retried"
-        );
+        assert!(matches!(err, StatelessRouterError::Moved(ref m) if m.reason == "transaction"));
+        assert_eq!(owner_forwards.lock().len(), 1);
     }
 
     #[test]
@@ -2961,7 +2946,7 @@ mod tests {
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
-        .expect("construct router");
+        .expect("");
 
         let eu_h_neg = encode_partition_key_prefix(Some("eu"), Some(-HOUR_NS), Some(0));
         let eu_h0 = encode_partition_key_prefix(Some("eu"), Some(0), Some(0));
@@ -3031,19 +3016,19 @@ mod tests {
         ];
         router
             .install_collection_routes("metrics", routes)
-            .expect("install ordered routes");
+            .expect("");
         assert!(router.is_ready());
         for key in [b"".as_slice(), eu_h_neg.as_slice()] {
             let target = router
                 .select_target(Some("metrics"), Some(key), false, None, true)
-                .expect("route low range");
+                .expect("");
             assert_eq!(target.node_id, "node-eu-old");
             assert_eq!(target.expected_range_id, 10);
             assert_eq!(target.expected_epoch, 1);
         }
         let at_eu_h0 = router
             .select_target(Some("metrics"), Some(&eu_h0), false, None, true)
-            .expect("route boundary eu_h0");
+            .expect("");
         assert_eq!(at_eu_h0.node_id, "node-eu-cur");
         assert_eq!(at_eu_h0.expected_range_id, 20);
         assert_eq!(
@@ -3056,19 +3041,19 @@ mod tests {
         assert_eq!(
             router
                 .select_target(Some("metrics"), Some(&eu_late), false, None, true)
-                .expect("route eu late")
+                .expect("")
                 .expected_range_id,
             20
         );
         let at_us_h0 = router
             .select_target(Some("metrics"), Some(&us_h0), false, None, true)
-            .expect("route boundary us_h0");
+            .expect("");
         assert_eq!(at_us_h0.node_id, "node-us");
         assert_eq!(at_us_h0.expected_range_id, 30);
         assert_eq!(at_us_h0.expected_epoch, 3);
         let mirror = router
             .select_target(Some("metrics"), Some(&us_h0), true, Some(25), false)
-            .expect("route mirror");
+            .expect("");
         assert!(mirror.is_mirror);
         assert_eq!(mirror.node_id, "node-us-ro");
         assert_eq!(mirror.read_preference, "mirror_bounded");
@@ -3076,10 +3061,7 @@ mod tests {
             .select_target(Some("metrics"), Some(&us_h0), true, Some(5), false)
             .expect_err("lag over bound with no fallback must fail closed");
         assert!(matches!(lag_err, StatelessRouterError::ReadOnly(_)));
-        let public = router
-            .cached_topology_json()
-            .expect("cached json")
-            .to_string();
+        let public = router.cached_topology_json().expect("").to_string();
         assert!(public.contains("lower_bound_hex"));
         assert!(public.contains("upper_bound_hex"));
         assert!(public.contains("logical_partition_id"));
@@ -3091,7 +3073,7 @@ mod tests {
             "slot_end": 16384,
             "owner_id": "node-a"
         }))
-        .expect("legacy json");
+        .expect("");
         assert_eq!(legacy.shard_key_mode, "hash");
         assert!(!legacy.is_ordered());
         assert_eq!(legacy.lower_bound, None);
@@ -3214,8 +3196,8 @@ mod tests {
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
-        .expect("construct router");
-        router.refresh_topology().await.expect("initial refresh");
+        .expect("");
+        router.refresh_topology().await.expect("");
 
         let split = encode_partition_key_prefix(Some("us"), Some(0), Some(0));
         let mut initial_routes = router.cached_ranges_for_collection("metrics");
@@ -3233,7 +3215,7 @@ mod tests {
         }
         router
             .install_collection_routes("metrics", initial_routes)
-            .expect("install ordered bounds");
+            .expect("");
 
         let eu_key = encode_partition_key_prefix(Some("eu"), Some(-HOUR_NS), Some(123));
         let us_key = encode_partition_key_prefix(Some("us"), Some(HOUR_NS), Some(456));
@@ -3250,7 +3232,7 @@ mod tests {
                 true,
             )
             .await
-            .expect("forward eu to node-a");
+            .expect("");
         assert_eq!(eu_before["rows"][0]["served_by"], "node-a");
         assert_eq!(node_a_forwards.lock().len(), 1);
         assert_eq!(node_a_forwards.lock()[0].expected_range_id, 1);
@@ -3269,7 +3251,7 @@ mod tests {
                 true,
             )
             .await
-            .expect("forward us to node-b");
+            .expect("");
         assert_eq!(us_before["rows"][0]["served_by"], "node-b");
         assert_eq!(node_b_forwards.lock().len(), 1);
         assert_eq!(node_b_forwards.lock()[0].expected_range_id, 2);
@@ -3300,13 +3282,8 @@ mod tests {
             .await
             .expect_err("killed owner must fail before refresh");
         assert!(matches!(stale_err, StatelessRouterError::Unavailable(_)));
-        router
-            .refresh_topology()
-            .await
-            .expect("refresh from surviving node-b");
-        let refreshed_route = router
-            .route_range_for_key("metrics", &eu_key)
-            .expect("ordered route preserved after refresh");
+        router.refresh_topology().await.expect("");
+        let refreshed_route = router.route_range_for_key("metrics", &eu_key).expect("");
         assert_eq!(refreshed_route.range_id, 1);
         assert_eq!(refreshed_route.owner_id, "node-b");
         assert_eq!(refreshed_route.ownership_epoch, 2);
@@ -3333,9 +3310,9 @@ mod tests {
                 true,
             )
             .await
-            .expect("forward eu to promoted node-b");
+            .expect("");
         assert_eq!(eu_after["rows"][0]["served_by"], "node-b");
-        let last_forward = node_b_forwards.lock().last().expect("recorded").clone();
+        let last_forward = node_b_forwards.lock().last().expect("").clone();
         assert_eq!(last_forward.expected_range_id, 1);
         assert_eq!(last_forward.expected_epoch, 2);
     }

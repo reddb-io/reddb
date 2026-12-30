@@ -108,7 +108,7 @@ proptest! {
 
 fn parse_query(input: &str) -> QueryExpr {
     parser::parse(input)
-        .unwrap_or_else(|e| panic!("expected ok for {input:?}, got error: {e}"))
+        .unwrap_or_else(|e| panic!("{input:?} {e}"))
         .query
 }
 
@@ -124,7 +124,7 @@ fn ask_minimal_question_parses() {
             assert_eq!(ask.limit, None);
             assert_eq!(ask.collection, None);
         }
-        other => panic!("expected Ask, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -137,7 +137,7 @@ fn ask_with_model_only_parses() {
             assert_eq!(ask.model.as_deref(), Some("gpt-4o-mini"));
             assert_eq!(ask.provider, None);
         }
-        other => panic!("expected Ask, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -152,7 +152,7 @@ fn ask_with_depth_limit_collection_parses() {
             assert_eq!(ask.collection.as_deref(), Some("docs"));
             assert_eq!(ask.provider, None);
         }
-        other => panic!("expected Ask, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -172,7 +172,7 @@ fn ask_full_chain_without_using_parses() {
             assert_eq!(ask.collection.as_deref(), Some("events"));
             assert_eq!(ask.provider, None);
         }
-        other => panic!("expected Ask, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -184,7 +184,7 @@ fn ask_using_provider_parses() {
             assert_eq!(ask.question, "who?");
             assert_eq!(ask.provider.as_deref(), Some("openai"));
         }
-        other => panic!("expected Ask, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -206,7 +206,7 @@ fn search_context_minimal_parses_with_defaults() {
             assert_eq!(limit, 25);
             assert_eq!(depth, 1);
         }
-        other => panic!("expected SearchCommand::Context, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -230,7 +230,7 @@ fn search_context_full_clause_chain_parses() {
             assert_eq!(limit, 50);
             assert_eq!(depth, 2);
         }
-        other => panic!("expected SearchCommand::Context, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -239,39 +239,30 @@ fn ask_plan_clause_sets_plan_only() {
     let q = parse_query("ASK 'who owns passport FDD-12313?' PLAN");
     match q {
         QueryExpr::Ask(ask) => {
-            assert!(ask.plan_only, "PLAN should set plan_only");
+            assert!(ask.plan_only);
             assert!(!ask.explain);
         }
-        other => panic!("expected Ask, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
 #[test]
 fn ask_plan_specified_twice_errors() {
     let err = parser::parse("ASK 'q' PLAN PLAN").expect_err("double PLAN must error");
-    assert!(
-        err.to_string().contains("PLAN specified more than once"),
-        "got: {err}"
-    );
+    assert!(err.to_string().contains("PLAN specified more than once"));
 }
 
 #[test]
 fn ask_as_rql_clause_is_removed_with_didactic_error() {
     let err =
         parser::parse("ASK 'who owns passport FDD-12313?' AS RQL").expect_err("AS RQL was removed");
-    assert!(
-        err.to_string().contains("AS RQL was removed") && err.to_string().contains("PLAN"),
-        "got: {err}"
-    );
+    assert!(err.to_string().contains("AS RQL was removed") && err.to_string().contains("PLAN"));
 }
 
 #[test]
 fn ask_execute_clause_is_removed_with_didactic_error() {
     let err = parser::parse("ASK 'list travelers' EXECUTE").expect_err("EXECUTE was removed");
-    assert!(
-        err.to_string().contains("EXECUTE was removed") && err.to_string().contains("PLAN"),
-        "got: {err}"
-    );
+    assert!(err.to_string().contains("EXECUTE was removed") && err.to_string().contains("PLAN"));
 }
 
 mod candidate_validation {
@@ -280,7 +271,7 @@ mod candidate_validation {
     #[test]
     fn invalid_candidate_is_rejected_by_parser() {
         let err = validate_candidate("not valid rql at all").unwrap_err();
-        assert!(err.to_string().contains("invalid RQL candidate"), "{err}");
+        assert!(err.to_string().contains("invalid RQL candidate"));
     }
 
     #[test]
@@ -307,6 +298,6 @@ fn ask_lowercase_keyword_parses() {
             assert_eq!(ask.question, "q");
             assert_eq!(ask.depth, Some(3));
         }
-        other => panic!("expected Ask, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }

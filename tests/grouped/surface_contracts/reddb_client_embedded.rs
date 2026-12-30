@@ -9,7 +9,7 @@ fn temp_file_uri(tag: &str) -> (super::support::TempDbFile, String) {
 #[tokio::test]
 async fn connect_file_then_version() {
     let (_db_path, uri) = temp_file_uri("client-connect-version");
-    let _db = Reddb::connect(&uri).await.expect("connect");
+    let _db = Reddb::connect(&uri).await.expect("");
 }
 
 #[tokio::test]
@@ -27,36 +27,36 @@ async fn connect_with_empty_uri_returns_invalid() {
 #[tokio::test]
 async fn insert_then_query_round_trip() {
     let (_db_path, uri) = temp_file_uri("client-insert-query");
-    let db = Reddb::connect(&uri).await.expect("connect");
+    let db = Reddb::connect(&uri).await.expect("");
     let payload = JsonValue::object([
         ("name", JsonValue::string("Alice")),
         ("age", JsonValue::number(30)),
     ]);
-    let inserted = db.insert("users", &payload).await.expect("insert");
+    let inserted = db.insert("users", &payload).await.expect("");
     assert_eq!(inserted.affected, 1);
 
     let payload2 = JsonValue::object([
         ("name", JsonValue::string("Bob")),
         ("age", JsonValue::number(25)),
     ]);
-    db.insert("users", &payload2).await.expect("insert");
+    db.insert("users", &payload2).await.expect("");
 
-    let result = db.query("SELECT * FROM users").await.expect("query");
+    let result = db.query("SELECT * FROM users").await.expect("");
     assert_eq!(result.rows.len(), 2);
     assert_eq!(result.statement, "select");
-    db.close().await.expect("close");
+    db.close().await.expect("");
 }
 
 #[tokio::test]
 async fn bulk_insert_returns_total_affected() {
     let (_db_path, uri) = temp_file_uri("client-bulk-insert");
-    let db = Reddb::connect(&uri).await.expect("connect");
+    let db = Reddb::connect(&uri).await.expect("");
     let payloads = vec![
         JsonValue::object([("name", JsonValue::string("a"))]),
         JsonValue::object([("name", JsonValue::string("b"))]),
         JsonValue::object([("name", JsonValue::string("c"))]),
     ];
-    let result = db.bulk_insert("items", &payloads).await.expect("bulk");
+    let result = db.bulk_insert("items", &payloads).await.expect("");
     assert_eq!(result.affected, 3);
     assert_eq!(result.ids.len(), 3);
 }
@@ -64,7 +64,7 @@ async fn bulk_insert_returns_total_affected() {
 #[tokio::test]
 async fn bad_sql_returns_query_error() {
     let (_db_path, uri) = temp_file_uri("client-bad-sql");
-    let db = Reddb::connect(&uri).await.expect("connect");
+    let db = Reddb::connect(&uri).await.expect("");
     let err = db.query("NOT A VALID STATEMENT $$$").await.unwrap_err();
     assert_eq!(err.code, ErrorCode::QueryError);
 }

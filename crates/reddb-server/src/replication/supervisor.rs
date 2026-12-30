@@ -3935,7 +3935,7 @@ mod tests {
         let peers = parse_supervisor_peers(
             "node-1=http://127.0.0.1:5001, node-2=127.0.0.1:5002|data, witness-1=http://127.0.0.1:5003|witness, witness:w2=127.0.0.1:5004",
         )
-        .expect("parse peers");
+        .expect("");
         assert_eq!(peers.len(), 4);
         assert_eq!(
             peers[0],
@@ -4001,7 +4001,7 @@ mod tests {
         let result = rx.recv_timeout(Duration::from_secs(3));
         drop(publication);
         worker.join().unwrap();
-        let (accepted, stale, acks) = result.expect("heartbeat blocked by data publication");
+        let (accepted, stale, acks) = result.expect("");
         assert!(accepted.accepted);
         assert!(!stale.accepted);
         for reply in [accepted, stale] {
@@ -4055,14 +4055,14 @@ mod tests {
         while leader.control_plane_commit_index() == 0 {
             tokio::select! {
                 biased;
-                reply = &mut proposal => panic!("expected notification in flight: {reply:?}"),
+                reply = &mut proposal => panic!("{reply:?}"),
                 _ = tokio::task::yield_now() => {}
             }
         }
         tokio::select! {
             biased;
             guard = coord.guard_placement_proposal(&payload) => assert!(guard.unwrap().is_some()),
-            _ = std::future::ready(()) => panic!("placement still blocked after commit"),
+            _ = std::future::ready(()) => panic!(),
         }
         assert!(proposal.await.committed);
         server.abort();
@@ -4136,15 +4136,15 @@ mod tests {
     }
 
     async fn check_inventory_during_publication() {
-        let dir = tempfile::tempdir().expect("test directory");
+        let dir = tempfile::tempdir().expect("");
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("probe.rdb")))
-                .expect("open test database");
+                .expect("");
         let store = runtime.db().store();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("bind probe");
-        let addr = format!("http://{}", listener.local_addr().expect("probe address"));
+            .expect("");
+        let addr = format!("http://{}", listener.local_addr().expect(""));
         let peer = SupervisorPeer::data("a", addr.clone());
         let cfg = SupervisorConfig::from_failover_profile(
             "a",
@@ -4161,24 +4161,21 @@ mod tests {
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
                 .await
         });
-        let observed = node
-            .inventory_status(&peer, true)
-            .await
-            .expect("full status");
+        let observed = node.inventory_status(&peer, true).await.expect("");
         assert_eq!(observed.role, "standalone");
 
         let (locked, ready) = tokio::sync::oneshot::channel();
         let (release, wait) = tokio::sync::oneshot::channel::<()>();
         let writer = tokio::task::spawn_blocking(move || {
             let _publication = store.vault_publication_lock.lock();
-            locked.send(()).expect("signal publication");
+            locked.send(()).expect("");
             let _ = wait.blocking_recv();
         });
-        ready.await.expect("publication lock held");
+        ready.await.expect("");
         let matched = node.matches_inventory(&peer).await;
         drop(release);
-        writer.await.expect("release publication");
-        assert!(matched, "inventory probe stalled behind WAL replay");
+        writer.await.expect("");
+        assert!(matched);
         assert!(
             !node
                 .matches_inventory(&SupervisorPeer::data("b", addr))
@@ -4307,9 +4304,9 @@ mod tests {
                 .each_ref()
                 .map(|node| node.next_election_timeout().as_millis());
             timers.sort();
-            assert!((1150..1160).contains(&timers[0]), "{timers:?}");
+            assert!((1150..1160).contains(&timers[0]));
             assert!(timers[2] < 1275);
-            assert!(timers.windows(2).all(|w| w[1] - w[0] >= 30), "{timers:?}");
+            assert!(timers.windows(2).all(|w| w[1] - w[0] >= 30));
         }
     }
 
@@ -4529,7 +4526,7 @@ mod tests {
         assert_eq!(node.current_term(), 7);
         for dry_run in [true, false] {
             let reply = node.handle_request_vote(vote(6, dry_run));
-            assert!(!reply.granted, "dry_run={dry_run}");
+            assert!(!reply.granted);
             assert_eq!(reply.refusal_reason, "stale_term");
             assert_eq!(reply.voter_term, 7);
         }
@@ -4659,13 +4656,13 @@ mod tests {
         };
 
         let (first, answered) = may_write_after(Some(0));
-        assert!(!first, "the leader has no answer yet");
+        assert!(!first);
         assert!(may_write_after(Some(answered)).0);
         std::thread::sleep(Duration::from_millis(2_100));
         let (late, answered) = may_write_after(Some(answered));
-        assert!(!late, "sent before the leader stopped waiting");
+        assert!(!late);
         assert!(!may_write_after(Some(answered + 60_000)).0);
-        assert!(!may_write_after(Some(1)).0, "from before a restart");
+        assert!(!may_write_after(Some(1)).0);
         assert!(may_write_after(Some(answered)).0);
         node.tracker.lock().cluster_lease_deadline = None;
         assert!(may_write_after(None).0);
@@ -4750,14 +4747,14 @@ mod tests {
 
     #[test]
     fn persist_self_vote_and_term_survives_reopen_and_blocks_double_vote() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let data_path = dir.path().join("node.rdb");
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&data_path)
                 .with_replica_loop_enabled(false)
                 .with_replication(ReplicationConfig::replica("http://127.0.0.1:5000")),
         )
-        .expect("replica runtime");
+        .expect("");
         let cfg = SupervisorConfig::from_failover_profile(
             "replica-a",
             "http://127.0.0.1:5001",
@@ -4765,8 +4762,7 @@ mod tests {
             FailoverProfile::AGGRESSIVE,
         );
         let sup = SupervisorNode::new_data(runtime, cfg);
-        sup.persist_self_vote_and_term(4)
-            .expect("self-vote in term 4 persists");
+        sup.persist_self_vote_and_term(4).expect("");
         assert_eq!(sup.current_term(), 4);
         let reply = sup.handle_request_vote(SupervisorVoteRequest {
             candidate_id: "replica-b".into(),
@@ -4782,14 +4778,14 @@ mod tests {
 
     #[test]
     fn leased_primary_refuses_competing_real_vote_until_lease_expires() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let data_path = dir.path().join("primary.rdb");
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&data_path)
                 .with_replica_loop_enabled(false)
                 .with_replication(ReplicationConfig::primary()),
         )
-        .expect("primary runtime");
+        .expect("");
         let cfg = SupervisorConfig::from_failover_profile(
             "primary-a",
             "http://127.0.0.1:5001",
@@ -4860,14 +4856,14 @@ mod tests {
 
     #[test]
     fn witness_supervisor_persists_monotonic_watermark_and_refuses_lagging_candidate() {
-        let dir = tempfile::tempdir().expect("witness dir");
+        let dir = tempfile::tempdir().expect("");
         let cfg = SupervisorConfig::from_failover_profile(
             "witness-1",
             "http://127.0.0.1:5003",
             vec![],
             FailoverProfile::AGGRESSIVE,
         );
-        let witness = SupervisorNode::new_witness(dir.path(), cfg.clone()).expect("witness");
+        let witness = SupervisorNode::new_witness(dir.path(), cfg.clone()).expect("");
         assert!(!witness.boots_data_plane());
         assert_eq!(witness.profile(), RuntimeProfile::Witness);
         let hb = witness.handle_heartbeat(SupervisorHeartbeatRequest {
@@ -4884,7 +4880,7 @@ mod tests {
         assert!(hb.accepted);
         assert_eq!(hb.peer_watermark, 42);
         drop(witness);
-        let reopened = SupervisorNode::new_witness(dir.path(), cfg).expect("reopen witness");
+        let reopened = SupervisorNode::new_witness(dir.path(), cfg).expect("");
         assert_eq!(reopened.current_watermark(), 42);
         let refused = reopened.handle_request_vote(SupervisorVoteRequest {
             candidate_id: "replica-lagging".into(),
@@ -4909,7 +4905,7 @@ mod tests {
             .unwrap()
             .filter_map(Result::ok)
             .any(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("rdb"));
-        assert!(!has_rdb, "witness must never create a .rdb data file");
+        assert!(!has_rdb);
     }
 
     #[test]
@@ -4951,7 +4947,7 @@ mod tests {
         ];
         for msg in samples {
             let encoded = encode_signal_message(&msg);
-            let decoded = decode_signal_message(&encoded).expect("decode signal");
+            let decoded = decode_signal_message(&encoded).expect("");
             assert_eq!(decoded, msg);
         }
         assert!(decode_signal_message(&SupervisorSignalMessage {
@@ -4963,14 +4959,14 @@ mod tests {
 
     #[test]
     fn adopt_term_advances_runtime_term_even_after_last_vote_store_persisted_term() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let data_path = dir.path().join("node.rdb");
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&data_path)
                 .with_replica_loop_enabled(false)
                 .with_replication(ReplicationConfig::replica("http://127.0.0.1:5000")),
         )
-        .expect("replica runtime");
+        .expect("");
         let cfg = SupervisorConfig::from_failover_profile(
             "replica-a",
             "http://127.0.0.1:5001",
@@ -4992,12 +4988,12 @@ mod tests {
 
     #[test]
     fn pre_vote_refuses_while_healthy_leader_alive_and_data_voter_checks_applied_lsn() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let data_path = dir.path().join("primary.rdb");
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&data_path).with_replication(ReplicationConfig::primary()),
         )
-        .expect("primary runtime");
+        .expect("");
         runtime.exec("CREATE TABLE pv_guard (id INT)");
         for i in 1..=5 {
             runtime.exec(&format!("INSERT INTO pv_guard (id) VALUES ({i})"));
@@ -5034,12 +5030,12 @@ mod tests {
 
     #[test]
     fn delta_heartbeats_send_zero_entries_in_steady_state_and_only_missing_suffix_on_lag() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let open = |id: &str| {
             let rt = RedDBRuntime::with_options(RedDBOptions::persistent(
                 dir.path().join(format!("{id}.rdb")),
             ))
-            .expect("runtime");
+            .expect("");
             let cfg = SupervisorConfig::from_failover_profile(
                 id,
                 format!("http://{id}:5001"),
@@ -5107,10 +5103,7 @@ mod tests {
                 "follower", term, 0, 0, 5_000, commit_idx, last_idx, &mut cache,
             );
             assert!(steady.sent_is_delta);
-            assert!(
-                steady.request.control_plane_entries.is_empty(),
-                "steady-state heartbeat must send 0 control-plane entries"
-            );
+            assert!(steady.request.control_plane_entries.is_empty());
             let reply = follower.handle_heartbeat(steady.request);
             assert!(reply.accepted);
             assert_eq!(reply.peer_control_plane_last_index, 3);
@@ -5134,8 +5127,7 @@ mod tests {
         );
         assert_eq!(
             follower.control_log().disk_write_count(),
-            follower_writes_after_sync,
-            "steady-state heartbeats must perform 0 disk rewrites"
+            follower_writes_after_sync
         );
         let e4 = leader.control_log().append(term, kind, vec![4]).unwrap();
         let e5 = leader.control_log().append(term, kind, vec![5]).unwrap();
@@ -5152,8 +5144,7 @@ mod tests {
                 .iter()
                 .map(|e| e.index)
                 .collect::<Vec<_>>(),
-            vec![4, 5],
-            "lagging follower must receive ONLY the missing delta suffix"
+            vec![4, 5]
         );
         let delta_reply = follower.handle_heartbeat(delta_plan.request);
         assert!(delta_reply.accepted);
@@ -5190,12 +5181,12 @@ mod tests {
     #[test]
     fn delta_heartbeats_resync_conflicting_or_gapped_followers_and_support_legacy_full_only_peers()
     {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let open = |id: &str| {
             let rt = RedDBRuntime::with_options(RedDBOptions::persistent(
                 dir.path().join(format!("{id}.rdb")),
             ))
-            .expect("runtime");
+            .expect("");
             let cfg = SupervisorConfig::from_failover_profile(
                 id,
                 format!("http://{id}:5001"),
@@ -5300,10 +5291,7 @@ mod tests {
             vec![5]
         );
         let gap_reply = follower.handle_heartbeat(gap_plan.request);
-        assert!(
-            !gap_reply.accepted,
-            "follower must reject delta heartbeat with a missing index gap"
-        );
+        assert!(!gap_reply.accepted);
         assert_eq!(gap_reply.peer_control_plane_last_index, 2);
         leader.tracker.lock().record_peer_control_outcome(
             "follower",
@@ -5418,7 +5406,7 @@ mod tests {
 
     #[tokio::test]
     async fn remove_dynamic_peer_clears_peer_channel_and_tracker_state() {
-        let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         let cfg = SupervisorConfig::from_failover_profile(
             "node-1",
             "http://127.0.0.1:56101",
@@ -5429,7 +5417,7 @@ mod tests {
         let dyn_addr = "http://127.0.0.1:56103".to_string();
         sup.add_dynamic_peer(SupervisorPeer::data("node-3", &dyn_addr));
         let channel = Endpoint::from_shared(dyn_addr.clone())
-            .expect("valid endpoint")
+            .expect("")
             .connect_lazy();
         sup.peer_channels.lock().insert(dyn_addr.clone(), channel);
         {

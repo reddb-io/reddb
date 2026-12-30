@@ -1345,7 +1345,7 @@ mod descriptor_tests {
             .get("renderer_hints")
             .and_then(JsonValue::as_array)
             .unwrap();
-        assert!(hints.len() >= 2, "expected multiple hints, got {hints:?}");
+        assert!(hints.len() >= 2);
     }
 
     #[test]
@@ -1402,7 +1402,7 @@ mod descriptor_tests {
             "selection",
             "descriptor",
         ] {
-            assert!(obj.contains_key(key), "missing key {key} in {obj:?}");
+            assert!(obj.contains_key(key));
         }
     }
 
@@ -1547,7 +1547,7 @@ mod descriptor_tests {
             runtime_query_json(&runtime_result, &entity_types, &capabilities).to_string_compact();
         let mut streamed = String::new();
         write_runtime_query_json(&runtime_result, &entity_types, &capabilities, &mut streamed)
-            .expect("streamed JSON writes cleanly");
+            .expect("");
         assert_eq!(streamed, expected);
         let mut empty_any = runtime_result;
         empty_any.query = "SELECT * FROM any LIMIT 5".to_string();
@@ -1557,8 +1557,7 @@ mod descriptor_tests {
         empty_any.notice = None;
         let expected_any = runtime_query_json(&empty_any, &None, &None).to_string_compact();
         let mut streamed_any = String::new();
-        write_runtime_query_json(&empty_any, &None, &None, &mut streamed_any)
-            .expect("streamed universal JSON writes cleanly");
+        write_runtime_query_json(&empty_any, &None, &None, &mut streamed_any).expect("");
         assert_eq!(streamed_any, expected_any);
         assert!(streamed_any.contains("\"capability\":\"multi\""));
     }
@@ -1581,7 +1580,7 @@ mod descriptor_tests {
             .to_string_compact();
 
         let mut base_stream = String::new();
-        write_runtime_query_json(&result, &None, &None, &mut base_stream).expect("base stream");
+        write_runtime_query_json(&result, &None, &None, &mut base_stream).expect("");
         let mut empty_stream = String::new();
         write_runtime_query_json_with_metadata(
             &result,
@@ -1590,7 +1589,7 @@ mod descriptor_tests {
             Some(&empty),
             &mut empty_stream,
         )
-        .expect("empty metadata stream");
+        .expect("");
         let mut http_empty_stream = String::new();
         write_http_query_json_with_metadata(
             &result,
@@ -1599,7 +1598,7 @@ mod descriptor_tests {
             Some(&empty),
             &mut http_empty_stream,
         )
-        .expect("http empty metadata stream");
+        .expect("");
 
         assert_eq!(base_dom, none_dom);
         assert_eq!(base_dom, empty_dom);
@@ -1658,8 +1657,7 @@ mod descriptor_tests {
             region: "eu-west".to_string(),
             reason: "region_unreachable".to_string(),
         }];
-        let freshness = build_scatter_report(true, 17, regions, omitted)
-            .expect("opt-in partial report succeeds");
+        let freshness = build_scatter_report(true, 17, regions, omitted).expect("");
 
         let both = QueryEnvelopeMetadata {
             range_trace: Some(trace.clone()),
@@ -1670,33 +1668,31 @@ mod descriptor_tests {
             .to_string_compact();
         let mut streamed = String::new();
         write_runtime_query_json_with_metadata(&result, &None, &None, Some(&both), &mut streamed)
-            .expect("streamed with metadata");
+            .expect("");
         let mut http_streamed = String::new();
         write_http_query_json_with_metadata(&result, &None, &None, Some(&both), &mut http_streamed)
-            .expect("http streamed with metadata");
+            .expect("");
 
         assert_eq!(streamed, expected);
         assert_eq!(http_streamed, expected);
 
-        let engine_pos = expected.find("\"engine\":").expect("engine key");
-        let freshness_pos = expected.find("\"freshness\":").expect("freshness key");
-        let mode_pos = expected.find("\"mode\":").expect("mode key");
+        let engine_pos = expected.find("\"engine\":").expect("");
+        let freshness_pos = expected.find("\"freshness\":").expect("");
+        let mode_pos = expected.find("\"mode\":").expect("");
         assert!(engine_pos < freshness_pos && freshness_pos < mode_pos);
 
-        let query_pos = expected.find("\"query\":").expect("query key");
-        let trace_pos = expected.find("\"range_trace\":").expect("range_trace key");
-        let count_pos = expected
-            .find("\"record_count\":")
-            .expect("record_count key");
+        let query_pos = expected.find("\"query\":").expect("");
+        let trace_pos = expected.find("\"range_trace\":").expect("");
+        let count_pos = expected.find("\"record_count\":").expect("");
         assert!(query_pos < trace_pos && trace_pos < count_pos);
 
         assert!(expected.contains("18446744073709551615"));
 
-        let parsed = crate::json::from_str::<JsonValue>(&expected).expect("valid JSON envelope");
+        let parsed = crate::json::from_str::<JsonValue>(&expected).expect("");
         let freshness_obj = parsed
             .get("freshness")
             .and_then(JsonValue::as_object)
-            .expect("freshness object");
+            .expect("");
         assert_eq!(
             freshness_obj
                 .get("completeness")
@@ -1713,7 +1709,7 @@ mod descriptor_tests {
             .get("regions")
             .and_then(|v| v.get("eu-west"))
             .and_then(JsonValue::as_object)
-            .expect("eu-west region status");
+            .expect("");
         assert_eq!(
             eu_region.get("status").and_then(JsonValue::as_str),
             Some("missing")
@@ -1723,7 +1719,7 @@ mod descriptor_tests {
         let trace_obj = parsed
             .get("range_trace")
             .and_then(JsonValue::as_object)
-            .expect("range_trace object");
+            .expect("");
         assert_eq!(
             trace_obj.get("has_scatter").and_then(JsonValue::as_bool),
             Some(true)
@@ -1752,7 +1748,7 @@ mod descriptor_tests {
                 Some(&partial_meta),
                 &mut writer_out,
             )
-            .expect("partial metadata stream");
+            .expect("");
             assert_eq!(writer_out, dom);
         }
     }

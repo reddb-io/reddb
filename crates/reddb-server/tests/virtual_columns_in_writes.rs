@@ -6,7 +6,7 @@ struct Db(RedDBRuntime);
 
 impl Db {
     fn new(mode: &str) -> Self {
-        let db = Self(RedDBRuntime::in_memory().expect("runtime"));
+        let db = Self(RedDBRuntime::in_memory().expect(""));
         for sql in [
             &format!(
                 "CREATE TABLE v (id INTEGER PRIMARY KEY, n INTEGER, name TEXT, \
@@ -106,15 +106,15 @@ fn a_write_changes_the_rows_that_select_finds() {
             let updated = format!("UPDATE v SET name = 'new' WHERE {condition}");
             db.run(&updated);
             let changed = db.ids("SELECT id FROM v WHERE name = 'new'");
-            assert_eq!(changed, chosen, "UPDATE {what}");
+            assert_eq!(changed, chosen);
 
             let db = Db::new(mode);
             db.run("BEGIN");
             db.run(&format!("DELETE FROM v WHERE {condition}"));
-            assert_eq!(db.ids("SELECT id FROM v"), kept, "DELETE in BEGIN {what}");
+            assert_eq!(db.ids("SELECT id FROM v"), kept);
             db.run("ROLLBACK");
             db.run(&format!("DELETE FROM v WHERE {condition}"));
-            assert_eq!(db.ids("SELECT id FROM v"), kept, "DELETE {what}");
+            assert_eq!(db.ids("SELECT id FROM v"), kept);
         }
     }
 }
@@ -140,12 +140,12 @@ fn a_prepared_write_changes_the_rows_that_select_finds() {
         );
         run(&format!("UPDATE v SET name = 'new' WHERE {condition}"));
         let changed = db.ids("SELECT id FROM v WHERE name = 'new'");
-        assert_eq!(changed.len(), chosen.len(), "{condition}");
-        assert!(changed.iter().all(|id| chosen.contains(id)), "{condition}");
+        assert_eq!(changed.len(), chosen.len());
+        assert!(changed.iter().all(|id| chosen.contains(id)));
         run(&format!("DELETE FROM v WHERE {condition}"));
         let left = db.ids("SELECT id FROM v");
-        assert_eq!(left.len(), 5 - chosen.len(), "{condition}");
-        assert!(left.iter().all(|id| !chosen.contains(id)), "{condition}");
+        assert_eq!(left.len(), 5 - chosen.len());
+        assert!(left.iter().all(|id| !chosen.contains(id)));
     }
 }
 
@@ -158,8 +158,7 @@ fn set_and_order_by_read_the_value() {
         db.run("UPDATE v SET n = n + v.four WHERE id = 1");
         assert_eq!(
             db.numbers("SELECT n FROM v ORDER BY id", "n"),
-            [Some(5), Some(4), Some(9), None, Some(-2)],
-            "{mode}"
+            [Some(5), Some(4), Some(9), None, Some(-2)]
         );
         assert_eq!(
             db.numbers("SELECT thrice FROM v WHERE id = 3", "thrice"),
@@ -174,13 +173,9 @@ fn set_and_order_by_read_the_value() {
         ] {
             let db = Db::new(mode);
             let first = db.ids(&format!("SELECT id FROM v WHERE n > 0 {order}"));
-            assert_eq!(first, expected, "{order}");
+            assert_eq!(first, expected);
             db.run(&format!("UPDATE v SET name = 'new' WHERE n > 0 {order}"));
-            assert_eq!(
-                db.ids("SELECT id FROM v WHERE name = 'new'"),
-                expected,
-                "{mode} {order}"
-            );
+            assert_eq!(db.ids("SELECT id FROM v WHERE name = 'new'"), expected);
         }
     }
 }
@@ -216,13 +211,9 @@ fn returning_shows_the_value() {
         for items in ["*", "twice, id", "id, four, twice"] {
             let db = Db::new("");
             let result = db.run(&format!("{sql} {items}"));
-            assert_eq!(
-                numbers(&result, "twice"),
-                [Some(expected)],
-                "{sql} {items}: {result:?}"
-            );
+            assert_eq!(numbers(&result, "twice"), [Some(expected)]);
             let columns = result.columns.iter();
-            assert_eq!(columns.filter(|name| *name == "twice").count(), 1, "{sql}");
+            assert_eq!(columns.filter(|name| *name == "twice").count(), 1);
         }
     }
     let db = Db::new("");
@@ -260,7 +251,7 @@ fn a_write_with_a_second_table_reads_the_value() {
 #[test]
 fn a_value_that_fails_never_hides_a_change() {
     let new = || {
-        let db = Db(RedDBRuntime::in_memory().expect("runtime"));
+        let db = Db(RedDBRuntime::in_memory().expect(""));
         for sql in [
             "CREATE TABLE z (id INTEGER PRIMARY KEY, n INTEGER, name TEXT)",
             "INSERT INTO z (id, n) VALUES (1, 5), (2, 0), (3, 2)",
@@ -288,21 +279,17 @@ fn a_value_that_fails_never_hides_a_change() {
                 Ok(answer) => panic!("{sql}: {:?}", answer.result),
                 Err(error) => error.to_string(),
             };
-            assert!(error.contains("division by zero"), "{sql}: {error}");
+            assert!(error.contains("division by zero"));
             if begin {
                 db.run("ROLLBACK");
             }
-            assert_eq!(db.ids("SELECT id FROM z"), all, "{sql}");
+            assert_eq!(db.ids("SELECT id FROM z"), all);
             assert!(db.ids("SELECT id FROM z WHERE name = 'new'").is_empty());
         }
     }
     let db = new();
     let gone = db.run("DELETE FROM z WHERE id = 1 RETURNING *");
     assert_eq!(numbers(&gone, "part"), [Some(2)]);
-    assert_eq!(
-        db.ids("DELETE FROM z RETURNING id, n"),
-        [Some(2), Some(3)],
-        "without the column"
-    );
+    assert_eq!(db.ids("DELETE FROM z RETURNING id, n"), [Some(2), Some(3)]);
     assert!(db.ids("SELECT id FROM z").is_empty());
 }

@@ -303,7 +303,7 @@ mod tests {
             })
             .sum();
         let acc = correct as f32 / data.len() as f32;
-        assert!(acc > 0.95, "accuracy too low: {acc}");
+        assert!(acc > 0.95);
     }
 
     #[test]
@@ -346,10 +346,7 @@ mod tests {
             model.partial_fit(chunk);
         }
         let w_late = mean_abs_weight(&model);
-        assert!(
-            w_late > w_early,
-            "partial_fit should keep updating weights: early={w_early} late={w_late}"
-        );
+        assert!(w_late > w_early);
         assert_eq!(model.samples_seen(), data.len() as u64);
     }
 
@@ -371,7 +368,7 @@ mod tests {
                 }
             }
         }
-        assert!(!all_zero, "weights should be non-zero after partial_fit");
+        assert!(!all_zero);
         assert_ne!(model.weights, weights_after_first);
     }
 
@@ -427,6 +424,6 @@ mod tests {
         m.fit(&data);
         let probs = m.predict_proba(&data[0].features);
         let sum: f32 = probs.iter().sum();
-        assert!((sum - 1.0).abs() < 1e-4, "probs must sum to 1: {probs:?}");
+        assert!((sum - 1.0).abs() < 1e-4);
     }
 }

@@ -772,7 +772,7 @@ mod m15_flat_bulk_tests {
                 records: &per_row,
             },
         )
-        .expect("reference store wal encode");
+        .expect("");
 
         let mut flat = Vec::new();
         let refs = append_paged_entity_records_bulk_action(
@@ -781,9 +781,9 @@ mod m15_flat_bulk_tests {
             &entities,
             format_version,
         )
-        .expect("flat bulk encode");
+        .expect("");
 
-        assert_eq!(flat, expected, "flat bulk action bytes must match exactly");
+        assert_eq!(flat, expected);
         assert_eq!(refs.len(), entities.len());
         let mut visited = Vec::new();
         reddb_file::visit_store_wal_entity_records(&flat, |coll, offset, rec| {
@@ -795,7 +795,7 @@ mod m15_flat_bulk_tests {
             ));
             Ok(())
         })
-        .expect("visit flat action");
+        .expect("");
         assert_eq!(visited.len(), refs.len());
         for ((r, entity), (coll, off, len, plain)) in
             refs.iter().zip(entities.iter()).zip(visited.into_iter())

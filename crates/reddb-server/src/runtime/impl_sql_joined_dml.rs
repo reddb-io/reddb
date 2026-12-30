@@ -679,7 +679,7 @@ mod tests {
 
         for _ in 0..2 {
             let error = db.exec_err(MERGE).to_string();
-            assert!(error.contains("cannot affect row a second time"), "{error}");
+            assert!(error.contains("cannot affect row a second time"));
             assert_eq!(db.current_xid(), Some(writer));
             assert_stock(&db, 41);
         }
@@ -698,10 +698,7 @@ mod tests {
         let parent = db.current_xid().unwrap();
         db.exec("UPDATE stock SET code = 41 WHERE id = 1");
         let error = db.exec_err(MERGE).to_string();
-        assert!(
-            error.contains("duplicate key violates unique index 'stock_code'"),
-            "{error}"
-        );
+        assert!(error.contains("duplicate key violates unique index 'stock_code'"));
         assert_eq!(db.current_xid(), Some(parent));
         db.exec("COMMIT");
         assert_stock(&db, 41);
@@ -730,7 +727,7 @@ mod tests {
         };
         assert_eq!(delete(11).unwrap().affected_rows, 1);
         let error = delete(22).unwrap_err().to_string();
-        assert!(error.contains("foreign key"), "{error}");
+        assert!(error.contains("foreign key"));
         assert_eq!(db.current_xid(), Some(writer));
 
         let ids = |table: &str| {

@@ -3618,20 +3618,14 @@ mod tests {
     }
 
     fn assert_records_eq(actual: &[UnifiedRecord], expected: &[UnifiedRecord], context: &str) {
-        assert_eq!(
-            actual.len(),
-            expected.len(),
-            "{context}: row count mismatch ({} vs {})",
-            actual.len(),
-            expected.len()
-        );
+        assert_eq!(actual.len(), expected.len());
         for (idx, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
             let a_map = record_to_map(a);
             let mut e_map = record_to_map(e);
             if !a_map.contains_key("body") && e_map.contains_key("body") {
                 e_map.remove("body");
             }
-            assert_eq!(a_map, e_map, "{context}: row {idx} mismatch");
+            assert_eq!(a_map, e_map);
         }
     }
 
@@ -3644,13 +3638,13 @@ mod tests {
     }
 
     fn make_paged_runtime() -> (tempfile::TempDir, RedDBRuntime) {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b42-doc-scan.rdb");
         let opts = RedDBOptions::persistent(&path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0);
-        let mut runtime = RedDBRuntime::with_options(opts).expect("create paged runtime");
+        let mut runtime = RedDBRuntime::with_options(opts).expect("");
         runtime.stop_background_tasks_for_test();
         runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         (dir, runtime)
@@ -3699,10 +3693,7 @@ mod tests {
         fields: StdHashMap<String, Value>,
     ) {
         let db = runtime.db();
-        let manager = db
-            .store()
-            .get_collection(collection)
-            .expect("collection exists");
+        let manager = db.store().get_collection(collection).expect("");
         let mut row = RowData::new(Vec::new());
         row.named = Some(Box::new(fields));
         let entity = UnifiedEntity::new(
@@ -3713,7 +3704,7 @@ mod tests {
             },
             EntityData::Row(row),
         );
-        manager.insert(entity).expect("insert raw entity");
+        manager.insert(entity).expect("");
     }
 
     fn upsert_raw_document_entity(
@@ -3723,10 +3714,7 @@ mod tests {
         fields: StdHashMap<String, Value>,
     ) {
         let db = runtime.db();
-        let manager = db
-            .store()
-            .get_collection(collection)
-            .expect("collection exists");
+        let manager = db.store().get_collection(collection).expect("");
         let mut row = RowData::new(Vec::new());
         row.named = Some(Box::new(fields));
         let entity = UnifiedEntity::new(
@@ -3737,7 +3725,7 @@ mod tests {
             },
             EntityData::Row(row),
         );
-        manager.update(entity).expect("update raw entity");
+        manager.update(entity).expect("");
     }
 
     fn query_records(runtime: &RedDBRuntime, sql: &str) -> Vec<UnifiedRecord> {
@@ -3778,17 +3766,13 @@ mod tests {
             r#"{"x":{"org":"org_7"}}"#,
             r#"{"org": "org_7"}"#,
         ] {
-            assert_eq!(
-                compact_json_text_eq(raw.as_bytes(), "org", "org_7"),
-                None,
-                "{raw}"
-            );
+            assert_eq!(compact_json_text_eq(raw.as_bytes(), "org", "org_7"), None);
         }
     }
 
     fn insert_scan_fixture(rt: &RedDBRuntime, id: u64, fields: &[(&str, &Value)]) {
         let mut body = Vec::new();
-        document_body_codec::encode(fields, &mut body).expect("encode document");
+        document_body_codec::encode(fields, &mut body).expect("");
         let mut map = StdHashMap::new();
         map.insert("body".into(), Value::Json(body));
         insert_raw_document_entity(rt, "catalog_fixture_rows", id, map);
@@ -3840,19 +3824,16 @@ mod tests {
             let _ = take_last_borrowed_doc_scan_metrics();
             let (expected, serial) = scan_metrics::capture(|| query_records(&rt, sql));
             let serial_scan = take_last_borrowed_doc_scan_metrics().expect(sql);
-            assert!(serial_scan.leaf_visits >= 8, "{sql}");
-            assert!(
-                serial.logical_page_reads >= serial_scan.leaf_visits,
-                "{sql}"
-            );
+            assert!(serial_scan.leaf_visits >= 8);
+            assert!(serial.logical_page_reads >= serial_scan.leaf_visits);
             let _parallel = ScopedResidentDocWorkersOverride::force(4);
             let _ = take_last_borrowed_doc_scan_metrics();
             let (actual, parallel) = scan_metrics::capture(|| query_records(&rt, sql));
             let metrics = take_last_borrowed_doc_scan_metrics().expect(sql);
-            assert_eq!(metrics.workers_used > 1, sql != grouped, "{sql}");
-            assert_eq!(serial_scan.leaf_visits, metrics.leaf_visits, "{sql}");
-            assert!(parallel.logical_page_reads >= metrics.leaf_visits, "{sql}");
-            assert_eq!(parallel.document_scan.unwrap().scanned, 1024, "{sql}");
+            assert_eq!(metrics.workers_used > 1, sql != grouped);
+            assert_eq!(serial_scan.leaf_visits, metrics.leaf_visits);
+            assert!(parallel.logical_page_reads >= metrics.leaf_visits);
+            assert_eq!(parallel.document_scan.unwrap().scanned, 1024);
             assert_records_eq(&actual, &expected, sql);
         }
         let _parallel = ScopedResidentDocWorkersOverride::force(4);
@@ -3863,8 +3844,8 @@ mod tests {
             1
         );
         request.cancel();
-        let failure = rt.execute_query(select).err().expect("cancelled request");
-        assert!(failure.to_string().contains("query_cancelled"), "{failure}");
+        let failure = rt.execute_query(select).err().expect("");
+        assert!(failure.to_string().contains("query_cancelled"));
     }
 
     #[test]
@@ -3972,7 +3953,7 @@ mod tests {
                  body.customer.name AS buyer FROM orders WHERE body.kind IS NULL");
             assert_eq!(rows.len(), 1);
             for column in ["item_kind", "category", "created"] {
-                assert_eq!(rows[0].get(column), Some(&Value::Null), "{column}");
+                assert_eq!(rows[0].get(column), Some(&Value::Null));
             }
             assert_eq!(rows[0].get("buyer"), Some(&Value::text("Ana")));
         }
@@ -4059,7 +4040,7 @@ mod tests {
                 let rows = check_selective_document_rows(&rt, &sql);
                 assert_eq!(rows.len(), expected.len());
                 for (row, value) in rows.iter().zip(expected) {
-                    assert_eq!(row.get("sort_code"), Some(&Value::Integer(value)), "{sql}");
+                    assert_eq!(row.get("sort_code"), Some(&Value::Integer(value)));
                 }
             }
             let rows = check_selective_document_rows(&rt,
@@ -4085,10 +4066,7 @@ mod tests {
         let _ = take_last_borrowed_doc_scan_metrics();
         let actual = query_records(rt, sql);
         assert_records_eq(&actual, &expected, sql);
-        assert!(
-            take_last_borrowed_doc_scan_metrics().is_some_and(|m| m.borrowed_rows > 0),
-            "{sql}"
-        );
+        assert!(take_last_borrowed_doc_scan_metrics().is_some_and(|m| m.borrowed_rows > 0));
         actual
     }
 
@@ -4129,9 +4107,9 @@ mod tests {
                     ("documents_fully_decoded", Value::UnsignedInteger(fully_decoded)),
                     ("documents_rejected_before_materialization", Value::UnsignedInteger(rejected)),
                 ] {
-                    assert_eq!(root.get(name), Some(&expected), "{sql}: {name}");
+                    assert_eq!(root.get(name), Some(&expected));
                     for child in &rows[1..] {
-                        assert_eq!(child.get(name), Some(&Value::Null), "{sql}: {name}");
+                        assert_eq!(child.get(name), Some(&Value::Null));
                     }
                 }
             }
@@ -4170,7 +4148,7 @@ mod tests {
             );
             let root = &rows[0];
             for name in ["rows_examined", "documents_scanned"] {
-                assert_eq!(root.get(name), Some(&Value::UnsignedInteger(id)), "{name}");
+                assert_eq!(root.get(name), Some(&Value::UnsignedInteger(id)));
             }
             assert_eq!(root.get("rows_matched"), Some(&Value::UnsignedInteger(1)));
             assert_eq!(root.get("resident_rows"), Some(&Value::Null));
@@ -4212,7 +4190,7 @@ mod tests {
                 ("documents_materialized", Value::UnsignedInteger(count)),
                 ("documents_fully_decoded", Value::Null),
             ] {
-                assert_eq!(rows[0].get(name), Some(&expected), "{name}");
+                assert_eq!(rows[0].get(name), Some(&expected));
             }
         }
     }
@@ -4234,7 +4212,7 @@ mod tests {
                 "documents_fully_decoded",
                 "documents_rejected_before_materialization",
             ] {
-                assert_eq!(rows[0].get(field), Some(&Value::Null), "{sql}: {field}");
+                assert_eq!(rows[0].get(field), Some(&Value::Null));
             }
         }
     }
@@ -4270,7 +4248,7 @@ mod tests {
                 ],
             );
         }
-        rt.checkpoint().expect("page documents");
+        rt.checkpoint().expect("");
         for sql in [
             "SELECT doc_id FROM catalog_fixture_rows WHERE profile.org = 'org_7' ORDER BY doc_id",
             "SELECT COUNT(*) AS n FROM catalog_fixture_rows WHERE profile.org = 'org_7'",
@@ -4285,7 +4263,7 @@ mod tests {
             assert_records_eq(&actual, &expected, sql);
             assert_eq!(
                 take_last_borrowed_doc_scan_metrics()
-                    .expect("borrowed scan")
+                    .expect("")
                     .borrowed_rows,
                 10
             );
@@ -4314,12 +4292,9 @@ mod tests {
                 ],
             );
         }
-        rt.checkpoint().expect("page documents");
+        rt.checkpoint().expect("");
         let db = rt.db();
-        let manager = db
-            .store()
-            .get_collection("catalog_fixture_rows")
-            .expect("manager");
+        let manager = db.store().get_collection("catalog_fixture_rows").expect("");
         let probe = |low: i64, borrowed: bool| {
             let bound = |op, value| {
                 Box::new(Filter::Compare {
@@ -4346,7 +4321,7 @@ mod tests {
                 Some(&mut counters),
                 |_| true,
             )
-            .expect("probe");
+            .expect("");
             (outcome, counters.decoded)
         };
         for _ in 0..2 {
@@ -4366,7 +4341,7 @@ mod tests {
             ],
             &mut body,
         )
-        .expect("encode document");
+        .expect("");
         let mut changed = StdHashMap::new();
         changed.insert("body".into(), Value::Json(body));
         upsert_raw_document_entity(&rt, "catalog_fixture_rows", 8, changed);
@@ -4390,14 +4365,14 @@ mod tests {
                 let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
                 (by_name(&sql), query_records(&rt, &count))
             };
-            assert_eq!(expected.len(), rows, "{condition}");
+            assert_eq!(expected.len(), rows);
             for _ in 0..3 {
                 assert_records_eq(&by_name(&sql), &expected, &sql);
             }
             let _ = take_last_borrowed_doc_scan_metrics();
             assert_records_eq(&by_name(&sql), &expected, &sql);
             let scan = take_last_borrowed_doc_scan_metrics();
-            assert_eq!(scan.is_some(), borrowed, "{condition}");
+            assert_eq!(scan.is_some(), borrowed);
             assert_records_eq(&query_records(&rt, &count), &expected_count, &count);
         }
     }
@@ -4426,12 +4401,9 @@ mod tests {
                 &[("score", &Value::Integer(i)), ("other", &other)],
             );
         }
-        rt.checkpoint().expect("page documents");
+        rt.checkpoint().expect("");
         let db = rt.db();
-        let manager = db
-            .store()
-            .get_collection("catalog_fixture_rows")
-            .expect("manager");
+        let manager = db.store().get_collection("catalog_fixture_rows").expect("");
         let probe = |name: &str, observed: &mut CountScan| {
             let filter = Filter::Compare {
                 field: FieldRef::TableColumn {
@@ -4454,7 +4426,7 @@ mod tests {
                 Some(observed),
                 |_| true,
             )
-            .expect("probe")
+            .expect("")
         };
         for _ in 0..2 {
             probe("score", &mut CountScan::default());
@@ -4475,7 +4447,7 @@ mod tests {
         assert_records_eq(&query_records(&rt, sql), &expected, sql);
         assert_eq!(
             take_last_borrowed_doc_scan_metrics()
-                .expect("dense borrowed fallback")
+                .expect("")
                 .borrowed_rows,
             1000
         );
@@ -4517,12 +4489,12 @@ mod tests {
         for (id, pairs) in fixtures {
             let refs: Vec<(&str, &Value)> = pairs.iter().map(|(k, v)| (*k, v)).collect();
             let mut body = Vec::new();
-            document_body_codec::encode(&refs, &mut body).expect("encode RDOC");
+            document_body_codec::encode(&refs, &mut body).expect("");
             let mut map = StdHashMap::new();
             map.insert("body".to_string(), Value::Json(body));
             insert_raw_document_entity(&runtime, "dup_docs", id, map);
         }
-        runtime.checkpoint().expect("checkpoint to paged leaves");
+        runtime.checkpoint().expect("");
 
         let sql_select = "SELECT rid, score, tenant FROM dup_docs WHERE score >= 50 ORDER BY rid";
         let sql_agg = "SELECT tenant, COUNT(*) AS cnt, SUM(score) AS total FROM dup_docs WHERE score >= 50 GROUP BY tenant ORDER BY tenant";
@@ -4546,7 +4518,7 @@ mod tests {
             let ms = take_last_borrowed_doc_scan_metrics().unwrap_or_else(|| {
                 let mgr = runtime.db().store().get_collection("dup_docs").unwrap();
                 panic!(
-                    "select metrics missing: has_backing={}, count={}, contract={:?}",
+                    "{} {} {:?}",
                     mgr.has_backing(),
                     mgr.count(),
                     runtime
@@ -4556,19 +4528,15 @@ mod tests {
                 );
             });
             let a = query_records(&runtime, sql_agg);
-            let ma = take_last_borrowed_doc_scan_metrics().expect("agg metrics");
+            let ma = take_last_borrowed_doc_scan_metrics().expect("");
             (s, ms, a, ma)
         };
 
-        assert_eq!(actual_select.len(), 2, "only docs 1 (90) and 3 (60) match");
+        assert_eq!(actual_select.len(), 2);
         assert_eq!(actual_select.len(), expected_filtered.len());
         for (actual, expected) in actual_select.iter().zip(expected_filtered.iter()) {
             for col in ["rid", "score", "tenant"] {
-                assert_eq!(
-                    actual.get(col),
-                    expected.get(col),
-                    "dup_docs select mismatch on column {col}"
-                );
+                assert_eq!(actual.get(col), expected.get(col));
             }
         }
         assert_eq!(
@@ -4610,7 +4578,7 @@ mod tests {
             ],
             &mut body1,
         )
-        .expect("encode body1");
+        .expect("");
         let mut map1 = StdHashMap::new();
         map1.insert("body".to_string(), Value::Json(body1));
         insert_raw_document_entity(&runtime, "collide_docs", 1, map1);
@@ -4622,14 +4590,14 @@ mod tests {
             ],
             &mut body2,
         )
-        .expect("encode body2");
+        .expect("");
         let mut map2 = StdHashMap::new();
         map2.insert("body".to_string(), Value::Json(body2));
         map2.insert("score".to_string(), Value::Integer(10));
         map2.insert("env_only".to_string(), Value::Integer(7));
         insert_raw_document_entity(&runtime, "collide_docs", 2, map2);
 
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
 
         let sql_select =
             "SELECT rid, score, env_only FROM collide_docs WHERE score >= 50 ORDER BY rid";
@@ -4653,7 +4621,7 @@ mod tests {
             let m = take_last_borrowed_doc_scan_metrics().unwrap_or_else(|| {
                 let mgr = runtime.db().store().get_collection("collide_docs").unwrap();
                 panic!(
-                    "agg metrics missing: has_backing={}, count={}, contract={:?}",
+                    "{} {} {:?}",
                     mgr.has_backing(),
                     mgr.count(),
                     runtime
@@ -4670,11 +4638,8 @@ mod tests {
         assert_eq!(actual_select[1].get("env_only"), Some(&Value::Integer(7)));
         assert_records_eq(&actual_select, &expected_select, "collide_docs select");
         assert_records_eq(&actual_agg, &expected_agg, "collide_docs agg");
-        assert_eq!(metrics.borrowed_rows, 1, "row 1 used borrowed fast path");
-        assert_eq!(
-            metrics.fallback_entity_rows, 1,
-            "row 2 with extra envelope fields fell back cleanly"
-        );
+        assert_eq!(metrics.borrowed_rows, 1);
+        assert_eq!(metrics.fallback_entity_rows, 1);
     }
 
     #[test]
@@ -4693,7 +4658,7 @@ mod tests {
             |k| matches!(k, "score" | "tenant"),
             &mut dict_body,
         )
-        .expect("encode dict body");
+        .expect("");
 
         let mut offsets = [None; 3];
         document_body_codec::resolve_field_offsets_last_wins(
@@ -4702,7 +4667,7 @@ mod tests {
             &["score", "tenant", "rare_tag"],
             &mut offsets,
         )
-        .expect("resolve dict offsets");
+        .expect("");
         assert_eq!(
             decode_borrowed_value_at_offset(&dict_body, offsets[0].unwrap()),
             Ok(BorrowedDocValue::Integer(85))
@@ -4723,7 +4688,7 @@ mod tests {
         let mut map = StdHashMap::new();
         map.insert("body".to_string(), Value::Json(dict_body));
         insert_raw_document_entity(&runtime, "dict_docs", 1, map);
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
 
         let expected = {
             let _off = ScopedBorrowedDocScanOverride::force(false);
@@ -4785,12 +4750,12 @@ mod tests {
                 ],
                 &mut body,
             )
-            .expect("encode");
+            .expect("");
             let mut map = StdHashMap::new();
             map.insert("body".to_string(), Value::Json(body));
             insert_raw_document_entity(&runtime, "nested_docs", i, map);
         }
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         let mut upd_body = Vec::new();
         document_body_codec::encode(
             &[
@@ -4805,7 +4770,7 @@ mod tests {
             ],
             &mut upd_body,
         )
-        .expect("encode");
+        .expect("");
         let mut upd_map = StdHashMap::new();
         upd_map.insert("body".to_string(), Value::Json(upd_body));
         upsert_raw_document_entity(&runtime, "nested_docs", 5, upd_map);
@@ -4824,7 +4789,7 @@ mod tests {
             ],
             &mut ins_body,
         )
-        .expect("encode");
+        .expect("");
         let mut ins_map = StdHashMap::new();
         ins_map.insert("body".to_string(), Value::Json(ins_body));
         insert_raw_document_entity(&runtime, "nested_docs", 301, ins_map);
@@ -4846,21 +4811,14 @@ mod tests {
                 let _on = ScopedBorrowedDocScanOverride::force(true);
                 let _ = take_last_borrowed_doc_scan_metrics();
                 let res = query_records(&runtime, sql);
-                let m = take_last_borrowed_doc_scan_metrics()
-                    .unwrap_or_else(|| panic!("expected borrowed doc scan for: {sql}"));
+                let m = take_last_borrowed_doc_scan_metrics().unwrap_or_else(|| panic!("{sql}"));
                 (res, m)
             };
             assert_records_eq(&actual, &expected, sql);
-            assert_eq!(
-                metrics.owned_hot_page_clones, 0,
-                "zero resident 16 KiB Page::clone expected for: {sql} ({metrics:?})"
-            );
-            assert_eq!(
-                metrics.fallback_entity_rows, 0,
-                "unsigned/mixed numeric values must NOT fall back to full entity decode: {sql} ({metrics:?})"
-            );
-            assert!(metrics.leaf_visits > 0, "must record leaf visits: {sql}");
-            assert!(metrics.borrowed_rows > 0, "must borrow base docs: {sql}");
+            assert_eq!(metrics.owned_hot_page_clones, 0);
+            assert_eq!(metrics.fallback_entity_rows, 0);
+            assert!(metrics.leaf_visits > 0);
+            assert!(metrics.borrowed_rows > 0);
         }
     }
 
@@ -4879,16 +4837,16 @@ mod tests {
             );
             runtime.exec(&sql);
         }
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
 
         runtime.exec("ALTER COLLECTION rls_docs ENABLE ROW LEVEL SECURITY");
         runtime.exec("CREATE POLICY alice_only ON rls_docs FOR SELECT USING (owner = 'alice')");
 
         let auth = Arc::new(AuthStore::new(AuthConfig::default()));
-        auth.bootstrap("admin", "admin-pw").expect("bootstrap");
+        auth.bootstrap("admin", "admin-pw").expect("");
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::LegacyRbac);
         auth.create_user("analyst", "analyst-pw", Role::Read)
-            .expect("create analyst");
+            .expect("");
         runtime.set_auth_store(auth);
 
         let _auth_guard = AuthResetGuard;
@@ -4901,10 +4859,7 @@ mod tests {
             "SELECT owner, COUNT(*) AS cnt FROM rls_docs GROUP BY owner",
         );
         clear_current_auth_identity();
-        assert!(
-            take_last_borrowed_doc_scan_metrics().is_none(),
-            "RLS-enabled collection MUST bypass borrowed doc scan fast path"
-        );
+        assert!(take_last_borrowed_doc_scan_metrics().is_none());
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("owner"), Some(&Value::text("alice")));
         assert_eq!(rows[0].get("cnt"), Some(&Value::Integer(20)));
@@ -4922,18 +4877,15 @@ mod tests {
             let email = format!("user{i}@secret.io");
             let mut body = Vec::new();
             document_body_codec::encode(&[("score", &Value::Integer(i as i64))], &mut body)
-                .expect("encode masked doc");
+                .expect("");
             let mut map = StdHashMap::new();
             map.insert("body".to_string(), Value::Json(body));
             map.insert("email".to_string(), Value::text(email));
             map.insert("score".to_string(), Value::Integer(i as i64));
             insert_raw_document_entity(&runtime, "masked_docs", i, map);
         }
-        runtime.checkpoint().expect("checkpoint");
-        let mut contract = runtime
-            .db()
-            .collection_contract("masked_docs")
-            .expect("contract");
+        runtime.checkpoint().expect("");
+        let mut contract = runtime.db().collection_contract("masked_docs").expect("");
         contract
             .declared_columns
             .push(reddb_engine::catalog::DeclaredColumnContract {
@@ -4945,7 +4897,7 @@ mod tests {
         runtime
             .db()
             .save_collection_contract(contract.clone())
-            .expect("save contract");
+            .expect("");
         runtime.sync_table_masking_from_contract(&contract);
 
         let _auth_guard = AuthResetGuard;
@@ -4958,20 +4910,14 @@ mod tests {
             "SELECT email FROM masked_docs WHERE score <= 5 ORDER BY score",
         );
         set_anonymous_request(false);
-        assert!(
-            take_last_borrowed_doc_scan_metrics().is_none(),
-            "MASKED WITH collection MUST bypass borrowed doc scan fast path"
-        );
+        assert!(take_last_borrowed_doc_scan_metrics().is_none());
         assert_eq!(rows.len(), 5);
         for row in &rows {
             let email = match row.get("email") {
                 Some(Value::Text(s)) => s.as_ref(),
-                other => panic!("expected masked email text, got {other:?}"),
+                other => panic!("{other:?}"),
             };
-            assert!(
-                email.contains("***") && !email.starts_with("user"),
-                "unmasked email leaked through scan: {email}"
-            );
+            assert!(email.contains("***") && !email.starts_with("user"));
         }
     }
 
@@ -5015,12 +4961,12 @@ mod tests {
                 ],
                 &mut body,
             )
-            .expect("encode wide doc");
+            .expect("");
             let mut map = StdHashMap::new();
             map.insert("body".to_string(), Value::Json(body));
             insert_raw_document_entity(&runtime, "wide_docs", i, map);
         }
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
 
         let sql_group = "SELECT tenant, COUNT(*) AS cnt, COUNT(balance) AS nn, SUM(balance) AS total FROM wide_docs WHERE score >= 22 AND score < 162 AND risk < 191 GROUP BY tenant ORDER BY tenant";
         let sql_nested =
@@ -5052,7 +4998,7 @@ mod tests {
             let t0 = Instant::now();
             let res = query_records(&runtime, sql_group);
             let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
-            let m = take_last_borrowed_doc_scan_metrics().expect("group metrics");
+            let m = take_last_borrowed_doc_scan_metrics().expect("");
             (res, elapsed, m)
         };
         let (fast_nested, fast_nested_ms, m_nested) = {
@@ -5061,7 +5007,7 @@ mod tests {
             let t0 = Instant::now();
             let res = query_records(&runtime, sql_nested);
             let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
-            let m = take_last_borrowed_doc_scan_metrics().expect("nested metrics");
+            let m = take_last_borrowed_doc_scan_metrics().expect("");
             (res, elapsed, m)
         };
 
@@ -5070,21 +5016,11 @@ mod tests {
         assert_eq!(m_group.borrowed_rows, ROWS);
         assert_eq!(m_group.owned_hot_page_clones, 0);
         assert_eq!(m_group.fallback_entity_rows, 0);
-        assert!(
-            m_group.leaf_visits >= 10,
-            "multi-leaf tree expected: {m_group:?}"
-        );
+        assert!(m_group.leaf_visits >= 10);
         assert_eq!(m_nested.borrowed_rows, ROWS);
         assert_eq!(m_nested.owned_hot_page_clones, 0);
-        assert!(
-            stock_group_clones > 0,
-            "stock cursor scan clones resident pages"
-        );
-        let manager = runtime
-            .db()
-            .store()
-            .get_collection("wide_docs")
-            .expect("wide_docs manager");
+        assert!(stock_group_clones > 0);
+        let manager = runtime.db().store().get_collection("wide_docs").expect("");
         let (worker_sums, par_metrics) = manager
             .try_scan_borrowed_documents_parallel(
                 None,
@@ -5101,15 +5037,15 @@ mod tests {
                             &["score", "risk", "balance"],
                             &mut off,
                         )
-                        .expect("resolve");
+                        .expect("");
                         let s = match decode_borrowed_value_at_offset(doc.body, off[0].unwrap())
-                            .expect("score")
+                            .expect("")
                         {
                             BorrowedDocValue::Integer(n) => n,
                             _ => unreachable!(),
                         };
                         let r = match decode_borrowed_value_at_offset(doc.body, off[1].unwrap())
-                            .expect("risk")
+                            .expect("")
                         {
                             BorrowedDocValue::Integer(n) => n,
                             _ => unreachable!(),
@@ -5118,7 +5054,7 @@ mod tests {
                             acc.0 += 1;
                             if let BorrowedDocValue::Integer(b) =
                                 decode_borrowed_value_at_offset(doc.body, off[2].unwrap())
-                                    .expect("balance")
+                                    .expect("")
                             {
                                 acc.1 += i128::from(b);
                             }
@@ -5127,7 +5063,7 @@ mod tests {
                     true
                 },
             )
-            .expect("parallel morsel scan");
+            .expect("");
         let par_rows: u64 = worker_sums.iter().map(|(c, _)| *c).sum();
         let par_sum: i128 = worker_sums.iter().map(|(_, s)| *s).sum();
         let sql_rows: u64 = fast_group
@@ -5148,10 +5084,7 @@ mod tests {
             .sum();
         assert_eq!(par_rows, sql_rows);
         assert_eq!(par_sum, sql_sum);
-        assert!(
-            par_metrics.workers_used >= 2,
-            "must fan out across multiple workers: {par_metrics:?}"
-        );
+        assert!(par_metrics.workers_used >= 2);
         assert_eq!(par_metrics.owned_hot_page_clones, 0);
         assert_eq!(par_metrics.borrowed_rows, ROWS);
 
@@ -5170,13 +5103,13 @@ mod tests {
     }
 
     fn make_resident_runtime() -> (tempfile::TempDir, RedDBRuntime) {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b42b-resident-doc-scan.rdb");
         let opts = RedDBOptions::persistent(&path)
             .with_memory_budget(256 * 1024 * 1024)
             .with_bounded_disk_residency(false)
             .with_auto_checkpoint(0);
-        let mut runtime = RedDBRuntime::with_options(opts).expect("create resident runtime");
+        let mut runtime = RedDBRuntime::with_options(opts).expect("");
         runtime.stop_background_tasks_for_test();
         runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         (dir, runtime)
@@ -5217,7 +5150,7 @@ mod tests {
                 ("amount", &amount),
                 ("profile", &profile_val),
             ];
-            document_body_codec::encode(&pairs, &mut body).expect("encode resident RDOC");
+            document_body_codec::encode(&pairs, &mut body).expect("");
             let mut map = StdHashMap::new();
             map.insert("body".to_string(), Value::Json(body));
             if i == 19 {
@@ -5242,15 +5175,8 @@ mod tests {
             insert_raw_document_entity(&runtime, "res_docs", i, map);
         }
 
-        let mgr = runtime
-            .db()
-            .store()
-            .get_collection("res_docs")
-            .expect("res_docs manager");
-        assert!(
-            !mgr.has_backing(),
-            "B-42b test must run on an unbacked resident collection"
-        );
+        let mgr = runtime.db().store().get_collection("res_docs").expect("");
+        assert!(!mgr.has_backing());
 
         let queries = [
             "SELECT COUNT(*) AS cnt FROM res_docs WHERE score < 10",
@@ -5277,23 +5203,14 @@ mod tests {
                     let _on = ScopedBorrowedDocScanOverride::force(true);
                     let _ = take_last_borrowed_doc_scan_metrics();
                     let res = query_records(&runtime, sql);
-                    let m = take_last_borrowed_doc_scan_metrics().unwrap_or_else(|| {
-                        panic!(
-                            "expected resident borrowed doc scan for (workers={forced_workers}): {sql}"
-                        )
-                    });
+                    let m = take_last_borrowed_doc_scan_metrics()
+                        .unwrap_or_else(|| panic!("{forced_workers} {sql}"));
                     (res, m)
                 };
                 assert_records_eq(&actual, &expected, sql);
                 assert_eq!(metrics.owned_hot_page_clones, 0);
-                assert!(
-                    metrics.borrowed_rows > 0,
-                    "resident docs must borrow RDOC directly: {sql} ({metrics:?})"
-                );
-                assert_eq!(
-                    metrics.fallback_entity_rows, 2,
-                    "only row 19 (extra envelope) and row 31 (cleared moderation) should fall back: {sql} ({metrics:?})"
-                );
+                assert!(metrics.borrowed_rows > 0);
+                assert_eq!(metrics.fallback_entity_rows, 2);
             }
         }
         {
@@ -5311,7 +5228,7 @@ mod tests {
             let after = query_records(&runtime, "SELECT COUNT(*) AS cnt FROM res_docs");
             assert_eq!(after[0].get("cnt"), before[0].get("cnt"));
         }
-        mgr.force_seal().expect("seal seg 1");
+        mgr.force_seal().expect("");
         for i in 321u64..=420 {
             let mut body = Vec::new();
             document_body_codec::encode(
@@ -5327,12 +5244,12 @@ mod tests {
                 ],
                 &mut body,
             )
-            .expect("encode seg 2");
+            .expect("");
             let mut map = StdHashMap::new();
             map.insert("body".to_string(), Value::Json(body));
             insert_raw_document_entity(&runtime, "res_docs", i, map);
         }
-        mgr.force_seal().expect("seal seg 2");
+        mgr.force_seal().expect("");
         for i in 421u64..=460 {
             let mut body = Vec::new();
             document_body_codec::encode(
@@ -5348,15 +5265,12 @@ mod tests {
                 ],
                 &mut body,
             )
-            .expect("encode seg 3");
+            .expect("");
             let mut map = StdHashMap::new();
             map.insert("body".to_string(), Value::Json(body));
             insert_raw_document_entity(&runtime, "res_docs", i, map);
         }
-        assert!(
-            mgr.segment_ids().len() >= 3,
-            "expected >= 3 resident segments after two force_seals"
-        );
+        assert!(mgr.segment_ids().len() >= 3);
         for sql in [
             "SELECT region, COUNT(*) AS cnt, SUM(amount) AS total FROM res_docs GROUP BY region ORDER BY region",
             "SELECT doc_id, score FROM res_docs WHERE score < 15 ORDER BY doc_id",
@@ -5371,7 +5285,7 @@ mod tests {
                 let _w = ScopedResidentDocWorkersOverride::force(4);
                 let _ = take_last_borrowed_doc_scan_metrics();
                 let res = query_records(&runtime, sql);
-                let m = take_last_borrowed_doc_scan_metrics().expect("multi-seg metrics");
+                let m = take_last_borrowed_doc_scan_metrics().expect("");
                 (res, m)
             };
             assert_records_eq(&actual, &expected, sql);
@@ -5388,7 +5302,7 @@ mod tests {
             ],
             &mut dup_body,
         )
-        .expect("encode dup resident RDOC");
+        .expect("");
         let mut dup_map = StdHashMap::new();
         dup_map.insert("body".to_string(), Value::Json(dup_body));
         insert_raw_document_entity(&runtime, "dup_res_docs", 1, dup_map);
@@ -5418,7 +5332,7 @@ mod tests {
             ],
             &mut sec_body,
         )
-        .expect("encode secret body");
+        .expect("");
         let mut sec_map = StdHashMap::new();
         sec_map.insert("body".to_string(), Value::Json(sec_body));
         insert_raw_document_entity(&runtime, "secret_res_docs", 1, sec_map);
@@ -5427,10 +5341,7 @@ mod tests {
             let _ = take_last_borrowed_doc_scan_metrics();
             let res = runtime.execute_query("SELECT token FROM secret_res_docs WHERE score = 42");
             let _ = res;
-            assert!(
-                take_last_borrowed_doc_scan_metrics().is_none(),
-                "Value::Secret in resident RDOC MUST bail to stock path"
-            );
+            assert!(take_last_borrowed_doc_scan_metrics().is_none());
         }
     }
 
@@ -5443,10 +5354,7 @@ mod tests {
         let (_dir, runtime) = make_resident_runtime();
         let store = runtime.db().store();
         let doc_mgr = store.get_or_create_collection("replica_docs");
-        assert!(
-            runtime.db().collection_contract("replica_docs").is_none(),
-            "replica_docs must have no CollectionContract"
-        );
+        assert!(runtime.db().collection_contract("replica_docs").is_none());
         for i in 1u64..=120 {
             let mut body = Vec::new();
             document_body_codec::encode(
@@ -5461,7 +5369,7 @@ mod tests {
                 ],
                 &mut body,
             )
-            .expect("encode replica doc");
+            .expect("");
             let mut map = StdHashMap::new();
             map.insert("body".to_string(), Value::Json(body));
             let mut row = RowData::new(Vec::new());
@@ -5475,7 +5383,7 @@ mod tests {
                     },
                     EntityData::Row(row),
                 ))
-                .expect("insert replica doc");
+                .expect("");
         }
         for sql in [
             "SELECT COUNT(*) AS cnt FROM replica_docs WHERE score < 10",
@@ -5493,7 +5401,7 @@ mod tests {
                 let _ = take_last_borrowed_doc_scan_metrics();
                 let res = query_records(&runtime, sql);
                 let m = take_last_borrowed_doc_scan_metrics()
-                    .unwrap_or_else(|| panic!("expected B-42c borrowed scan for: {sql}"));
+                    .unwrap_or_else(|| panic!("{sql}"));
                 (res, m)
             };
             assert_records_eq(&actual, &expected, sql);
@@ -5516,7 +5424,7 @@ mod tests {
                     },
                     EntityData::Row(row),
                 ))
-                .expect("insert replica tbl");
+                .expect("");
         }
         {
             let _on = ScopedBorrowedDocScanOverride::force(true);
@@ -5526,10 +5434,7 @@ mod tests {
                 "SELECT id, val FROM replica_tbl WHERE id <= 5 ORDER BY id",
             );
             assert_eq!(rows.len(), 5);
-            assert!(
-                take_last_borrowed_doc_scan_metrics().is_none(),
-                "contractless SQL table MUST NOT trigger borrowed doc scan"
-            );
+            assert!(take_last_borrowed_doc_scan_metrics().is_none());
         }
     }
 
@@ -5546,11 +5451,7 @@ mod tests {
         let pad_a = "a".repeat(32);
         let pad_b = "b".repeat(32);
         let pad_c = "c".repeat(32);
-        let mgr = runtime
-            .db()
-            .store()
-            .get_collection("scale_docs")
-            .expect("scale_docs manager");
+        let mgr = runtime.db().store().get_collection("scale_docs").expect("");
         for i in 1..=ROWS {
             let score = ((i * 37) % 100) as i64;
             let region = format!("reg_{}", i % 8);
@@ -5572,7 +5473,7 @@ mod tests {
                 ],
                 &mut body,
             )
-            .expect("encode scale doc");
+            .expect("");
             let mut map = StdHashMap::new();
             map.insert("body".to_string(), Value::Json(body));
             let mut row = RowData::new(Vec::new());
@@ -5585,7 +5486,7 @@ mod tests {
                 },
                 EntityData::Row(row),
             ))
-            .expect("insert scale doc");
+            .expect("");
         }
         assert!(!mgr.has_backing());
         assert_eq!(mgr.segment_ids().len(), 1);
@@ -5629,7 +5530,7 @@ mod tests {
                 let t0 = Instant::now();
                 g_res = query_records(&runtime, sql_group);
                 g_runs.push(t0.elapsed().as_secs_f64() * 1000.0);
-                g_m = take_last_borrowed_doc_scan_metrics().expect("group metrics");
+                g_m = take_last_borrowed_doc_scan_metrics().expect("");
             }
             g_runs.sort_by(|a, b| a.total_cmp(b));
             assert_records_eq(&g_res, &stock_group, "scale_docs group");
@@ -5647,7 +5548,7 @@ mod tests {
                 let t0 = Instant::now();
                 c_res = query_records(&runtime, sql_count);
                 c_runs.push(t0.elapsed().as_secs_f64() * 1000.0);
-                c_m = take_last_borrowed_doc_scan_metrics().expect("count metrics");
+                c_m = take_last_borrowed_doc_scan_metrics().expect("");
             }
             c_runs.sort_by(|a, b| a.total_cmp(b));
             assert_records_eq(&c_res, &stock_count, "scale_docs count");
@@ -5663,7 +5564,7 @@ mod tests {
                 let t0 = Instant::now();
                 n_res = query_records(&runtime, sql_nested);
                 n_runs.push(t0.elapsed().as_secs_f64() * 1000.0);
-                n_m = take_last_borrowed_doc_scan_metrics().expect("nested metrics");
+                n_m = take_last_borrowed_doc_scan_metrics().expect("");
             }
             n_runs.sort_by(|a, b| a.total_cmp(b));
             assert_records_eq(&n_res, &stock_nested, "scale_docs nested");
@@ -5691,11 +5592,8 @@ mod tests {
             );
             let _ = take_last_borrowed_doc_scan_metrics();
             let _ = query_records(&runtime, sql_group);
-            let ym = take_last_borrowed_doc_scan_metrics().expect("yielding metrics");
-            assert_eq!(
-                ym.workers_used, 1,
-                "Yielding posture MUST throttle resident morsel scan to 1 worker"
-            );
+            let ym = take_last_borrowed_doc_scan_metrics().expect("");
+            assert_eq!(ym.workers_used, 1);
         }
 
         eprintln!(
@@ -5750,7 +5648,7 @@ mod tests {
             let alpha_rid = match alpha_row.result.records[0].get("rid") {
                 Some(Value::UnsignedInteger(n)) => *n,
                 Some(Value::Integer(n)) => *n as u64,
-                other => panic!("expected alpha rid, got {other:?}"),
+                other => panic!("{other:?}"),
             };
             rt.exec("CREATE DOCUMENT docs_with_id");
             rt.exec(r#"INSERT INTO docs_with_id DOCUMENT VALUES ({"id":50,"name":"first"})"#);
@@ -5758,7 +5656,7 @@ mod tests {
             let first_rid = match first_row.result.records[0].get("rid") {
                 Some(Value::UnsignedInteger(n)) => *n,
                 Some(Value::Integer(n)) => *n as u64,
-                other => panic!("expected first rid, got {other:?}"),
+                other => panic!("{other:?}"),
             };
             rt.exec(&format!(
                 r#"INSERT INTO docs_with_id DOCUMENT VALUES ({{"id":{first_rid},"name":"second"}})"#
@@ -5768,48 +5666,35 @@ mod tests {
             let null_id_rid = match null_row.result.records[0].get("rid") {
                 Some(Value::UnsignedInteger(n)) => *n,
                 Some(Value::Integer(n)) => *n as u64,
-                other => panic!("expected null_id rid, got {other:?}"),
+                other => panic!("{other:?}"),
             };
 
             let verify = |rt: &RedDBRuntime, phase: &str| {
                 let hit_plain = rt.exec(&format!(
                     "SELECT name FROM docs_no_id WHERE id = {alpha_rid}"
                 ));
-                assert_eq!(hit_plain.result.records.len(), 1, "{phase}: plain id hit");
+                assert_eq!(hit_plain.result.records.len(), 1);
                 assert_eq!(
                     hit_plain.result.records[0].get("name"),
-                    Some(&Value::text("alpha")),
-                    "{phase}: plain id name"
+                    Some(&Value::text("alpha"))
                 );
                 let _ = take_last_borrowed_doc_scan_metrics();
                 let hit_borrowed = rt.exec(&format!(
                     "SELECT name FROM docs_no_id WHERE id BETWEEN {alpha_rid} AND {alpha_rid}"
                 ));
-                assert_eq!(
-                    hit_borrowed.result.records.len(),
-                    1,
-                    "{phase}: borrowed id hit"
-                );
+                assert_eq!(hit_borrowed.result.records.len(), 1);
                 assert_eq!(
                     hit_borrowed.result.records[0].get("name"),
-                    Some(&Value::text("alpha")),
-                    "{phase}: borrowed id name"
+                    Some(&Value::text("alpha"))
                 );
-                let m = take_last_borrowed_doc_scan_metrics().expect("borrowed metrics");
-                assert!(
-                    m.borrowed_rows >= 2,
-                    "{phase}: expected borrowed scan, got {m:?}"
-                );
+                let m = take_last_borrowed_doc_scan_metrics().expect("");
+                assert!(m.borrowed_rows >= 2);
                 let body_miss = rt.exec(&format!(
                     "SELECT name FROM docs_no_id WHERE body.id BETWEEN {alpha_rid} AND {alpha_rid}"
                 ));
-                assert_eq!(
-                    body_miss.result.records.len(),
-                    0,
-                    "{phase}: body.id must not fall back to logical_id"
-                );
+                assert_eq!(body_miss.result.records.len(), 0);
                 let by_50 = rt.exec("SELECT name FROM docs_with_id WHERE id BETWEEN 50 AND 50");
-                assert_eq!(by_50.result.records.len(), 1, "{phase}: explicit id=50");
+                assert_eq!(by_50.result.records.len(), 1);
                 assert_eq!(
                     by_50.result.records[0].get("name"),
                     Some(&Value::text("first"))
@@ -5821,11 +5706,7 @@ mod tests {
                     ),
                 ] {
                     let by_collision = rt.exec(&sql);
-                    assert_eq!(
-                        by_collision.result.records.len(),
-                        1,
-                        "{phase} ({sql}): collision must match only explicit body id"
-                    );
+                    assert_eq!(by_collision.result.records.len(), 1);
                     assert_eq!(
                         by_collision.result.records[0].get("name"),
                         Some(&Value::text("second"))
@@ -5840,9 +5721,7 @@ mod tests {
                     let by_null_rid = rt.exec(&sql);
                     assert_eq!(
                         by_null_rid.result.records.len(),
-                        0,
-                        "{phase} ({sql}): explicit body id=null must not fall back to logical_id"
-                    );
+                        0);
                 }
             };
 
@@ -5856,16 +5735,13 @@ mod tests {
         let hit = reopened.exec(&format!(
             "SELECT name FROM docs_no_id WHERE id BETWEEN {alpha_rid} AND {alpha_rid}"
         ));
-        assert_eq!(hit.result.records.len(), 1, "cold_reopen: id fallback hit");
+        assert_eq!(hit.result.records.len(), 1);
         assert_eq!(
             hit.result.records[0].get("name"),
             Some(&Value::text("alpha"))
         );
-        let m = take_last_borrowed_doc_scan_metrics().expect("cold borrowed metrics");
-        assert!(
-            m.borrowed_rows >= 2,
-            "cold_reopen: expected borrowed scan, got {m:?}"
-        );
+        let m = take_last_borrowed_doc_scan_metrics().expect("");
+        assert!(m.borrowed_rows >= 2);
 
         let by_collision = reopened.exec(&format!(
             "SELECT name FROM docs_with_id WHERE id BETWEEN {first_rid} AND {first_rid}"
@@ -5930,7 +5806,7 @@ mod tests {
             );
         }
         insert_scan_fixture(&rt, 9, &[("doc_id", &Value::Integer(9))]);
-        rt.checkpoint().expect("page documents");
+        rt.checkpoint().expect("");
         for prefix in ["", "body."] {
             let any = format!("'cor1' = ANY({prefix}tags)");
             let price = format!("{prefix}items[0].price > 100");
@@ -5960,8 +5836,7 @@ mod tests {
                         .collect::<Vec<_>>(),
                     ids.into_iter()
                         .map(|id| Some(Value::Integer(id)))
-                        .collect::<Vec<_>>(),
-                    "{sql}"
+                        .collect::<Vec<_>>()
                 );
             }
         }
@@ -6010,14 +5885,12 @@ mod tests {
                 let fast = compact_json_text_any(bytes, &needle);
                 assert_eq!(
                     fast,
-                    (compact && !matches!(needle, Value::Integer(_))).then_some(expected),
-                    "{needle:?} = ANY({raw})"
+                    (compact && !matches!(needle, Value::Integer(_))).then_some(expected)
                 );
                 let resolved = ResolvedDocValue::Borrowed(BorrowedDocValue::Json(bytes));
                 assert_eq!(
                     evaluate_doc_equal_any(&needle, resolved, &[], false).unwrap(),
-                    expected,
-                    "{needle:?} = ANY({raw})"
+                    expected
                 );
             }
         }
@@ -6054,7 +5927,7 @@ mod tests {
                 ],
             );
         }
-        rt.checkpoint().expect("page documents");
+        rt.checkpoint().expect("");
         for field in ["tags", "body.tags", "profile.tags", "body.profile.tags"] {
             for predicate in [
                 format!("'cor1' = ANY({field})"),
@@ -6063,8 +5936,8 @@ mod tests {
                 let sql =
                     format!("SELECT COUNT(*) AS n FROM catalog_fixture_rows WHERE {predicate}");
                 let actual = check_selective_document_rows(&rt, &sql);
-                assert_eq!(actual.len(), 1, "{sql}");
-                assert_eq!(actual[0].get("n"), Some(&Value::Integer(2)), "{sql}");
+                assert_eq!(actual.len(), 1);
+                assert_eq!(actual[0].get("n"), Some(&Value::Integer(2)));
             }
         }
     }
@@ -6106,9 +5979,9 @@ mod tests {
                 "SELECT doc_id FROM catalog_fixture_rows WHERE {predicate} ORDER BY doc_id"
             );
             let actual = check_selective_document_rows(&rt, &sql);
-            assert_eq!(actual.len(), ids.len(), "{sql}");
+            assert_eq!(actual.len(), ids.len());
             for (row, id) in actual.iter().zip(ids) {
-                assert_eq!(row.get("doc_id"), Some(&Value::Integer(id)), "{sql}");
+                assert_eq!(row.get("doc_id"), Some(&Value::Integer(id)));
             }
         }
     }
@@ -6151,7 +6024,7 @@ mod tests {
                         through_body,
                     )
                     .unwrap();
-                    assert_eq!(actual, expected, "{needle:?} = ANY({array:?})");
+                    assert_eq!(actual, expected);
                 }
             }
         }

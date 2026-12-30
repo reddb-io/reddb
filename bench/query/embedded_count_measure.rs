@@ -224,7 +224,7 @@ fn pure_count_full_crash() {
             .unwrap();
         std::env::set_var("REDDB_EMBEDDED_RDB_CRASH_AT", point);
         rt.execute_query("COMMIT").unwrap();
-        panic!("missed the WAL publication fault");
+        panic!();
     }
     let root = std::path::PathBuf::from(std::env::var_os("PURE_ROOT").unwrap());
     let seed = root.join(format!("seed-{n}.rdb"));
@@ -246,7 +246,7 @@ fn pure_count_full_crash() {
             .env("PURE_CRASH_POINT", point)
             .status()
             .unwrap();
-        assert_eq!(status.code(), Some(173), "{point}");
+        assert_eq!(status.code(), Some(173));
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
         let (count, metrics) = reddb_engine::storage::scan_metrics::capture(|| {
             rt.execute_query("SELECT COUNT(*) AS recovered FROM events")
@@ -254,8 +254,7 @@ fn pure_count_full_crash() {
         });
         assert_eq!(
             count.result.records[0].get("recovered"),
-            Some(&Value::Integer((n + added) as i64)),
-            "{point}"
+            Some(&Value::Integer((n + added) as i64))
         );
         let scan = rt
             .execute_query(&format!(
@@ -328,30 +327,29 @@ fn win_grouped_insert_cost() {
 
     const BASE: usize = 2_750_000;
     const ROWS: usize = 256;
-    let path = std::path::PathBuf::from(std::env::var_os("GROUP_INSERT_PATH").expect("seed copy"));
+    let path = std::path::PathBuf::from(std::env::var_os("GROUP_INSERT_PATH").expect(""));
     if std::env::var_os("GROUP_INSERT_SEED").is_some() {
-        assert!(!path.exists(), "seed path must be fresh");
-        let bytes = benchmark_snapshot_bytes(&path, BASE, false).expect("snapshot");
-        EmbeddedRdbArtifact::create(&path).expect("new artifact");
-        EmbeddedRdbArtifact::write_snapshot_with_wal_capacity(&path, &bytes, 512 * 1024)
-            .expect("seed with WAL headroom");
+        assert!(!path.exists());
+        let bytes = benchmark_snapshot_bytes(&path, BASE, false).expect("");
+        EmbeddedRdbArtifact::create(&path).expect("");
+        EmbeddedRdbArtifact::write_snapshot_with_wal_capacity(&path, &bytes, 512 * 1024).expect("");
         return;
     }
     let verify = std::env::var_os("GROUP_INSERT_VERIFY").is_some();
     let mut options = RedDBOptions::persistent(&path);
     options.read_only = verify;
-    let rt = RedDBRuntime::with_options(options).expect("open seed");
+    let rt = RedDBRuntime::with_options(options).expect("");
     let writers = [1usize, 2, 4, 8];
     let added = 4 + writers.len() * ROWS;
     let count = |sql: &str, expected: usize| {
-        let rows = rt.execute_query(sql).expect("count").result.records;
+        let rows = rt.execute_query(sql).expect("").result.records;
         assert_eq!(rows[0].get("n"), Some(&Value::Integer(expected as i64)));
     };
     if verify {
         count("SELECT COUNT(*) AS n FROM events", BASE + added);
         let records = rt
             .execute_query("SELECT id FROM events WHERE id >= 2750000 ORDER BY id")
-            .expect("recovered ids")
+            .expect("")
             .result
             .records;
         assert_eq!(records.len(), added);
@@ -362,20 +360,19 @@ fn win_grouped_insert_cost() {
         return;
     }
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = true")
-        .expect("cache setting");
+        .expect("");
     count("SELECT COUNT(*) AS n FROM events", BASE);
     let mut next = BASE;
     for _ in 0..4 {
-        rt.execute_query(&events_insert(next, next + 1, false).expect("warmup SQL"))
-            .expect("warmup");
+        rt.execute_query(&events_insert(next, next + 1, false).expect(""))
+            .expect("");
         next += 1;
     }
     for connections in writers {
         let statements: Vec<_> = (next..next + ROWS)
-            .map(|id| events_insert(id, id + 1, false).expect("INSERT SQL"))
+            .map(|id| events_insert(id, id + 1, false).expect(""))
             .collect();
-        let before =
-            EmbeddedRdbArtifact::open_strict_manifest(&path).expect("initial published root");
+        let before = EmbeddedRdbArtifact::open_strict_manifest(&path).expect("");
         let ready = Barrier::new(connections + 1);
         let start = Barrier::new(connections + 1);
         let (wall, samples) = std::thread::scope(|scope| {
@@ -391,7 +388,7 @@ fn win_grouped_insert_cost() {
                         start.wait();
                         for stmt in sql {
                             let t = Instant::now();
-                            rt.execute_query(stmt).expect("durable INSERT");
+                            rt.execute_query(stmt).expect("");
                             samples.push(t.elapsed().as_nanos());
                         }
                         clear_current_connection_id();
@@ -404,11 +401,11 @@ fn win_grouped_insert_cost() {
             start.wait();
             let samples: Vec<_> = workers
                 .into_iter()
-                .flat_map(|w| w.join().expect("writer"))
+                .flat_map(|w| w.join().expect(""))
                 .collect();
             (t.elapsed(), samples)
         });
-        let after = EmbeddedRdbArtifact::open_strict_manifest(&path).expect("final published root");
+        let after = EmbeddedRdbArtifact::open_strict_manifest(&path).expect("");
         assert!(after.manifest.wal_live_bytes > before.manifest.wal_live_bytes);
         assert_eq!(
             after.manifest.snapshot_checksum,

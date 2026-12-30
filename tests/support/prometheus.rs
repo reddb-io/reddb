@@ -63,12 +63,8 @@ pub fn post_remote_write_with_headers(
     headers: &[(&str, &str)],
 ) -> (u16, String) {
     let mut protobuf = Vec::new();
-    request
-        .encode(&mut protobuf)
-        .expect("remote_write protobuf should encode");
-    let body = snap::raw::Encoder::new()
-        .compress_vec(&protobuf)
-        .expect("remote_write body should snappy-compress");
+    request.encode(&mut protobuf).expect("");
+    let body = snap::raw::Encoder::new().compress_vec(&protobuf).expect("");
     with_one_request_server(rt, |addr| {
         let mut request = format!(
             "POST /api/v1/write?collection={collection} HTTP/1.1\r\n\
@@ -125,30 +121,27 @@ fn with_one_request_server(
     send: impl FnOnce(&str) -> (u16, String),
 ) -> (u16, String) {
     let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("local addr");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("");
     let handle = thread::spawn(move || server.serve_one_on(listener));
     let response = send(&addr.to_string());
-    handle
-        .join()
-        .expect("server thread should join")
-        .expect("server should serve one request");
+    handle.join().expect("").expect("");
     response
 }
 
 fn http_request(addr: &str, request: Vec<u8>) -> (u16, String) {
-    let mut stream = TcpStream::connect(addr).expect("connect");
+    let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("set read timeout");
+        .expect("");
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
-        .expect("set write timeout");
-    stream.write_all(&request).expect("write request");
-    stream.flush().expect("flush request");
+        .expect("");
+    stream.write_all(&request).expect("");
+    stream.flush().expect("");
 
     let mut response = Vec::new();
-    stream.read_to_end(&mut response).expect("read response");
+    stream.read_to_end(&mut response).expect("");
     let response = String::from_utf8_lossy(&response).into_owned();
     let status = response
         .split_whitespace()

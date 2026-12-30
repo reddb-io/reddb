@@ -6,7 +6,7 @@ fn temp_dir(label: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix(&format!("reddb-test-cli-row-format-{label}-"))
         .tempdir()
-        .expect("temp dir")
+        .expect("")
 }
 
 fn run_query(file: &str, format: &str) -> (i32, String, String) {
@@ -19,7 +19,7 @@ fn run_query(file: &str, format: &str) -> (i32, String, String) {
             format,
         ])
         .output()
-        .expect("spawn red query");
+        .expect("");
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -31,7 +31,7 @@ fn run_query(file: &str, format: &str) -> (i32, String, String) {
 fn red_query_accepts_each_row_format() {
     let dir = temp_dir("all");
     let path = dir.path().join("people.csv");
-    fs::write(&path, "id,name\n1,Ada\n2,Linus\n").expect("write fixture");
+    fs::write(&path, "id,name\n1,Ada\n2,Linus\n").expect("");
     let path = path.display().to_string();
 
     for (format, expected) in [
@@ -49,8 +49,8 @@ fn red_query_accepts_each_row_format() {
         ("toon", "[2]{id,name}:\n  1,Ada\n  2,Linus\n"),
     ] {
         let (code, stdout, stderr) = run_query(&path, format);
-        assert_eq!(code, 0, "{format} stderr: {stderr}");
-        assert_eq!(stdout, expected, "format {format}");
+        assert_eq!(code, 0);
+        assert_eq!(stdout, expected);
     }
 }
 
@@ -58,7 +58,7 @@ fn red_query_accepts_each_row_format() {
 fn red_query_defaults_to_table_format() {
     let dir = temp_dir("default");
     let path = dir.path().join("people.csv");
-    fs::write(&path, "id,name\n1,Ada\n").expect("write fixture");
+    fs::write(&path, "id,name\n1,Ada\n").expect("");
     let out = Command::new(red_binary())
         .args([
             "query",
@@ -66,7 +66,7 @@ fn red_query_defaults_to_table_format() {
             "SELECT id, name FROM t ORDER BY id",
         ])
         .output()
-        .expect("spawn red query");
+        .expect("");
     assert_eq!(out.status.code().unwrap_or(-1), 0);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),

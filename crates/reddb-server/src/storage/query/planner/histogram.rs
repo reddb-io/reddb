@@ -243,7 +243,7 @@ mod tests {
         let h = Histogram::equi_depth_from_sample(sample, 10);
         let nine = ColumnValue::Int(9);
         let s = h.range_selectivity(None, Some(&nine));
-        assert!(s > 0.5, "histogram selectivity {} should exceed 0.5", s);
+        assert!(s > 0.5);
         assert!(s <= 1.0);
     }
 

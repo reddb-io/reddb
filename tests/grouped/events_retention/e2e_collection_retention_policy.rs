@@ -9,7 +9,7 @@ use reddb_types::Value;
 
 #[test]
 fn lazy_filter_drops_expired_then_unset_reveals_them_again() {
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     let q = &rt;
 
     q.exec("CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true");
@@ -19,35 +19,23 @@ fn lazy_filter_drops_expired_then_unset_reveals_them_again() {
     std::thread::sleep(std::time::Duration::from_millis(1_100));
 
     let after = q.exec("SELECT id FROM events");
-    assert_eq!(
-        after.result.records.len(),
-        0,
-        "expired rows should be hidden by the lazy-on-scan filter"
-    );
+    assert_eq!(after.result.records.len(), 0);
     rt.sweep_retention_tick(1_000);
 
     q.exec("ALTER COLLECTION events UNSET RETENTION");
 
     let after_sweep = q.exec("SELECT id FROM events");
-    assert_eq!(
-        after_sweep.result.records.len(),
-        0,
-        "background sweeper must physically reclaim expired rows; \
-         UNSET after the sweep cannot resurrect them"
-    );
+    assert_eq!(after_sweep.result.records.len(), 0);
 }
 
 #[test]
 fn alter_set_retention_without_timestamp_column_is_rejected() {
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     let q = &rt;
     q.exec("CREATE TABLE plain (id INTEGER, name TEXT)");
     let err = q.exec_err("ALTER COLLECTION plain SET RETENTION 7 DAYS");
     let msg = err.to_string();
-    assert!(
-        msg.contains("no timestamp column"),
-        "expected typed timestamp error, got {msg}"
-    );
+    assert!(msg.contains("no timestamp column"));
 }
 
 #[test]
@@ -64,7 +52,7 @@ fn retention_policy_persists_across_restart() {
             .collections
             .iter()
             .find(|c| c.name == "events")
-            .expect("events descriptor before restart");
+            .expect("");
         assert_eq!(desc.retention_duration_ms, Some(7 * 86_400_000));
         rt
     };
@@ -76,12 +64,8 @@ fn retention_policy_persists_across_restart() {
             .collections
             .iter()
             .find(|c| c.name == "events")
-            .expect("events descriptor after restart");
-        assert_eq!(
-            desc.retention_duration_ms,
-            Some(7 * 86_400_000),
-            "WAL replay must rehydrate the retention policy"
-        );
+            .expect("");
+        assert_eq!(desc.retention_duration_ms, Some(7 * 86_400_000));
         let q = &rt;
         let result = q
             .execute(ExecuteQueryInput {
@@ -90,24 +74,17 @@ fn retention_policy_persists_across_restart() {
                         FROM red.retention WHERE name = 'events'"
                     .into(),
             })
-            .expect("select from red.retention");
-        let row = result
-            .result
-            .records
-            .first()
-            .expect("events row in red.retention");
-        match row.get("retention_duration").expect("retention_duration") {
+            .expect("");
+        let row = result.result.records.first().expect("");
+        match row.get("retention_duration").expect("") {
             Value::UnsignedInteger(ms) => assert_eq!(*ms, 7 * 86_400_000),
             Value::Integer(ms) => assert_eq!(*ms, (7 * 86_400_000) as i64),
-            other => panic!("expected integer retention_duration, got {other:?}"),
+            other => panic!("{other:?}"),
         }
-        match row
-            .get("expired_row_count_estimate")
-            .expect("expired_row_count_estimate")
-        {
+        match row.get("expired_row_count_estimate").expect("") {
             Value::UnsignedInteger(c) => assert!(*c < u64::MAX),
             Value::Integer(c) => assert!(*c >= 0),
-            other => panic!("expected integer estimate, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 }
@@ -125,7 +102,7 @@ fn explicit_retention_uses_the_named_column_after_reopen() {
     for column in ["nullable_at", "missing", "id"] {
         let sql = format!("ALTER COLLECTION business_events SET RETENTION 30 d ON {column}");
         let error = rt.exec_err(&sql);
-        assert!(error.to_string().contains("temporal NOT NULL"), "{error}");
+        assert!(error.to_string().contains("temporal NOT NULL"));
     }
     rt.exec("ALTER COLLECTION business_events SET RETENTION 30 d ON occurred_at");
     rt.exec_err("ALTER TABLE business_events RENAME COLUMN occurred_at TO event_time");

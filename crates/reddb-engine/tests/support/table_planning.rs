@@ -73,7 +73,7 @@ impl TablePlanningHost for Host {
 pub fn nodes(mut root: &CanonicalLogicalNode) -> Vec<&CanonicalLogicalNode> {
     let mut nodes = vec![root];
     while let Some(child) = root.children.first() {
-        assert_eq!(root.children.len(), 1, "table plan must be unary");
+        assert_eq!(root.children.len(), 1);
         root = child;
         nodes.push(root);
     }
@@ -231,7 +231,7 @@ fn effective_sql_and_zero_bounds() {
     );
     assert_eq!(plan.estimated_rows, 0.0);
     assert_eq!(plan.details["columns"], "total");
-    let scan = nodes(&plan).pop().expect("scan");
+    let scan = nodes(&plan).pop().expect("");
     assert_eq!(scan.details["filter"], "true");
     assert_eq!(scan.details["limit"], "0");
     assert_eq!(scan.details["offset"], "0");
@@ -256,8 +256,5 @@ fn bounded_metadata_and_secrets() {
     assert!(!at_limit.contains("<maximum filter depth>"));
     let over_limit = filter_summary(&Filter::Not(Box::new(filter)));
     assert!(over_limit.contains("<maximum filter depth>"));
-    assert!(
-        over_limit.len() < 1000,
-        "metadata expansion is depth bounded"
-    );
+    assert!(over_limit.len() < 1000);
 }

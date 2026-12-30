@@ -118,10 +118,10 @@ macro_rules! backend_cases {
         #[tokio::test]
         async fn $name() {
             let mut bytes = Vec::new();
-            write_frame(&mut bytes, &$message).await.expect("write response");
+            write_frame(&mut bytes, &$message).await.expect("");
             let expected: &[u8] = $body;
             assert_eq!(bytes[0], $tag);
-            let length = u32::from_be_bytes(bytes[1..5].try_into().expect("response header"));
+            let length = u32::from_be_bytes(bytes[1..5].try_into().expect(""));
             assert_eq!(length as usize, expected.len() + 4);
             assert_eq!(&bytes[5..], expected);
         }
@@ -168,9 +168,9 @@ macro_rules! frontend_cases {
         async fn $name() {
             let body: &[u8] = $body;
             let mut packet = vec![$tag];
-            packet.extend_from_slice(&u32::try_from(body.len() + 4).expect("fixture length").to_be_bytes());
+            packet.extend_from_slice(&u32::try_from(body.len() + 4).expect("").to_be_bytes());
             packet.extend_from_slice(body);
-            let parsed = read_frame(&mut packet.as_slice()).await.expect("read request");
+            let parsed = read_frame(&mut packet.as_slice()).await.expect("");
             assert!(matches!(parsed, $pattern $(if $guard)?));
         }
     )*};
@@ -199,7 +199,7 @@ macro_rules! codec_cases {
         #[test]
         fn $name() {
             let actual = pg_param_to_param_value($oid.as_u32(), $format, $input)
-                .expect("decode PostgreSQL parameter");
+                .expect("");
             assert_eq!(actual, $expected);
         }
     )*};

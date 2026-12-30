@@ -193,11 +193,11 @@ mod tests {
         assert_eq!(limiter.cap(), 3);
         assert_eq!(limiter.current(), 0);
 
-        let p1 = limiter.try_acquire().expect("slot 1");
+        let p1 = limiter.try_acquire().expect("");
         assert_eq!(limiter.current(), 1);
-        let p2 = limiter.try_acquire().expect("slot 2");
+        let p2 = limiter.try_acquire().expect("");
         assert_eq!(limiter.current(), 2);
-        let p3 = limiter.try_acquire().expect("slot 3");
+        let p3 = limiter.try_acquire().expect("");
         assert_eq!(limiter.current(), 3);
 
         assert!(limiter.try_acquire().is_none());
@@ -205,7 +205,7 @@ mod tests {
 
         drop(p2);
         assert_eq!(limiter.current(), 2);
-        let p4 = limiter.try_acquire().expect("slot reused");
+        let p4 = limiter.try_acquire().expect("");
         assert_eq!(limiter.current(), 3);
         drop((p1, p3, p4));
         assert_eq!(limiter.current(), 0);
@@ -215,11 +215,11 @@ mod tests {
     fn permit_drop_restores_capacity() {
         let limiter = HttpConnectionLimiter::new(1);
         {
-            let _p = limiter.try_acquire().expect("acquired");
+            let _p = limiter.try_acquire().expect("");
             assert!(limiter.try_acquire().is_none());
         }
         assert_eq!(limiter.current(), 0);
-        let _p = limiter.try_acquire().expect("reacquired after drop");
+        let _p = limiter.try_acquire().expect("");
         assert_eq!(limiter.current(), 1);
     }
 
@@ -284,7 +284,7 @@ mod tests {
     #[test]
     fn rejected_accumulates_within_window_and_resets_on_observe() {
         let limiter = HttpConnectionLimiter::new(1);
-        let _held = limiter.try_acquire().expect("first slot");
+        let _held = limiter.try_acquire().expect("");
 
         assert_eq!(limiter.rejected_since_last_observe(), 0);
         for expected in 1..=4 {
@@ -303,7 +303,7 @@ mod tests {
     fn fake_clock_rejection_rate_derivation() {
         let clock = Arc::new(FakeClock::default());
         let limiter = HttpConnectionLimiter::with_clock(1, clock.clone());
-        let _held = limiter.try_acquire().expect("first slot");
+        let _held = limiter.try_acquire().expect("");
         for _ in 0..10 {
             assert!(limiter.try_acquire().is_none());
         }
@@ -325,7 +325,7 @@ mod tests {
     fn observe_with_zero_elapsed_reports_zero_rate_not_nan() {
         let clock = Arc::new(FakeClock::default());
         let limiter = HttpConnectionLimiter::with_clock(1, clock.clone());
-        let _held = limiter.try_acquire().expect("first slot");
+        let _held = limiter.try_acquire().expect("");
         assert!(limiter.try_acquire().is_none());
         let obs = limiter.observe();
         assert_eq!(obs.elapsed, Duration::ZERO);

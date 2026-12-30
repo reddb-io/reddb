@@ -44,7 +44,7 @@ mod fake_s3 {
 
     impl FakeS3 {
         pub fn start() -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake s3");
+            let listener = TcpListener::bind("127.0.0.1:0").expect("");
             let endpoint = format!("http://{}", listener.local_addr().unwrap());
             listener.set_nonblocking(true).unwrap();
             let state = Arc::new((
@@ -393,7 +393,7 @@ impl Cluster {
         let root = tempfile::Builder::new()
             .prefix("reddb-wal-archive-")
             .tempdir()
-            .expect("cluster root");
+            .expect("");
         std::fs::write(root.path().join("head-password"), HEAD_PASSWORD).unwrap();
         std::fs::write(root.path().join("customer-password"), CUSTOMER_PASSWORD).unwrap();
         Self {
@@ -421,8 +421,7 @@ impl Cluster {
         let dir = self.node_dir(name);
         std::fs::create_dir_all(dir.join("tmp")).unwrap();
         if let Some(source) = cert_from {
-            std::fs::copy(self.node_dir(source).join("cert.pem"), dir.join("cert.pem"))
-                .expect("copy vault certificate");
+            std::fs::copy(self.node_dir(source).join("cert.pem"), dir.join("cert.pem")).expect("");
         }
         let http = format!("127.0.0.1:{}", free_port());
         let wire = format!("127.0.0.1:{}", free_port());
@@ -478,7 +477,7 @@ impl Cluster {
         for (name, value) in &self.env {
             command.env(name, value);
         }
-        let child = command.spawn().expect("spawn red server");
+        let child = command.spawn().expect("");
         Node {
             name: name.to_string(),
             child: Some(child),
@@ -498,8 +497,8 @@ impl Cluster {
         let bytes = self
             .s3
             .read(&format!("{DATABASE_KEY}.serverless/HEAD.json"))
-            .expect("HEAD.json exists");
-        serde_json::from_slice(&bytes).expect("HEAD.json is JSON")
+            .expect("");
+        serde_json::from_slice(&bytes).expect("")
     }
 
     fn segment_keys(&self) -> Vec<String> {
@@ -537,28 +536,19 @@ impl Node {
     }
 
     fn pid(&self) -> u32 {
-        self.child.as_ref().expect("running").id()
+        self.child.as_ref().expect("").id()
     }
 
     fn wait_ready(&mut self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
-                panic!(
-                    "node {} exited during boot ({status}):\n{}",
-                    self.name,
-                    self.stderr()
-                );
+                panic!("{} {status} {}", self.name, self.stderr());
             }
             if self.login().is_ok() && self.query("SELECT 1").is_ok() {
                 return;
             }
-            assert!(
-                Instant::now() < deadline,
-                "node {} not ready:\n{}",
-                self.name,
-                self.stderr()
-            );
+            assert!(Instant::now() < deadline, "{} {}", self.name, self.stderr());
             std::thread::sleep(Duration::from_millis(200));
         }
     }
@@ -586,8 +576,8 @@ impl Node {
             .arg(format!("-{signal}"))
             .arg(self.pid().to_string())
             .status()
-            .expect("send signal");
-        assert!(status.success(), "kill -{signal} failed");
+            .expect("");
+        assert!(status.success());
     }
 
     fn login(&self) -> Result<(), String> {
@@ -615,9 +605,9 @@ impl Node {
     fn checkpoint(&self) {
         let token = self.token.lock().unwrap().clone();
         let (status, text) =
-            http(&self.http, "POST", "/checkpoint", token.as_deref(), None).expect("checkpoint");
-        assert_eq!(status, 200, "{text}");
-        assert!(!text.contains("\"ok\":false"), "{text}");
+            http(&self.http, "POST", "/checkpoint", token.as_deref(), None).expect("");
+        assert_eq!(status, 200);
+        assert!(!text.contains("\"ok\":false"));
     }
 
     fn metrics(&self) -> BTreeMap<String, f64> {
@@ -635,7 +625,7 @@ impl Node {
 
     fn create_ledger(&self) {
         self.query("CREATE TABLE ledger (batch INT, seq INT, note TEXT)")
-            .expect("create ledger");
+            .expect("");
     }
 
     fn insert_batch(&self, batch: u64, note: &str) -> Result<(), String> {
@@ -650,9 +640,7 @@ impl Node {
     }
 
     fn ledger(&self) -> BTreeMap<u64, u64> {
-        let value = self
-            .query("SELECT batch, seq FROM ledger")
-            .expect("read ledger");
+        let value = self.query("SELECT batch, seq FROM ledger").expect("");
         let mut rows = BTreeMap::new();
         collect_rows(&value, &mut rows);
         rows
@@ -779,11 +767,8 @@ fn start_writer(
 fn assert_exact_prefix(rows: &BTreeMap<u64, u64>, first: u64) -> u64 {
     let mut expected = first;
     for (batch, count) in rows.range(first..) {
-        assert_eq!(*batch, expected, "hole before batch {batch}: {rows:?}");
-        assert_eq!(
-            *count, ROWS_PER_BATCH,
-            "batch {batch} is half-applied ({count} rows)"
-        );
+        assert_eq!(*batch, expected);
+        assert_eq!(*count, ROWS_PER_BATCH);
         expected += 1;
     }
     expected
@@ -800,7 +785,7 @@ fn kill9_during_writes_restores_an_exact_committed_prefix() {
     a.create_ledger();
     let stop = Arc::new(AtomicBool::new(false));
     let log = Arc::new(AckLog::default());
-    a.insert_batch(0, "w").expect("seed committed batch");
+    a.insert_batch(0, "w").expect("");
     log.acks.lock().unwrap().push((0, Instant::now()));
     a.signal("STOP");
     std::thread::sleep(ARCHIVE_WINDOW);
@@ -817,25 +802,25 @@ fn kill9_during_writes_restores_an_exact_committed_prefix() {
     let killed_at = Instant::now();
     a.signal("KILL");
     stop.store(true, Ordering::Release);
-    writer.join().expect("writer panicked");
+    writer.join().expect("");
     let mut a = writer_join_owned(a);
     a.kill9();
     let acks = log.acks.lock().unwrap().clone();
     assert!(
         writer_active && acks.len() > 1,
-        "writer did not stay active through SIGKILL ({} acks): {}",
+        "{} {}",
         acks.len(),
         a.stderr()
     );
     let generations = cluster.s3.puts(|key| key.ends_with("MANIFEST.json")).len();
-    assert!(generations >= 2, "mid-run generations were published");
+    assert!(generations >= 2);
 
     wait_lease_expiry(&cluster);
     let b = cluster.boot("b", Some("a"));
     let rows = b.ledger();
     let restored = assert_exact_prefix(&rows, 0);
     let sent = log.sent.load(Ordering::Acquire);
-    assert!(restored <= sent, "restored batches that were never sent");
+    assert!(restored <= sent);
     let lost: Vec<&(u64, Instant)> = acks
         .iter()
         .filter(|(batch, _)| *batch >= restored)
@@ -853,12 +838,11 @@ fn kill9_during_writes_restores_an_exact_committed_prefix() {
     );
     assert!(
         lost_window <= RPO + ONE_BATCH_ALLOWANCE,
-        "lost {lost_window:?} of acknowledged writes; bound is {:?}, writer_active={writer_active}\n{}",
+        "{lost_window:?} {:?} {writer_active} {}",
         RPO + ONE_BATCH_ALLOWANCE,
         a.stderr()
     );
-    b.insert_batch(restored, "after-restore")
-        .expect("restored node accepts writes");
+    b.insert_batch(restored, "after-restore").expect("");
 }
 
 fn writer_join_owned(arc: Arc<Node>) -> Node {
@@ -868,7 +852,7 @@ fn writer_join_owned(arc: Arc<Node>) -> Node {
         match Arc::try_unwrap(arc) {
             Ok(node) => return node,
             Err(back) => {
-                assert!(Instant::now() < deadline, "writer thread did not stop");
+                assert!(Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(50));
                 arc = back;
             }
@@ -926,12 +910,8 @@ fn node_loss_is_bounded_by_the_archive_window() {
         metrics.get("reddb_serverless_restore_duration_seconds"),
         cluster.segment_keys().len(),
     );
-    assert!(restored > 0, "archived writes survived node loss");
-    assert!(
-        lost_window <= RPO + ONE_BATCH_ALLOWANCE,
-        "lost {lost_window:?} of acknowledged writes; bound is {:?}",
-        RPO + ONE_BATCH_ALLOWANCE
-    );
+    assert!(restored > 0);
+    assert!(lost_window <= RPO + ONE_BATCH_ALLOWANCE);
 }
 
 #[test]
@@ -940,7 +920,7 @@ fn a_restart_on_the_same_disk_loses_nothing() {
     let mut a = cluster.boot("a", None);
     a.create_ledger();
     for batch in 0..3 {
-        a.insert_batch(batch, "w").expect("acknowledged");
+        a.insert_batch(batch, "w").expect("");
         a.kill9();
         wait_lease_expiry(&cluster);
         a = cluster.boot("a", None);
@@ -962,22 +942,17 @@ fn boot_refuses_a_bucket_that_ignores_conditional_writes() {
     let cluster = Cluster::new(30);
     cluster.s3.ignore_conditions();
     let mut a = cluster.spawn("a", None);
-    let status = a
-        .wait_exit(Duration::from_secs(60))
-        .expect("boot fails instead of running unfenced");
+    let status = a.wait_exit(Duration::from_secs(60)).expect("");
     assert!(!status.success());
     assert!(
         a.stderr().contains("cannot fence a writer lease"),
         "{}",
         a.stderr()
     );
-    assert!(
-        cluster
-            .s3
-            .keys(&format!("{DATABASE_KEY}.serverless/"))
-            .is_empty(),
-        "nothing was published"
-    );
+    assert!(cluster
+        .s3
+        .keys(&format!("{DATABASE_KEY}.serverless/"))
+        .is_empty());
 }
 
 #[test]
@@ -989,25 +964,17 @@ fn graceful_sleep_and_move_lose_nothing() {
         a.insert_batch(batch, "a").unwrap();
     }
     a.signal("TERM");
-    let status = a.wait_exit(Duration::from_secs(60)).expect("a exits");
-    assert!(
-        status.success(),
-        "graceful shutdown failed:\n{}",
-        a.stderr()
-    );
+    let status = a.wait_exit(Duration::from_secs(60)).expect("");
+    assert!(status.success(), "{}", a.stderr());
     let mut b = cluster.boot("b", Some("a"));
     let rows = b.ledger();
-    assert_eq!(assert_exact_prefix(&rows, 0), 40, "{rows:?}");
+    assert_eq!(assert_exact_prefix(&rows, 0), 40);
     for batch in 40..55 {
         b.insert_batch(batch, "b").unwrap();
     }
     b.signal("TERM");
-    let status = b.wait_exit(Duration::from_secs(60)).expect("b exits");
-    assert!(
-        status.success(),
-        "graceful shutdown failed:\n{}",
-        b.stderr()
-    );
+    let status = b.wait_exit(Duration::from_secs(60)).expect("");
+    assert!(status.success(), "{}", b.stderr());
     let c = cluster.boot("c", Some("a"));
     assert_eq!(assert_exact_prefix(&c.ledger(), 0), 55);
 }
@@ -1029,10 +996,7 @@ fn lease_takeover_fences_the_stale_writer() {
     }
     let deadline = Instant::now() + Duration::from_secs(15);
     while cluster.s3.held_puts() == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "stale segment upload never started"
-        );
+        assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(100));
     }
     a.signal("STOP");
@@ -1040,7 +1004,7 @@ fn lease_takeover_fences_the_stale_writer() {
 
     let b = cluster.boot("b", Some("a"));
     let rows_b = b.ledger();
-    assert_eq!(assert_exact_prefix(&rows_b, 0), 20, "{rows_b:?}");
+    assert_eq!(assert_exact_prefix(&rows_b, 0), 20);
     for batch in 1000..1010 {
         b.insert_batch(batch, "b").unwrap();
     }
@@ -1068,7 +1032,7 @@ fn lease_takeover_fences_the_stale_writer() {
         if !landed.is_empty() {
             break landed;
         }
-        assert!(Instant::now() < deadline, "stale upload never landed");
+        assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(100));
     };
     eprintln!("stale segments in bucket after takeover: {stale_landed:?}");
@@ -1077,10 +1041,7 @@ fn lease_takeover_fences_the_stale_writer() {
         if a.insert_batch(5000, "split-brain").is_err() {
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "stale writer kept accepting writes"
-        );
+        assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(200));
     }
     std::thread::sleep(ARCHIVE_WINDOW + Duration::from_secs(2));
@@ -1092,14 +1053,8 @@ fn lease_takeover_fences_the_stale_writer() {
         .chain(1000..1010)
         .map(|batch| (batch, ROWS_PER_BATCH))
         .collect();
-    assert_eq!(
-        rows_c, expected,
-        "restore follows the successor's epoch only"
-    );
-    assert!(
-        !rows_c.contains_key(&5000) && (20..30).all(|batch| !rows_c.contains_key(&batch)),
-        "stale writer's frames were replayed: {rows_c:?}"
-    );
+    assert_eq!(rows_c, expected);
+    assert!(!rows_c.contains_key(&5000) && (20..30).all(|batch| !rows_c.contains_key(&batch)));
 }
 
 #[test]
@@ -1115,10 +1070,7 @@ fn restore_is_deterministic_and_replay_is_idempotent() {
         std::thread::sleep(ARCHIVE_WINDOW + Duration::from_secs(1));
     }
     a.kill9();
-    assert!(
-        cluster.segment_keys().len() >= 3,
-        "several archived segments"
-    );
+    assert!(cluster.segment_keys().len() >= 3);
 
     let head = reddb_file::decode_serverless_snapshot_head_json(
         &cluster
@@ -1130,17 +1082,15 @@ fn restore_is_deterministic_and_replay_is_idempotent() {
     let backend = cluster.backend();
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::tempdir().unwrap();
-    let one = restore_generation(&backend, &head, first.path()).expect("first restore");
-    let two = restore_generation(&backend, &head, second.path()).expect("second restore");
+    let one = restore_generation(&backend, &head, first.path()).expect("");
+    let two = restore_generation(&backend, &head, second.path()).expect("");
     assert_eq!(one.last_lsn, two.last_lsn);
     assert!(one.frames_replayed > 0);
     for entry in walk(first.path()) {
         let relative = entry.strip_prefix(first.path()).unwrap();
         assert_eq!(
             std::fs::read(&entry).unwrap(),
-            std::fs::read(second.path().join(relative)).unwrap(),
-            "{} differs between restores",
-            relative.display()
+            std::fs::read(second.path().join(relative)).unwrap()
         );
     }
     assert!(restore_generation(&backend, &head, first.path()).is_err());
@@ -1152,7 +1102,7 @@ fn restore_is_deterministic_and_replay_is_idempotent() {
     b.kill9();
     wait_lease_expiry(&cluster);
     let c = cluster.boot("c", Some("a"));
-    assert_eq!(c.ledger(), state_b, "second replay changed the state");
+    assert_eq!(c.ledger(), state_b);
 }
 
 fn walk(root: &Path) -> Vec<PathBuf> {
@@ -1196,7 +1146,7 @@ fn corrupted_or_missing_segment_fails_closed() {
         })
         .collect();
     needed.sort();
-    assert!(needed.len() >= 2, "{needed:?}");
+    assert!(needed.len() >= 2);
     let middle = needed[0].1.clone();
     let backend = cluster.backend();
 
@@ -1207,13 +1157,11 @@ fn corrupted_or_missing_segment_fails_closed() {
     cluster.s3.overwrite(&middle, corrupted);
     let err = restore_generation(&backend, &head, tempfile::tempdir().unwrap().path())
         .expect_err("corruption detected");
-    assert!(err.contains("checksum"), "{err}");
+    assert!(err.contains("checksum"));
 
     wait_lease_expiry(&cluster);
     let mut b = cluster.spawn("b", Some("a"));
-    let status = b
-        .wait_exit(Duration::from_secs(60))
-        .expect("node refuses to boot from a corrupted archive");
+    let status = b.wait_exit(Duration::from_secs(60)).expect("");
     assert!(!status.success());
     assert!(b.stderr().contains("restore failed"), "{}", b.stderr());
 
@@ -1221,11 +1169,9 @@ fn corrupted_or_missing_segment_fails_closed() {
     cluster.s3.remove(&middle).unwrap();
     let err = restore_generation(&backend, &head, tempfile::tempdir().unwrap().path())
         .expect_err("gap detected");
-    assert!(err.contains("gap"), "{err}");
+    assert!(err.contains("gap"));
     let mut c = cluster.spawn("c", Some("a"));
-    let status = c
-        .wait_exit(Duration::from_secs(60))
-        .expect("node refuses to boot across a WAL gap");
+    let status = c.wait_exit(Duration::from_secs(60)).expect("");
     assert!(!status.success());
 }
 
@@ -1251,7 +1197,7 @@ fn archive_put_rate_is_zero_when_idle_and_windowed_under_writes() {
         .iter()
         .filter(|(at, _)| *at >= idle_start)
         .count();
-    assert_eq!(idle_wal, 0, "idle database uploaded WAL segments");
+    assert_eq!(idle_wal, 0);
 
     let stop = Arc::new(AtomicBool::new(false));
     let log = Arc::new(AckLog::default());
@@ -1280,11 +1226,8 @@ fn archive_put_rate_is_zero_when_idle_and_windowed_under_writes() {
         per_hour(busy_wal, busy),
         log.acks.lock().unwrap().len()
     );
-    assert!(busy_wal >= 3, "steady writes are archived");
-    assert!(
-        busy_wal <= max_windows,
-        "{busy_wal} segment PUTs in {busy:?} exceeds one per window"
-    );
+    assert!(busy_wal >= 3);
+    assert!(busy_wal <= max_windows);
     let metrics = a.metrics();
     assert!(metrics["reddb_serverless_wal_archive_segments_total"] >= busy_wal as f64);
     assert!(
@@ -1345,7 +1288,7 @@ fn restore_bulk(statements: u64) {
             "INSERT INTO bulk (id, payload) VALUES {}",
             values.join(", ")
         ))
-        .unwrap_or_else(|error| panic!("bulk insert {statement} failed: {error}\n{}", a.stderr()));
+        .unwrap_or_else(|error| panic!("{statement} {error} {}", a.stderr()));
         if statement % 20 == 0 {
             let metrics = a.metrics();
             let lag = metrics["reddb_serverless_wal_archive_lag_seconds"];
@@ -1360,14 +1303,14 @@ fn restore_bulk(statements: u64) {
     a.query(&format!(
         "INSERT INTO archive_fence (tag) VALUES ('{MARKER}')"
     ))
-    .expect("append the restore fence");
+    .expect("");
     let deadline = Instant::now() + Duration::from_secs(120);
     let metrics = loop {
         let uploaded = cluster.segment_keys().into_iter().any(|key| {
             if !inspected.insert(key.clone()) {
                 return false;
             }
-            let bytes = cluster.s3.read(&key).expect("archived segment");
+            let bytes = cluster.s3.read(&key).expect("");
             bytes
                 .windows(MARKER.len())
                 .any(|part| part == MARKER.as_bytes())
@@ -1375,10 +1318,7 @@ fn restore_bulk(statements: u64) {
         if uploaded {
             break a.metrics();
         }
-        assert!(
-            Instant::now() < deadline,
-            "restore fence did not reach storage"
-        );
+        assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(200));
     };
     eprintln!(
@@ -1397,11 +1337,7 @@ fn restore_bulk(statements: u64) {
     let count_rows = |node: &Node| {
         let response = node.query("SELECT COUNT(*) AS n FROM bulk").unwrap();
         let count = &response["result"]["records"][0]["values"]["n"];
-        assert_eq!(
-            count.as_u64(),
-            Some(statements * rows_per_statement),
-            "{response}"
-        );
+        assert_eq!(count.as_u64(), Some(statements * rows_per_statement));
         statements * rows_per_statement
     };
     count_rows(&b);
@@ -1483,18 +1419,15 @@ fn archive_objects_stay_under_the_database_root() {
             !key.starts_with(&root) && !key.starts_with("leases/") && !credential
         })
         .collect();
-    assert!(unexpected.is_empty(), "{unexpected:?}");
+    assert!(unexpected.is_empty());
     let head = cluster.head();
-    assert_eq!(head["format_version"], 2, "{head}");
+    assert_eq!(head["format_version"], 2);
     let bytes = cluster
         .s3
         .read(head["generation_manifest_key"].as_str().unwrap())
-        .expect("published manifest");
+        .expect("");
     let manifest = reddb_file::decode_serverless_generation_manifest_json(&bytes).unwrap();
-    assert!(
-        !manifest.files.iter().any(|file| file
-            .relative_path
-            .contains("reddb-lease-wal-segment-canary")),
-        "a generation must never contain the writer's scratch files"
-    );
+    assert!(!manifest.files.iter().any(|file| file
+        .relative_path
+        .contains("reddb-lease-wal-segment-canary")));
 }

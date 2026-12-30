@@ -6,7 +6,7 @@ use std::sync::{Arc, Barrier};
 fn open(directory: &tempfile::TempDir) -> RedDBRuntime {
     let options = RedDBOptions::persistent(directory.path().join("i.rdb"))
         .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
-    RedDBRuntime::with_options(options).expect("open")
+    RedDBRuntime::with_options(options).expect("")
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) -> crate::runtime::RuntimeQueryResult {
@@ -24,12 +24,12 @@ const TABLE: &str = "CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT, \
     state TEXT DEFAULT 'new', amount INT DEFAULT 7, note TEXT)";
 
 fn each_state(check: impl Fn(&RedDBRuntime, i64, &str)) {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory);
     run(&runtime, TABLE);
     check(&runtime, 100, "new table");
-    runtime.checkpoint().expect("save");
-    runtime.checkpoint().expect("save the index");
+    runtime.checkpoint().expect("");
+    runtime.checkpoint().expect("");
     check(&runtime, 200, "saved table");
     drop(runtime);
     check(&open(&directory), 300, "after a restart");
@@ -51,14 +51,14 @@ fn the_forms_that_programs_send_lock_only_the_key() {
         for (n, form) in forms.iter().enumerate() {
             let id = (id + n as i64).to_string();
             let sql = format!("INSERT INTO t {}", form.replace("{}", &id));
-            assert_eq!(table_lock(runtime, &sql), None, "{when}: {sql}");
+            assert_eq!(table_lock(runtime, &sql), None);
         }
     });
 }
 
 #[test]
 fn every_other_lock_of_a_table_has_its_reason() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory);
     for table in [
         "plain (id BIGINT PRIMARY KEY, v TEXT)",
@@ -86,7 +86,7 @@ fn every_other_lock_of_a_table_has_its_reason() {
         ("counted", Identity),
     ] {
         let sql = format!("INSERT INTO {table} (id, v) VALUES (1, 'x')");
-        assert_eq!(table_lock(&runtime, &sql), Some(reason), "{sql}");
+        assert_eq!(table_lock(&runtime, &sql), Some(reason));
     }
     let upsert = "INSERT INTO plain (id, v) VALUES (1, 'x') ON CONFLICT (id) DO NOTHING";
     assert_eq!(table_lock(&runtime, upsert), Some(OnConflict));
@@ -98,14 +98,14 @@ fn every_other_lock_of_a_table_has_its_reason() {
     let mut page = String::new();
     render(&mut page);
     for (at, (reason, name)) in NAMES.iter().enumerate() {
-        assert_eq!(*reason as usize, at, "{name}");
+        assert_eq!(*reason as usize, at);
         let line = format!("reddb_insert_table_locks_total{{reason=\"{name}\"}} ");
-        assert!(page.contains(&line), "{page}");
+        assert!(page.contains(&line));
     }
 }
 
 fn stored(runtime: &RedDBRuntime, table: &str, id: i64) -> Vec<(String, Value)> {
-    let manager = runtime.db().store().get_collection(table).expect("table");
+    let manager = runtime.db().store().get_collection(table).expect("");
     let mut found = Vec::new();
     manager.for_each_entity(|entity| {
         let crate::storage::EntityData::Row(row) = &entity.data else {
@@ -114,7 +114,7 @@ fn stored(runtime: &RedDBRuntime, table: &str, id: i64) -> Vec<(String, Value)> 
         let mut columns: Vec<(String, Value)> = match (&row.named, &row.schema) {
             (Some(named), _) => named.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             (None, Some(names)) => names.iter().cloned().zip(row.columns.clone()).collect(),
-            _ => panic!("a row without names"),
+            _ => panic!(),
         };
         columns.sort_by(|a, b| a.0.cmp(&b.0));
         if columns.contains(&("id".to_string(), Value::BigInt(id))) {
@@ -122,7 +122,7 @@ fn stored(runtime: &RedDBRuntime, table: &str, id: i64) -> Vec<(String, Value)> 
         }
         found.is_empty()
     });
-    assert!(!found.is_empty(), "{table} {id}");
+    assert!(!found.is_empty());
     found
 }
 
@@ -150,7 +150,7 @@ fn fill_both_ways(runtime: &RedDBRuntime) {
             rows: rows.iter().map(row).collect(),
             suppress_events: false,
         };
-        let count = runtime.create_rows_batch_count(batch).expect("rows");
+        let count = runtime.create_rows_batch_count(batch).expect("");
         assert_eq!(count, rows.len());
     };
     run(runtime, "INSERT INTO short (name, id) VALUES ('a', 2)");
@@ -164,12 +164,12 @@ fn fill_both_ways(runtime: &RedDBRuntime) {
 
 #[test]
 fn a_left_out_column_is_stored_as_by_name() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory);
     fill_both_ways(&runtime);
     for id in 1..=4 {
         let [short, by_name] = ["short", "by_name"].map(|table| stored(&runtime, table, id));
-        assert_eq!(short, by_name, "{id}");
+        assert_eq!(short, by_name);
     }
     assert_eq!(stored(&runtime, "short", 2).len(), 4);
     let check = |runtime: &RedDBRuntime, when: &str| {
@@ -201,23 +201,19 @@ fn a_left_out_column_is_stored_as_by_name() {
                 format!("{:?}", rows.collect::<Vec<_>>())
             })
         };
-        assert_eq!(answers("short"), answers("by_name"), "{when}");
+        assert_eq!(answers("short"), answers("by_name"));
         let other = |table: &str| {
             let sql = format!("SELECT id FROM {table} WHERE note <> 'x'");
             run(runtime, &sql).result.records.len()
         };
         if when != "in memory" {
-            assert_eq!(other("short"), other("by_name"), "{when}");
+            assert_eq!(other("short"), other("by_name"));
         }
         let count = |sql: &str| run(runtime, sql).result.records.len();
-        assert_eq!(
-            count("SELECT id FROM short WHERE note IS NULL"),
-            3,
-            "{when}"
-        );
+        assert_eq!(count("SELECT id FROM short WHERE note IS NULL"), 3);
     };
     check(&runtime, "in memory");
-    runtime.checkpoint().expect("save");
+    runtime.checkpoint().expect("");
     check(&runtime, "saved");
     drop(runtime);
     check(&open(&directory), "after a restart");
@@ -225,7 +221,7 @@ fn a_left_out_column_is_stored_as_by_name() {
 
 #[test]
 fn a_left_out_column_has_the_index_entries_as_by_name() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     fill_both_ways(&runtime);
     let entries = |table: &str| {
         let indexes = runtime.index_store_ref();
@@ -263,27 +259,27 @@ fn a_left_out_column_has_its_default_and_is_null() {
                     (Some(Value::Integer(a) | Value::BigInt(a)), Value::BigInt(b)) => a == b,
                     (found, value) => found.as_ref() == Some(value),
                 };
-                assert!(same, "{when}, {what}: {column} is {found:?}");
+                assert!(same);
             }
             let note = row.get("note");
             let empty = matches!(note, None | Some(Value::Null));
-            assert!(empty, "{when}, {what}: {note:?}");
+            assert!(empty);
         }
         let count = |condition: &str| {
             let sql = format!("SELECT id FROM t WHERE id = {id} AND {condition}");
             run(runtime, &sql).result.records.len()
         };
-        assert_eq!(count("note IS NULL"), 1, "{when}");
-        assert_eq!(count("state = 'new' AND amount = 7"), 1, "{when}");
+        assert_eq!(count("note IS NULL"), 1);
+        assert_eq!(count("state = 'new' AND amount = 7"), 1);
         let set = format!("UPDATE t SET note = 'later' WHERE id = {id}");
-        assert_eq!(run(runtime, &set).affected_rows, 1, "{when}");
-        assert_eq!(count("note = 'later' AND name = 'a'"), 1, "{when}");
+        assert_eq!(run(runtime, &set).affected_rows, 1);
+        assert_eq!(count("note = 'later' AND name = 'a'"), 1);
     });
 }
 
 #[test]
 fn a_unique_column_may_be_left_out_twice() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory);
     for sql in [
         "CREATE TABLE w (id BIGINT PRIMARY KEY, code TEXT UNIQUE)",
@@ -306,7 +302,7 @@ fn a_unique_column_may_be_left_out_twice() {
 
 #[test]
 fn a_default_that_is_no_constant_is_new_for_each_row() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory);
     run(
         &runtime,
@@ -318,7 +314,7 @@ fn a_default_that_is_no_constant_is_new_for_each_row() {
             ON_THIS_THREAD.set(None);
             let row = run(&runtime, sql).result.records.remove(0);
             assert_eq!(ON_THIS_THREAD.take(), None);
-            row.get("id").cloned().expect("id")
+            row.get("id").cloned().expect("")
         })
         .collect();
     assert_ne!(ids[0], ids[1]);
@@ -327,7 +323,7 @@ fn a_default_that_is_no_constant_is_new_for_each_row() {
 
 #[test]
 fn what_an_insert_refuses_stays_the_same() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory);
     run(
         &runtime,
@@ -341,7 +337,7 @@ fn what_an_insert_refuses_stays_the_same() {
         ("INSERT INTO s (v, id) VALUES ('x', 1) RETURNING id", "id"),
     ] {
         let error = runtime.execute_query(sql).expect_err(sql).to_string();
-        assert!(error.contains(part), "{sql}: {error}");
+        assert!(error.contains(part));
     }
     assert_eq!(run(&runtime, "SELECT id FROM s").result.records.len(), 1);
 }
@@ -355,12 +351,12 @@ fn returning_answers_with_the_rows_as_they_were_stored() {
         "computed (id BIGINT PRIMARY KEY, v TEXT, state TEXT DEFAULT 'new', \
          twice BIGINT GENERATED ALWAYS AS (id * 2) VIRTUAL)",
     ];
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory);
     let mut id = 0;
     for table in TABLES {
         run(&runtime, &format!("CREATE TABLE {table}"));
-        let table = table.split(' ').next().expect("name");
+        let table = table.split(' ').next().expect("");
         for rows in [1, 3] {
             for change in ["UPDATE {} SET state = 'later'", "DELETE FROM {}"] {
                 let ids: Vec<i64> = (id + 1..=id + rows).collect();
@@ -376,26 +372,26 @@ fn returning_answers_with_the_rows_as_they_were_stored() {
                         let _ = finished.send(changed.map(|changed| changed.affected_rows));
                     });
                     let changed = is_finished.recv_timeout(std::time::Duration::from_secs(60));
-                    to_test.send(changed).expect("test waits");
+                    to_test.send(changed).expect("");
                 })));
                 let values: Vec<_> = ids.iter().map(|id| format!("({id}, 'v{id}')")).collect();
                 let sql = format!("INSERT INTO {table} (id, v) VALUES {}", values.join(", "));
                 let answer = run(&runtime, &format!("{sql} RETURNING *"));
                 let changed = from_pause.try_recv();
-                let changed = changed.unwrap_or_else(|_| panic!("{what}: it did not stop"));
-                let changed = changed.unwrap_or_else(|_| panic!("{what}: the change waited"));
-                assert_eq!(changed.expect("change"), 1, "{what}");
+                let changed = changed.unwrap_or_else(|_| panic!("{what}"));
+                let changed = changed.unwrap_or_else(|_| panic!("{what}"));
+                assert_eq!(changed.expect(""), 1);
 
-                assert_eq!(answer.result.records.len(), ids.len(), "{what}");
+                assert_eq!(answer.result.records.len(), ids.len());
                 for (id, row) in ids.iter().zip(&answer.result.records) {
                     let value = |column| row.get(column).map(|value| value.plain_text());
-                    assert_eq!(value("id"), Some(id.to_string()), "{what}");
-                    assert_eq!(value("v"), Some(format!("v{id}")), "{what}");
-                    assert_eq!(value("state").as_deref(), Some("new"), "{what}, {id}");
-                    assert!(value("rid").is_some(), "{what}, {id}");
+                    assert_eq!(value("id"), Some(id.to_string()));
+                    assert_eq!(value("v"), Some(format!("v{id}")));
+                    assert_eq!(value("state").as_deref(), Some("new"));
+                    assert!(value("rid").is_some());
                 }
                 let sql = format!("SELECT id FROM {table} WHERE id = {id} AND state = 'new'");
-                assert_eq!(run(&runtime, &sql).result.records.len(), 0, "{what}");
+                assert_eq!(run(&runtime, &sql).result.records.len(), 0);
             }
         }
     }
@@ -426,12 +422,12 @@ fn one_of_two_inserts_of_a_key_wins_in_every_pair_of_forms() {
                             result.map_or(0, |result| result.affected_rows)
                         })
                     });
-                    let stored = clients.map(|client| client.join().expect("client"));
+                    let stored = clients.map(|client| client.join().expect(""));
                     let winners = stored.iter().filter(|&&rows| rows > 0).count();
-                    assert_eq!(winners, 1, "{when}: {a} and {b}");
+                    assert_eq!(winners, 1);
                     let sql = format!("SELECT id FROM t WHERE id = {id}");
                     let found = run(runtime, &sql).result.records.len();
-                    assert_eq!(found, 1, "{when}: {a} and {b}");
+                    assert_eq!(found, 1);
                 }
             }
         }
@@ -440,7 +436,7 @@ fn one_of_two_inserts_of_a_key_wins_in_every_pair_of_forms() {
 
 #[test]
 fn a_left_out_time_column_is_null() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory);
     run(
         &runtime,
@@ -449,10 +445,10 @@ fn a_left_out_time_column_is_null() {
     let check = |runtime: &RedDBRuntime, id: i64, created: &str| {
         let sql = format!("SELECT created_at, updated_at FROM t WHERE id = {id}");
         let found = run(runtime, &sql).result.records;
-        assert_eq!(found.len(), 1, "{id}");
+        assert_eq!(found.len(), 1);
         for (column, value) in [("created_at", created), ("updated_at", "NULL")] {
             let found = found[0].get(column).map(ToString::to_string);
-            assert_eq!(found.as_deref(), Some(value), "{id} {column}");
+            assert_eq!(found.as_deref(), Some(value));
         }
     };
     let rows = [
@@ -466,7 +462,7 @@ fn a_left_out_time_column_is_null() {
     ];
     for (form, _) in &rows {
         let sql = format!("INSERT INTO t {form}");
-        assert_eq!(table_lock(&runtime, &sql), None, "{sql}");
+        assert_eq!(table_lock(&runtime, &sql), None);
     }
     let with_values = "INSERT INTO t (id, note) VALUES ($1, $2)";
     for id in [6, 7] {
@@ -482,7 +478,7 @@ fn a_left_out_time_column_is_null() {
         check(runtime, 7, "NULL");
     };
     check_all(&runtime);
-    runtime.checkpoint().expect("save");
+    runtime.checkpoint().expect("");
     check_all(&runtime);
     drop(runtime);
     check_all(&open(&directory));

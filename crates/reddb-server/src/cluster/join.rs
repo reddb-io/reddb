@@ -171,9 +171,7 @@ mod tests {
         let mut seed = seed_with_pending_node_c();
         let req = JoinRequest::authenticated(cid(), ident("CN=node-c"), MemberKind::Data);
 
-        let grant = seed
-            .evaluate_join(req)
-            .expect("authorized join should succeed");
+        let grant = seed.evaluate_join(req).expect("");
         assert_eq!(grant.outcome, AdmissionOutcome::Admitted);
         assert!(seed.catalog().is_authorized(&ident("CN=node-c")));
         assert_eq!(grant.snapshot.cluster_id, cid());

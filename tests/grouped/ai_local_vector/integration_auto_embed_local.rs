@@ -13,7 +13,7 @@ use super::support::backend_lock;
 fn exec_err(rt: &RedDBRuntime, sql: &str) -> RedDBError {
     rt.execute_query(sql)
         .err()
-        .unwrap_or_else(|| panic!("query should fail: {sql}"))
+        .unwrap_or_else(|| panic!("{sql}"))
 }
 
 fn register_installed_local_model(rt: &RedDBRuntime, name: &str, dimensions: u32) {
@@ -24,7 +24,7 @@ fn register_installed_local_model(rt: &RedDBRuntime, name: &str, dimensions: u32
     rt.db()
         .store()
         .try_set_config_tree(&key, &reddb::json::Value::String(payload))
-        .expect("register model entry");
+        .expect("");
 }
 
 struct FixedBackend {
@@ -90,14 +90,10 @@ fn auto_embed_insert_with_local_provider_persists_backend_vectors() {
          WITH AUTO EMBED (body) USING local MODEL 'mini'",
     );
     let observed = calls.lock().unwrap().clone();
-    assert_eq!(observed.len(), 1, "expected one batched local call");
+    assert_eq!(observed.len(), 1);
     assert_eq!(observed[0], vec!["alpha".to_string()]);
     let result = exec(&rt, "VECTOR SEARCH docs SIMILAR TO [1.0, 0.0] LIMIT 5");
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "auto-embedded vector should be searchable"
-    );
+    assert_eq!(result.result.records.len(), 1);
 
     clear_local_embedding_backend_for_tests();
 }
@@ -118,19 +114,10 @@ fn auto_embed_insert_with_local_provider_fails_before_writing_when_model_missing
          WITH AUTO EMBED (body) USING local MODEL 'nope'",
     );
     let message = format!("{err:?}");
-    assert!(
-        matches!(err, RedDBError::NotFound(_)),
-        "expected NotFound, got: {message}"
-    );
-    assert!(
-        message.contains("nope") && message.contains("not registered"),
-        "error should name missing model and mention registration: {message}"
-    );
+    assert!(matches!(err, RedDBError::NotFound(_)));
+    assert!(message.contains("nope") && message.contains("not registered"));
     let select_err = exec_err(&rt, "SELECT * FROM docs");
-    assert!(
-        matches!(select_err, RedDBError::NotFound(_)),
-        "no rows must be written when local pre-flight fails: {select_err:?}"
-    );
+    assert!(matches!(select_err, RedDBError::NotFound(_)));
 
     clear_local_embedding_backend_for_tests();
 }
@@ -152,14 +139,8 @@ fn auto_embed_insert_with_local_provider_fails_on_backend_dimension_mismatch() {
          WITH AUTO EMBED (body) USING local MODEL 'narrow'",
     );
     let message = format!("{err:?}");
-    assert!(
-        matches!(err, RedDBError::Query(_)),
-        "expected Query error, got: {message}"
-    );
-    assert!(
-        message.contains("registered with dimensions=2"),
-        "error should call out the dimension contract: {message}"
-    );
+    assert!(matches!(err, RedDBError::Query(_)));
+    assert!(message.contains("registered with dimensions=2"));
 
     clear_local_embedding_backend_for_tests();
 }
@@ -179,19 +160,10 @@ fn auto_embed_insert_with_local_provider_requires_model_clause() {
          WITH AUTO EMBED (body) USING local",
     );
     let message = format!("{err:?}");
-    assert!(
-        matches!(err, RedDBError::Query(_)),
-        "expected Query error, got: {message}"
-    );
-    assert!(
-        message.contains("MODEL") && message.contains("local"),
-        "error should explain the local provider needs MODEL '<name>': {message}"
-    );
+    assert!(matches!(err, RedDBError::Query(_)));
+    assert!(message.contains("MODEL") && message.contains("local"));
     let select_err = exec_err(&rt, "SELECT * FROM docs");
-    assert!(
-        matches!(select_err, RedDBError::NotFound(_)),
-        "no rows must be written when MODEL clause is missing: {select_err:?}"
-    );
+    assert!(matches!(select_err, RedDBError::NotFound(_)));
 
     clear_local_embedding_backend_for_tests();
 }
@@ -210,20 +182,15 @@ fn auto_embed_over_cdc_attaches_after_commit_and_excludes_pending() {
     exec(&rt, "INSERT INTO docs (id, body) VALUES (1, 'alpha')");
     assert_eq!(
         search_hits(&rt, "VECTOR SEARCH docs SIMILAR TO [1.0, 0.0] LIMIT 5"),
-        0,
-        "row must be excluded from vector search while enrichment is pending"
+        0
     );
 
     let mut consumer = CdcEnrichmentConsumer::with_defaults();
-    let stats = consumer.tick(&rt, 0).expect("enrichment tick");
-    assert!(stats.ingested >= 1, "insert event should be ingested");
-    assert_eq!(stats.attached, 1, "one vector should be attached");
+    let stats = consumer.tick(&rt, 0).expect("");
+    assert!(stats.ingested >= 1);
+    assert_eq!(stats.attached, 1);
     let result = exec(&rt, "VECTOR SEARCH docs SIMILAR TO [1.0, 0.0] LIMIT 5");
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "row must be included in vector search once enrichment attaches"
-    );
+    assert_eq!(result.result.records.len(), 1);
 
     clear_local_embedding_backend_for_tests();
 }
@@ -242,22 +209,16 @@ fn auto_embed_over_cdc_revectorizes_on_update() {
     create_docs_with_embed_policy(&rt);
     exec(&rt, "INSERT INTO docs (id, body) VALUES (1, 'alpha')");
     let mut consumer = CdcEnrichmentConsumer::with_defaults();
-    consumer.tick(&rt, 0).expect("initial enrichment tick");
+    consumer.tick(&rt, 0).expect("");
     let calls_after_insert = calls.lock().unwrap().len();
-    assert!(calls_after_insert >= 1, "insert should embed the row");
+    assert!(calls_after_insert >= 1);
     exec(&rt, "UPDATE docs SET body = 'beta' WHERE id = 1");
-    let stats = consumer.tick(&rt, 1).expect("update enrichment tick");
-    assert!(
-        stats.attached >= 1,
-        "update to an embedded field should re-vectorise: {stats:?}"
-    );
+    let stats = consumer.tick(&rt, 1).expect("");
+    assert!(stats.attached >= 1);
     let observed: Vec<Vec<String>> = calls.lock().unwrap().clone();
-    assert!(
-        observed
-            .iter()
-            .any(|inputs| inputs == &vec!["beta".to_string()]),
-        "the updated field text must be re-embedded: {observed:?}"
-    );
+    assert!(observed
+        .iter()
+        .any(|inputs| inputs == &vec!["beta".to_string()]));
 
     clear_local_embedding_backend_for_tests();
 }
@@ -280,52 +241,39 @@ fn auto_embed_over_cdc_retries_then_dead_letters_then_redrives() {
         base_backoff_ms: 10,
         poll_max: 1024,
     });
-    let s1 = consumer.tick(&rt, 0).expect("tick 1");
-    assert_eq!(s1.retried, 1, "first failure retries: {s1:?}");
-    assert_eq!(consumer.pending_len(), 1, "row stays pending after retry");
-    assert!(consumer.dead_letters().is_empty());
-    let s_early = consumer.tick(&rt, 5).expect("early tick");
-    assert_eq!(
-        s_early,
-        Default::default(),
-        "backoff must defer the retry: {s_early:?}"
-    );
+    let s1 = consumer.tick(&rt, 0).expect("");
+    assert_eq!(s1.retried, 1);
     assert_eq!(consumer.pending_len(), 1);
-    let s2 = consumer.tick(&rt, 10).expect("tick 2");
-    assert_eq!(s2.retried, 1, "second failure retries: {s2:?}");
-    let s3 = consumer.tick(&rt, 30).expect("tick 3");
-    assert_eq!(s3.dead_lettered, 1, "third failure dead-letters: {s3:?}");
-    assert_eq!(
-        consumer.pending_len(),
-        0,
-        "dead-lettered work leaves pending"
-    );
+    assert!(consumer.dead_letters().is_empty());
+    let s_early = consumer.tick(&rt, 5).expect("");
+    assert_eq!(s_early, Default::default());
+    assert_eq!(consumer.pending_len(), 1);
+    let s2 = consumer.tick(&rt, 10).expect("");
+    assert_eq!(s2.retried, 1);
+    let s3 = consumer.tick(&rt, 30).expect("");
+    assert_eq!(s3.dead_lettered, 1);
+    assert_eq!(consumer.pending_len(), 0);
     assert_eq!(consumer.dead_letters().len(), 1);
     assert_eq!(consumer.dead_letters()[0].collection, "docs");
     assert_eq!(consumer.dead_letters()[0].attempts, 3);
     assert_eq!(
         search_hits(&rt, "VECTOR SEARCH docs SIMILAR TO [1.0, 0.0] LIMIT 5"),
-        0,
-        "a dead-lettered row never enters vector search"
+        0
     );
     install_local_embedding_backend(Arc::new(FixedBackend {
         vector: vec![1.0, 0.0],
         calls: Arc::new(Mutex::new(Vec::new())),
     }));
     let redriven = consumer.redrive();
-    assert_eq!(redriven, 1, "re-drive returns the dead-letter to pending");
+    assert_eq!(redriven, 1);
     assert!(consumer.dead_letters().is_empty());
     assert_eq!(consumer.pending_len(), 1);
 
-    let s4 = consumer.tick(&rt, 40).expect("tick after redrive");
-    assert_eq!(
-        s4.attached, 1,
-        "healthy provider completes the work: {s4:?}"
-    );
+    let s4 = consumer.tick(&rt, 40).expect("");
+    assert_eq!(s4.attached, 1);
     assert_eq!(
         search_hits(&rt, "VECTOR SEARCH docs SIMILAR TO [1.0, 0.0] LIMIT 5"),
-        1,
-        "re-driven row is searchable once enriched"
+        1
     );
 
     clear_local_embedding_backend_for_tests();
@@ -353,7 +301,7 @@ fn auto_embed_uses_only_inserted_rows_and_skips_conflicts() {
     );
     exec(&rt, "INSERT INTO skipped_docs (id,body) VALUES (1,'skipped') WITH AUTO EMBED (body) USING local MODEL 'mini' ON CONFLICT DO NOTHING");
     assert_eq!(
-        *calls.lock().expect("calls"),
+        *calls.lock().expect(""),
         vec![vec!["alpha".to_string(), "beta".to_string()]]
     );
     let result = exec(&rt, "VECTOR SEARCH docs SIMILAR TO [1.0,0.0] LIMIT 5");

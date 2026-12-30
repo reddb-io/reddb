@@ -257,20 +257,20 @@ mod tests {
         }));
         for (user, tenant, role) in [ANN, VIC, CHIEF, PLAIN, ROOT] {
             auth.create_user_in_tenant(tenant, user, "pw", role)
-                .expect("user");
+                .expect("");
             if !policies {
                 continue;
             }
             let policy = format!(
                 r#"{{"id":"p_{user}","version":1,"statements":[{{"effect":"allow","actions":["*"],"resources":["*"]}}]}}"#
             );
-            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-                .expect("install policy");
+            auth.put_policy(Policy::from_json_str(&policy).expect(""))
+                .expect("");
             auth.attach_policy(
                 PrincipalRef::User(UserId::from_parts(tenant, user)),
                 &format!("p_{user}"),
             )
-            .expect("attach policy");
+            .expect("");
         }
         runtime.set_auth_store(auth);
     }
@@ -306,9 +306,9 @@ mod tests {
             "probabilistic.sketch.6869",
             "probabilistic.filter.6869",
         ] {
-            assert!(is_engine_state(key), "{key}");
-            assert!(check_engine_config_write(key).is_err(), "{key}");
-            assert!(names_engine_objects(key, None), "{key}");
+            assert!(is_engine_state(key));
+            assert!(check_engine_config_write(key).is_err());
+            assert!(names_engine_objects(key, None));
         }
         for key in [
             "rls",
@@ -331,32 +331,25 @@ mod tests {
             "routing.http.advertise_addr",
             "ai.models.mini",
         ] {
-            assert!(!is_engine_state(key), "{key}");
-            assert!(check_engine_config_write(key).is_ok(), "{key}");
-            assert!(
-                !names_engine_objects(key, Some(&Value::Integer(3))),
-                "{key}"
-            );
+            assert!(!is_engine_state(key));
+            assert!(check_engine_config_write(key).is_ok());
+            assert!(!names_engine_objects(key, Some(&Value::Integer(3))));
         }
         for key in NODE_STATE {
-            assert!(check_engine_config_write(key).is_err(), "{key}");
-            assert!(!names_engine_objects(key, None), "{key}");
+            assert!(check_engine_config_write(key).is_err());
+            assert!(!names_engine_objects(key, None));
         }
         for setting in super::super::config_matrix::MATRIX {
-            assert!(!NODE_STATE.contains(&setting.key), "{}", setting.key);
-            assert!(
-                !names_engine_objects(setting.key, None),
-                "{} is a documented setting",
-                setting.key
-            );
+            assert!(!NODE_STATE.contains(&setting.key));
+            assert!(!names_engine_objects(setting.key, None));
         }
         for (key, value) in [
             ("rest.resources", Value::text("{}")),
             ("ec.t.balance.mode", Value::text("sync")),
             ("schema.s", Value::Boolean(true)),
         ] {
-            assert!(!is_engine_state(key), "{key}");
-            assert!(names_engine_objects(key, Some(&value)), "{key}");
+            assert!(!is_engine_state(key));
+            assert!(names_engine_objects(key, Some(&value)));
         }
     }
 
@@ -399,7 +392,7 @@ mod tests {
         #[cfg(not(target_family = "wasm"))]
         {
             let server = crate::server::RedDBServer::new(runtime.clone());
-            let (parent, field) = key.rsplit_once('.').expect("dotted key");
+            let (parent, field) = key.rsplit_once('.').expect("");
             for (path, body) in [
                 (key, r#"{"value":null}"#.to_string()),
                 (key, r#"{"value":9000000}"#.to_string()),
@@ -426,22 +419,18 @@ mod tests {
     fn assert_refused(runtime: &RedDBRuntime, user: User, key: &str) {
         for (attempt, outcome) in write_attempts(runtime, user, key).into_iter().enumerate() {
             let error = outcome.expect_err(key);
-            assert!(
-                error.contains("engine state"),
-                "{} {key} attempt {attempt}: {error}",
-                user.0
-            );
+            assert!(error.contains("engine state"));
         }
     }
 
     #[test]
     fn config_writes_leave_row_security_and_tenancy_alone() {
         for policies in [true, false] {
-            let dir = tempfile::tempdir().expect("directory");
+            let dir = tempfile::tempdir().expect("");
             let path = dir.path().join("own_state.rdb");
             let open = || {
-                let runtime = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path))
-                    .expect("open");
+                let runtime =
+                    RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).expect("");
                 install_auth(&runtime, policies);
                 runtime
             };
@@ -460,15 +449,9 @@ mod tests {
                     return;
                 }
                 let notes = ok(runtime, PLAIN, "SELECT * FROM own_notes");
-                assert!(
-                    notes.contains("MARKMINE") && !notes.contains("MARKSECRET"),
-                    "{when}: {notes}"
-                );
+                assert!(notes.contains("MARKMINE") && !notes.contains("MARKSECRET"));
                 let bills = ok(runtime, ANN, "SELECT * FROM own_bills");
-                assert!(
-                    bills.contains("MARKACME") && !bills.contains("MARKVICTIM"),
-                    "{when}: {bills}"
-                );
+                assert!(bills.contains("MARKACME") && !bills.contains("MARKVICTIM"));
             };
             if policies {
                 ok(
@@ -498,9 +481,9 @@ mod tests {
                     assert_refused(&runtime, user, key);
                 }
             }
-            assert_eq!(stored(&runtime), before, "nothing was written");
+            assert_eq!(stored(&runtime), before);
 
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
             drop(runtime);
             let runtime = open();
             check(&runtime, "after a restart");
@@ -511,18 +494,18 @@ mod tests {
             );
             if policies {
                 let notes = ok(&runtime, PLAIN, "SELECT * FROM own_notes");
-                assert!(notes.contains("MARKSECRET"), "{notes}");
+                assert!(notes.contains("MARKSECRET"));
             }
         }
     }
 
     #[test]
     fn bootstrap_replication_and_archive_state_stay_with_the_engine() {
-        let dir = tempfile::tempdir().expect("directory");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("own_node.rdb");
         let open = || {
             let runtime =
-                RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).expect("open");
+                RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).expect("");
             install_auth(&runtime, true);
             runtime
         };
@@ -558,12 +541,10 @@ mod tests {
                 crate::json!(crate::utils::hex::to_hex(hll.as_bytes())),
             ),
         ] {
-            store
-                .try_set_config_tree(key, &value)
-                .expect("engine write");
+            store.try_set_config_tree(key, &value).expect("");
         }
         drop(store);
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         drop(runtime);
 
         let runtime = open();
@@ -592,16 +573,16 @@ mod tests {
                 assert_refused(&runtime, user, key);
             }
         }
-        assert_eq!(stored(&runtime), before, "nothing was written");
+        assert_eq!(stored(&runtime), before);
         for (key, value) in [("replication.replica_id", "r-1"), ("timeline.id", "blue")] {
             ok(&runtime, ROOT, &format!("SET CONFIG {key} = '{value}'"));
             assert_eq!(runtime.config_string(key, ""), value);
         }
         runtime
             .mark_replica_rejoin_rewind_confirmed(2, 6)
-            .expect("engine write");
+            .expect("");
         assert_eq!(runtime.config_u64("replication.last_applied_lsn", 0), 6);
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         drop(runtime);
 
         let runtime = open();
@@ -616,7 +597,7 @@ mod tests {
         assert!(ok(&runtime, ROOT, "HLL COUNT own_old").contains('3'));
         for user in [ANN, CHIEF, PLAIN] {
             let seen = ok(&runtime, user, "SHOW CONFIG");
-            assert!(!seen.contains("system.bootstrap"), "{}: {seen}", user.0);
+            assert!(!seen.contains("system.bootstrap"));
         }
         assert!(ok(&runtime, ROOT, "SHOW CONFIG").contains("system.bootstrap.completed"));
     }
@@ -625,7 +606,7 @@ mod tests {
     fn managed_settings_stay_managed_after_a_restart() {
         use crate::cli::bootstrap_manifest::{apply_manifest_file, rehydrate_manifest_registry};
         const LIST: &str = "system.bootstrap.manifest.registry_entries";
-        let dir = tempfile::tempdir().expect("directory");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("own_managed.rdb");
         let manifest = dir.path().join("manifest.json");
         std::fs::write(
@@ -647,48 +628,46 @@ mod tests {
                 }]
             }"#,
         )
-        .expect("manifest");
+        .expect("");
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
             ..AuthConfig::default()
         }));
-        let open =
-            || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).expect("open");
+        let open = || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).expect("");
         let runtime = open();
-        apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &manifest)
-            .expect("bootstrap");
-        auth.create_user("plain", "pw", Role::Write).expect("user");
+        apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &manifest).expect("");
+        auth.create_user("plain", "pw", Role::Write).expect("");
         auth.attach_policy(PrincipalRef::User(UserId::platform("plain")), "config")
-            .expect("attach");
+            .expect("");
         runtime.set_auth_store(Arc::clone(&auth));
         let list = runtime.db().store().get_config(LIST);
         assert!(list.is_some());
         let assert_managed = |runtime: &RedDBRuntime| {
             ok(runtime, PLAIN, "SET CONFIG app.limit = 1");
             let error = run(runtime, PLAIN, "SET CONFIG guard.limit = 1").expect_err("managed");
-            assert!(error.contains("managed config"), "{error}");
+            assert!(error.contains("managed config"));
         };
         assert_managed(&runtime);
         for user in [PLAIN, ROOT] {
             assert_refused(&runtime, user, LIST);
             let error = run(&runtime, user, &format!("SET CONFIG {LIST} = '[]'"))
                 .expect_err("the list is engine state");
-            assert!(error.contains("engine state"), "{error}");
+            assert!(error.contains("engine state"));
         }
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         drop(runtime);
 
         let runtime = open();
         assert_eq!(runtime.db().store().get_config(LIST), list);
-        rehydrate_manifest_registry(&runtime, &runtime.config_registry()).expect("restore");
+        rehydrate_manifest_registry(&runtime, &runtime.config_registry()).expect("");
         runtime.set_auth_store(auth);
         assert_managed(&runtime);
     }
 
     #[test]
     fn a_guessed_schema_name_is_not_confirmed() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         install_auth(&runtime, true);
         for statement in [
             "CREATE SCHEMA zzhid_schema",
@@ -723,20 +702,20 @@ mod tests {
             for user in [ANN, CHIEF, PLAIN] {
                 let missing = read(user, form, "zzhid_nothing");
                 for name in ["zzhid_schema", "ZZHID_SCHEMA", "zzhid_gone"] {
-                    assert_eq!(read(user, form, name), missing, "{} {form} {name}", user.0);
+                    assert_eq!(read(user, form, name), missing);
                 }
-                assert_ne!(read(user, form, "version"), missing, "{} {form}", user.0);
+                assert_ne!(read(user, form, "version"), missing);
                 let owner = read(user, form, "owner");
-                assert!(owner.contains("MARKOWNER"), "{} {form}: {owner}", user.0);
+                assert!(owner.contains("MARKOWNER"));
             }
             let missing = read(ROOT, form, "zzhid_nothing");
-            assert_ne!(read(ROOT, form, "zzhid_schema"), missing, "{form}");
+            assert_ne!(read(ROOT, form, "zzhid_schema"), missing);
         }
     }
 
     #[test]
     fn only_the_schema_statements_change_schema_names() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         install_auth(&runtime, true);
         ok(&runtime, ROOT, "CREATE SCHEMA sales");
         for user in [ANN, CHIEF, PLAIN, ROOT] {
@@ -744,11 +723,11 @@ mod tests {
                 assert_refused(&runtime, user, key);
             }
             for sql in ["RESET CONFIG schema.sales", "SET CONFIG schema.free = true"] {
-                assert!(run(&runtime, user, sql).is_err(), "{}: {sql}", user.0);
+                assert!(run(&runtime, user, sql).is_err());
             }
         }
         let error = run(&runtime, ROOT, "CREATE SCHEMA sales").expect_err("it exists");
-        assert!(error.contains("already exists"), "{error}");
+        assert!(error.contains("already exists"));
         for _ in 0..2 {
             ok(&runtime, ROOT, "CREATE SCHEMA free");
             ok(&runtime, ROOT, "DROP SCHEMA free");
@@ -759,12 +738,12 @@ mod tests {
 
     #[test]
     fn only_a_platform_administrator_publishes_collections() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         install_auth(&runtime, true);
         for user in [ANN, CHIEF, PLAIN] {
             let error =
                 run(&runtime, user, "SET CONFIG rest.resources = '{}'").expect_err("refused");
-            assert!(error.contains("platform administrator"), "{error}");
+            assert!(error.contains("platform administrator"));
         }
         ok(&runtime, ROOT, "SET CONFIG rest.resources = '{}'");
         ok(&runtime, PLAIN, "SET CONFIG app.flag = true");
@@ -772,7 +751,7 @@ mod tests {
 
     #[test]
     fn a_tenant_writes_no_setting_of_the_server() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         install_auth(&runtime, true);
         let matrix = crate::runtime::config_matrix::MATRIX;
         let mut keys: Vec<String> = matrix.iter().map(|entry| entry.key.to_string()).collect();
@@ -780,7 +759,7 @@ mod tests {
             .db()
             .store()
             .get_collection("red.config")
-            .expect("settings")
+            .expect("")
             .try_for_each_entity(usize::MAX, |entity| {
                 if let Some(Value::Text(key)) =
                     entity.data.as_row().and_then(|row| row.get_field("key"))
@@ -789,7 +768,7 @@ mod tests {
                 }
                 true
             })
-            .expect("read the settings");
+            .expect("");
         let named = [
             "disk_space.critical_pct",
             "ec.orders.fields",
@@ -805,9 +784,9 @@ mod tests {
             "stream.executor.max_materialized_rows",
         ];
         keys.extend(named.map(str::to_string));
-        assert!(keys.len() > matrix.len() + 20, "{keys:?}");
+        assert!(keys.len() > matrix.len() + 20);
         for key in &keys {
-            assert!(is_server_setting(key), "{key}");
+            assert!(is_server_setting(key));
         }
         for key in matrix.iter().map(|entry| entry.key).chain(named) {
             let before = runtime.db().store().get_config(key);
@@ -819,16 +798,16 @@ mod tests {
                         format!("PUT CONFIG red.config {key} = 7"),
                         format!("DELETE CONFIG red.config {key}"),
                     ] {
-                        assert!(run(&runtime, user, &sql).is_err(), "{}: {sql}", user.0);
+                        assert!(run(&runtime, user, &sql).is_err());
                     }
                 }
             }
-            assert_eq!(runtime.db().store().get_config(key), before, "{key}");
+            assert_eq!(runtime.db().store().get_config(key), before);
         }
         for user in [ANN, CHIEF] {
             let error = run(&runtime, user, "SET CONFIG control_events.retention = '1h'")
                 .expect_err("a setting of the server");
-            assert!(error.contains("applies to every tenant"), "{error}");
+            assert!(error.contains("applies to every tenant"));
             ok(&runtime, user, "SET CONFIG app.retention = '1h'");
         }
         for user in [PLAIN, ROOT] {
@@ -839,30 +818,26 @@ mod tests {
     #[test]
     fn search_leaves_out_system_collections_for_a_tenant_administrator() {
         for policies in [false, true] {
-            let runtime = RedDBRuntime::in_memory().expect("runtime");
+            let runtime = RedDBRuntime::in_memory().expect("");
             install_auth(&runtime, policies);
             ok(&runtime, ROOT, "CREATE TABLE things (id INTEGER)");
             let system = |user: User| {
                 let scope = act(user, || runtime.ai_scope());
-                let visible = scope.visible_collections.expect("scope");
-                assert!(
-                    visible.contains("things"),
-                    "{policies} {}: {visible:?}",
-                    user.0
-                );
+                let visible = scope.visible_collections.expect("");
+                assert!(visible.contains("things"));
                 visible
                     .iter()
                     .filter(|name| name.starts_with("red."))
                     .count()
             };
-            assert!(system(ROOT) > 0, "{policies}: the control sees them");
-            assert_eq!(system(CHIEF), 0, "{policies}");
+            assert!(system(ROOT) > 0);
+            assert_eq!(system(CHIEF), 0);
         }
     }
 
     #[test]
     fn config_readers_do_not_describe_collections() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         install_auth(&runtime, true);
         for statement in [
             "CREATE TABLE zzhid_tab (id INTEGER PRIMARY KEY, score INTEGER)",
@@ -897,10 +872,10 @@ mod tests {
                 .db()
                 .store()
                 .try_set_config_tree(key, &crate::json!("x"))
-                .expect("state");
+                .expect("");
         }
         let keys: Vec<String> = {
-            let listing = act(ROOT, || runtime.execute_query("SHOW CONFIG")).expect("listing");
+            let listing = act(ROOT, || runtime.execute_query("SHOW CONFIG")).expect("");
             listing
                 .result
                 .records
@@ -932,10 +907,7 @@ mod tests {
             "tenant_tables.",
             "vault.",
         ] {
-            assert!(
-                keys.iter().any(|key| key.starts_with(family)),
-                "the fixture stores no {family}: {keys:?}"
-            );
+            assert!(keys.iter().any(|key| key.starts_with(family)));
         }
 
         let list = ConfigCommand::List {
@@ -956,7 +928,7 @@ mod tests {
                         runtime.execute_config_command("LIST CONFIG", &list)
                     })
                     .map(|result| text(&result))
-                    .expect("list"),
+                    .expect(""),
                 ),
             ];
             #[cfg(not(target_family = "wasm"))]
@@ -968,13 +940,13 @@ mod tests {
             seen
         };
         for (surface, seen) in read(ROOT) {
-            assert!(seen.contains("zzhid_tab"), "{surface}: {seen}");
+            assert!(seen.contains("zzhid_tab"));
         }
         for user in [ANN, CHIEF, PLAIN] {
             for (surface, seen) in read(user) {
-                assert!(seen.contains("MARKSETTING"), "{surface}: {seen}");
+                assert!(seen.contains("MARKSETTING"));
                 for mark in ["zzhid", "9200001", "9200002", "9300001", "9400001"] {
-                    assert!(!seen.contains(mark), "{} {surface}: {mark}", user.0);
+                    assert!(!seen.contains(mark));
                 }
             }
             for key in &keys {
@@ -983,25 +955,12 @@ mod tests {
                     key: key.clone(),
                 };
                 let found = act(user, || runtime.execute_config_command("GET CONFIG", &get));
-                assert!(
-                    found.map_or(true, |found| found.result.records.is_empty()),
-                    "{} GET CONFIG {key}",
-                    user.0
-                );
+                assert!(found.map_or(true, |found| found.result.records.is_empty()));
                 #[cfg(not(target_family = "wasm"))]
-                assert_eq!(
-                    act(user, || server.handle_config_get_key(key)).status,
-                    404,
-                    "{} GET /config/{key}",
-                    user.0
-                );
-                assert!(
-                    !act(user, || {
-                        crate::runtime::execution_context::config_read_permitted(key)
-                    }),
-                    "{} CONFIG('{key}')",
-                    user.0
-                );
+                assert_eq!(act(user, || server.handle_config_get_key(key)).status, 404);
+                assert!(!act(user, || {
+                    crate::runtime::execution_context::config_read_permitted(key)
+                }));
             }
         }
     }

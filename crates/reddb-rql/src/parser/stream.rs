@@ -1170,10 +1170,10 @@ mod tests {
              MAX_EVENTS 100000 MAX_BYTES 2 GB CLEANUP COMPACT_DELETE \
              DEDUP_WINDOW 5 m DESCRIPTION 'billing stream'",
         )
-        .expect("parse create stream")
+        .expect("")
         .query;
         let QueryExpr::CreateStream(cs) = q else {
-            panic!("expected CreateStream, got {q:?}");
+            panic!("{q:?}");
         };
         assert!(cs.if_not_exists);
         assert_eq!(cs.name, "order_events");
@@ -1187,25 +1187,23 @@ mod tests {
 
         let alt =
             parse("ALTER STREAM order_events SET PARTITIONS 16, CLEANUP COMPACT UNSET MAX_EVENTS")
-                .expect("parse alter stream")
+                .expect("")
                 .query;
         let QueryExpr::AlterStream(a) = alt else {
-            panic!("expected AlterStream, got {alt:?}");
+            panic!("{alt:?}");
         };
         assert_eq!(a.name, "order_events");
         assert_eq!(a.partitions, Some(16));
         assert_eq!(a.cleanup_policy, Some(StreamCleanupPolicy::Compact));
         assert_eq!(a.max_events, Some(None));
 
-        let drop = parse("DROP STREAM IF EXISTS order_events")
-            .expect("parse drop stream")
-            .query;
+        let drop = parse("DROP STREAM IF EXISTS order_events").expect("").query;
         assert!(matches!(
             drop,
             QueryExpr::DropStream(d) if d.name == "order_events" && d.if_exists
         ));
 
-        let show = parse("SHOW STREAMS").expect("parse show streams").query;
+        let show = parse("SHOW STREAMS").expect("").query;
         assert!(matches!(show, QueryExpr::Table(t) if t.table == "red.streams"));
     }
 
@@ -1215,7 +1213,7 @@ mod tests {
             "STREAM APPEND order_events KEY 'ord-42' HEADERS '{\"trace\":\"t1\"}' \
              DEDUP 'req-9' TIMESTAMP 1700000000000 '{\"status\":\"paid\"}'",
         )
-        .expect("parse append")
+        .expect("")
         .query;
         let QueryExpr::StreamCommand(StreamCommand::Append {
             stream,
@@ -1226,7 +1224,7 @@ mod tests {
             ..
         }) = append
         else {
-            panic!("expected Append");
+            panic!();
         };
         assert_eq!(stream, "order_events");
         assert_eq!(key.as_deref(), Some("ord-42"));
@@ -1236,10 +1234,10 @@ mod tests {
 
         let batch =
             parse("STREAM APPEND BATCH order_events (KEY 'k1' 'p1', KEY 'k2' DEDUP 'd2' 'p2')")
-                .expect("parse append batch")
+                .expect("")
                 .query;
         let QueryExpr::StreamCommand(StreamCommand::AppendBatch { stream, entries }) = batch else {
-            panic!("expected AppendBatch");
+            panic!();
         };
         assert_eq!(stream, "order_events");
         assert_eq!(entries.len(), 2);
@@ -1250,7 +1248,7 @@ mod tests {
             "STREAM READ order_events GROUP billing CONSUMER worker_1 \
              PARTITION 2 FROM 10 LIMIT 50 MAX_BYTES 1 MB WAIT 5 s AUTO_COMMIT",
         )
-        .expect("parse read")
+        .expect("")
         .query;
         let QueryExpr::StreamCommand(StreamCommand::Read {
             stream,
@@ -1264,7 +1262,7 @@ mod tests {
             auto_commit,
         }) = read
         else {
-            panic!("expected Read");
+            panic!();
         };
         assert_eq!(stream, "order_events");
         assert_eq!(partition, Some(2));
@@ -1277,7 +1275,7 @@ mod tests {
         assert!(auto_commit);
 
         let commit = parse("STREAM COMMIT OFFSET order_events GROUP billing PARTITION 2 OFFSET 42")
-            .expect("parse commit")
+            .expect("")
             .query;
         assert!(matches!(
             commit,
@@ -1290,7 +1288,7 @@ mod tests {
         ));
 
         let save = parse("STREAM SAVE OFFSET order_events billing 42")
-            .expect("parse save alias")
+            .expect("")
             .query;
         assert!(matches!(
             save,
@@ -1303,7 +1301,7 @@ mod tests {
         ));
 
         let get = parse("STREAM GET OFFSET order_events GROUP billing PARTITION 2")
-            .expect("parse get offset")
+            .expect("")
             .query;
         assert!(matches!(
             get,
@@ -1315,7 +1313,7 @@ mod tests {
         ));
 
         let seek = parse("STREAM SEEK order_events GROUP billing TO TIMESTAMP 1700000000000")
-            .expect("parse seek")
+            .expect("")
             .query;
         assert!(matches!(
             seek,
@@ -1326,7 +1324,7 @@ mod tests {
         ));
 
         let grp = parse("STREAM GROUP CREATE order_events analytics FROM LATEST")
-            .expect("parse group create")
+            .expect("")
             .query;
         assert!(matches!(
             grp,
@@ -1337,7 +1335,7 @@ mod tests {
         ));
 
         let trim = parse("STREAM TRIM order_events PARTITION 0 COMPACT")
-            .expect("parse trim compact")
+            .expect("")
             .query;
         assert!(matches!(
             trim,
@@ -1348,7 +1346,7 @@ mod tests {
             })
         ));
 
-        let len = parse("STREAM LEN order_events").expect("parse len").query;
+        let len = parse("STREAM LEN order_events").expect("").query;
         assert!(matches!(
             len,
             QueryExpr::StreamCommand(StreamCommand::Len {
@@ -1372,7 +1370,7 @@ mod tests {
     #[test]
     fn parses_universal_stream_payload_types() {
         let vec_q = parse("STREAM APPEND emb_stream KEY 'doc-1' VECTOR(0.1, -0.5, 2)")
-            .expect("parse vector payload")
+            .expect("")
             .query;
         assert!(matches!(
             vec_q,
@@ -1383,7 +1381,7 @@ mod tests {
         ));
 
         let vec_bracket = parse("STREAM APPEND emb_stream VECTOR([1.0, 2.5])")
-            .expect("parse bracketed vector payload")
+            .expect("")
             .query;
         assert!(matches!(
             vec_bracket,
@@ -1394,7 +1392,7 @@ mod tests {
         ));
 
         let hex_q = parse("STREAM APPEND bin_stream X'DEADBEEF'")
-            .expect("parse X hex blob")
+            .expect("")
             .query;
         assert!(matches!(
             hex_q,
@@ -1405,7 +1403,7 @@ mod tests {
         ));
 
         let blob_q = parse("STREAM APPEND bin_stream BLOB('0x010203')")
-            .expect("parse BLOB()")
+            .expect("")
             .query;
         assert!(matches!(
             blob_q,
@@ -1416,7 +1414,7 @@ mod tests {
         ));
 
         let json_q = parse("STREAM APPEND row_stream {order_id: 7, active: true}")
-            .expect("parse JSON object payload")
+            .expect("")
             .query;
         assert!(matches!(
             json_q,

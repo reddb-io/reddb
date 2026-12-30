@@ -125,7 +125,7 @@ mod tests {
     #[test]
     fn recognises_constant_polygon_call() {
         let call = geo_within("loc", polygon(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0]));
-        let predicate = geo_within_call(&call).expect("constant polygon is recognised");
+        let predicate = geo_within_call(&call).expect("");
         assert_eq!(predicate.column, "loc");
         assert_eq!(predicate.vertices, [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]);
     }

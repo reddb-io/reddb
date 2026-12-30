@@ -1459,15 +1459,9 @@ mod tests {
         let m = SnapshotManager::new();
         let insert = m.allocate_committed_xid();
         let quiet = m.fresh_read_snapshot();
-        assert!(
-            !quiet.in_progress.is_empty(),
-            "unissued slots stay hidden from the snapshot"
-        );
+        assert!(!quiet.in_progress.is_empty());
         assert!(!quiet.in_progress.contains(&insert));
-        assert!(
-            !m.snapshot_hides_writers(&quiet),
-            "slots that wrote nothing must not look like in-flight writers"
-        );
+        assert!(!m.snapshot_hides_writers(&quiet));
         let later = m.allocate_committed_xid();
         assert!(quiet.in_progress.contains(&later));
         assert!(m.snapshot_hides_writers(&quiet));
@@ -1566,7 +1560,7 @@ mod tests {
             })
         };
         assert!(m.await_real_writers_of("orders", std::time::Duration::from_secs(5)));
-        finisher.join().expect("finisher");
+        finisher.join().expect("");
         let transaction = m.begin();
         assert!(!m.await_real_writers_of("customers", short));
         m.commit(transaction);
@@ -1584,7 +1578,7 @@ mod tests {
         m.will_change(transaction, "orders");
         let number = m.peek_next_xid();
         m.will_change(transaction, "orders");
-        assert_eq!(m.peek_next_xid(), number, "one number per collection");
+        assert_eq!(m.peek_next_xid(), number);
         assert!(m.real_writer_of_began_after(&before, "orders"));
         assert!(!m.real_writer_of_began_after(&before, "customers"));
         let during = m.fresh_read_snapshot();
@@ -1616,9 +1610,9 @@ mod tests {
         let mut own = HashSet::from([me]);
         let others = |own: &HashSet<Xid>, name| m.others_changed(&snapshot, own, name);
         assert!(!others(&own, "orders"));
-        assert!(others(&own, "items"), "changed before and still open");
+        assert!(others(&own, "items"));
         m.commit(earlier);
-        assert!(others(&own, "items"), "hidden after its end, too");
+        assert!(others(&own, "items"));
         m.will_change(me, "orders");
         let savepoint = m.begin_transaction();
         own.insert(savepoint);
@@ -1784,7 +1778,7 @@ mod tests {
         assert_eq!(all(&before).map(|rows| rows.len()), Some(CLOSED_ROWS_MAX));
         let later = m.fresh_read_snapshot();
         update(&m, count);
-        assert_eq!(all(&before), None, "its oldest entry is gone");
+        assert_eq!(all(&before), None);
         let newest = ClosedVersion {
             id: EntityId::new(count),
             row: Some(EntityId::new(count + 1_000)),
@@ -1801,7 +1795,7 @@ mod tests {
             update(&quiet, row);
         }
         let list = quiet.closed.read()["orders"].read().entries.capacity();
-        assert!(list <= 2 * CLOSED_ROWS_FREE, "{list}");
+        assert!(list <= 2 * CLOSED_ROWS_FREE);
         assert!(quiet.closed.read().get("customers").is_none());
     }
 
@@ -1867,10 +1861,7 @@ mod tests {
             let later = m.begin_in("orders");
             m.commit(later);
         }
-        assert!(
-            m.snapshot_hides_real_writers_of(&during, "customers"),
-            "a writer whose scope left the history must count everywhere"
-        );
+        assert!(m.snapshot_hides_real_writers_of(&during, "customers"));
         m.commit(first);
     }
 
@@ -1897,10 +1888,7 @@ mod tests {
         for _ in 0..(AUTOCOMMIT_POOL_BATCH_HISTORY as u64 + 2) * AUTOCOMMIT_POOL_BATCH {
             m.allocate_committed_xid();
         }
-        assert!(
-            m.snapshot_hides_real_writers(&old),
-            "a reservation that left the history must err towards a writer"
-        );
+        assert!(m.snapshot_hides_real_writers(&old));
     }
 
     #[test]
@@ -1910,8 +1898,8 @@ mod tests {
         let mut last = 0u64;
         for _ in 0..50 {
             let x = m.allocate_committed_xid();
-            assert!(x > last, "xids must be strictly increasing: {x} > {last}");
-            assert!(seen.insert(x), "duplicate xid handed out: {x}");
+            assert!(x > last);
+            assert!(seen.insert(x));
             last = x;
         }
     }
@@ -1923,17 +1911,11 @@ mod tests {
         let deletion = manager.begin();
         manager.commit(deletion);
         let next_insert = manager.allocate_committed_xid();
-        assert!(
-            next_insert > deletion,
-            "a later insert cannot reuse an older reserved xid"
-        );
+        assert!(next_insert > deletion);
         let (snapshot, _retention) = manager.fresh_retained_snapshot();
         assert!(!snapshot.sees(old, deletion));
         assert!(snapshot.sees(next_insert, XID_NONE));
-        assert!(
-            manager.oldest_required_xid().expect("retained statement") > deletion,
-            "unused allocator slots cannot keep already visible deletes resident"
-        );
+        assert!(manager.oldest_required_xid().expect("") > deletion);
     }
 
     #[test]
@@ -2014,7 +1996,7 @@ mod tests {
         let transaction_snapshot = manager.snapshot(reader);
         let statement_snapshot = manager.fresh_read_snapshot();
         let future = manager.allocate_committed_xid();
-        assert!(future > reader, "begin retires the older reserved range");
+        assert!(future > reader);
         for snapshot in [transaction_snapshot, statement_snapshot] {
             assert!(snapshot.sees(old, XID_NONE));
             assert!(!snapshot.sees(future, XID_NONE));
@@ -2035,14 +2017,9 @@ mod tests {
         let (_current, _current_retention) = manager.fresh_retained_snapshot();
         assert!(snapshot.sees(old, deletion));
         assert!(!snapshot.sees(next_insert, XID_NONE));
-        assert!(manager.oldest_required_xid().expect("old reader retained") <= deletion);
+        assert!(manager.oldest_required_xid().expect("") <= deletion);
         drop(retention);
-        assert!(
-            manager
-                .oldest_required_xid()
-                .expect("current reader retained")
-                > deletion
-        );
+        assert!(manager.oldest_required_xid().expect("") > deletion);
     }
 
     #[test]
@@ -2085,10 +2062,7 @@ mod tests {
         let mgr = SnapshotManager::new();
         let s1 = mgr.fresh_read_snapshot_arc();
         let s2 = mgr.fresh_read_snapshot_arc();
-        assert!(
-            Arc::ptr_eq(&s1, &s2),
-            "idle readers must reuse the same Arc<Snapshot>"
-        );
+        assert!(Arc::ptr_eq(&s1, &s2));
         let c1 = mgr.allocate_committed_xid();
         let s3 = mgr.fresh_read_snapshot_arc();
         assert!(!Arc::ptr_eq(&s2, &s3));

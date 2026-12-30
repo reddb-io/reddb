@@ -19,7 +19,7 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 struct Capture;
 impl Write for Capture {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        LOG.lock().expect("checkpoint log").extend_from_slice(bytes);
+        LOG.lock().expect("").extend_from_slice(bytes);
         Ok(bytes.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -49,7 +49,7 @@ fn open(path: &std::path::Path) -> RedDBRuntime {
             .with_memory_budget(1024 * 1024 * 1024)
             .with_durability_mode(DurabilityMode::Strict),
     )
-    .expect("open")
+    .expect("")
 }
 
 fn run(runtime: &RedDBRuntime, connection: u64, sql: &str) {
@@ -68,7 +68,7 @@ fn notes(runtime: &RedDBRuntime, connection: u64, sql: &str) -> Vec<String> {
         .iter()
         .map(|record| match record.get("content") {
             Some(Value::Text(text)) => text.to_string(),
-            other => panic!("content: {other:?}"),
+            other => panic!("{other:?}"),
         })
         .collect();
     found.sort();
@@ -99,10 +99,10 @@ fn insert_samples(runtime: &RedDBRuntime, ids: std::ops::Range<u64>) {
 }
 
 fn whole_copies(runtime: &RedDBRuntime) -> Vec<String> {
-    LOG.lock().expect("checkpoint log").clear();
+    LOG.lock().expect("").clear();
     set_current_connection_id(1);
-    runtime.checkpoint().expect("checkpoint");
-    String::from_utf8_lossy(&LOG.lock().expect("checkpoint log"))
+    runtime.checkpoint().expect("");
+    String::from_utf8_lossy(&LOG.lock().expect(""))
         .lines()
         .filter(|line| line.contains("collection=c ") && line.contains("whole collection"))
         .map(str::to_owned)
@@ -110,15 +110,11 @@ fn whole_copies(runtime: &RedDBRuntime) -> Vec<String> {
 }
 
 fn close_and_scrub(runtime: RedDBRuntime, path: &std::path::Path) {
-    let report = runtime.graceful_shutdown(false).expect("shutdown");
-    assert!(report.final_checkpoint, "the last checkpoint did not run");
+    let report = runtime.graceful_shutdown(false).expect("");
+    assert!(report.final_checkpoint);
     drop(runtime);
-    let scrub = scrub_paged(path).expect("scrub");
-    assert!(
-        scrub.trees.findings.is_empty(),
-        "{:?}",
-        scrub.trees.findings
-    );
+    let scrub = scrub_paged(path).expect("");
+    assert!(scrub.trees.findings.is_empty());
     assert!(scrub.assets_verified);
 }
 
@@ -139,7 +135,7 @@ fn published_table(path: &std::path::Path) -> RedDBRuntime {
 #[test]
 fn one_row_of_an_open_transaction_does_not_copy_the_collection() {
     let _turn = captured();
-    let dir = tempfile::tempdir().expect("fixture directory");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("open.rdb");
     let runtime = published_table(&path);
     run(&runtime, 2, "BEGIN");
@@ -165,7 +161,7 @@ fn one_row_of_an_open_transaction_does_not_copy_the_collection() {
 #[test]
 fn a_store_closed_with_the_transaction_open_scrubs_clean() {
     let _turn = captured();
-    let dir = tempfile::tempdir().expect("fixture directory");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("left-open.rdb");
     let runtime = published_table(&path);
     let all = "SELECT content FROM c";
@@ -181,7 +177,7 @@ fn a_store_closed_with_the_transaction_open_scrubs_clean() {
 #[test]
 fn a_rolled_back_row_does_not_copy_the_collection() {
     let _turn = captured();
-    let dir = tempfile::tempdir().expect("fixture directory");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("rolled-back.rdb");
     let runtime = published_table(&path);
     let all = "SELECT content FROM c";
@@ -202,7 +198,7 @@ fn a_rolled_back_row_does_not_copy_the_collection() {
 #[test]
 fn one_row_replaced_by_an_open_transaction_does_not_copy_the_collection() {
     let _turn = captured();
-    let dir = tempfile::tempdir().expect("fixture directory");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("replaced.rdb");
     let runtime = published_table(&path);
     let all = "SELECT content FROM c";
@@ -229,25 +225,21 @@ fn one_row_replaced_by_an_open_transaction_does_not_copy_the_collection() {
 #[test]
 fn a_row_maintenance_could_not_remove_does_not_copy_the_collection() {
     let _turn = captured();
-    let dir = tempfile::tempdir().expect("fixture directory");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("walked.rdb");
     let runtime = published_table(&path);
     let all = "SELECT content FROM c";
     let committed = notes(&runtime, 1, all);
-    let manager = runtime
-        .db()
-        .store()
-        .get_collection("c")
-        .expect("collection");
+    let manager = runtime.db().store().get_collection("c").expect("");
     let mut ids = Vec::new();
     manager
         .try_for_each_entity(usize::MAX, |entity| {
             ids.push(entity.id);
             true
         })
-        .expect("row ids");
-    let on_disk = ids.into_iter().min().expect("a published row");
-    assert!(manager.get_with(on_disk, |_| ()).is_none(), "not on disk");
+        .expect("");
+    let on_disk = ids.into_iter().min().expect("");
+    assert!(manager.get_with(on_disk, |_| ()).is_none());
 
     let mut asked = false;
     manager
@@ -258,15 +250,15 @@ fn a_row_maintenance_could_not_remove_does_not_copy_the_collection() {
                     scope
                         .spawn(|| manager.delete_batch_between_walks(&[on_disk], wait))
                         .join()
-                        .expect("maintenance")
+                        .expect("")
                 });
-                assert!(removed.expect("removal").is_empty(), "nothing was walking");
+                assert!(removed.expect("").is_empty());
             }
             true
         })
-        .expect("walk");
+        .expect("");
     assert!(asked);
-    assert!(manager.get_with(on_disk, |_| ()).is_some(), "not loaded");
+    assert!(manager.get_with(on_disk, |_| ()).is_some());
     drop(manager);
 
     assert_eq!(whole_copies(&runtime), Vec::<String>::new());
@@ -278,7 +270,7 @@ fn a_row_maintenance_could_not_remove_does_not_copy_the_collection() {
 #[test]
 fn a_large_commit_does_not_copy_the_other_changed_tables() {
     let _turn = captured();
-    let dir = tempfile::tempdir().expect("fixture directory");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("beside.rdb");
     let runtime = published_table(&path);
     let mut noise = 7u64;
@@ -335,7 +327,7 @@ fn published_points(path: &std::path::Path) -> RedDBRuntime {
 #[test]
 fn proven_points_append_without_copying_the_collection() {
     let _turn = captured();
-    let dir = tempfile::tempdir().expect("fixture directory");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("appended.rdb");
     let runtime = published_points(&path);
     assert_eq!(whole_copies(&runtime), Vec::<String>::new());
@@ -353,16 +345,13 @@ fn proven_points_append_without_copying_the_collection() {
 #[test]
 fn deleting_a_published_point_stages_the_copy_before_publication() {
     let _turn = captured();
-    let dir = tempfile::tempdir().expect("fixture directory");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("removed.rdb");
     let runtime = published_points(&path);
     run(&runtime, 1, "ALTER TABLE c SET APPEND_ONLY = false");
     run(&runtime, 1, "DELETE FROM c WHERE value = 0.0");
     let copies = whole_copies(&runtime);
-    assert!(
-        copies.iter().any(|line| line.contains("copied ahead")),
-        "{copies:?}"
-    );
+    assert!(copies.iter().any(|line| line.contains("copied ahead")));
     close_and_scrub(runtime, &path);
     let result = open(&path)
         .exec("SELECT value FROM c ORDER BY timestamp")
@@ -374,23 +363,20 @@ fn deleting_a_published_point_stages_the_copy_before_publication() {
 #[test]
 fn committed_rows_without_a_proof_still_copy_the_collection() {
     let _turn = captured();
-    let dir = tempfile::tempdir().expect("fixture directory");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("unproven.rdb");
     let runtime = published_points(&path);
     {
         let store = runtime.db().store();
-        let manager = store.get_collection("c").expect("points");
-        let mut point = manager.query_all(|_| true).pop().expect("committed point");
+        let manager = store.get_collection("c").expect("");
+        let mut point = manager.query_all(|_| true).pop().expect("");
         point.id = store.next_entity_id();
         point.set_logical_id(point.id);
-        manager.insert(point).expect("point without a WAL proof");
+        manager.insert(point).expect("");
     }
     let copies = whole_copies(&runtime);
-    assert!(
-        copies
-            .iter()
-            .any(|line| line.contains("copied ahead") && line.contains("no retained WAL record")),
-        "an unproven committed row passed for a delta: {copies:?}"
-    );
+    assert!(copies
+        .iter()
+        .any(|line| line.contains("copied ahead") && line.contains("no retained WAL record")));
     close_and_scrub(runtime, &path);
 }

@@ -5,16 +5,16 @@ use reddb_client::types::ValueOut;
 
 #[test]
 fn selected_columns_exclude_implicit_envelope_fields() {
-    let client = EmbeddedClient::in_memory().expect("open embedded fixture");
+    let client = EmbeddedClient::in_memory().expect("");
     client
         .query("CREATE TABLE projection (id INT, payload TEXT)")
-        .expect("create");
+        .expect("");
     client
         .query("INSERT INTO projection (id, payload) VALUES (1, 'kept')")
-        .expect("insert");
+        .expect("");
     let result = client
         .query("SELECT payload, id FROM projection")
-        .expect("select");
+        .expect("");
     assert_eq!(result.columns, ["payload", "id"]);
     assert_eq!(
         result.rows,
@@ -23,14 +23,12 @@ fn selected_columns_exclude_implicit_envelope_fields() {
             ("id".to_owned(), ValueOut::Integer(1)),
         ]]
     );
-    let metadata = client
-        .query("SELECT rid FROM projection")
-        .expect("explicit metadata");
+    let metadata = client.query("SELECT rid FROM projection").expect("");
     assert_eq!(metadata.rows[0].len(), 1);
     assert_ne!(metadata.rows[0][0].1, ValueOut::Null);
     let aggregate = client
         .query("SELECT COUNT(*) AS total FROM projection")
-        .expect("aggregate");
+        .expect("");
     assert_eq!(
         aggregate.rows,
         [vec![("total".to_owned(), ValueOut::Integer(1))]]
@@ -39,19 +37,19 @@ fn selected_columns_exclude_implicit_envelope_fields() {
 
 #[test]
 fn selected_column_added_after_insert_is_explicit_null() {
-    let client = EmbeddedClient::in_memory().expect("open embedded fixture");
+    let client = EmbeddedClient::in_memory().expect("");
     client
         .query("CREATE TABLE old_sessions (id INT)")
-        .expect("create");
+        .expect("");
     client
         .query("INSERT INTO old_sessions (id) VALUES (1)")
-        .expect("insert old row");
+        .expect("");
     client
         .query("ALTER TABLE old_sessions ADD COLUMN revision INT")
-        .expect("add nullable column");
+        .expect("");
     let result = client
         .query("SELECT id, revision FROM old_sessions")
-        .expect("select");
+        .expect("");
     assert_eq!(result.columns, ["id", "revision"]);
     assert_eq!(result.rows.len(), 1);
     assert_eq!(
@@ -62,16 +60,14 @@ fn selected_column_added_after_insert_is_explicit_null() {
 
 #[test]
 fn conversion_supplies_null_for_absent_selected_legacy_field() {
-    let runtime = reddb_server::RedDBRuntime::in_memory().expect("runtime");
+    let runtime = reddb_server::RedDBRuntime::in_memory().expect("");
     runtime
         .execute_query("CREATE TABLE legacy (id INT)")
-        .expect("create");
+        .expect("");
     runtime
         .execute_query("INSERT INTO legacy (id) VALUES (1)")
-        .expect("insert");
-    let mut query = runtime
-        .execute_query("SELECT id FROM legacy")
-        .expect("read legacy shape");
+        .expect("");
+    let mut query = runtime.execute_query("SELECT id FROM legacy").expect("");
     query.result.columns.push("revision".to_owned());
     let result = reddb_client::embedded::query_result_from_runtime(&query);
     assert_eq!(

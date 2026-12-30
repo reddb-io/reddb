@@ -138,7 +138,7 @@ mod tests {
     #[test]
     fn refusal_message_carries_the_stable_code() {
         let message = require_existing_store(Path::new("/nonexistent/data.rdb")).unwrap_err();
-        assert!(message.starts_with("RED_DATA_MISSING: "), "{message}");
-        assert!(message.contains("--no-create-if-missing"), "{message}");
+        assert!(message.starts_with("RED_DATA_MISSING: "));
+        assert!(message.contains("--no-create-if-missing"));
     }
 }

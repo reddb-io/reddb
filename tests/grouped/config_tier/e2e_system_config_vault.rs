@@ -1,5 +1,4 @@
-use crate::runtime_ext::as_user;
-use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{as_user, RuntimeTestExt};
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -25,17 +24,12 @@ fn runtime_with_vault(name: &str) -> (support::TempDbFile, RedDBRuntime, Arc<Aut
     let path = support::temp_db_file(name);
     let options = RedDBOptions::persistent(path.path())
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
-        .expect("serverless storage profile should expose pager");
+        .expect("");
     let rt = crate::config_tier_shared::open_runtime_with_options(options, "runtime should open");
-    let pager = Arc::clone(
-        rt.db()
-            .store()
-            .pager()
-            .expect("persistent runtime should expose pager"),
-    );
+    let pager = Arc::clone(rt.db().store().pager().expect(""));
     let auth = Arc::new(
         AuthStore::with_vault_certificate(AuthConfig::default(), pager, TEST_CERTIFICATE)
-            .expect("vault should open"),
+            .expect(""),
     );
     auth.ensure_vault_secret_key();
     rt.set_auth_store(Arc::clone(&auth));
@@ -45,27 +39,24 @@ fn runtime_with_vault(name: &str) -> (support::TempDbFile, RedDBRuntime, Arc<Aut
 fn text(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) -> String {
     match row.get(name) {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text field {name}, got {other:?}"),
+        other => panic!("{name} {other:?}"),
     }
 }
 
 fn boolean(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) -> bool {
     match row.get(name) {
         Some(Value::Boolean(value)) => *value,
-        other => panic!("expected boolean field {name}, got {other:?}"),
+        other => panic!("{name} {other:?}"),
     }
 }
 
 fn assert_system_schema_denied(rt: &RedDBRuntime, sql: &str) {
     let err = match rt.execute_query(sql) {
-        Ok(_) => panic!("{sql} should be denied"),
+        Ok(_) => panic!("{sql}"),
         Err(err) => err,
     };
     let message = err.to_string();
-    assert!(
-        message.contains("system schema is read-only"),
-        "{sql} returned {message}"
-    );
+    assert!(message.contains("system schema is read-only"));
 }
 
 fn attach_user_policy(auth: &AuthStore, user: &str, id: &str, statements: &str) {
@@ -97,7 +88,7 @@ fn bootstrap_creates_protected_system_config_and_vault_collections() {
         .result
         .records;
 
-    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows.len(), 2);
     assert_eq!(text(&rows[0], "name"), "red.config");
     assert_eq!(text(&rows[0], "model"), "kv");
     assert_eq!(text(&rows[0], "profile"), "config");
@@ -161,7 +152,7 @@ fn system_config_reads_and_writes_require_normalized_system_capabilities() {
     let get = as_user("alice", Role::Write, || {
         rt.execute_query("GET CONFIG red.config mode")
     })
-    .expect("normalized system config read capability should allow read");
+    .expect("");
     assert_eq!(
         get.result.records[0].get("value"),
         Some(&Value::text("dark"))
@@ -172,8 +163,8 @@ fn system_config_reads_and_writes_require_normalized_system_capabilities() {
     })
     .expect_err("system config write without config:write should fail")
     .to_string();
-    assert!(denied.contains("config:write"), "{denied}");
-    assert!(denied.contains("config:red.config/mode"), "{denied}");
+    assert!(denied.contains("config:write"));
+    assert!(denied.contains("config:red.config/mode"));
 
     attach_user_policy(
         &auth,
@@ -186,7 +177,7 @@ fn system_config_reads_and_writes_require_normalized_system_capabilities() {
     as_user("alice", Role::Write, || {
         rt.execute_query("PUT CONFIG red.config mode = 'light'")
     })
-    .expect("normalized system config write capability should allow write");
+    .expect("");
 }
 
 #[test]
@@ -207,15 +198,15 @@ fn system_vault_reads_and_writes_require_normalized_system_capabilities() {
     as_user("alice", Role::Write, || {
         rt.execute_query("VAULT GET red.secret.api_key")
     })
-    .expect("red.secret alias should normalize to red.vault read target");
+    .expect("");
 
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("VAULT PUT red.secret.api_key = 'second'")
     })
     .expect_err("system vault write without vault:write should fail")
     .to_string();
-    assert!(denied.contains("vault:write"), "{denied}");
-    assert!(denied.contains("vault:red.vault/api_key"), "{denied}");
+    assert!(denied.contains("vault:write"));
+    assert!(denied.contains("vault:red.vault/api_key"));
 
     attach_user_policy(
         &auth,
@@ -228,5 +219,5 @@ fn system_vault_reads_and_writes_require_normalized_system_capabilities() {
     as_user("alice", Role::Write, || {
         rt.execute_query("VAULT PUT red.secret.api_key = 'second'")
     })
-    .expect("red.secret alias should normalize to red.vault write target");
+    .expect("");
 }

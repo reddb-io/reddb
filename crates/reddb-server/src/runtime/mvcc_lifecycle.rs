@@ -2227,7 +2227,7 @@ mod b109a_document_mvcc_tests {
     fn exec_conn(rt: &RedDBRuntime, conn_id: u64, sql: &str) -> RuntimeQueryResult {
         let _guard = ConnGuard::enter(conn_id);
         rt.execute_query(sql)
-            .unwrap_or_else(|e| panic!("conn={conn_id} sql=`{sql}` failed: {e}"))
+            .unwrap_or_else(|e| panic!("{conn_id} {sql} {e}"))
     }
 
     fn doc_tuples(res: &RuntimeQueryResult) -> Vec<(i64, i64)> {
@@ -2238,12 +2238,12 @@ mod b109a_document_mvcc_tests {
                 let doc_id = match r.get("doc_id") {
                     Some(Value::Integer(n)) => *n,
                     Some(Value::UnsignedInteger(n)) => *n as i64,
-                    other => panic!("unexpected doc_id: {other:?}"),
+                    other => panic!("{other:?}"),
                 };
                 let score = match r.get("score") {
                     Some(Value::Integer(n)) => *n,
                     Some(Value::UnsignedInteger(n)) => *n as i64,
-                    other => panic!("unexpected score: {other:?}"),
+                    other => panic!("{other:?}"),
                 };
                 (doc_id, score)
             })
@@ -2299,19 +2299,14 @@ mod b109a_document_mvcc_tests {
             }
             drop(ready);
             for _ in 0..8 {
-                arrivals
-                    .recv_timeout(Duration::from_secs(30))
-                    .expect("all writers enqueued");
+                arrivals.recv_timeout(Duration::from_secs(30)).expect("");
             }
             for release in releases {
                 release.send(()).unwrap();
             }
         });
         let syncs = store.wal_fsync_count() - before;
-        assert!(
-            (1..8).contains(&syncs),
-            "expected shared durability, got {syncs} syncs"
-        );
+        assert!((1..8).contains(&syncs));
         assert_eq!(
             doc_tuples(&exec_conn(&rt, 9, B138_READ)),
             (1..=8).map(|id| (id, 10)).collect::<Vec<_>>()
@@ -2375,11 +2370,9 @@ mod b109a_document_mvcc_tests {
                 .test_fail_deferred_wal_append
                 .store(true, Ordering::Release);
             let err = rt.exec_err(B138_INSERT);
-            assert!(
-                err.to_string()
-                    .contains("injected deferred WAL append failure"),
-                "{err}"
-            );
+            assert!(err
+                .to_string()
+                .contains("injected deferred WAL append failure"));
             assert_eq!(rt.snapshot_manager().oldest_active_xid(), None);
             assert!(doc_tuples(&exec_conn(&rt, 1, B138_READ)).is_empty());
             rt.checkpoint().unwrap();
@@ -2394,8 +2387,7 @@ mod b109a_document_mvcc_tests {
         let rt = b138_open(&directory.path().join("fallback.rdb"));
         exec_conn(&rt, 1, "CREATE COLLECTION docs KIND document");
         let store = rt.db().store();
-        DOCUMENT_BEFORE_WAIT
-            .with(|hook| hook.set(Some(Box::new(|| panic!("unexpected grouped document")))));
+        DOCUMENT_BEFORE_WAIT.with(|hook| hook.set(Some(Box::new(|| panic!()))));
         let scope = store.begin_deferred_fsync_scope();
         exec_conn(&rt, 1, B138_INSERT);
         assert_eq!(scope.finish().len(), 0);
@@ -2428,22 +2420,10 @@ mod b109a_document_mvcc_tests {
         exec_conn(rt, 20, "BEGIN ISOLATION LEVEL REPEATABLE READ");
         let rr_full_before = doc_tuples(&exec_conn(rt, 20, full_sql));
         let rr_page_before = doc_tuples(&exec_conn(rt, 20, page_sql));
-        assert!(
-            rr_full_before.iter().any(|(d, _)| *d == 0),
-            "legacy xmin=0 document must remain readable inside REPEATABLE READ"
-        );
-        assert!(
-            rr_full_before.iter().any(|(d, _)| *d == update_id),
-            "target update doc must exist before mutations"
-        );
-        assert!(
-            rr_full_before.iter().any(|(d, _)| *d == delete_id),
-            "target delete doc must exist before mutations"
-        );
-        assert!(
-            !rr_full_before.iter().any(|(d, _)| *d == insert_id),
-            "new insert doc must not exist before concurrent insert"
-        );
+        assert!(rr_full_before.iter().any(|(d, _)| *d == 0));
+        assert!(rr_full_before.iter().any(|(d, _)| *d == update_id));
+        assert!(rr_full_before.iter().any(|(d, _)| *d == delete_id));
+        assert!(!rr_full_before.iter().any(|(d, _)| *d == insert_id));
         exec_conn(
             rt,
             10,
@@ -2468,12 +2448,9 @@ mod b109a_document_mvcc_tests {
                 body: crate::json!({"doc_id": api_id, "score": 9996}),
                 ..Default::default()
             })
-            .expect("direct create_document")
+            .expect("")
         };
-        assert!(
-            api_out.entity.as_ref().is_some_and(|e| e.xmin > 0),
-            "direct create_document must stamp non-zero xmin"
-        );
+        assert!(api_out.entity.as_ref().is_some_and(|e| e.xmin > 0));
         exec_conn(
             rt,
             10,
@@ -2485,11 +2462,7 @@ mod b109a_document_mvcc_tests {
             &format!("DELETE FROM b109_docs WHERE doc_id = {delete_id}"),
         );
         {
-            let mgr = rt
-                .db()
-                .store()
-                .get_collection("b109_docs")
-                .expect("collection");
+            let mgr = rt.db().store().get_collection("b109_docs").expect("");
             let mut batch_xmins = Vec::new();
             mgr.for_each_entity(|e| {
                 if let crate::storage::EntityData::Row(ref row) = e.data {
@@ -2502,7 +2475,7 @@ mod b109a_document_mvcc_tests {
                                     batch_xmins.push(e.xmin);
                                 }
                                 if did == insert_id {
-                                    assert!(e.xmin > 0, "autocommit doc must have xmin > 0");
+                                    assert!(e.xmin > 0);
                                 }
                             }
                         }
@@ -2510,23 +2483,14 @@ mod b109a_document_mvcc_tests {
                 }
                 true
             });
-            assert_eq!(batch_xmins.len(), 2, "both multi-row docs must exist");
-            assert!(batch_xmins[0] > 0, "multi-row xmin must be non-zero");
-            assert_eq!(
-                batch_xmins[0], batch_xmins[1],
-                "multi-row autocommit DOCUMENT insert must share one single commit-boundary xmin"
-            );
+            assert_eq!(batch_xmins.len(), 2);
+            assert!(batch_xmins[0] > 0);
+            assert_eq!(batch_xmins[0], batch_xmins[1]);
         }
         let rr_full_after = doc_tuples(&exec_conn(rt, 20, full_sql));
         let rr_page_after = doc_tuples(&exec_conn(rt, 20, page_sql));
-        assert_eq!(
-            rr_full_after, rr_full_before,
-            "REPEATABLE READ full DOCUMENT scan must isolate concurrent INSERT/UPDATE/DELETE"
-        );
-        assert_eq!(
-            rr_page_after, rr_page_before,
-            "REPEATABLE READ paginated DOCUMENT scan must isolate concurrent INSERT/UPDATE/DELETE"
-        );
+        assert_eq!(rr_full_after, rr_full_before);
+        assert_eq!(rr_page_after, rr_page_before);
         let auto_full = doc_tuples(&exec_conn(rt, 10, full_sql));
         assert!(auto_full.contains(&(insert_id, 9999)));
         assert!(auto_full.contains(&(batch_a, 9998)));
@@ -2537,21 +2501,18 @@ mod b109a_document_mvcc_tests {
         assert!(auto_full.iter().any(|(d, _)| *d == 0));
         exec_conn(rt, 20, "COMMIT");
         let post_commit_full = doc_tuples(&exec_conn(rt, 20, full_sql));
-        assert_eq!(
-            post_commit_full, auto_full,
-            "post-COMMIT DOCUMENT read must observe all committed mutations"
-        );
+        assert_eq!(post_commit_full, auto_full);
     }
 
     #[test]
     fn b109a_document_repeatable_read_isolates_concurrent_insert_update_delete_resident_and_reopened(
     ) {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b109a_docs.rdb");
 
         {
-            let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&db_path))
-                .expect("open persistent rt");
+            let rt =
+                RedDBRuntime::with_options(crate::RedDBOptions::persistent(&db_path)).expect("");
             rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             rt.exec("CREATE COLLECTION b109_docs KIND document");
             let values = (1i64..=40)
@@ -2570,28 +2531,24 @@ mod b109a_document_mvcc_tests {
                 &crate::json!({"doc_id": 0, "score": 5}),
                 rt.binary_document_body_enabled(),
             )
-            .expect("serialize legacy body");
+            .expect("");
             let legacy_id = rt
                 .db()
                 .row("b109_docs", vec![("body", Value::Json(legacy_body))])
                 .save()
-                .expect("insert legacy xmin=0 doc");
-            let legacy_entity = rt
-                .db()
-                .store()
-                .get("b109_docs", legacy_id)
-                .expect("legacy entity");
-            assert_eq!(legacy_entity.xmin, 0, "legacy control must have xmin == 0");
+                .expect("");
+            let legacy_entity = rt.db().store().get("b109_docs", legacy_id).expect("");
+            assert_eq!(legacy_entity.xmin, 0);
             verify_rr_cycle(&rt, 41, 35, 16);
-            rt.checkpoint().expect("checkpoint b109a");
-            rt.graceful_shutdown(true).expect("shutdown");
+            rt.checkpoint().expect("");
+            rt.graceful_shutdown(true).expect("");
         }
         {
-            let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&db_path))
-                .expect("reopen persistent rt");
+            let rt =
+                RedDBRuntime::with_options(crate::RedDBOptions::persistent(&db_path)).expect("");
             rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             verify_rr_cycle(&rt, 51, 34, 15);
-            rt.graceful_shutdown(true).expect("shutdown reopened");
+            rt.graceful_shutdown(true).expect("");
         }
     }
 }

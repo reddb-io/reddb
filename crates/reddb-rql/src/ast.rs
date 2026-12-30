@@ -288,9 +288,9 @@ mod expr_tests {
                 ..
             } => match *rhs {
                 Expr::BinaryOp { op: BinOp::Mul, .. } => {}
-                other => panic!("expected Mul on rhs, got {:?}", other),
+                other => panic!("{:?}", other),
             },
-            other => panic!("expected Add at root, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
 }

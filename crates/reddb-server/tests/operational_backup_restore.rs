@@ -45,14 +45,14 @@ impl RemoteBackend for SplitSnapshotBackend {
                 .map_err(|error| BackendError::Transport(error.to_string()))?;
             std::io::copy(&mut Read::by_ref(&mut source).take(length / 2), &mut output)
                 .map_err(|error| BackendError::Transport(error.to_string()))?;
-            if let Some(started) = self.started.lock().expect("started lock").take() {
+            if let Some(started) = self.started.lock().expect("").take() {
                 started
                     .send(())
                     .map_err(|error| BackendError::Transport(error.to_string()))?;
             }
             self.resume
                 .lock()
-                .expect("resume lock")
+                .expect("")
                 .recv()
                 .map_err(|error| BackendError::Transport(error.to_string()))?;
             std::io::copy(&mut source, &mut output)
@@ -80,7 +80,7 @@ impl RemoteBackend for SplitSnapshotBackend {
 
 #[test]
 fn populated_single_file_backup_restores_into_an_independent_store() {
-    let directory = tempfile::tempdir().expect("private synthetic test directory");
+    let directory = tempfile::tempdir().expect("");
     let source = directory.path().join("source").join("data.rdb");
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
     let remote = directory.path().join("remote");
@@ -95,7 +95,7 @@ fn populated_single_file_backup_restores_into_an_independent_store() {
             "red.config.backup.head_key",
             remote.join("HEAD.json").to_string_lossy(),
         );
-    let runtime = RedDBRuntime::with_options(options).expect("source runtime");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     for id in 0..25 {
         runtime.exec(&format!(
             "INSERT INTO backup_rows (id, name) VALUES ({id}, 'row-{id}')"
@@ -105,16 +105,14 @@ fn populated_single_file_backup_restores_into_an_independent_store() {
         .exec("SELECT id, name FROM backup_rows ORDER BY id")
         .result;
     assert_eq!(expected.len(), 25);
-    let backup = runtime.trigger_backup().expect("runtime backup");
-    assert!(backup.uploaded, "backup must reach the configured backend");
+    let backup = runtime.trigger_backup().expect("");
+    assert!(backup.uploaded);
     let destination = directory.path().join("independent").join("data.rdb");
     std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
     let recovery = PointInTimeRecovery::new(backend, &snapshots, &wal);
-    recovery
-        .restore_to(0, &destination)
-        .expect("independent restore");
+    recovery.restore_to(0, &destination).expect("");
     let restored_options = RedDBOptions::persistent(&destination);
-    let restored = RedDBRuntime::with_options(restored_options).expect("restored runtime");
+    let restored = RedDBRuntime::with_options(restored_options).expect("");
     let actual = restored
         .exec("SELECT id, name FROM backup_rows ORDER BY id")
         .result;
@@ -125,16 +123,12 @@ fn populated_single_file_backup_restores_into_an_independent_store() {
             .map(|record| (record.get("id").cloned(), record.get("name").cloned()))
             .collect::<Vec<_>>()
     };
-    assert_eq!(
-        rows(&actual),
-        rows(&expected),
-        "all populated single-file rows must survive backup/restore"
-    );
+    assert_eq!(rows(&actual), rows(&expected));
 }
 
 #[test]
 fn concurrent_update_ddl_and_vacuum_leave_a_restorable_backup_cut() {
-    let directory = tempfile::tempdir().expect("private concurrent backup directory");
+    let directory = tempfile::tempdir().expect("");
     let source = directory.path().join("source").join("data.rdb");
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
     let remote = directory.path().join("remote");
@@ -155,7 +149,7 @@ fn concurrent_update_ddl_and_vacuum_leave_a_restorable_backup_cut() {
             "red.config.backup.head_key",
             remote.join("HEAD.json").to_string_lossy(),
         );
-    let runtime = RedDBRuntime::with_options(options).expect("source runtime");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     runtime.exec("SET CONFIG runtime.mvcc.autovacuum.enabled = false");
     runtime.exec("CREATE TABLE backup_cut (id INT, generation INT, payload TEXT)");
     runtime.exec("CREATE UNIQUE INDEX backup_cut_id ON backup_cut (id) USING HASH");
@@ -170,20 +164,17 @@ fn concurrent_update_ddl_and_vacuum_leave_a_restorable_backup_cut() {
         let backup = scope.spawn(|| runtime.trigger_backup());
         started_rx
             .recv_timeout(std::time::Duration::from_secs(30))
-            .expect("snapshot upload reached its midpoint");
+            .expect("");
         let update = runtime.execute_query("UPDATE backup_cut SET generation = 2");
         let ddl = runtime.execute_query("ALTER TABLE backup_cut ADD COLUMN during_backup TEXT");
         let vacuum = runtime.execute_query("VACUUM backup_cut");
         let checkpoint = runtime.checkpoint();
-        resume_tx.send(()).expect("finish snapshot upload");
-        update.expect("concurrent update");
-        ddl.expect("concurrent DDL");
-        vacuum.expect("concurrent vacuum");
-        checkpoint.expect("publish concurrent generation");
-        let result = backup
-            .join()
-            .expect("backup thread")
-            .expect("backup result");
+        resume_tx.send(()).expect("");
+        update.expect("");
+        ddl.expect("");
+        vacuum.expect("");
+        checkpoint.expect("");
+        let result = backup.join().expect("").expect("");
         assert!(result.uploaded);
     });
 
@@ -191,9 +182,8 @@ fn concurrent_update_ddl_and_vacuum_leave_a_restorable_backup_cut() {
     std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
     PointInTimeRecovery::new(backend, &snapshots, &wal)
         .restore_to(0, &destination)
-        .expect("concurrent backup must remain restorable");
-    let restored = RedDBRuntime::with_options(RedDBOptions::persistent(&destination))
-        .expect("restored runtime");
+        .expect("");
+    let restored = RedDBRuntime::with_options(RedDBOptions::persistent(&destination)).expect("");
     let rows = restored.exec("SELECT id, generation FROM backup_cut ORDER BY id");
     assert_eq!(rows.result.records.len(), 128);
     assert!(rows
@@ -215,7 +205,7 @@ fn concurrent_update_ddl_and_vacuum_leave_a_restorable_backup_cut() {
 
 #[test]
 fn operational_backup_refuses_an_unrestorable_main_file_snapshot() {
-    let directory = tempfile::tempdir().expect("private synthetic test directory");
+    let directory = tempfile::tempdir().expect("");
     let source = directory.path().join("source").join("data.rdb");
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
     let remote = directory.path().join("remote");
@@ -228,7 +218,7 @@ fn operational_backup_refuses_an_unrestorable_main_file_snapshot() {
         .with_metadata("red.config.backup.snapshot_prefix", &snapshots);
     options.storage_profile.packaging =
         reddb_server::storage::StoragePackaging::OperationalDirectory;
-    let runtime = RedDBRuntime::with_options(options).expect("operational source runtime");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     runtime.exec("INSERT INTO backup_rows (id, name) VALUES (1, 'preserved')");
     assert!(!source
         .with_extension("rdb.ops")
@@ -240,10 +230,7 @@ fn operational_backup_refuses_an_unrestorable_main_file_snapshot() {
     assert!(error
         .to_string()
         .contains("checkpoint-consistent physical bundle"));
-    assert!(
-        !std::path::Path::new(&snapshots).exists(),
-        "must not advertise a snapshot"
-    );
+    assert!(!std::path::Path::new(&snapshots).exists());
     let status = runtime.backup_status();
     assert_eq!(status.total_backups, 0);
     assert!(status.last_backup.is_none());
@@ -258,12 +245,12 @@ fn operational_backup_refuses_an_unrestorable_main_file_snapshot() {
 
 #[test]
 fn embedded_options_do_not_allow_incomplete_backup_of_an_existing_paged_store() {
-    let directory = tempfile::tempdir().expect("private synthetic store");
+    let directory = tempfile::tempdir().expect("");
     let source = directory.path().join("legacy.rdb");
     {
-        let store = reddb_server::storage::UnifiedStore::open(&source).expect("paged store");
-        store.create_collection("seed").expect("seed collection");
-        store.persist().expect("paged publication");
+        let store = reddb_server::storage::UnifiedStore::open(&source).expect("");
+        store.create_collection("seed").expect("");
+        store.persist().expect("");
     }
     let remote = directory.path().join("remote");
     let snapshots = format!("{}/", remote.join("snapshots").display());
@@ -273,8 +260,8 @@ fn embedded_options_do_not_allow_incomplete_backup_of_an_existing_paged_store() 
             remote.join("head.rdb").to_string_lossy(),
         )
         .with_metadata("red.config.backup.snapshot_prefix", &snapshots);
-    let runtime = RedDBRuntime::with_options(options).expect("legacy runtime");
-    assert!(runtime.db().is_paged(), "actual file format is paged");
+    let runtime = RedDBRuntime::with_options(options).expect("");
+    assert!(runtime.db().is_paged());
     runtime.exec("CREATE DOCUMENT backup_contract_probe");
     runtime.exec("INSERT INTO backup_contract_probe DOCUMENT VALUES ({\"name\":\"preserved\"})");
 
@@ -284,17 +271,14 @@ fn embedded_options_do_not_allow_incomplete_backup_of_an_existing_paged_store() 
     assert!(error
         .to_string()
         .contains("checkpoint-consistent physical bundle"));
-    assert!(
-        !std::path::Path::new(&snapshots).exists(),
-        "no incomplete snapshot advertised"
-    );
+    assert!(!std::path::Path::new(&snapshots).exists());
     assert_eq!(runtime.backup_status().total_backups, 0);
     let collection = runtime
         .catalog()
         .collections
         .into_iter()
         .find(|collection| collection.name == "backup_contract_probe")
-        .expect("source collection remains available");
+        .expect("");
     assert_eq!(
         collection.model,
         reddb_server::catalog::CollectionModel::Document
@@ -310,10 +294,10 @@ fn embedded_options_do_not_allow_incomplete_backup_of_an_existing_paged_store() 
 
 #[test]
 fn a_primary_restores_to_a_time_between_two_backups() {
-    let directory = tempfile::tempdir().expect("test directory");
+    let directory = tempfile::tempdir().expect("");
     let folder = |name: &str| {
         let folder = directory.path().join(name);
-        std::fs::create_dir_all(&folder).expect("folder");
+        std::fs::create_dir_all(&folder).expect("");
         folder
     };
     let remote = folder("remote");
@@ -329,7 +313,7 @@ fn a_primary_restores_to_a_time_between_two_backups() {
             "red.config.backup.head_key",
             remote.join("HEAD.json").to_string_lossy(),
         );
-    let primary = RedDBRuntime::with_options(options).expect("primary");
+    let primary = RedDBRuntime::with_options(options).expect("");
     primary.db().store().set_config_tree(
         "wal",
         &reddb_server::json!({ "archive": reddb_server::json!({ "prefix": "wal/" }) }),
@@ -339,7 +323,7 @@ fn a_primary_restores_to_a_time_between_two_backups() {
         wait();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .expect("time");
+            .expect("");
         wait();
         now.as_millis() as u64
     };
@@ -354,16 +338,15 @@ fn a_primary_restores_to_a_time_between_two_backups() {
         run("INSERT INTO numbers (note) VALUES ('before')");
         times.push((now(), id));
         if id % 2 == 0 {
-            assert!(primary.trigger_backup().expect("backup").uploaded);
+            assert!(primary.trigger_backup().expect("").uploaded);
         }
     }
     for (time, last) in times.into_iter().filter(|(_, id)| *id > 2) {
         let path = folder(&format!("restored-{last}")).join("data.rdb");
         PointInTimeRecovery::new(backend.clone(), &snapshots, &wal)
             .restore_to(time, &path)
-            .unwrap_or_else(|error| panic!("restore to order {last}: {error}"));
-        let restored =
-            RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("restored");
+            .unwrap_or_else(|error| panic!("{last} {error}"));
+        let restored = RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("");
         let found = restored
             .exec("SELECT id, note FROM orders ORDER BY id")
             .result
@@ -379,7 +362,7 @@ fn a_primary_restores_to_a_time_between_two_backups() {
                 )
             })
             .collect::<Vec<_>>();
-        assert_eq!(found, expected, "restored to order {last}");
+        assert_eq!(found, expected);
         restored.exec("INSERT INTO numbers (note) VALUES ('after')");
         let found = restored
             .exec("SELECT id FROM numbers WHERE note = 'after'")
@@ -395,7 +378,7 @@ fn restored_orders(
     path: &Path,
 ) -> Result<(usize, Option<String>), BackendError> {
     let report = recovery.restore_to(time, path)?;
-    let restored = RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("restored");
+    let restored = RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("");
     let rows = restored.exec("SELECT id FROM orders").result.len();
     Ok((rows, report.warning))
 }
@@ -423,7 +406,7 @@ fn backup_options(source: &Path, remote: &Path, replication: ReplicationConfig) 
 
 fn three_backups(source: &Path, remote: &Path, replication: ReplicationConfig) -> u64 {
     let options = backup_options(source, remote, replication);
-    let server = RedDBRuntime::with_options(options).expect("server");
+    let server = RedDBRuntime::with_options(options).expect("");
     let wait = || std::thread::sleep(std::time::Duration::from_millis(20));
     let mut between = 0;
     server.exec("CREATE TABLE orders (id INTEGER)");
@@ -433,11 +416,11 @@ fn three_backups(source: &Path, remote: &Path, replication: ReplicationConfig) -
             wait();
             between = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
+                .expect("")
                 .as_millis() as u64;
         }
         wait();
-        assert!(server.trigger_backup().expect("backup").uploaded);
+        assert!(server.trigger_backup().expect("").uploaded);
         wait();
     }
     between
@@ -445,17 +428,17 @@ fn three_backups(source: &Path, remote: &Path, replication: ReplicationConfig) -
 
 fn remove_newest(folder: &Path, is_wanted: fn(&str) -> bool, order: fn(&str) -> u64) {
     let newest = std::fs::read_dir(folder)
-        .expect("backup folder")
-        .map(|entry| entry.expect("entry").path().to_string_lossy().into_owned())
+        .expect("")
+        .map(|entry| entry.expect("").path().to_string_lossy().into_owned())
         .filter(|path| is_wanted(path))
         .max_by_key(|path| order(path))
-        .expect("newest file");
-    let name = Path::new(&newest).file_name().expect("name").to_owned();
-    for entry in std::fs::read_dir(folder).expect("backup folder") {
-        let path = entry.expect("entry").path();
-        let found = path.file_name().expect("name").to_string_lossy();
+        .expect("");
+    let name = Path::new(&newest).file_name().expect("").to_owned();
+    for entry in std::fs::read_dir(folder).expect("") {
+        let path = entry.expect("").path();
+        let found = path.file_name().expect("").to_string_lossy();
         if found.starts_with(&*name.to_string_lossy()) {
-            std::fs::remove_file(&path).expect("remove");
+            std::fs::remove_file(&path).expect("");
         }
     }
 }
@@ -464,20 +447,16 @@ fn remove_newest_snapshot(remote: &Path) {
     remove_newest(
         &remote.join("snapshots"),
         |path| reddb_file::parse_archived_snapshot_key(path).is_some(),
-        |path| {
-            reddb_file::parse_archived_snapshot_key(path)
-                .expect("snapshot")
-                .1
-        },
+        |path| reddb_file::parse_archived_snapshot_key(path).expect("").1,
     );
 }
 
 #[test]
 fn a_restore_without_a_part_of_the_backup_is_refused() {
-    let directory = tempfile::tempdir().expect("test directory");
+    let directory = tempfile::tempdir().expect("");
     let folder = |name: &str| {
         let folder = directory.path().join(name);
-        std::fs::create_dir_all(&folder).expect("folder");
+        std::fs::create_dir_all(&folder).expect("");
         folder
     };
     let restore = |remote: &Path, time: u64, name: &str, allow: bool| {
@@ -490,33 +469,30 @@ fn a_restore_without_a_part_of_the_backup_is_refused() {
         .allow_incomplete(allow);
         let path = folder(name).join("data.rdb");
         let result = restored_orders(&recovery, time, &path);
-        assert_eq!(path.exists(), result.is_ok(), "{name}");
+        assert_eq!(path.exists(), result.is_ok());
         result
     };
     let refused = |result: Result<(usize, Option<String>), BackendError>, name: &str| {
         let error = result.expect_err(name).to_string();
-        assert!(error.contains("would not be complete"), "{name}: {error}");
-        assert!(error.contains("--allow-incomplete"), "{name}: {error}");
+        assert!(error.contains("would not be complete"));
+        assert!(error.contains("--allow-incomplete"));
     };
     let incomplete = |result: Result<(usize, Option<String>), BackendError>, name: &str| {
         let (rows, warning) = result.expect(name);
-        assert_eq!(rows, 2, "{name}");
-        assert!(warning.expect(name).contains("not complete"), "{name}");
+        assert_eq!(rows, 2);
+        assert!(warning.expect(name).contains("not complete"));
     };
 
     let remote = folder("primary-backups");
     let between = three_backups(&folder("primary"), &remote, ReplicationConfig::primary());
+    assert_eq!(restore(&remote, 0, "newest", false).expect(""), (3, None));
     assert_eq!(
-        restore(&remote, 0, "newest", false).expect("newest"),
-        (3, None)
-    );
-    assert_eq!(
-        restore(&remote, between, "between", false).expect("between"),
+        restore(&remote, between, "between", false).expect(""),
         (3, None)
     );
     remove_newest_snapshot(&remote);
     assert_eq!(
-        restore(&remote, 0, "from-the-log", false).expect("from the log"),
+        restore(&remote, 0, "from-the-log", false).expect(""),
         (3, None)
     );
     remove_newest(
@@ -524,7 +500,7 @@ fn a_restore_without_a_part_of_the_backup_is_refused() {
         |path| reddb_file::parse_archived_wal_segment_key(path).is_some(),
         |path| {
             reddb_file::parse_archived_wal_segment_key(path)
-                .expect("segment")
+                .expect("")
                 .1
         },
     );
@@ -535,26 +511,23 @@ fn a_restore_without_a_part_of_the_backup_is_refused() {
         restore(&remote, between, "allowed-2", true),
         "allowed, time",
     );
-    std::fs::remove_file(remote.join("HEAD.json")).expect("remove the description");
-    let (rows, warning) = restore(&remote, 0, "unknown", false).expect("no description");
+    std::fs::remove_file(remote.join("HEAD.json")).expect("");
+    let (rows, warning) = restore(&remote, 0, "unknown", false).expect("");
     assert_eq!(rows, 2);
-    assert!(warning.expect("warning").contains("nobody can say"));
+    assert!(warning.expect("").contains("nobody can say"));
 
     let remote = folder("single-backups");
     let between = three_backups(&folder("single"), &remote, ReplicationConfig::standalone());
-    assert_eq!(
-        restore(&remote, 0, "single", false).expect("single"),
-        (3, None)
-    );
-    let (rows, warning) = restore(&remote, between, "single-2", false).expect("single, time");
+    assert_eq!(restore(&remote, 0, "single", false).expect(""), (3, None));
+    let (rows, warning) = restore(&remote, between, "single-2", false).expect("");
     assert_eq!(rows, 2);
-    assert!(warning.expect("warning").contains("nobody can say"));
+    assert!(warning.expect("").contains("nobody can say"));
     let start = |name: &str| {
         let folder = folder(name);
         let options = backup_options(&folder, &remote, ReplicationConfig::standalone());
         let started = RedDBRuntime::with_options(options)
             .map(|server| server.exec("SELECT id FROM orders").result.len());
-        assert_eq!(folder.join("data.rdb").exists(), started.is_ok(), "{name}");
+        assert_eq!(folder.join("data.rdb").exists(), started.is_ok());
         started.map_err(|error| error.to_string())
     };
     assert_eq!(start("start"), Ok(3));
@@ -565,12 +538,12 @@ fn a_restore_without_a_part_of_the_backup_is_refused() {
     );
     incomplete(restore(&remote, 0, "single-4", true), "single, allowed");
     let error = start("start-2").expect_err("no newest backup");
-    assert!(error.contains("would not be complete"), "{error}");
-    assert!(error.contains("RED_RESTORE_INCOMPLETE=true"), "{error}");
+    assert!(error.contains("would not be complete"));
+    assert!(error.contains("RED_RESTORE_INCOMPLETE=true"));
     remove_newest_snapshot(&remote);
     remove_newest_snapshot(&remote);
     let error = start("start-3").expect_err("no backup at all");
-    assert!(error.contains("is missing"), "{error}");
+    assert!(error.contains("is missing"));
 }
 
 #[test]
@@ -579,10 +552,10 @@ fn an_empty_folder_gets_the_newest_state() {
         ("single", ReplicationConfig::standalone()),
         ("primary", ReplicationConfig::primary()),
     ] {
-        let directory = tempfile::tempdir().expect("test directory");
+        let directory = tempfile::tempdir().expect("");
         let folder = |name: &str| {
             let folder = directory.path().join(name);
-            std::fs::create_dir_all(&folder).expect("folder");
+            std::fs::create_dir_all(&folder).expect("");
             folder
         };
         let remote = folder("remote");
@@ -600,49 +573,46 @@ fn an_empty_folder_gets_the_newest_state() {
             server.exec(&format!("INSERT INTO orders (id) VALUES ({id})"));
         };
 
-        let server = open("source").expect("server");
+        let server = open("source").expect("");
         server.exec("CREATE TABLE orders (id INTEGER)");
         add(&server, 1);
-        assert!(server.trigger_backup().expect("first backup").uploaded);
+        assert!(server.trigger_backup().expect("").uploaded);
         add(&server, 2);
-        server.checkpoint().expect("checkpoint");
-        assert_eq!(orders("after-checkpoint"), Ok(2), "{kind}");
+        server.checkpoint().expect("");
+        assert_eq!(orders("after-checkpoint"), Ok(2));
 
-        let old_copy = std::fs::read(&last_copy).expect("last copy");
+        let old_copy = std::fs::read(&last_copy).expect("");
         add(&server, 3);
-        assert!(server.trigger_backup().expect("second backup").uploaded);
-        assert_eq!(orders("after-backup"), Ok(3), "{kind}");
-        let copy_at_backup = std::fs::read(&last_copy).expect("last copy");
-        std::fs::write(&last_copy, &old_copy).expect("older copy");
-        assert_eq!(orders("older-copy"), Ok(3), "{kind}");
-        std::fs::write(&last_copy, &copy_at_backup).expect("copy of the backup");
+        assert!(server.trigger_backup().expect("").uploaded);
+        assert_eq!(orders("after-backup"), Ok(3));
+        let copy_at_backup = std::fs::read(&last_copy).expect("");
+        std::fs::write(&last_copy, &old_copy).expect("");
+        assert_eq!(orders("older-copy"), Ok(3));
+        std::fs::write(&last_copy, &copy_at_backup).expect("");
 
         add(&server, 4);
-        server.checkpoint().expect("checkpoint");
-        assert_eq!(orders("after-second-checkpoint"), Ok(4), "{kind}");
+        server.checkpoint().expect("");
+        assert_eq!(orders("after-second-checkpoint"), Ok(4));
         drop(server);
-        let newest_copy = std::fs::read(&last_copy).expect("last copy");
+        let newest_copy = std::fs::read(&last_copy).expect("");
         let other = folder("other-remote");
         let options = backup_options(&folder("other"), &other, replication.clone());
-        let server = RedDBRuntime::with_options(options).expect("other server");
-        server.checkpoint().expect("checkpoint");
+        let server = RedDBRuntime::with_options(options).expect("");
+        server.checkpoint().expect("");
         drop(server);
-        std::fs::copy(other.join("head.rdb"), &last_copy).expect("copy of another database");
+        std::fs::copy(other.join("head.rdb"), &last_copy).expect("");
         let error = orders("another-database").expect_err("two databases");
-        assert!(error.contains("different databases"), "{kind}: {error}");
-        assert!(error.contains("head.rdb"), "{kind}: {error}");
-        assert!(error.contains("RED_AUTO_RESTORE=false"), "{kind}: {error}");
-        assert!(
-            error.contains("RED_RESTORE_TO_TIMESTAMP="),
-            "{kind}: {error}"
-        );
+        assert!(error.contains("different databases"));
+        assert!(error.contains("head.rdb"));
+        assert!(error.contains("RED_AUTO_RESTORE=false"));
+        assert!(error.contains("RED_RESTORE_TO_TIMESTAMP="));
         assert!(!folder("another-database").join("data.rdb").exists());
 
         if kind == "primary" {
             remove_newest_snapshot(&remote);
-            std::fs::write(&last_copy, &old_copy).expect("older copy");
+            std::fs::write(&last_copy, &old_copy).expect("");
             assert_eq!(orders("log-and-older-copy"), Ok(3));
-            std::fs::write(&last_copy, &newest_copy).expect("newest copy");
+            std::fs::write(&last_copy, &newest_copy).expect("");
             assert_eq!(orders("log-and-newest-copy"), Ok(4));
         }
     }

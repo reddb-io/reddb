@@ -203,38 +203,32 @@ mod tests {
     use super::*;
 
     fn parser(input: &str) -> Parser<'_> {
-        Parser::new(input).unwrap_or_else(|err| panic!("failed to lex {input:?}: {err:?}"))
+        Parser::new(input).unwrap_or_else(|err| panic!("{input:?} {err:?}"))
     }
 
     fn parse_create_index(input: &str) -> CreateIndexQuery {
         let mut parser = parser(input);
-        parser.expect(Token::Create).expect("CREATE");
+        parser.expect(Token::Create).expect("");
         let QueryExpr::CreateIndex(query) = parser
             .parse_create_index_query()
-            .unwrap_or_else(|err| panic!("failed to parse {input:?}: {err:?}"))
+            .unwrap_or_else(|err| panic!("{input:?} {err:?}"))
         else {
-            panic!("Expected CreateIndexQuery");
+            panic!();
         };
-        assert!(
-            matches!(parser.peek(), Token::Eof),
-            "CREATE INDEX parse did not consume all input: {input:?}"
-        );
+        assert!(matches!(parser.peek(), Token::Eof));
         query
     }
 
     fn parse_drop_index(input: &str) -> DropIndexQuery {
         let mut parser = parser(input);
-        parser.expect(Token::Drop).expect("DROP");
+        parser.expect(Token::Drop).expect("");
         let QueryExpr::DropIndex(query) = parser
             .parse_drop_index_query()
-            .unwrap_or_else(|err| panic!("failed to parse {input:?}: {err:?}"))
+            .unwrap_or_else(|err| panic!("{input:?} {err:?}"))
         else {
-            panic!("Expected DropIndexQuery");
+            panic!();
         };
-        assert!(
-            matches!(parser.peek(), Token::Eof),
-            "DROP INDEX parse did not consume all input: {input:?}"
-        );
+        assert!(matches!(parser.peek(), Token::Eof));
         query
     }
 
@@ -263,25 +257,22 @@ mod tests {
         for method in ["BITMAP", "CRON", "SPATIAL", "H3"] {
             let input = format!("CREATE UNIQUE INDEX idx ON t (c) USING {method}");
             let mut parser = parser(&input);
-            parser.expect(Token::Create).expect("CREATE");
+            parser.expect(Token::Create).expect("");
             let err = parser
                 .parse_create_index_query()
                 .expect_err("UNIQUE must be rejected");
-            assert!(
-                format!("{err:?}").contains("UNIQUE is only supported for BTREE and HASH"),
-                "{method}: {err:?}"
-            );
+            assert!(format!("{err:?}").contains("UNIQUE is only supported for BTREE and HASH"));
         }
         for method in ["BTREE", "HASH"] {
             let query = parse_create_index(&format!(
                 "CREATE UNIQUE INDEX idx ON t (a, b) USING {method}"
             ));
-            assert!(query.unique, "{method}");
+            assert!(query.unique);
         }
         assert!(parse_create_index("CREATE UNIQUE INDEX idx ON t (c)").unique);
         for method in ["BITMAP", "CRON", "SPATIAL", "H3"] {
             let query = parse_create_index(&format!("CREATE INDEX idx ON t (c) USING {method}"));
-            assert!(!query.unique, "{method}");
+            assert!(!query.unique);
         }
     }
 
@@ -335,15 +326,12 @@ mod tests {
     #[test]
     fn parse_create_index_using_rtree_reports_didactic_removal() {
         let mut p = parser("CREATE INDEX idx_loc ON events (gpsLocation) USING RTREE");
-        p.expect(Token::Create).expect("CREATE");
+        p.expect(Token::Create).expect("");
         let err = p.parse_create_index_query().unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("USING RTREE was removed"), "{msg}");
-        assert!(msg.contains("Use USING H3"), "{msg}");
-        assert!(
-            msg.contains("CREATE INDEX idx_loc ON events (gpsLocation) USING H3"),
-            "{msg}"
-        );
+        assert!(msg.contains("USING RTREE was removed"));
+        assert!(msg.contains("Use USING H3"));
+        assert!(msg.contains("CREATE INDEX idx_loc ON events (gpsLocation) USING H3"));
     }
 
     #[test]
@@ -371,12 +359,9 @@ mod tests {
     #[test]
     fn parse_create_index_using_h3_rejects_out_of_range_resolution() {
         let mut p = parser("CREATE INDEX idx ON places (loc) USING H3 (16)");
-        p.expect(Token::Create).expect("CREATE");
+        p.expect(Token::Create).expect("");
         let err = p.parse_create_index_query().unwrap_err();
-        assert!(
-            err.to_string().contains("H3 resolution must be an integer"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("H3 resolution must be an integer"));
     }
 
     #[test]
@@ -393,21 +378,16 @@ mod tests {
     #[test]
     fn parse_index_method_reports_unknown_ident_and_non_ident_errors() {
         let mut p = parser("CREATE INDEX idx ON users (email) USING GIN");
-        p.expect(Token::Create).expect("CREATE");
+        p.expect(Token::Create).expect("");
         let err = p.parse_create_index_query().unwrap_err();
-        assert!(
-            err.to_string().contains("unknown index method 'GIN'"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("unknown index method 'GIN'"));
 
         let mut p = parser("CREATE INDEX idx ON users (email) USING 42");
-        p.expect(Token::Create).expect("CREATE");
+        p.expect(Token::Create).expect("");
         let err = p.parse_create_index_query().unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("expected: HASH, BTREE, BITMAP, CRON, SPATIAL, H3"),
-            "{err}"
-        );
+        assert!(err
+            .to_string()
+            .contains("expected: HASH, BTREE, BITMAP, CRON, SPATIAL, H3"));
     }
 
     #[test]

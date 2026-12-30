@@ -666,7 +666,7 @@ mod tests {
     }
 
     fn assert_parse_err(input: &str) {
-        assert!(crate::parser::parse(input).is_err(), "{input}");
+        assert!(crate::parser::parse(input).is_err());
     }
 
     #[test]
@@ -687,7 +687,7 @@ mod tests {
             text_param,
         }) = query
         else {
-            panic!("Expected SearchCommand::Similar");
+            panic!();
         };
         assert!(vector.is_empty());
         assert_eq!(text, Some("semantic query".to_string()));
@@ -713,7 +713,7 @@ mod tests {
             ..
         }) = query
         else {
-            panic!("Expected parameterized SearchCommand::Similar");
+            panic!();
         };
         assert!(vector.is_empty());
         assert_eq!(text, None);
@@ -733,7 +733,7 @@ mod tests {
             ..
         }) = query
         else {
-            panic!("Expected vector parameter SearchCommand::Similar");
+            panic!();
         };
         assert!(vector.is_empty());
         assert_eq!(vector_param, Some(0));
@@ -753,7 +753,7 @@ mod tests {
             limit_param,
         }) = query
         else {
-            panic!("Expected SearchCommand::Text");
+            panic!();
         };
         assert_eq!(query, "needle");
         assert_eq!(collection, Some("docs".to_string()));
@@ -775,7 +775,7 @@ mod tests {
             limit_param,
         }) = query
         else {
-            panic!("Expected SearchCommand::Text");
+            panic!();
         };
         assert!(query.is_empty());
         assert_eq!(collection, Some("docs".to_string()));
@@ -794,7 +794,7 @@ mod tests {
             limit_param,
         }) = query
         else {
-            panic!("Expected parameterized SearchCommand::Text");
+            panic!();
         };
         assert!(query.is_empty());
         assert_eq!(collection, Some("docs".to_string()));
@@ -810,7 +810,7 @@ mod tests {
             ..
         }) = query
         else {
-            panic!("Expected positional SearchCommand::Text");
+            panic!();
         };
         assert_eq!(query_param, Some(0));
         assert_eq!(limit_param, Some(1));
@@ -827,7 +827,7 @@ mod tests {
             limit_param,
         }) = query
         else {
-            panic!("Expected SearchCommand::Hybrid");
+            panic!();
         };
         assert_eq!(vector, Some(vec![1.0, 2.0]));
         assert_eq!(query, Some("needle".to_string()));
@@ -846,7 +846,7 @@ mod tests {
             limit_param,
         }) = query
         else {
-            panic!("Expected SearchCommand::Multimodal");
+            panic!();
         };
         assert_eq!(query, "image query");
         assert_eq!(collection, Some("assets".to_string()));
@@ -865,7 +865,7 @@ mod tests {
             limit_param,
         }) = query
         else {
-            panic!("Expected SearchCommand::Index");
+            panic!();
         };
         assert_eq!(index, "email");
         assert_eq!(value, "a@example.test");
@@ -888,7 +888,7 @@ mod tests {
             limit_param,
         }) = query
         else {
-            panic!("Expected SearchCommand::Context");
+            panic!();
         };
         assert_eq!(query, "who");
         assert_eq!(field, Some("subject".to_string()));
@@ -913,7 +913,7 @@ mod tests {
             limit_param,
         }) = query
         else {
-            panic!("Expected SearchCommand::SpatialBbox");
+            panic!();
         };
         assert!((min_lat + 10.0).abs() < 0.001);
         assert!((min_lon + 20.0).abs() < 0.001);
@@ -935,7 +935,7 @@ mod tests {
             k_param,
         }) = query
         else {
-            panic!("Expected SearchCommand::SpatialNearest");
+            panic!();
         };
         assert!((lat - 48.85).abs() < 0.001);
         assert!((lon - 2.35).abs() < 0.001);

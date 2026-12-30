@@ -197,13 +197,13 @@ mod tests {
 
         t.query_start();
         t.query_start();
-        assert_eq!(t.snapshot().active_queries, 2, "two in-flight queries");
+        assert_eq!(t.snapshot().active_queries, 2);
 
         t.query_finish();
-        assert_eq!(t.snapshot().active_queries, 1, "one finished");
+        assert_eq!(t.snapshot().active_queries, 1);
 
         t.query_finish();
-        assert_eq!(t.snapshot().active_queries, 0, "both finished");
+        assert_eq!(t.snapshot().active_queries, 0);
     }
 
     #[test]

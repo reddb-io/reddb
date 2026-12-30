@@ -208,7 +208,7 @@ mod tests {
             d.add(i as f64);
         }
         let m = d.quantile(0.5);
-        assert!(m > 2000.0 && m < 8000.0, "median was {m}");
+        assert!(m > 2000.0 && m < 8000.0);
     }
 
     #[test]
@@ -220,7 +220,7 @@ mod tests {
         let p99 = d.quantile(0.99);
         let expected = 99_000.0;
         let err = ((p99 - expected).abs() / expected) * 100.0;
-        assert!(err < 20.0, "p99 error {err}% (got {p99})");
+        assert!(err < 20.0);
     }
 
     #[test]
@@ -250,10 +250,7 @@ mod tests {
         left.merge(&right);
         let m_combined = combined.quantile(0.5);
         let m_merged = left.quantile(0.5);
-        assert!(
-            (m_combined - m_merged).abs() < 200.0,
-            "merge median drift: {m_combined} vs {m_merged}"
-        );
+        assert!((m_combined - m_merged).abs() < 200.0);
         assert_eq!(left.count(), 10_000.0);
     }
 

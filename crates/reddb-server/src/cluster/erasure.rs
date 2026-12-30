@@ -520,7 +520,7 @@ mod tests {
     fn gf256_field_axioms_and_inverses() {
         for a in 1u8..=255 {
             let inv = gf_inv(a);
-            assert_eq!(gf_mul(a, inv), 1, "a={a} inv={inv}");
+            assert_eq!(gf_mul(a, inv), 1);
             assert_eq!(gf_mul(inv, a), 1);
             assert_eq!(gf_mul(a, 0), 0);
             assert_eq!(gf_mul(0, a), 0);
@@ -548,17 +548,14 @@ mod tests {
             assert_eq!(shards.len(), usize::from(k + m));
             let total_shard_bytes: usize = shards.iter().map(|s| s.bytes.len()).sum();
             let ratio = total_shard_bytes as f64 / payload.len() as f64;
-            assert!(
-                ratio <= 1.51,
-                "RS {k}+{m} overhead ratio {ratio:.3} should be ~1.5x (half of RF=3 3.0x)"
-            );
+            assert!(ratio <= 1.51);
             let subsets = choose_indices(usize::from(k + m), usize::from(k));
             for subset in subsets {
                 let surviving: Vec<ErasureShard> =
                     subset.iter().map(|&idx| shards[idx].clone()).collect();
                 let decoded =
                     decode_erasure_shards(&surviving, k, m, payload.len() as u64, payload_crc)
-                        .expect("every k-subset of Cauchy RS shards must decode");
+                        .expect("");
                 assert_eq!(decoded.payload, payload);
                 assert_eq!(decoded.corrupt_shards_rejected, 0);
                 let expected_parity = subset.iter().filter(|&&idx| idx >= usize::from(k)).count();
@@ -574,16 +571,16 @@ mod tests {
         let mut shards_2_1 = encode_erasure_shards("arch-bitrot-21", &payload, 2, 1).unwrap();
         shards_2_1[0].bytes[123] ^= 0x40;
         assert!(!shards_2_1[0].verify_shard_crc());
-        let decoded = decode_erasure_shards(&shards_2_1, 2, 1, payload.len() as u64, payload_crc)
-            .expect("2+1 must detect bit-rot via CRC32 and heal from parity");
+        let decoded =
+            decode_erasure_shards(&shards_2_1, 2, 1, payload.len() as u64, payload_crc).expect("");
         assert_eq!(decoded.payload, payload);
         assert_eq!(decoded.corrupt_shards_rejected, 1);
         assert_eq!(decoded.parity_shards_used, 1);
         let mut shards_4_2 = encode_erasure_shards("arch-bitrot-42", &payload, 4, 2).unwrap();
         shards_4_2[1].bytes[0] ^= 0xff;
         shards_4_2[3].bytes[500] ^= 0x01;
-        let decoded = decode_erasure_shards(&shards_4_2, 4, 2, payload.len() as u64, payload_crc)
-            .expect("4+2 must detect 2 corrupt data shards and heal from both parities");
+        let decoded =
+            decode_erasure_shards(&shards_4_2, 4, 2, payload.len() as u64, payload_crc).expect("");
         assert_eq!(decoded.payload, payload);
         assert_eq!(decoded.corrupt_shards_rejected, 2);
         assert_eq!(decoded.parity_shards_used, 2);
@@ -603,7 +600,7 @@ mod tests {
             ];
             let decoded =
                 decode_erasure_shards(&surviving, 4, 2, payload.len() as u64, crc).unwrap();
-            assert_eq!(decoded.payload, payload, "failed for payload len={len}");
+            assert_eq!(decoded.payload, payload);
             assert_eq!(decoded.parity_shards_used, 2);
         }
     }

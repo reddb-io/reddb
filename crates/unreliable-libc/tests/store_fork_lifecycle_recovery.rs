@@ -38,7 +38,7 @@ impl Stage {
 
 #[test]
 fn store_fork_lifecycle_power_cuts_recover_consistently() {
-    assert!(Path::new(SHIM_SO).exists(), "shim .so missing at {SHIM_SO}");
+    assert!(Path::new(SHIM_SO).exists());
 
     for stage in Stage::all() {
         for kill_after in crash_points() {
@@ -96,29 +96,16 @@ fn spawn_stage(stage: Stage, dir: &Path, kill_after: u64) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .unwrap_or_else(|err| {
-            panic!(
-                "failed to spawn store_fork_workload stage={} kill_after={kill_after}: {err}",
-                stage.name()
-            )
-        });
+        .unwrap_or_else(|err| panic!("{} {kill_after} {err}", stage.name()));
 }
 
 fn assert_recovered(stage: Stage, dir: &Path, kill_after: u64) {
-    recover_and_check(dir).unwrap_or_else(|err| {
-        panic!(
-            "WAL oracle failed for stage={} kill_after={kill_after}: {err}",
-            stage.name()
-        )
-    });
+    recover_and_check(dir).unwrap_or_else(|err| panic!("{} {kill_after} {err}", stage.name()));
 
     let parent = manifest(dir);
-    parent.recover_or_bootstrap(&[]).unwrap_or_else(|err| {
-        panic!(
-            "manifest recovery failed for stage={} kill_after={kill_after}: {err}",
-            stage.name()
-        )
-    });
+    parent
+        .recover_or_bootstrap(&[])
+        .unwrap_or_else(|err| panic!("{} {kill_after} {err}", stage.name()));
 
     match stage {
         Stage::Create => assert_create_recovered(&parent),
@@ -130,10 +117,7 @@ fn assert_recovered(stage: Stage, dir: &Path, kill_after: u64) {
 fn assert_create_recovered(parent: &OperationalManifest) {
     assert_eq!(read_collection(parent, "users"), OLD_PRIMARY);
     let forks = parent.list_forks().unwrap();
-    assert!(
-        forks.len() <= 1,
-        "create crash must leave zero or one live fork, got {forks:?}"
-    );
+    assert!(forks.len() <= 1);
     if forks.is_empty() {
         return;
     }
@@ -146,7 +130,7 @@ fn assert_create_recovered(parent: &OperationalManifest) {
 fn assert_hydrate_recovered(parent: &OperationalManifest) {
     assert_eq!(read_collection(parent, "users"), OLD_PRIMARY);
     let forks = parent.list_forks().unwrap();
-    assert_eq!(forks.len(), 1, "hydrate crash must retain the live fork");
+    assert_eq!(forks.len(), 1);
     let fork = parent.fork_handle(FORK_NAME);
     fork.recover_or_bootstrap(&[]).unwrap();
     if forks[0].hydration_state != ForkHydrationState::Hydrated {
@@ -168,7 +152,7 @@ fn assert_promote_recovered(parent: &OperationalManifest) {
             fork.recover_or_bootstrap(&[]).unwrap();
             assert_eq!(read_collection(&fork, "users"), NEW_PRIMARY);
         }
-        other => panic!("promote crash must leave zero or one live fork, got {other}"),
+        other => panic!("{other}"),
     }
 }
 

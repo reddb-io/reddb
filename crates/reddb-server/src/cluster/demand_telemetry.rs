@@ -1297,7 +1297,7 @@ mod tests {
         assert_eq!(
             collector
                 .active_window_sample("orders", "r-0")
-                .expect("invariant: active sample exists")
+                .expect("")
                 .total_ops(),
             230
         );
@@ -1374,44 +1374,24 @@ mod tests {
     #[test]
     fn rtt_matrix_converges_ewma_and_respects_bounds_and_self_default() {
         let mut rtt = RttMatrix::with_max_regions(500, 1.5, 3);
-        let self_rtt = rtt
-            .rtt_ms("us-east", "us-east")
-            .expect("invariant: self-region default RTT exists");
+        let self_rtt = rtt.rtt_ms("us-east", "us-east").expect("");
         assert!((self_rtt - 1.5).abs() < 1e-9);
         assert_eq!(rtt.rtt_ms("us-east", "eu-west"), None);
         assert!(rtt.record_sample("us-east", "eu-west", 100.0));
-        let initial = rtt
-            .directed_rtt_ms("us-east", "eu-west")
-            .expect("invariant: directed sample recorded");
+        let initial = rtt.directed_rtt_ms("us-east", "eu-west").expect("");
         assert!((initial - 100.0).abs() < 1e-9);
-        let fallback = rtt
-            .rtt_ms("eu-west", "us-east")
-            .expect("invariant: symmetric fallback resolves reverse direction");
+        let fallback = rtt.rtt_ms("eu-west", "us-east").expect("");
         assert!((fallback - 100.0).abs() < 1e-9);
         assert!(rtt.record_sample("eu-west", "us-east", 120.0));
-        assert!(
-            (rtt.rtt_ms("eu-west", "us-east")
-                .expect("invariant: reverse recorded")
-                - 120.0)
-                .abs()
-                < 1e-9
-        );
+        assert!((rtt.rtt_ms("eu-west", "us-east").expect("") - 120.0).abs() < 1e-9);
         for _ in 0..4 {
             assert!(rtt.record_sample("us-east", "eu-west", 60.0));
         }
-        let converged = rtt
-            .rtt_ms("us-east", "eu-west")
-            .expect("invariant: converged RTT exists");
+        let converged = rtt.rtt_ms("us-east", "eu-west").expect("");
         assert!((converged - 62.5).abs() < 1e-9);
         assert!(rtt.record_symmetric_sample("us-east", "ap-south", 210.0));
         assert_eq!(rtt.tracked_region_count(), 3);
-        assert!(
-            (rtt.directed_rtt_ms("ap-south", "us-east")
-                .expect("invariant: symmetric reverse recorded")
-                - 210.0)
-                .abs()
-                < 1e-9
-        );
+        assert!((rtt.directed_rtt_ms("ap-south", "us-east").expect("") - 210.0).abs() < 1e-9);
         assert!(!rtt.record_sample("us-east", "sa-east", 150.0));
         assert!(!rtt.record_sample("us-east", "eu-west", -5.0));
         assert!(!rtt.record_sample("us-east", "eu-west", f64::NAN));
@@ -1428,13 +1408,11 @@ mod tests {
         assert_eq!(rtt.tracked_pairs_max(), MAX_TRACKED_REGION_PAIRS);
 
         for step in 1_u64..=100 {
-            let sample_ms = f64::from(u32::try_from(step).expect("invariant: step fits in u32"));
+            let sample_ms = f64::from(u32::try_from(step).expect(""));
             assert!(rtt.observe_passive_rtt("us-east", "eu-west", sample_ms, step * 1_000));
         }
 
-        let stats = rtt
-            .region_pair_stats("us-east", "eu-west")
-            .expect("invariant: pair stats exist after observations");
+        let stats = rtt.region_pair_stats("us-east", "eu-west").expect("");
         assert_eq!(stats.sample_count, MAX_RTT_SAMPLES_PER_PAIR);
         assert_eq!(stats.last_observed_ms, 100_000);
         assert!((stats.p50_ms - 68.0).abs() < 1e-9);
@@ -1450,7 +1428,7 @@ mod tests {
         assert_eq!(rtt.rejected_observation_count(), 6);
         assert_eq!(
             rtt.region_pair_stats("us-east", "eu-west")
-                .expect("invariant: valid stats remain intact")
+                .expect("")
                 .last_observed_ms,
             100_000
         );
@@ -1483,9 +1461,7 @@ mod tests {
         assert!(rtt.region_pair_stats("us-east", "ap-south").is_none());
         assert!(rtt.rtt_ms("us-east", "ap-south").is_none());
 
-        let fresh = rtt
-            .region_pair_stats("us-east", "eu-west")
-            .expect("invariant: fresh pair survives eviction");
+        let fresh = rtt.region_pair_stats("us-east", "eu-west").expect("");
         assert_eq!(fresh.sample_count, 2);
         assert_eq!(fresh.last_observed_ms, 55_000);
         assert!((fresh.ewma_ms - 42.0).abs() < 1e-9);
@@ -1529,7 +1505,7 @@ mod tests {
         let pairs = snap_a
             .get("pairs")
             .and_then(serde_json::Value::as_array)
-            .expect("invariant: snapshot JSON includes pairs array");
+            .expect("");
         assert_eq!(pairs.len(), 2);
         assert_eq!(
             pairs[0]
@@ -1572,28 +1548,13 @@ mod tests {
         assert_eq!(regional[0].origin_region, "eu-west");
         assert_eq!(regional[0].total_ops, 900);
         assert_eq!(regional[0].share_permille, 900);
-        let eu_rtt = regional[0]
-            .passive_rtt_ms
-            .expect("invariant: passive RTT present for eu-west -> us-east");
+        let eu_rtt = regional[0].passive_rtt_ms.expect("");
         assert!((eu_rtt - 92.0).abs() < 1e-9);
-        assert_eq!(
-            regional[0]
-                .passive_rtt_stats
-                .expect("invariant: passive stats present")
-                .sample_count,
-            2
-        );
+        assert_eq!(regional[0].passive_rtt_stats.expect("").sample_count, 2);
 
         assert_eq!(regional[1].origin_region, "us-east");
         assert_eq!(regional[1].share_permille, 100);
-        assert!(
-            (regional[1]
-                .passive_rtt_ms
-                .expect("invariant: self-region default RTT present")
-                - 1.0)
-                .abs()
-                < 1e-9
-        );
+        assert!((regional[1].passive_rtt_ms.expect("") - 1.0).abs() < 1e-9);
 
         let snap = collector.snapshot_for_owner_region(12_000, "us-east", &rtt);
         assert_eq!(snap.tracked_range_count, 1);

@@ -231,7 +231,7 @@ mod tests {
         reg.publish(ready_vector("docs", 384), ready_artifact("docs"));
 
         assert_eq!(reg.len(), 1);
-        let row = reg.get("docs").expect("collection was published");
+        let row = reg.get("docs").expect("");
         assert_eq!(row.vector.collection, "docs");
         assert_eq!(row.vector.dimensions, 384);
         assert_eq!(row.vector.metric, DistanceMetric::Cosine);
@@ -244,7 +244,7 @@ mod tests {
         assert!(row.artifact.encoded_artifact_present);
         assert!(!row.artifact.scalar_fallback_active);
         assert!(row.artifact.last_error.is_none());
-        let params = row.artifact.params.expect("turbo params present");
+        let params = row.artifact.params.expect("");
         assert_eq!(params.family, "turboquant");
         assert_eq!(params.subspaces, Some(8));
         assert_eq!(params.bits_per_code, Some(8));
@@ -304,10 +304,7 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("scalar"));
-        assert!(
-            row.vector.search_capable,
-            "scalar fallback keeps SEARCH alive even when the artifact is in Fallback"
-        );
+        assert!(row.vector.search_capable);
     }
 
     #[test]
@@ -328,10 +325,7 @@ mod tests {
         let row = reg.get("k").unwrap();
         assert_eq!(row.artifact.state, ArtifactState::Building);
         assert_eq!(row.artifact.rebuild_progress_pct, Some(42));
-        assert!(
-            !row.vector.search_capable,
-            "Building without fallback is not search-capable"
-        );
+        assert!(!row.vector.search_capable);
 
         let failed = ArtifactMetadata {
             collection: "k".into(),
@@ -379,7 +373,7 @@ mod tests {
         reg.publish(ready_vector("a", 8), ready_artifact("a"));
         reg.publish(ready_vector("b", 8), ready_artifact("b"));
         assert!(reg.forget("a"));
-        assert!(!reg.forget("a"), "second forget no-ops");
+        assert!(!reg.forget("a"));
         let names: Vec<_> = reg
             .snapshot()
             .into_iter()

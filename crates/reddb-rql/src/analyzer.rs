@@ -228,7 +228,7 @@ mod tests {
                 columns: vec!["RightKey".into(), "LeftKey".into()],
             },
         ];
-        let analyzed = analyze_create_table(&query).expect("constraints");
+        let analyzed = analyze_create_table(&query).expect("");
         assert_eq!(
             analyzed.unique_constraints[0].name,
             "uniq_LeftKey_RightKey_2"

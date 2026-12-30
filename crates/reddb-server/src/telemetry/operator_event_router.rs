@@ -499,10 +499,7 @@ mod tests {
     }
 
     fn drain(logger: &AuditLogger) {
-        assert!(
-            logger.wait_idle(Duration::from_secs(2)),
-            "audit logger drain timed out"
-        );
+        assert!(logger.wait_idle(Duration::from_secs(2)));
     }
 
     fn last_audit_action(path: &std::path::Path) -> Option<String> {
@@ -517,8 +514,8 @@ mod tests {
     #[test]
     fn empty_config_routes_all_variants_to_audit_and_tracing() {
         let (audit, path) = make_audit_logger();
-        let router = OperatorEventRouter::new(RouterConfig::default(), Some(Arc::clone(&audit)))
-            .expect("router build");
+        let router =
+            OperatorEventRouter::new(RouterConfig::default(), Some(Arc::clone(&audit))).expect("");
 
         let variants: &[OperatorEvent] = &[
             OperatorEvent::ReplicationBroken {
@@ -608,8 +605,8 @@ mod tests {
         }
 
         drain(&audit);
-        let action = last_audit_action(&path).expect("at least one audit line");
-        assert!(action.starts_with("operator/"), "action={action}");
+        let action = last_audit_action(&path).expect("");
+        assert!(action.starts_with("operator/"));
     }
 
     fn clone_event(e: &OperatorEvent) -> OperatorEvent {
@@ -817,7 +814,7 @@ mod tests {
                 assert_eq!(key, "AuthBypas");
                 assert_eq!(suggestion.as_deref(), Some("AuthBypass"));
             }
-            other => panic!("expected UnknownVariant, got: {other}"),
+            other => panic!("{other}"),
         }
     }
 
@@ -846,15 +843,12 @@ mod tests {
         });
         drain(&audit);
         let body = std::fs::read_to_string(&path).unwrap_or_default();
-        assert!(
-            body.lines().all(|l| !l.contains("auth_bypass")),
-            "auth_bypass should not appear in audit (stderr-only route)"
-        );
+        assert!(body.lines().all(|l| !l.contains("auth_bypass")));
         router.route(OperatorEvent::ShutdownForced {
             reason: "test".into(),
         });
         drain(&audit);
-        let action = last_audit_action(&path).expect("shutdown_forced in audit");
+        let action = last_audit_action(&path).expect("");
         assert_eq!(action, "operator/shutdown_forced");
     }
 
@@ -864,8 +858,8 @@ mod tests {
             requests: 3,
             window_sec: 60,
         });
-        assert!(bucket.try_consume(), "first consume should succeed");
-        assert!(!bucket.try_consume(), "second consume should be throttled");
+        assert!(bucket.try_consume());
+        assert!(!bucket.try_consume());
     }
 
     #[test]
@@ -877,9 +871,9 @@ mod tests {
         for _ in 0..100 {
             assert!(bucket.try_consume());
         }
-        assert!(!bucket.try_consume(), "burst exhausted");
+        assert!(!bucket.try_consume());
         thread::sleep(Duration::from_millis(20));
-        assert!(bucket.try_consume(), "should refill after sleep");
+        assert!(bucket.try_consume());
     }
 
     #[test]
@@ -932,7 +926,7 @@ mod tests {
                     {
                         break;
                     }
-                    Err(err) => panic!("mock webhook read failed: {err}"),
+                    Err(err) => panic!("{err}"),
                 }
             }
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
@@ -960,9 +954,9 @@ mod tests {
             reason: "integration-test".into(),
         });
 
-        let raw = server_thread.join().expect("server thread");
-        assert!(raw.contains("Bearer test-token-42"), "missing auth header");
-        assert!(raw.contains("shutdown_forced"), "missing event in body");
+        let raw = server_thread.join().expect("");
+        assert!(raw.contains("Bearer test-token-42"));
+        assert!(raw.contains("shutdown_forced"));
     }
 
     fn http_request_body_complete(buf: &[u8]) -> bool {

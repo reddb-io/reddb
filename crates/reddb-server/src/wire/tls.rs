@@ -182,28 +182,25 @@ mod tests {
 
     #[test]
     fn dev_tls_pair_recovers_a_missing_certificate_without_replacing_key() {
-        let directory = tempfile::tempdir().expect("TLS directory");
+        let directory = tempfile::tempdir().expect("");
         let cert = directory.path().join("cert.pem");
         let key = directory.path().join("key.pem");
         let ensure = || ensure_dev_tls_cert_pair(&cert, &key, "RedDB Wire", Some("RedDB"));
 
-        assert!(ensure().expect("generate pair"));
-        let original_key = fs::read(&key).expect("read key");
-        let original_cert = fs::read(&cert).expect("read certificate");
-        assert!(!ensure().expect("reuse pair"));
-        assert_eq!(
-            fs::read(&cert).expect("read reused certificate"),
-            original_cert
-        );
-        fs::remove_file(&cert).expect("remove certificate");
+        assert!(ensure().expect(""));
+        let original_key = fs::read(&key).expect("");
+        let original_cert = fs::read(&cert).expect("");
+        assert!(!ensure().expect(""));
+        assert_eq!(fs::read(&cert).expect(""), original_cert);
+        fs::remove_file(&cert).expect("");
 
-        assert!(ensure().expect("recover missing certificate"));
-        assert_eq!(fs::read(&key).expect("read reused key"), original_key);
+        assert!(ensure().expect(""));
+        assert_eq!(fs::read(&key).expect(""), original_key);
         build_tls_acceptor(&WireTlsConfig {
             cert_path: cert,
             key_path: key,
         })
-        .expect("recovered certificate matches the private key");
+        .expect("");
     }
 
     #[cfg(unix)]
@@ -211,18 +208,18 @@ mod tests {
     fn dev_tls_key_is_private_and_reuse_rejects_broad_permissions() {
         use std::os::unix::fs::PermissionsExt;
 
-        let directory = tempfile::tempdir().expect("TLS directory");
+        let directory = tempfile::tempdir().expect("");
         let cert = directory.path().join("cert.pem");
         let key = directory.path().join("key.pem");
         let ensure = || ensure_dev_tls_cert_pair(&cert, &key, "RedDB Wire", Some("RedDB"));
 
-        assert!(ensure().expect("generate pair"));
+        assert!(ensure().expect(""));
         assert_eq!(
-            fs::metadata(&key).expect("key mode").permissions().mode() & 0o077,
+            fs::metadata(&key).expect("").permissions().mode() & 0o077,
             0
         );
 
-        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).expect("set key mode");
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).expect("");
         let err = ensure().expect_err("reject a group- or world-readable key");
         assert!(err.to_string().contains("accessible to other users"));
     }
@@ -230,10 +227,9 @@ mod tests {
     fn subject_cn_and_orgs(cert_pem: &str) -> (Vec<String>, Vec<String>) {
         let der = rustls_pemfile::certs(&mut io::BufReader::new(cert_pem.as_bytes()))
             .next()
-            .expect("one certificate in PEM")
-            .expect("valid certificate PEM");
-        let (_, parsed) =
-            x509_parser::parse_x509_certificate(der.as_ref()).expect("parse generated X.509");
+            .expect("")
+            .expect("");
+        let (_, parsed) = x509_parser::parse_x509_certificate(der.as_ref()).expect("");
         let subject = parsed.subject();
         let cns = subject
             .iter_common_name()
@@ -248,9 +244,8 @@ mod tests {
 
     #[test]
     fn wire_cert_keeps_wire_cn_and_reddb_org() {
-        let (cert_pem, key_pem) =
-            generate_self_signed_cert("localhost").expect("generate wire cert");
-        assert!(key_pem.contains("PRIVATE KEY"), "key PEM emitted");
+        let (cert_pem, key_pem) = generate_self_signed_cert("localhost").expect("");
+        assert!(key_pem.contains("PRIVATE KEY"));
         let (cns, orgs) = subject_cn_and_orgs(&cert_pem);
         assert_eq!(cns, vec!["RedDB Wire localhost".to_string()]);
         assert_eq!(orgs, vec!["RedDB".to_string()]);
@@ -258,11 +253,11 @@ mod tests {
 
     #[test]
     fn http_cert_keeps_http_cn_and_no_org() {
-        let (cert_pem, _key) = generate_self_signed_dev_cert("localhost", "RedDB HTTP", None)
-            .expect("generate http cert");
+        let (cert_pem, _key) =
+            generate_self_signed_dev_cert("localhost", "RedDB HTTP", None).expect("");
         let (cns, orgs) = subject_cn_and_orgs(&cert_pem);
         assert_eq!(cns, vec!["RedDB HTTP localhost".to_string()]);
-        assert!(orgs.is_empty(), "HTTP cert must not carry an Organization");
+        assert!(orgs.is_empty());
     }
 
     fn env_lock() -> &'static std::sync::Mutex<()> {
@@ -302,7 +297,7 @@ mod tests {
         unsafe {
             std::env::set_var("RED_WIRE_TLS_DEV", "1");
         }
-        let cfg = auto_generate_cert(&dir).expect("should generate");
+        let cfg = auto_generate_cert(&dir).expect("");
         assert!(cfg.cert_path.exists());
         assert!(cfg.key_path.exists());
         unsafe {

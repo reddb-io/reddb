@@ -112,8 +112,8 @@ fn f04_log_field_capture_no_crlf_injection() {
         .escape_for(Boundary::LogField)
         .unwrap();
     let formatted = format!("{}", escaped);
-    assert!(!formatted.contains('\n'), "LF in {formatted:?}");
-    assert!(!formatted.contains('\r'), "CR in {formatted:?}");
+    assert!(!formatted.contains('\n'));
+    assert!(!formatted.contains('\r'));
     assert!(formatted.contains("%0A"));
     assert!(formatted.contains("level=ERROR"));
     let helper = format!("{}", reddb_wire::audit_safe_log_field(evil));

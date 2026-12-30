@@ -572,10 +572,7 @@ mod tests {
         assert_eq!(decoded.columns[0].data, ts_raw);
         assert_eq!(decoded.columns[1].data, val_raw);
         for col in &decoded.columns {
-            let gi = col
-                .granule_index
-                .as_ref()
-                .expect("numeric column must carry a granule index");
+            let gi = col.granule_index.as_ref().expect("");
             assert_eq!(gi.granule_size, 128);
             assert_eq!(gi.value_width, 8);
             assert_eq!(gi.granule_count(), 4);
@@ -862,26 +859,17 @@ mod tests {
         .unwrap();
 
         let decoded = read_column_block(&block).unwrap();
-        let gb = decoded.columns[0]
-            .granule_bloom
-            .as_ref()
-            .expect("numeric column must carry a granule bloom");
+        let gb = decoded.columns[0].granule_bloom.as_ref().expect("");
         assert_eq!(gb.granule_count(), 3);
         assert_eq!(gb.granule_size, 100);
         let target = keys[150];
         let survivors = gb.surviving_granules(&target.to_le_bytes());
-        assert!(
-            survivors.contains(&1),
-            "granule holding the value was pruned: {survivors:?}"
-        );
+        assert!(survivors.contains(&1));
         assert_eq!(gb.row_range(1, keys.len()), (100, 200));
         for (row, &k) in keys.iter().enumerate() {
             let g = row / 100;
             let survivors = gb.surviving_granules(&k.to_le_bytes());
-            assert!(
-                survivors.contains(&g),
-                "key {k} at row {row} pruned from its granule {g}: {survivors:?}"
-            );
+            assert!(survivors.contains(&g));
         }
     }
 
@@ -903,17 +891,14 @@ mod tests {
                 data: &raw,
             }],
         )
-        .expect("write column block");
-        let frame = reddb_file::decode_column_block_frame(&block).expect("read frame");
-        let bloom_bytes = frame.columns[0].granule_bloom.expect("bloom exists").len();
+        .expect("");
+        let frame = reddb_file::decode_column_block_frame(&block).expect("");
+        let bloom_bytes = frame.columns[0].granule_bloom.expect("").len();
         println!("block_bytes={}, bloom_bytes={bloom_bytes}", block.len());
-        assert!(
-            bloom_bytes <= 44,
-            "repeated values should use one bloom block"
-        );
+        assert!(bloom_bytes <= 44);
 
-        let decoded = read_column_block(&block).expect("decode column block");
-        let bloom = decoded.columns[0].granule_bloom.as_ref().expect("bloom");
+        let decoded = read_column_block(&block).expect("");
+        let bloom = decoded.columns[0].granule_bloom.as_ref().expect("");
         for value in 0u64..4 {
             assert_eq!(bloom.surviving_granules(&value.to_le_bytes()), vec![0]);
         }
@@ -939,9 +924,9 @@ mod tests {
                 data: &raw,
             }],
         )
-        .expect("write column block");
-        let decoded = read_column_block(&block).expect("decode column block");
-        let index = decoded.columns[0].granule_bloom.as_ref().expect("bloom");
+        .expect("");
+        let decoded = read_column_block(&block).expect("");
+        let index = decoded.columns[0].granule_bloom.as_ref().expect("");
         assert_eq!(index.blooms.len(), 2);
         assert_eq!(index.blooms[0].byte_size(), 32);
         assert_eq!(
@@ -960,7 +945,7 @@ mod tests {
         let mut values: Vec<u64> = (0..8192).map(|value| value % 255).collect();
         values[8191] = 255;
         let raw = u64_stream(&values);
-        let index = build_granule_bloom(2, 8192, &raw).expect("bloom index");
+        let index = build_granule_bloom(2, 8192, &raw).expect("");
         assert!(index.blooms[0].byte_size() < SplitBlockBloom::with_capacity(8192).byte_size());
         for value in values {
             assert!(index.blooms[0].probe(hash_bytes_u32(&value.to_le_bytes())));
@@ -971,15 +956,12 @@ mod tests {
     fn compact_bloom_keeps_absent_value_false_positives_bounded() {
         let values: Vec<u64> = (0..8192).map(|i| i % 200).collect();
         let raw = u64_stream(&values);
-        let index = build_granule_bloom(2, 8192, &raw).expect("bloom index");
+        let index = build_granule_bloom(2, 8192, &raw).expect("");
         assert!(index.blooms[0].byte_size() <= 1024);
         let false_positives = (10_000u64..20_000)
             .filter(|value| !index.surviving_granules(&value.to_le_bytes()).is_empty())
             .count();
-        assert!(
-            false_positives < 500,
-            "{false_positives} false positives in 10,000 absent values"
-        );
+        assert!(false_positives < 500);
     }
 
     #[test]

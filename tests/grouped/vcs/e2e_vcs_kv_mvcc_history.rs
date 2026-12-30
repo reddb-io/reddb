@@ -1,5 +1,4 @@
-use crate::runtime_ext::commit;
-use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{commit, RuntimeTestExt};
 use std::sync::Arc;
 
 use reddb::application::VcsUseCases;
@@ -7,7 +6,7 @@ use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn rt() -> Arc<RedDBRuntime> {
-    Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"))
+    Arc::new(RedDBRuntime::in_memory().expect(""))
 }
 
 fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
@@ -23,36 +22,28 @@ fn as_of_value(
     let sql =
         format!("SELECT value FROM {collection} AS OF COMMIT '{commit_hash}' WHERE key = '{key}'");
     let result = rt.exec(&sql);
-    assert!(
-        result.result.records.len() <= 1,
-        "AS OF must resolve at most one visible version per key, got {} for `{sql}`",
-        result.result.records.len()
-    );
+    assert!(result.result.records.len() <= 1);
     result
         .result
         .records
         .first()
         .map(|record| match record.get("value") {
             Some(Value::Text(value)) => value.to_string(),
-            other => panic!("expected text value, got {other:?}"),
+            other => panic!("{other:?}"),
         })
 }
 
 fn live_value(rt: &RedDBRuntime, collection: &str, key: &str) -> Option<String> {
     let sql = format!("SELECT value FROM {collection} WHERE key = '{key}'");
     let result = rt.exec(&sql);
-    assert!(
-        result.result.records.len() <= 1,
-        "live read must resolve at most one visible version per key, got {}",
-        result.result.records.len()
-    );
+    assert!(result.result.records.len() <= 1);
     result
         .result
         .records
         .first()
         .map(|record| match record.get("value") {
             Some(Value::Text(value)) => value.to_string(),
-            other => panic!("expected text value, got {other:?}"),
+            other => panic!("{other:?}"),
         })
 }
 
@@ -69,13 +60,11 @@ fn versioned_kv_as_of_returns_prior_version() {
     let _p2 = commit(&rt, 1, "put v2");
     assert_eq!(
         live_value(&rt, "vkv", "config:host"),
-        Some("v2".to_string()),
-        "live read must see latest version"
+        Some("v2".to_string())
     );
     assert_eq!(
         as_of_value(&rt, "vkv", "config:host", &p1),
-        Some("v1".to_string()),
-        "AS OF P1 must return the prior version v1"
+        Some("v1".to_string())
     );
 }
 
@@ -89,24 +78,15 @@ fn versioned_kv_delete_tombstones_and_keeps_history() {
     let p1 = commit(&rt, 1, "put v1");
 
     let deleted = rt.exec("KV DELETE vkv2.'flag:beta'");
-    assert_eq!(deleted.affected_rows, 1, "delete reports the key existed");
+    assert_eq!(deleted.affected_rows, 1);
     let _p2 = commit(&rt, 1, "delete");
-    assert_eq!(
-        live_value(&rt, "vkv2", "flag:beta"),
-        None,
-        "current read of a deleted key must be ABSENT"
-    );
+    assert_eq!(live_value(&rt, "vkv2", "flag:beta"), None);
     let dsl_get = rt.exec("KV GET vkv2.'flag:beta'");
-    assert_eq!(dsl_get.result.records.len(), 1, "KV GET envelope record");
-    assert_eq!(
-        dsl_get.result.records[0].get("value"),
-        Some(&Value::Null),
-        "KV GET of a deleted key must carry a Null value"
-    );
+    assert_eq!(dsl_get.result.records.len(), 1);
+    assert_eq!(dsl_get.result.records[0].get("value"), Some(&Value::Null));
     assert_eq!(
         as_of_value(&rt, "vkv2", "flag:beta", &p1),
-        Some("v1".to_string()),
-        "AS OF P1 must still return v1 after delete"
+        Some("v1".to_string())
     );
 }
 
@@ -118,23 +98,15 @@ fn non_versioned_kv_keeps_last_writer_wins() {
 
     rt.exec("KV PUT nvkv.'k' = 'v2'");
     let all = rt.exec("SELECT key, value FROM nvkv WHERE key = 'k'");
-    assert_eq!(
-        all.result.records.len(),
-        1,
-        "non-versioned KV must keep a single physical row per key (last-writer-wins)"
-    );
+    assert_eq!(all.result.records.len(), 1);
     match all.result.records[0].get("value") {
         Some(Value::Text(value)) => assert_eq!(&**value, "v2"),
-        other => panic!("expected v2, got {other:?}"),
+        other => panic!("{other:?}"),
     }
     let deleted = rt.exec("KV DELETE nvkv.'k'");
     assert_eq!(deleted.affected_rows, 1);
     let after = rt.exec("SELECT key, value FROM nvkv WHERE key = 'k'");
-    assert_eq!(
-        after.result.records.len(),
-        0,
-        "non-versioned DELETE physically removes the row"
-    );
+    assert_eq!(after.result.records.len(), 0);
 }
 
 #[test]
@@ -166,20 +138,12 @@ fn versioned_kv_put_after_delete_resurrects_key() {
     let p1 = commit(&rt, 1, "v1");
     rt.exec("KV DELETE res.'k'");
     let _pdel = commit(&rt, 1, "delete");
-    assert_eq!(live_value(&rt, "res", "k"), None, "deleted: absent live");
+    assert_eq!(live_value(&rt, "res", "k"), None);
 
     rt.exec("KV PUT res.'k' = 'v2'");
     let p2 = commit(&rt, 1, "v2");
 
-    assert_eq!(
-        live_value(&rt, "res", "k"),
-        Some("v2".to_string()),
-        "re-PUT resurrects the key live"
-    );
-    assert_eq!(
-        as_of_value(&rt, "res", "k", &p1),
-        Some("v1".to_string()),
-        "pre-delete history still reachable"
-    );
+    assert_eq!(live_value(&rt, "res", "k"), Some("v2".to_string()));
+    assert_eq!(as_of_value(&rt, "res", "k", &p1), Some("v1".to_string()));
     assert_eq!(as_of_value(&rt, "res", "k", &p2), Some("v2".to_string()));
 }

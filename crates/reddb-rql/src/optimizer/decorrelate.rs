@@ -551,7 +551,7 @@ mod tests {
 
         for strategy in &strategies {
             let speedup = decorrelator.estimate_speedup(1000, 1000, strategy);
-            assert!(speedup > 1.0, "expected speedup for {strategy:?}");
+            assert!(speedup > 1.0);
         }
     }
 

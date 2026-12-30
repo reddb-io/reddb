@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use reddb_types::Value;
@@ -1016,35 +1015,17 @@ mod tests {
         store.seed_payload("q", 10, Value::text("first"));
         let t = txn();
 
-        store
-            .record_dedup(&t, "q", "retry-1", 10, 2_000)
-            .expect("record dedup");
-        assert_eq!(
-            store
-                .find_dedup("q", "retry-1", 1_000)
-                .expect("dedup lookup"),
-            Some(10)
-        );
+        store.record_dedup(&t, "q", "retry-1", 10, 2_000).expect("");
+        assert_eq!(store.find_dedup("q", "retry-1", 1_000).expect(""), Some(10));
 
         let delivery = store
             .mark_pending(&t, "q", 10, "workers", "alice", deadline_in(1000))
-            .expect("mark pending");
-        store.ack_pending(&t, &delivery).expect("ack original");
-        assert_eq!(
-            store
-                .find_dedup("q", "retry-1", 1_500)
-                .expect("dedup lookup"),
-            Some(10),
-            "consuming the original message must not remove the dedup outcome",
-        );
+            .expect("");
+        store.ack_pending(&t, &delivery).expect("");
+        assert_eq!(store.find_dedup("q", "retry-1", 1_500).expect(""), Some(10));
 
         assert_eq!(store.reclaim_expired_dedup(&t, "q", 2_000).unwrap(), 1);
-        assert_eq!(
-            store
-                .find_dedup("q", "retry-1", 2_001)
-                .expect("dedup lookup"),
-            None
-        );
+        assert_eq!(store.find_dedup("q", "retry-1", 2_001).expect(""), None);
     }
 
     #[test]
@@ -1054,12 +1035,9 @@ mod tests {
         let t = txn();
         let id = store
             .mark_pending(&t, "q", 1, "g", "c", deadline_in(1000))
-            .expect("mark");
-        assert!(!id.is_empty(), "delivery_id is empty");
-        assert!(
-            id.chars().all(|c| matches!(c, 'a'..='z' | '2'..='7')),
-            "delivery_id {id} not base32-lower"
-        );
+            .expect("");
+        assert!(!id.is_empty());
+        assert!(id.chars().all(|c| matches!(c, 'a'..='z' | '2'..='7')));
     }
 
     #[test]
@@ -1087,10 +1065,7 @@ mod tests {
         let b = store
             .mark_pending(&t, "q", 1, "g", "c", deadline_in(2000))
             .unwrap();
-        assert_eq!(
-            a, b,
-            "same (queue, msg, group) should return same delivery_id"
-        );
+        assert_eq!(a, b);
     }
 
     #[test]
@@ -1133,10 +1108,7 @@ mod tests {
         let d3 = store
             .mark_pending(&t, "q", 3, "g", "c", deadline_in(1000))
             .unwrap();
-        assert!(
-            t.recorded_tombstones().is_empty(),
-            "mark_pending must not record tombstones"
-        );
+        assert!(t.recorded_tombstones().is_empty());
         store.ack_pending(&t, &d1).unwrap();
         store.ack_pending(&t, &d2).unwrap();
         assert_eq!(
@@ -1150,48 +1122,27 @@ mod tests {
                     queue: "q".to_string(),
                     message_id: 2
                 },
-            ],
-            "each ack_pending must record exactly one tombstone, in order",
+            ]
         );
         store.release_pending(&t, &d3).unwrap();
-        assert_eq!(
-            t.recorded_tombstones().len(),
-            2,
-            "release_pending must not record"
-        );
+        assert_eq!(t.recorded_tombstones().len(), 2);
         let d3 = store
             .mark_pending(&t, "q", 3, "g", "c", deadline_in(1000))
             .unwrap();
         store.bump_attempt(&t, &d3).unwrap();
-        assert_eq!(
-            t.recorded_tombstones().len(),
-            2,
-            "bump_attempt must not record"
-        );
+        assert_eq!(t.recorded_tombstones().len(), 2);
         store.retire_for_group(&t, &d3).unwrap();
-        assert_eq!(
-            t.recorded_tombstones().len(),
-            2,
-            "retire_for_group must not record"
-        );
+        assert_eq!(t.recorded_tombstones().len(), 2);
         store
             .reclaim_expired(&t, "q", Instant::now() + Duration::from_secs(60))
             .unwrap();
-        assert_eq!(
-            t.recorded_tombstones().len(),
-            2,
-            "reclaim_expired must not record"
-        );
+        assert_eq!(t.recorded_tombstones().len(), 2);
     }
 
     #[test]
     fn read_max_attempts_defaults_to_three_when_not_seeded() {
         let store = InMemoryQueueStore::new();
-        assert_eq!(
-            store.read_max_attempts("q", 1),
-            DEFAULT_READ_MAX_ATTEMPTS,
-            "unseeded message must return the crate-wide default",
-        );
+        assert_eq!(store.read_max_attempts("q", 1), DEFAULT_READ_MAX_ATTEMPTS);
         assert_eq!(DEFAULT_READ_MAX_ATTEMPTS, 3);
     }
 

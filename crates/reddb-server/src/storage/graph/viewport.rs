@@ -290,7 +290,7 @@ mod tests {
             assert_eq!(kept[0], "rid-0000");
             assert_eq!(kept[N - 1], format!("rid-{:04}", N - 1));
         } else {
-            panic!("selector lost variant identity");
+            panic!();
         }
         let visits: Vec<ViewportVisitInput> =
             ids.iter().map(|id| visit(id.as_str(), 0, false)).collect();
@@ -298,10 +298,7 @@ mod tests {
 
         assert_eq!(v.seed_count, u32::try_from(N).unwrap());
         assert_eq!(v.nodes.len(), N);
-        assert!(
-            v.truncation.is_complete(),
-            "large RID-list lookup must not report truncation when every id round-trips"
-        );
+        assert!(v.truncation.is_complete());
         assert_eq!(v.truncation.dropped_node_count, 0);
     }
 

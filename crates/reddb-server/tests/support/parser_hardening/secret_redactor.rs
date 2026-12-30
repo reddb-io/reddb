@@ -42,19 +42,19 @@ pub fn redact(input: &str) -> String {
     use regex::Regex;
     let mut out = input.to_string();
 
-    let jwt = Regex::new(JWT_PATTERN).expect("jwt regex compiles");
+    let jwt = Regex::new(JWT_PATTERN).expect("");
     out = jwt.replace_all(&out, JWT_PLACEHOLDER).into_owned();
 
-    let bearer = Regex::new(BEARER_PATTERN).expect("bearer regex compiles");
+    let bearer = Regex::new(BEARER_PATTERN).expect("");
     out = bearer.replace_all(&out, BEARER_PLACEHOLDER).into_owned();
 
-    let param = Regex::new(PARAM_PATTERN).expect("param regex compiles");
+    let param = Regex::new(PARAM_PATTERN).expect("");
     let param_replacement = format!("$sep$name={}", PARAM_PLACEHOLDER);
     out = param
         .replace_all(&out, param_replacement.as_str())
         .into_owned();
 
-    let api = Regex::new(API_KEY_PATTERN).expect("api-key regex compiles");
+    let api = Regex::new(API_KEY_PATTERN).expect("");
     out = api.replace_all(&out, TOKEN_PLACEHOLDER).into_owned();
 
     out
@@ -71,7 +71,7 @@ pub fn find_unmasked_secrets(s: &str) -> Vec<UnmaskedHit> {
 
     let mut hits = Vec::new();
     for (label, pat) in patterns {
-        let re = Regex::new(pat).expect("redactor regex compiles");
+        let re = Regex::new(pat).expect("");
         for m in re.find_iter(s) {
             if is_known_placeholder_match(m.as_str()) {
                 continue;
@@ -110,17 +110,9 @@ mod tests {
         let bearer = gen::bearer_header(0x1001);
         let input = format!("GET /v1/keys with Authorization: {}", bearer);
         let redacted = redact(&input);
-        let body = bearer.split_whitespace().nth(1).expect("bearer body");
-        assert!(
-            redacted.contains(BEARER_PLACEHOLDER),
-            "expected bearer placeholder in: {}",
-            redacted
-        );
-        assert!(
-            !redacted.contains(body),
-            "raw token leaked through: {}",
-            redacted
-        );
+        let body = bearer.split_whitespace().nth(1).expect("");
+        assert!(redacted.contains(BEARER_PLACEHOLDER));
+        assert!(!redacted.contains(body));
         assert!(find_unmasked_secrets(&redacted).is_empty());
     }
 
@@ -129,17 +121,9 @@ mod tests {
         let jwt = gen::jwt(0x1002);
         let input = format!("parse error: token={}", jwt);
         let redacted = redact(&input);
-        let header = jwt.split('.').next().expect("jwt header");
-        assert!(
-            redacted.contains(JWT_PLACEHOLDER),
-            "expected jwt placeholder in: {}",
-            redacted
-        );
-        assert!(
-            !redacted.contains(header),
-            "jwt header leaked: {}",
-            redacted
-        );
+        let header = jwt.split('.').next().expect("");
+        assert!(redacted.contains(JWT_PLACEHOLDER));
+        assert!(!redacted.contains(header));
         assert!(find_unmasked_secrets(&redacted).is_empty());
     }
 
@@ -149,51 +133,30 @@ mod tests {
             "red://primary.svc:5050?token=hunter2&cert=/etc/ssl/cert.pem&key=secretkey&ca=root";
         let redacted = redact(input);
         for name in ["token", "cert", "key", "ca"] {
-            assert!(
-                redacted.contains(&format!("{}={}", name, PARAM_PLACEHOLDER)),
-                "{} param not masked: {}",
-                name,
-                redacted
-            );
+            assert!(redacted.contains(&format!("{}={}", name, PARAM_PLACEHOLDER)));
         }
-        assert!(
-            !redacted.contains("hunter2"),
-            "raw token value leaked: {}",
-            redacted
-        );
+        assert!(!redacted.contains("hunter2"));
         assert!(find_unmasked_secrets(&redacted).is_empty());
     }
 
     #[test]
     fn sk_style_api_key_is_masked() {
         let sk_token = gen::api_key_token(&["sk", "live"], 24, 0x2001);
-        let sk_body = sk_token.rsplit('_').next().expect("body");
+        let sk_body = sk_token.rsplit('_').next().expect("");
         let input_sk = format!("Auth header carried {}", sk_token);
         let red_sk = redact(&input_sk);
-        assert!(
-            red_sk.contains(TOKEN_PLACEHOLDER),
-            "sk_ not masked: {}",
-            red_sk
-        );
-        assert!(!red_sk.contains(sk_body), "sk_ body leaked: {}", red_sk);
+        assert!(red_sk.contains(TOKEN_PLACEHOLDER));
+        assert!(!red_sk.contains(sk_body));
 
         let rs_token = gen::api_key_token(&["rs"], 22, 0x2002);
         let input_rs = format!("issued {} for tenant", rs_token);
         let red_rs = redact(&input_rs);
-        assert!(
-            red_rs.contains(TOKEN_PLACEHOLDER),
-            "rs_ not masked: {}",
-            red_rs
-        );
+        assert!(red_rs.contains(TOKEN_PLACEHOLDER));
 
         let reddb_token = gen::api_key_token(&["reddb"], 20, 0x2003);
         let input_reddb = format!("key {}", reddb_token);
         let red_reddb = redact(&input_reddb);
-        assert!(
-            red_reddb.contains(TOKEN_PLACEHOLDER),
-            "reddb_ not masked: {}",
-            red_reddb
-        );
+        assert!(red_reddb.contains(TOKEN_PLACEHOLDER));
 
         assert!(find_unmasked_secrets(&red_sk).is_empty());
         assert!(find_unmasked_secrets(&red_rs).is_empty());

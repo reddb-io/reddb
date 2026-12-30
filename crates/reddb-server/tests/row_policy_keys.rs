@@ -23,7 +23,7 @@ const ONE_POLICY: &[&str] =
 const STORED: &[(&str, &str)] = &[("hits", "5"), ("open", "b"), ("secret", "a")];
 
 fn runtime(setup: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     root(&runtime, &["CREATE KV cache"]);
     root(&runtime, setup);
     runtime
@@ -80,7 +80,7 @@ fn text(value: Option<&Value>) -> String {
 
 fn keys(result: RedDBResult<RuntimeQueryResult>) -> Vec<String> {
     let mut keys: Vec<_> = result
-        .expect("keys")
+        .expect("")
         .result
         .records
         .iter()
@@ -122,47 +122,40 @@ fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
 
 fn assert_refused<T: std::fmt::Debug>(result: RedDBResult<T>, what: &str) {
     let error = result.expect_err(what).to_string();
-    assert!(
-        error.contains("insert into collection 'cache' denied by row-level security"),
-        "{what}: {error}"
-    );
+    assert!(error.contains("insert into collection 'cache' denied by row-level security"));
 }
 
 #[test]
 fn a_hidden_key_reads_as_absent() {
     for policies in [MAY_WRITE_ANY_KEY, ONE_POLICY] {
         let runtime = protected(&[], policies);
-        let hidden = as_clerk(&runtime, "KV GET cache.secret").expect("get");
-        let absent = as_clerk(&runtime, "KV GET cache.nothing").expect("get");
+        let hidden = as_clerk(&runtime, "KV GET cache.secret").expect("");
+        let absent = as_clerk(&runtime, "KV GET cache.nothing").expect("");
         for column in ["rid", "value", "created_at", "updated_at"] {
             assert_eq!(
                 hidden.result.records[0].get(column),
-                absent.result.records[0].get(column),
-                "{column}"
+                absent.result.records[0].get(column)
             );
         }
-        let open = as_clerk(&runtime, "KV GET cache.open").expect("get");
+        let open = as_clerk(&runtime, "KV GET cache.open").expect("");
         assert_eq!(text(open.result.records[0].get("value")), "b");
 
         assert_eq!(keys(as_clerk(&runtime, "LIST KV cache")), ["open"]);
         assert_eq!(keys(as_clerk(&runtime, "LIST KV cache LIMIT 1")), ["open"]);
         assert!(keys(as_clerk(&runtime, "LIST KV cache PREFIX secret")).is_empty());
-        let json = as_clerk(&runtime, "LIST KV cache AS JSON").expect("list");
+        let json = as_clerk(&runtime, "LIST KV cache AS JSON").expect("");
         let Some(Value::Json(json)) = json.result.records[0].get("value") else {
-            panic!("LIST AS JSON returns one document");
+            panic!();
         };
         assert_eq!(String::from_utf8_lossy(json), r#"{"open":"b"}"#);
 
         acting(None, || {
             let entities = EntityUseCases::new(&runtime);
-            assert!(entities.get_kv("cache", "secret").expect("get").is_none());
+            assert!(entities.get_kv("cache", "secret").expect("").is_none());
             for (key, value) in [("secret", None), ("open", Some(Value::text("b")))] {
                 assert_eq!(
-                    runtime
-                        .execute_typed_kv_get("cache", None, key)
-                        .expect("typed get"),
-                    value,
-                    "{key}"
+                    runtime.execute_typed_kv_get("cache", None, key).expect(""),
+                    value
                 );
             }
         });
@@ -193,7 +186,7 @@ fn a_hidden_key_is_never_replaced_or_duplicated() {
                 "INSERT INTO cache KV (key, value) VALUES ('new', 'n'), ('secret', 'x')",
             ] {
                 assert_refused(as_clerk(&runtime, sql), sql);
-                assert_eq!(stored(&runtime, "cache"), pairs(STORED), "{sql}");
+                assert_eq!(stored(&runtime, "cache"), pairs(STORED));
             }
             for if_not_exists in [false, true] {
                 let result = acting(None, || {
@@ -212,23 +205,21 @@ fn a_hidden_key_is_never_replaced_or_duplicated() {
                 let sql = format!("KV CAS cache.secret EXPECT '{guess}' SET 'x'");
                 let answer = as_clerk(&runtime, &sql).expect(&sql);
                 let row = &answer.result.records[0];
-                assert_eq!(row.get("ok"), Some(&Value::Boolean(false)), "{sql}");
-                assert_eq!(row.get("current"), Some(&Value::Null), "{sql}");
+                assert_eq!(row.get("ok"), Some(&Value::Boolean(false)));
+                assert_eq!(row.get("current"), Some(&Value::Null));
             }
 
-            as_clerk(&runtime, "KV DELETE cache.secret").expect("delete");
+            as_clerk(&runtime, "KV DELETE cache.secret").expect("");
             assert!(!acting(None, || {
                 runtime.execute_typed_kv_delete("cache", None, "secret")
             })
-            .expect("typed delete"));
-            assert_eq!(stored(&runtime, "cache"), pairs(STORED), "delete");
-            let removed =
-                as_clerk(&runtime, "INVALIDATE TAGS [shared] FROM cache").expect("invalidate");
+            .expect(""));
+            assert_eq!(stored(&runtime, "cache"), pairs(STORED));
+            let removed = as_clerk(&runtime, "INVALIDATE TAGS [shared] FROM cache").expect("");
             assert_eq!(removed.affected_rows, 1);
             assert_eq!(
                 stored(&runtime, "cache"),
-                pairs(&[("hits", "5"), ("secret", "a")]),
-                "invalidate"
+                pairs(&[("hits", "5"), ("secret", "a")])
             );
         }
     }
@@ -274,21 +265,21 @@ fn a_visible_key_that_may_not_change_is_not_replaced() {
     ] {
         assert_refused(as_clerk(&runtime, sql), sql);
     }
-    as_clerk(&runtime, "KV PUT cache.secret = 'x' IF NOT EXISTS").expect("the key is visible");
+    as_clerk(&runtime, "KV PUT cache.secret = 'x' IF NOT EXISTS").expect("");
     assert_eq!(stored(&runtime, "cache"), pairs(STORED));
-    as_clerk(&runtime, "KV PUT cache.open = 'c'").expect("allowed");
+    as_clerk(&runtime, "KV PUT cache.open = 'c'").expect("");
 }
 
 #[test]
 fn a_transaction_cannot_change_a_hidden_key() {
     let runtime = protected(&[], MAY_WRITE_ANY_KEY);
-    as_clerk(&runtime, "BEGIN").expect("begin");
-    as_clerk(&runtime, "KV PUT cache.new = 'n'").expect("a new key");
+    as_clerk(&runtime, "BEGIN").expect("");
+    as_clerk(&runtime, "KV PUT cache.new = 'n'").expect("");
     assert_refused(
         as_clerk(&runtime, "KV PUT cache.secret = 'x'"),
         "put in a transaction",
     );
-    as_clerk(&runtime, "ROLLBACK").expect("rollback");
+    as_clerk(&runtime, "ROLLBACK").expect("");
     assert_eq!(stored(&runtime, "cache"), pairs(STORED));
 }
 
@@ -300,7 +291,7 @@ fn an_expired_hidden_key_can_be_written_again() {
         &["CREATE POLICY old_keys ON cache FOR INSERT USING (key = 'old')"],
     );
     std::thread::sleep(std::time::Duration::from_millis(20));
-    as_clerk(&runtime, "KV PUT cache.old = 'again'").expect("the old value has expired");
+    as_clerk(&runtime, "KV PUT cache.old = 'again'").expect("");
 }
 
 #[test]
@@ -318,13 +309,13 @@ fn one_tenant_cannot_read_or_change_the_keys_of_another() {
         acting(Some(tenant), || {
             assert_eq!(keys(runtime.execute_query("LIST KV shared")), [own]);
             let entities = EntityUseCases::new(&runtime);
-            assert!(entities.get_kv("shared", own).expect("own").is_some());
-            assert!(entities.get_kv("shared", other).expect("other").is_none());
+            assert!(entities.get_kv("shared", own).expect("").is_some());
+            assert!(entities.get_kv("shared", other).expect("").is_none());
             let hidden = runtime.exec(&format!("KV GET shared.{other}"));
             assert_eq!(hidden.result.records[0].get("value"), Some(&Value::Null));
             for value in ["{org: 'acme', v: 9}", "{org: 'globex', v: 9}"] {
                 let sql = format!("KV PUT shared.{other} = {value}");
-                assert!(runtime.execute_query(&sql).is_err(), "{tenant}: {sql}");
+                assert!(runtime.execute_query(&sql).is_err());
             }
             runtime.exec(&format!("KV PUT shared.{own} = {{org: '{tenant}', v: 3}}"));
             runtime.exec(&format!("KV DELETE shared.{other}"));
@@ -339,7 +330,7 @@ fn duplicated(before: &[&str]) -> RedDBRuntime {
     let runtime = runtime(before);
     root(&runtime, &["KV PUT cache.n = 100 TAGS [theirs]"]);
     let store = runtime.db().store();
-    let rows = store.get_collection("cache").expect("rows");
+    let rows = store.get_collection("cache").expect("");
     let mut second = UnifiedEntity::new(
         EntityId::new(0),
         EntityKind::TableRow {
@@ -356,7 +347,7 @@ fn duplicated(before: &[&str]) -> RedDBRuntime {
         }),
     );
     second.set_xmin(rows.query_all(|_| true)[0].xmin);
-    store.insert_auto("cache", second).expect("second row");
+    store.insert_auto("cache", second).expect("");
     root(
         &runtime,
         &[
@@ -402,21 +393,21 @@ fn each_tenant_keeps_its_own_row_of_a_duplicated_key() {
             );
 
             run("KV INCR cache.n");
-            assert_eq!(stored(&runtime, "cache"), both(own + 1), "{tenant}: INCR");
+            assert_eq!(stored(&runtime, "cache"), both(own + 1));
             run(&format!(
                 "KV CAS cache.n EXPECT {} SET {}",
                 own + 1,
                 own + 2
             ));
-            assert_eq!(stored(&runtime, "cache"), both(own + 2), "{tenant}: CAS");
+            assert_eq!(stored(&runtime, "cache"), both(own + 2));
             run(&format!("KV PUT cache.n = {}", own + 3));
-            assert_eq!(stored(&runtime, "cache"), both(own + 3), "{tenant}: PUT");
+            assert_eq!(stored(&runtime, "cache"), both(own + 3));
             run(&format!(
                 "INSERT INTO cache KV (key, value) VALUES ('n', {}), ('{tenant}', {own})",
                 own + 4
             ));
             run(&format!("KV DELETE cache.{tenant}"));
-            assert_eq!(stored(&runtime, "cache"), both(own + 4), "{tenant}: INSERT");
+            assert_eq!(stored(&runtime, "cache"), both(own + 4));
             assert_eq!(read("KV GET cache.n", "value"), (own + 4).to_string());
 
             run("KV DELETE cache.n");
@@ -470,10 +461,10 @@ fn the_kv_function_follows_the_row_policies() {
                 format!("SELECT CASE WHEN 1 = 1 THEN KV('cache', '{key}') END AS v FROM one"),
                 format!("SELECT LOWER(KV('cache', '{key}')) AS v FROM one"),
             ] {
-                assert_eq!(read(&sql), expected, "{sql}");
+                assert_eq!(read(&sql), expected);
             }
             let fallback = format!("SELECT KV('cache', '{key}', 'none') AS v");
-            assert_eq!(read(&fallback), value.unwrap_or("none"), "{fallback}");
+            assert_eq!(read(&fallback), value.unwrap_or("none"));
         }
         let values: Vec<_> = (0..5_000).map(|id| format!("({id})")).collect();
         root(
@@ -490,7 +481,7 @@ fn the_kv_function_follows_the_row_policies() {
             ] {
                 let sql = format!("SELECT id FROM {table} WHERE {condition}");
                 let found = as_clerk(&runtime, &sql).expect(&sql).result.records.len();
-                assert_eq!(found, expected, "{sql}");
+                assert_eq!(found, expected);
             }
         }
     }
@@ -507,10 +498,10 @@ fn the_kv_function_reads_the_current_value() {
         let sql = format!("SELECT KV('cache', '{key}', 'none') AS v");
         let caller = text(as_clerk(&runtime, &sql).expect(&sql).result.records[0].get("v"));
         let embedded = text(runtime.execute_query(&sql).expect(&sql).result.records[0].get("v"));
-        assert_eq!(caller, embedded, "{key}");
+        assert_eq!(caller, embedded);
         caller
     };
-    assert_eq!(read("new_old"), "none", "the value has expired");
+    assert_eq!(read("new_old"), "none");
     assert_eq!(read("open"), "b");
     root(&runtime, &["KV PUT cache.open = 'c'"]);
     assert_eq!(read("open"), "c");
@@ -524,7 +515,7 @@ fn a_policy_that_reads_its_own_collection_hides_the_rows() {
         &[],
         &["CREATE POLICY own_keys ON cache USING (KV('cache', 'open') = 'b')"],
     );
-    let value = as_clerk(&runtime, "SELECT KV('cache', 'open') AS v").expect("no crash");
+    let value = as_clerk(&runtime, "SELECT KV('cache', 'open') AS v").expect("");
     assert_eq!(value.result.records[0].get("v"), Some(&Value::Null));
     assert_refused(as_clerk(&runtime, "KV PUT cache.open = 'c'"), "put");
     assert_eq!(stored(&runtime, "cache"), pairs(STORED));

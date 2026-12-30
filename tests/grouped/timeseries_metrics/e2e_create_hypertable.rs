@@ -1,5 +1,4 @@
-use crate::runtime_ext::rt;
-use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{rt, RuntimeTestExt};
 use reddb::application::ExecuteQueryInput;
 
 #[test]
@@ -9,7 +8,7 @@ fn create_hypertable_registers_spec() {
     q.exec("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d'");
     let db = rt.db();
     let reg = db.hypertables();
-    let spec = reg.get("metrics").expect("hypertable registered");
+    let spec = reg.get("metrics").expect("");
     assert_eq!(spec.time_column, "ts");
     assert_eq!(spec.chunk_interval_ns, 86_400_000_000_000);
     assert!(spec.default_ttl_ns.is_none());
@@ -21,7 +20,7 @@ fn create_hypertable_with_ttl() {
     let q = &rt;
     q.exec("CREATE HYPERTABLE events TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '7d'");
     let db = rt.db();
-    let spec = db.hypertables().get("events").expect("registered");
+    let spec = db.hypertables().get("events").expect("");
     assert_eq!(spec.chunk_interval_ns, 3_600_000_000_000);
     assert_eq!(spec.default_ttl_ns, Some(7 * 86_400_000_000_000));
 }
@@ -33,7 +32,7 @@ fn create_hypertable_requires_time_column() {
     let err = q
         .exec_err("CREATE HYPERTABLE bad CHUNK_INTERVAL '1d'")
         .to_string();
-    assert!(err.contains("TIME_COLUMN"), "unexpected error: {err}");
+    assert!(err.contains("TIME_COLUMN"));
 }
 
 #[test]
@@ -43,7 +42,7 @@ fn create_hypertable_requires_chunk_interval() {
     let err = q
         .exec_err("CREATE HYPERTABLE bad TIME_COLUMN ts")
         .to_string();
-    assert!(err.contains("CHUNK_INTERVAL"), "unexpected error: {err}");
+    assert!(err.contains("CHUNK_INTERVAL"));
 }
 
 #[test]
@@ -52,10 +51,7 @@ fn create_hypertable_backing_collection_exists() {
     let q = &rt;
     q.exec("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '5m'");
     let db = rt.db();
-    assert!(
-        db.store().get_collection("metrics").is_some(),
-        "backing collection must exist after CREATE HYPERTABLE"
-    );
+    assert!(db.store().get_collection("metrics").is_some());
 }
 
 #[test]
@@ -65,13 +61,13 @@ fn list_hypertables_surfaces_registered_entries() {
     q.exec("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d'");
     q.exec("CREATE HYPERTABLE events TIME_COLUMN ts CHUNK_INTERVAL '1h'");
     let r = q.exec("SELECT LIST_HYPERTABLES() AS names");
-    let names = r.result.records[0].get("names").expect("names");
+    let names = r.result.records[0].get("names").expect("");
     use reddb_types::Value;
     let arr = match names {
         Value::Array(v) => v,
-        other => panic!("expected Array, got {other:?}"),
+        other => panic!("{other:?}"),
     };
-    assert_eq!(arr.len(), 2, "two hypertables registered");
+    assert_eq!(arr.len(), 2);
     let mut got: Vec<String> = arr
         .iter()
         .filter_map(|v| {
@@ -96,14 +92,8 @@ fn drop_hypertable_removes_registry_entry() {
 
     q.exec("DROP HYPERTABLE metrics");
     let db = rt.db();
-    assert!(
-        db.hypertables().get("metrics").is_none(),
-        "registry should be cleared after DROP HYPERTABLE"
-    );
-    assert!(
-        db.store().get_collection("metrics").is_none(),
-        "backing collection should be gone after DROP HYPERTABLE"
-    );
+    assert!(db.hypertables().get("metrics").is_none());
+    assert!(db.store().get_collection("metrics").is_none());
 }
 
 #[test]
@@ -113,16 +103,13 @@ fn plain_create_timeseries_registers_default_chunk_spec_and_routes_points() {
     q.exec("CREATE TIMESERIES legacy RETENTION 30 DAYS");
     q.exec("INSERT INTO legacy (metric, value, timestamp) VALUES ('cpu.idle', 94.8, 1704067200000000000)");
     let db = rt.db();
-    let spec = db
-        .hypertables()
-        .get("legacy")
-        .expect("plain timeseries registered for chunk routing");
+    let spec = db.hypertables().get("legacy").expect("");
     assert_eq!(spec.time_column, "timestamp");
     assert_eq!(spec.chunk_interval_ns, 86_400_000_000_000);
     assert_eq!(spec.default_ttl_ns, Some(30 * 86_400_000_000_000));
 
     let chunks = db.hypertables().show_chunks("legacy");
-    assert_eq!(chunks.len(), 1, "point should land in a chunk");
+    assert_eq!(chunks.len(), 1);
     assert_eq!(chunks[0].row_count, 1);
 }
 
@@ -139,7 +126,7 @@ fn plain_create_timeseries_batch_insert_seals_columnar_and_keeps_sql_reads() {
                 ('cpu.usage', 40.0, {host: 'srv2'}, 360000000000)"
             .into(),
     })
-    .expect("batch insert native points");
+    .expect("");
 
     let rows = q
         .execute(ExecuteQueryInput {
@@ -148,7 +135,7 @@ fn plain_create_timeseries_batch_insert_seals_columnar_and_keeps_sql_reads() {
                     FROM cpu WHERE metric = 'cpu.usage' GROUP BY time_bucket(5m)"
                     .into(),
         })
-        .expect("time_bucket read");
+        .expect("");
     assert_eq!(rows.result.records.len(), 2);
 
     let tag_filtered = q
@@ -157,23 +144,14 @@ fn plain_create_timeseries_batch_insert_seals_columnar_and_keeps_sql_reads() {
 
     let db = rt.db();
     let chunks = db.hypertables().show_chunks("cpu");
-    assert_eq!(
-        chunks.len(),
-        1,
-        "batch should route through one default chunk"
-    );
+    assert_eq!(chunks.len(), 1);
     assert_eq!(chunks[0].row_count, 4);
 
-    assert_eq!(
-        rt.seal_hypertable_chunks("cpu")
-            .expect("seal plain timeseries"),
-        1,
-        "sealed plain timeseries chunk should use columnar compression"
-    );
+    assert_eq!(rt.seal_hypertable_chunks("cpu").expect(""), 1);
     assert_eq!(rt.columnar_chunk_count("cpu"), 1);
     assert_eq!(
         rt.columnar_chunk_points("cpu", 0, 0, 360_000_000_000)
-            .expect("columnar chunk points")
+            .expect("")
             .len(),
         4
     );

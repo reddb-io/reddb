@@ -5,9 +5,9 @@ fn run_with_large_stack(name: &str, f: fn()) {
         .name(name.to_string())
         .stack_size(16 * 1024 * 1024)
         .spawn(f)
-        .expect("spawn materialized view backing test")
+        .expect("")
         .join()
-        .expect("materialized view backing test panicked");
+        .expect("");
 }
 
 #[test]
@@ -32,20 +32,16 @@ fn create_materialized_view_provisions_empty_backing_collection_impl() {
          SELECT * FROM orders WHERE status = 'paid'",
     );
     let result = exec(&rt, "SELECT * FROM paid_orders");
-    assert_eq!(
-        result.result.records.len(),
-        0,
-        "empty backing collection must return 0 rows, not the body's filtered rows"
-    );
+    assert_eq!(result.result.records.len(), 0);
     let result = exec(&rt, "REFRESH MATERIALIZED VIEW paid_orders");
     assert_eq!(result.statement_type, "refresh_materialized_view");
     let count = rt
         .materialized_view_metadata()
         .into_iter()
         .find(|m| m.name == "paid_orders")
-        .expect("metadata")
+        .expect("")
         .current_row_count;
-    assert_eq!(count, 2, "current_row_count must scrape live backing");
+    assert_eq!(count, 2);
 
     let result = exec(&rt, "SELECT * FROM paid_orders");
     assert_eq!(result.result.records.len(), 2);
@@ -70,10 +66,7 @@ fn drop_materialized_view_drops_backing_collection_impl() {
     let res = rt.execute_query("SELECT * FROM mv");
     match res {
         Err(_) => {}
-        Ok(r) => assert!(
-            r.result.records.is_empty(),
-            "post-drop SELECT must not return rows"
-        ),
+        Ok(r) => assert!(r.result.records.is_empty()),
     }
 }
 

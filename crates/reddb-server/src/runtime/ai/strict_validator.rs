@@ -177,7 +177,7 @@ mod tests {
                 assert!(prompt.contains("malformed"));
                 assert!(prompt.contains("empty marker body"));
             }
-            other => panic!("expected Retry, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -190,7 +190,7 @@ mod tests {
                 assert!(prompt.contains("source #9"));
                 assert!(prompt.contains("Do not invent"));
             }
-            other => panic!("expected Retry, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -203,7 +203,7 @@ mod tests {
                 assert_eq!(errors[0].kind, ValidationErrorKind::Malformed);
                 assert_eq!(errors[0].detail, "empty marker body");
             }
-            other => panic!("expected GiveUp, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -216,7 +216,7 @@ mod tests {
                 assert_eq!(errors[0].kind, ValidationErrorKind::OutOfRange);
                 assert!(errors[0].detail.contains("source #9"));
             }
-            other => panic!("expected GiveUp, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -229,7 +229,7 @@ mod tests {
                 assert_eq!(errors[0].kind, ValidationErrorKind::Malformed);
                 assert_eq!(errors[1].kind, ValidationErrorKind::OutOfRange);
             }
-            other => panic!("expected GiveUp, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -276,14 +276,10 @@ mod tests {
         let parsed = mixed_result();
         let decision = validate(&parsed, Mode::Strict, Attempt::First);
         let Decision::Retry { prompt } = decision else {
-            panic!("expected Retry");
+            panic!();
         };
         for w in &parsed.warnings {
-            assert!(
-                prompt.contains(&w.detail),
-                "retry prompt missing detail `{}`, got:\n{prompt}",
-                w.detail
-            );
+            assert!(prompt.contains(&w.detail));
         }
     }
 
@@ -299,7 +295,7 @@ mod tests {
     fn retry_prompt_forbids_fabrication() {
         let decision = validate(&out_of_range_result(), Mode::Strict, Attempt::First);
         let Decision::Retry { prompt } = decision else {
-            panic!("expected Retry");
+            panic!();
         };
         assert!(prompt.contains("Do not invent"));
     }

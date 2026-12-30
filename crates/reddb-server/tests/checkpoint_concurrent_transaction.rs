@@ -17,7 +17,7 @@ fn open(path: &Path) -> RedDBRuntime {
     RedDBRuntime::with_options(
         RedDBOptions::persistent(path).with_memory_budget(2 * 1024 * 1024 * 1024),
     )
-    .expect("open runtime")
+    .expect("")
 }
 
 fn sql(runtime: &RedDBRuntime, query: &str) {
@@ -28,10 +28,10 @@ fn checkpoint_child(path: &Path, explicit: bool, insert_batch: bool) {
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(path)
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
-            .expect("paged profile"),
+            .expect(""),
     )
-    .expect("paged runtime");
-    runtime.checkpoint().expect("initialize file");
+    .expect("");
+    runtime.checkpoint().expect("");
     drop(runtime);
     let runtime = Arc::new(open(path));
     sql(
@@ -61,47 +61,31 @@ fn checkpoint_child(path: &Path, explicit: bool, insert_batch: bool) {
             &format!("INSERT INTO target_{table} (id,n) VALUES (1,0)"),
         );
     }
-    runtime.checkpoint().expect("seed checkpoint");
+    runtime.checkpoint().expect("");
     for table in 0..8 {
         sql(&runtime, &format!("UPDATE pad_{table} SET n=1"));
         let store = runtime.db().store();
-        let manager = store
-            .get_collection(&format!("pad_{table}"))
-            .expect("pad collection");
-        let mut entity = manager
-            .query_all(|_| true)
-            .into_iter()
-            .next()
-            .expect("pad row");
+        let manager = store.get_collection(&format!("pad_{table}")).expect("");
+        let mut entity = manager.query_all(|_| true).into_iter().next().expect("");
         entity.updated_at += 1;
-        manager
-            .update(entity)
-            .expect("unlogged pad edit forces replacement");
+        manager.update(entity).expect("");
     }
-    let pager = Arc::clone(runtime.db().store().pager().expect("paged store"));
-    let pages = pager.page_count().expect("page count");
-    let free = pager.free_page_count().expect("free page count");
+    let pager = Arc::clone(runtime.db().store().pager().expect(""));
+    let pages = pager.page_count().expect("");
+    let free = pager.free_page_count().expect("");
     let finished = Arc::new(AtomicBool::new(false));
     let checkpoint = {
         let runtime = Arc::clone(&runtime);
         let finished = Arc::clone(&finished);
         thread::spawn(move || {
-            runtime.checkpoint().expect("concurrent checkpoint");
+            runtime.checkpoint().expect("");
             finished.store(true, Ordering::SeqCst);
         })
     };
     let deadline = Instant::now() + Duration::from_secs(30);
-    while pager.page_count().expect("checkpoint progress") <= pages
-        && pager
-            .free_page_count()
-            .expect("checkpoint free-page progress")
-            == free
-    {
-        assert!(
-            !finished.load(Ordering::SeqCst),
-            "checkpoint finished before allocation window"
-        );
-        assert!(Instant::now() < deadline, "checkpoint allocation deadline");
+    while pager.page_count().expect("") <= pages && pager.free_page_count().expect("") == free {
+        assert!(!finished.load(Ordering::SeqCst));
+        assert!(Instant::now() < deadline);
         thread::yield_now();
     }
     set_current_connection_id(42);
@@ -119,8 +103,8 @@ fn checkpoint_child(path: &Path, explicit: bool, insert_batch: bool) {
         );
     }
     clear_current_connection_id();
-    checkpoint.join().expect("checkpoint worker");
-    std::fs::write(path.with_extension("ready"), b"ready").expect("crash marker");
+    checkpoint.join().expect("");
+    std::fs::write(path.with_extension("ready"), b"ready").expect("");
     loop {
         thread::sleep(Duration::from_secs(1));
     }
@@ -139,26 +123,23 @@ fn crash_case(name: &str, explicit: bool, insert_batch: bool) {
         checkpoint_child(Path::new(&path), explicit, insert_batch);
         unreachable!();
     }
-    let directory = tempfile::tempdir().expect("isolated fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     let mut child = CrashChild(
-        Command::new(std::env::current_exe().expect("test executable"))
+        Command::new(std::env::current_exe().expect(""))
             .args(["--exact", name, "--nocapture"])
             .env(CHILD_PATH, &path)
             .spawn()
-            .expect("checkpoint child"),
+            .expect(""),
     );
     let deadline = Instant::now() + Duration::from_secs(60);
     while !path.with_extension("ready").exists() {
-        assert!(
-            child.0.try_wait().expect("child status").is_none(),
-            "child exited early"
-        );
-        assert!(Instant::now() < deadline, "child deadline");
+        assert!(child.0.try_wait().expect("").is_none());
+        assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(10));
     }
-    child.0.kill().expect("force process termination");
-    assert!(!child.0.wait().expect("wait for child").success());
+    child.0.kill().expect("");
+    assert!(!child.0.wait().expect("").success());
     let restored = open(&path);
     let expected = if explicit { "0" } else { "9" };
     for table in 0..16 {
@@ -169,23 +150,18 @@ fn crash_case(name: &str, explicit: bool, insert_batch: bool) {
             } else {
                 vec![(1, 0), (2, 9), (3, 10)]
             };
-            assert_eq!(
-                result.result.records.len(),
-                expected.len(),
-                "target_{table}"
-            );
+            assert_eq!(result.result.records.len(), expected.len());
             for (row, (id, n)) in result.result.records.iter().zip(expected) {
-                assert_eq!(row.get("id").expect("id").to_string(), id.to_string());
-                assert_eq!(row.get("n").expect("n").to_string(), n.to_string());
+                assert_eq!(row.get("id").expect("").to_string(), id.to_string());
+                assert_eq!(row.get("n").expect("").to_string(), n.to_string());
             }
             continue;
         }
         let result = restored.exec(&format!("SELECT n FROM target_{table} WHERE id=1"));
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
-            result.result.records[0].get("n").expect("n").to_string(),
-            expected,
-            "target_{table}"
+            result.result.records[0].get("n").expect("").to_string(),
+            expected
         );
     }
 }

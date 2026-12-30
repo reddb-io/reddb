@@ -650,19 +650,19 @@ mod tests {
                     .read(true)
                     .write(true)
                     .open(&path)
-                    .expect("open temp file");
+                    .expect("");
                 let payload = b"reddb-io-uring-linked-wal-frame-0123456789";
                 ring.write_and_sync(file.as_raw_fd(), 0, payload, IoUringSyncMode::FullSync)
-                    .expect("linked full sync");
+                    .expect("");
                 ring.write_and_sync(
                     file.as_raw_fd(),
                     payload.len() as u64,
                     b"-tail",
                     IoUringSyncMode::DataSync,
                 )
-                .expect("linked data sync");
+                .expect("");
                 let mut read_back = Vec::new();
-                file.read_to_end(&mut read_back).expect("read back");
+                file.read_to_end(&mut read_back).expect("");
                 let _ = std::fs::remove_file(&path);
                 assert_eq!(&read_back[..payload.len()], payload);
                 assert_eq!(&read_back[payload.len()..], b"-tail");

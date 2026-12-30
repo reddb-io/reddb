@@ -10,7 +10,7 @@ const HOME: u32 = pager_io::FIRST_ALLOCATABLE_PAGE;
 
 fn page(value: &[u8]) -> Page {
     let mut page = Page::new(PageType::BTreeLeaf, HOME);
-    page.insert_cell(b"key", value).expect("fixture cell");
+    page.insert_cell(b"key", value).expect("");
     page.update_checksum();
     page
 }
@@ -25,21 +25,17 @@ fn baseline() -> Vec<u8> {
         NoWal,
         true,
     )
-    .expect("new pager");
+    .expect("");
     pager
         .fence_required_capabilities(f::FILE_CAPABILITY_DWB_PUBLICATION)
-        .expect("fence DWB authority");
-    let allocated = pager
-        .allocate_page(PageType::BTreeLeaf)
-        .expect("allocate home");
+        .expect("");
+    let allocated = pager.allocate_page(PageType::BTreeLeaf).expect("");
     assert_eq!(allocated.page_id(), HOME);
-    pager
-        .write_page(HOME, page(b"before"))
-        .expect("initial image");
-    pager.sync().expect("publish initial image");
+    pager.write_page(HOME, page(b"before")).expect("");
+    pager.sync().expect("");
     pager
         .with_file(|file| file.durable.borrow().clone())
-        .expect("durable baseline")
+        .expect("")
 }
 
 fn memory(bytes: Vec<u8>) -> MemoryFile {
@@ -50,9 +46,9 @@ fn memory(bytes: Vec<u8>) -> MemoryFile {
 
 fn value(file: &mut MemoryFile) -> Vec<u8> {
     pager_io::read_page(file, HOME, true)
-        .expect("healthy home")
+        .expect("")
         .read_cell(0)
-        .expect("fixture cell survives")
+        .expect("")
         .1
         .to_vec()
 }
@@ -68,18 +64,16 @@ fn guarded_dwb_survives_each_write_sync_and_superblock_fallback() {
     let baseline = baseline();
     let updated = [(HOME, page(b"after"))];
     let mut successful = memory(baseline.clone());
-    pager_io::write_pages(&mut successful, &updated, true).expect("complete guarded write");
+    pager_io::write_pages(&mut successful, &updated, true).expect("");
     let operations = successful.operations.borrow().clone();
-    let start =
-        usize::try_from(pager_io::dwb_zone_offset()).expect("fixture DWB zone fits in memory");
+    let start = usize::try_from(pager_io::dwb_zone_offset()).expect("");
     assert_eq!(
         successful.durable.borrow()[start..start + pager_io::DWB_ZONE_BYTES],
-        baseline[start..start + pager_io::DWB_ZONE_BYTES],
-        "restore the entire reserved zone byte for byte"
+        baseline[start..start + pager_io::DWB_ZONE_BYTES]
     );
     let first_home_write = operations.iter().position(|operation| {
         matches!(operation, Operation::Write(offset, _) if *offset == u64::from(HOME) * PAGE_SIZE as u64)
-    }).expect("guarded home write") + 1;
+    }).expect("") + 1;
     let reserved = pager_io::dwb_zone_offset()..u64::from(HOME) * PAGE_SIZE as u64;
     let bytes_cleared: usize = operations[first_home_write..]
         .iter()
@@ -88,14 +82,10 @@ fn guarded_dwb_survives_each_write_sync_and_superblock_fallback() {
             _ => None,
         })
         .sum();
-    assert_eq!(
-        bytes_cleared,
-        2 * PAGE_SIZE,
-        "one payload plus its frame header"
-    );
+    assert_eq!(bytes_cleared, 2 * PAGE_SIZE);
     let staging_write = operations.iter().position(|operation| {
         matches!(operation, Operation::Write(offset, length) if *offset == pager_io::dwb_zone_offset() && *length > PAGE_SIZE)
-    }).expect("complete staging write") + 1;
+    }).expect("") + 1;
     for fail_at in 1..=operations.len() {
         for retain_pending in [false, true] {
             let mut interrupted = memory(baseline.clone());
@@ -114,31 +104,24 @@ fn guarded_dwb_survives_each_write_sync_and_superblock_fallback() {
                 }
                 let mut reopened = memory(snapshot);
                 pager_io::recover_from_dwb(&mut reopened).unwrap_or_else(|error| {
-                    panic!("boundary {fail_at}, pending {retain_pending}, slot {damaged_slot:?}: {error}")
+                    panic!("{fail_at} {retain_pending} {damaged_slot:?} {error}")
                 });
                 let recovered = value(&mut reopened);
                 if fail_at >= first_home_write {
-                    assert_eq!(
-                        recovered, b"after",
-                        "durable frame must restore the newer image"
-                    );
+                    assert_eq!(recovered, b"after");
                 } else {
                     assert!(recovered == b"before" || recovered == b"after");
                 }
                 let stable = reopened.bytes.borrow().clone();
-                pager_io::recover_from_dwb(&mut reopened).expect("idempotent recovery");
+                pager_io::recover_from_dwb(&mut reopened).expect("");
                 assert!(reopened.bytes.borrow().as_slice() == stable);
-                pager_io::write_pages(&mut reopened, &[(HOME, page(b"progress"))], true)
-                    .expect("healthy storage must make progress");
+                pager_io::write_pages(&mut reopened, &[(HOME, page(b"progress"))], true).expect("");
                 let mut cold = memory(reopened.durable.into_inner());
-                pager_io::recover_from_dwb(&mut cold).expect("cold reopen after progress");
+                pager_io::recover_from_dwb(&mut cold).expect("");
                 assert_eq!(value(&mut cold), b"progress");
             }
         }
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(120),
-            "recovery stalled at {fail_at}"
-        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(120));
     }
     for prefix in [0, 1, 4, 5, 8, 9, 12, 17] {
         let mut interrupted = memory(baseline.clone());
@@ -151,11 +134,10 @@ fn guarded_dwb_survives_each_write_sync_and_superblock_fallback() {
         ] {
             let mut reopened = memory(bytes);
             pager_io::recover_from_dwb(&mut reopened)
-                .unwrap_or_else(|error| panic!("staging prefix {prefix}: {error}"));
+                .unwrap_or_else(|error| panic!("{prefix} {error}"));
             let recovered = value(&mut reopened);
             assert!(recovered == b"before" || recovered == b"after");
-            pager_io::write_pages(&mut reopened, &[(HOME, page(b"progress"))], true)
-                .expect("progress after incomplete staging header");
+            pager_io::write_pages(&mut reopened, &[(HOME, page(b"progress"))], true).expect("");
             assert_eq!(value(&mut reopened), b"progress");
         }
     }
@@ -165,20 +147,14 @@ fn guarded_dwb_survives_each_write_sync_and_superblock_fallback() {
 fn guarded_dwb_rejects_a_complete_old_frame_without_consuming_evidence() {
     let mut file = memory(baseline());
     let old = page(b"before");
-    pager_io::write_pages(&mut file, &[(HOME, page(b"current"))], true).expect("newer image");
+    pager_io::write_pages(&mut file, &[(HOME, page(b"current"))], true).expect("");
     let frame = reddb_file::encode_paged_dwb_frame([(HOME, old.as_bytes())]);
-    let start = usize::try_from(pager_io::dwb_zone_offset()).expect("DWB offset");
+    let start = usize::try_from(pager_io::dwb_zone_offset()).expect("");
     file.bytes.borrow_mut()[start..start + frame.len()].copy_from_slice(&frame);
     let evidence = file.bytes.borrow().clone();
-    assert!(
-        pager_io::read_dwb_pages(&mut file).is_err(),
-        "read-only recovery must reject old authority"
-    );
+    assert!(pager_io::read_dwb_pages(&mut file).is_err());
     let error = pager_io::recover_from_dwb(&mut file).expect_err("old complete frame");
-    assert!(
-        error.to_string().contains("DWB generation authority"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("DWB generation authority"));
     assert!(file.bytes.borrow().as_slice() == evidence);
     assert_eq!(value(&mut file), b"current");
 }
@@ -192,7 +168,7 @@ fn guarded_dwb_recovery_survives_a_second_crash_before_consumption() {
     assert!(pager_io::write_pages(&mut interrupted, &[(HOME, page(b"committed"))], true).is_err());
     let pending = interrupted.bytes.into_inner();
     let mut successful = memory(pending.clone());
-    pager_io::recover_from_dwb(&mut successful).expect("measure actual recovery boundaries");
+    pager_io::recover_from_dwb(&mut successful).expect("");
     let operations = successful.operations.borrow().clone();
     for (index, operation) in operations.iter().enumerate() {
         if matches!(operation, Operation::Write(offset, _) if *offset >= pager_io::dwb_zone_offset() && *offset < u64::from(pager_io::FIRST_ALLOCATABLE_PAGE - 1) * PAGE_SIZE as u64 && *offset != pager_io::dwb_zone_offset())
@@ -214,12 +190,14 @@ fn guarded_dwb_recovery_survives_a_second_crash_before_consumption() {
                     damage_slot(&mut snapshot, slot);
                 }
                 let mut restarted = memory(snapshot);
-                pager_io::recover_from_dwb(&mut restarted).unwrap_or_else(|error| panic!("second crash {index}, pending {retain_pending}, fallback {damaged_slot:?}: {error}"));
+                pager_io::recover_from_dwb(&mut restarted).unwrap_or_else(|error| {
+                    panic!("{index} {retain_pending} {damaged_slot:?} {error}")
+                });
                 assert_eq!(value(&mut restarted), b"committed");
                 pager_io::write_pages(&mut restarted, &[(HOME, page(b"progress"))], true)
-                    .expect("progress after repeated recovery failure");
+                    .expect("");
                 let mut cold = memory(restarted.durable.into_inner());
-                pager_io::recover_from_dwb(&mut cold).expect("cold progress");
+                pager_io::recover_from_dwb(&mut cold).expect("");
                 assert_eq!(value(&mut cold), b"progress");
             }
         }
@@ -236,44 +214,39 @@ fn guarded_dwb_recovers_the_last_frame_without_rolling_back_previous_frames() {
         NoWal,
         false,
     )
-    .expect("allocator for all frames");
+    .expect("");
     for index in 1..count {
-        let page = pager
-            .allocate_page(PageType::BTreeLeaf)
-            .expect("owned frame home");
-        assert_eq!(
-            page.page_id(),
-            HOME + u32::try_from(index).expect("bounded address")
-        );
+        let page = pager.allocate_page(PageType::BTreeLeaf).expect("");
+        assert_eq!(page.page_id(), HOME + u32::try_from(index).expect(""));
     }
-    pager.sync().expect("durable allocation boundary");
+    pager.sync().expect("");
     let mut file = pager
         .with_file(|file| memory(file.durable.borrow().clone()))
-        .expect("allocated fixture");
+        .expect("");
     drop(pager);
     let pages = |value: &[u8]| {
         (0..count)
             .map(|index| {
-                let id = HOME + u32::try_from(index).expect("bounded fixture address");
+                let id = HOME + u32::try_from(index).expect("");
                 let mut page = Page::new(PageType::BTreeLeaf, id);
-                page.insert_cell(b"key", value).expect("fixture cell");
+                page.insert_cell(b"key", value).expect("");
                 page.update_checksum();
                 (id, page)
             })
             .collect::<Vec<_>>()
     };
-    pager_io::write_pages(&mut file, &pages(b"before"), true).expect("seed every frame");
-    let last = HOME + u32::try_from(count - 1).expect("last fixture address");
+    pager_io::write_pages(&mut file, &pages(b"before"), true).expect("");
+    let last = HOME + u32::try_from(count - 1).expect("");
     file.fail_write_range =
         Some(u64::from(last) * PAGE_SIZE as u64..u64::from(last + 1) * PAGE_SIZE as u64);
     assert!(pager_io::write_pages(&mut file, &pages(b"after"), true).is_err());
     let mut reopened = memory(file.bytes.into_inner());
-    pager_io::recover_from_dwb(&mut reopened).expect("recover the second frame");
+    pager_io::recover_from_dwb(&mut reopened).expect("");
     let mut cold = memory(reopened.durable.into_inner());
-    pager_io::recover_from_dwb(&mut cold).expect("repeated multi-frame recovery");
+    pager_io::recover_from_dwb(&mut cold).expect("");
     for index in 0..count {
-        let id = HOME + u32::try_from(index).expect("fixture address");
-        let page = pager_io::read_page(&mut cold, id, true).expect("each home survives");
-        assert_eq!(page.read_cell(0).expect("cell").1, b"after");
+        let id = HOME + u32::try_from(index).expect("");
+        let page = pager_io::read_page(&mut cold, id, true).expect("");
+        assert_eq!(page.read_cell(0).expect("").1, b"after");
     }
 }

@@ -30,11 +30,7 @@ fn unicode_and_wide_bounds() {
         (2, Some(4_294_967_296), Some("é🦀z")),
         (2, Some(i64::MAX), Some("é🦀z")),
     ] {
-        assert_eq!(
-            substring_text(text, start, count).as_deref(),
-            expected,
-            "{start} {count:?}"
-        );
+        assert_eq!(substring_text(text, start, count).as_deref(), expected);
     }
     for (count, left, right) in [
         (0, "", ""),
@@ -45,8 +41,8 @@ fn unicode_and_wide_bounds() {
         (i64::MIN, "", ""),
         (i64::MAX, text, text),
     ] {
-        assert_eq!(slice_left_text(text, count), left, "LEFT {count}");
-        assert_eq!(slice_right_text(text, count), right, "RIGHT {count}");
+        assert_eq!(slice_left_text(text, count), left);
+        assert_eq!(slice_right_text(text, count), right);
     }
 }
 
@@ -61,11 +57,7 @@ fn regex_capture_and_limits() {
         ("é🦀", "(é🦀)", Some("é🦀")),
         ("a", "", Some("")),
     ] {
-        assert_eq!(
-            substring_pattern_text(text, pattern).as_deref(),
-            expected,
-            "{pattern}"
-        );
+        assert_eq!(substring_pattern_text(text, pattern).as_deref(), expected);
     }
     let at_limit = format!("{}a{}", "(".repeat(250), ")".repeat(250));
     assert_eq!(substring_pattern_text("a", &at_limit), Some("a".into()));

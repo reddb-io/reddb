@@ -1336,17 +1336,13 @@ mod tests {
                         let mut resource = ResourceRef::new(*kind, *name);
                         resource.tenant = tenant.map(str::to_owned);
                         let expected = matches_with_strings(pattern, &resource, &context);
-                        assert_eq!(
-                            resource_matches(pattern, &resource, &context),
-                            expected,
-                            "{pattern:?} {resource:?} {current:?}"
-                        );
+                        assert_eq!(resource_matches(pattern, &resource, &context), expected);
                         *(if expected { &mut yes } else { &mut no }) += 1;
                     }
                 }
             }
         }
-        assert!(yes > 1_000 && no > 1_000, "{yes} {no}");
+        assert!(yes > 1_000 && no > 1_000);
     }
 
     #[test]
@@ -1374,7 +1370,7 @@ mod tests {
             ),
         ] {
             for effect in ["allow", "deny"] {
-                let policy = Policy::from_json_str(&format!(r#"{{"id":"legacy","version":1,"statements":[{{"effect":"{effect}","actions":["{old_action}"],"resources":["{old_resource}"]}}]}}"#)).expect("policy");
+                let policy = Policy::from_json_str(&format!(r#"{{"id":"legacy","version":1,"statements":[{{"effect":"{effect}","actions":["{old_action}"],"resources":["{old_resource}"]}}]}}"#)).expect("");
                 let resource = ResourceRef::new("vault", new_resource);
                 let decision = evaluate(&[&policy], new_action, &resource, &context);
                 assert_eq!(
@@ -1425,7 +1421,7 @@ mod tests {
                     let policy = Policy::from_json_str(&format!(
                         r#"{{"id":"p","version":1,"statements":[{{"effect":"{effect}","actions":["select"],"resources":["{kind}:{written}"]}}]}}"#
                     ))
-                    .expect("policy");
+                    .expect("");
                     let mut resource = ResourceRef::new(kind, asked);
                     resource.tenant = tenant.clone();
                     let decision = evaluate(&[&policy], "select", &resource, &context);
@@ -1433,10 +1429,7 @@ mod tests {
                         (&decision, effect),
                         (Decision::Allow { .. }, "allow") | (Decision::Deny { .. }, "deny")
                     );
-                    assert_eq!(
-                        decided, same,
-                        "{effect} {written} for {asked}: {decision:?}"
-                    );
+                    assert_eq!(decided, same);
                 }
             }
         }
@@ -1444,7 +1437,7 @@ mod tests {
 
     #[test]
     fn tenant_owned_wildcards_are_scoped_in_evaluation_and_simulation() {
-        let policy = Policy::from_json_str(r#"{"id":"local","tenant":"acme","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#).expect("policy");
+        let policy = Policy::from_json_str(r#"{"id":"local","tenant":"acme","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#).expect("");
         let context = EvalContext {
             principal_tenant: Some("acme".into()),
             current_tenant: Some("acme".into()),
@@ -1637,17 +1630,14 @@ mod tests {
                     ]}}"#
             );
             let err = Policy::from_json_str(&bad).unwrap_err();
-            assert!(
-                matches!(err, PolicyError::InvalidAction(ref invalid) if invalid == action),
-                "expected {action} to be rejected, got {err:?}"
-            );
+            assert!(matches!(err, PolicyError::InvalidAction(ref invalid) if invalid == action));
         }
 
         let allowed = r#"{
             "id":"p","version":1,"statements":[
                 {"effect":"allow","actions":["kv:invalidate"],"resources":["kv:sessions"]}
             ]}"#;
-        Policy::from_json_str(allowed).expect("kv:invalidate is the only per-KV verb action");
+        Policy::from_json_str(allowed).expect("");
     }
 
     #[test]
@@ -1909,11 +1899,11 @@ mod tests {
                 (ip("::ffff:11.0.0.1"), false),
                 (ip("::1"), false),
             ] {
-                assert_eq!(allowed(&[&any, &deny], peer), !inside, "{blocks} {peer:?}");
-                assert_eq!(allowed(&[&allow], peer), inside, "{blocks} {peer:?}");
+                assert_eq!(allowed(&[&any, &deny], peer), !inside);
+                assert_eq!(allowed(&[&allow], peer), inside);
             }
-            assert!(!allowed(&[&any, &deny], None), "unknown address: deny");
-            assert!(!allowed(&[&allow], None), "unknown address: no allow");
+            assert!(!allowed(&[&any, &deny], None));
+            assert!(!allowed(&[&allow], None));
         }
         let deny = policy("deny", "deny", r#""10.0.0.0/8""#);
         let _peer = RequestPeerGuard::install(ip("11.0.0.1"));
@@ -2021,7 +2011,7 @@ mod tests {
                 assert_eq!(matched_policy_id, "analyst");
                 assert_eq!(matched_sid.as_deref(), Some("reads"));
             }
-            other => panic!("expected Allow, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -2037,7 +2027,7 @@ mod tests {
             } => {
                 assert_eq!(matched_policy_id, "no-deletes");
             }
-            other => panic!("expected Deny, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -2071,7 +2061,7 @@ mod tests {
             Decision::Deny {
                 matched_policy_id, ..
             } => assert_eq!(matched_policy_id, "no-deletes"),
-            other => panic!("expected Deny for admin, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 

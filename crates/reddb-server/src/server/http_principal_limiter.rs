@@ -116,7 +116,7 @@ mod tests {
         assert!(!limiter.is_enforced());
         let mut permits = Vec::new();
         for _ in 0..1_000 {
-            permits.push(limiter.try_acquire("alice").expect("disabled admits"));
+            permits.push(limiter.try_acquire("alice").expect(""));
         }
         assert_eq!(limiter.tracked_principals(), 0);
         assert_eq!(limiter.rejected_total(), 0);
@@ -125,9 +125,9 @@ mod tests {
     #[test]
     fn admits_up_to_cap_then_refuses_with_structured_detail() {
         let limiter = PrincipalConnectionLimiter::new(3);
-        let p1 = limiter.try_acquire("alice").expect("slot 1");
-        let p2 = limiter.try_acquire("alice").expect("slot 2");
-        let p3 = limiter.try_acquire("alice").expect("slot 3");
+        let p1 = limiter.try_acquire("alice").expect("");
+        let p2 = limiter.try_acquire("alice").expect("");
+        let p3 = limiter.try_acquire("alice").expect("");
         assert_eq!(limiter.current_for("alice"), 3);
 
         let err = limiter.try_acquire("alice").expect_err("over cap");
@@ -146,29 +146,29 @@ mod tests {
     #[test]
     fn dropping_a_permit_frees_a_slot() {
         let limiter = PrincipalConnectionLimiter::new(1);
-        let p = limiter.try_acquire("bob").expect("first slot");
+        let p = limiter.try_acquire("bob").expect("");
         assert!(limiter.try_acquire("bob").is_err());
         drop(p);
         assert_eq!(limiter.current_for("bob"), 0);
         assert_eq!(limiter.tracked_principals(), 0);
-        let _p = limiter.try_acquire("bob").expect("reacquire after drop");
+        let _p = limiter.try_acquire("bob").expect("");
         assert_eq!(limiter.current_for("bob"), 1);
     }
 
     #[test]
     fn principals_are_isolated() {
         let limiter = PrincipalConnectionLimiter::new(1);
-        let _alice = limiter.try_acquire("alice").expect("alice slot");
+        let _alice = limiter.try_acquire("alice").expect("");
         assert!(limiter.try_acquire("alice").is_err());
-        let _bob = limiter.try_acquire("bob").expect("bob unaffected");
+        let _bob = limiter.try_acquire("bob").expect("");
         assert_eq!(limiter.tracked_principals(), 2);
     }
 
     #[test]
     fn entry_evicted_when_last_permit_drops() {
         let limiter = PrincipalConnectionLimiter::new(4);
-        let a = limiter.try_acquire("carol").expect("1");
-        let b = limiter.try_acquire("carol").expect("2");
+        let a = limiter.try_acquire("carol").expect("");
+        let b = limiter.try_acquire("carol").expect("");
         assert_eq!(limiter.tracked_principals(), 1);
         drop(a);
         assert_eq!(limiter.current_for("carol"), 1);

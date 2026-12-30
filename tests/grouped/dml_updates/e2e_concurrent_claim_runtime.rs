@@ -14,8 +14,8 @@ fn ids(result: &RuntimeQueryResult) -> Vec<i64> {
         .iter()
         .map(|record| match record.get("id") {
             Some(Value::Integer(value)) => *value,
-            Some(Value::UnsignedInteger(value)) => i64::try_from(*value).expect("u64 id fits i64"),
-            other => panic!("expected integer id, got {other:?} in {record:?}"),
+            Some(Value::UnsignedInteger(value)) => i64::try_from(*value).expect(""),
+            other => panic!("{other:?} {record:?}"),
         })
         .collect()
 }
@@ -52,21 +52,13 @@ fn partial_claim_takes_up_to_n_and_returns_claimed_ids() {
          CLAIM LIMIT 3 ORDER BY id ASC RETURNING id",
     );
 
-    assert_eq!(claimed.affected_rows, 3, "claims exactly the LIMIT");
-    assert_eq!(
-        ids(&claimed),
-        vec![1, 2, 3],
-        "RETURNING delivers claimed ids"
-    );
+    assert_eq!(claimed.affected_rows, 3);
+    assert_eq!(ids(&claimed), vec![1, 2, 3]);
     assert_eq!(
         ids_with_status(&rt, "partial_pool", "claimed"),
         vec![1, 2, 3]
     );
-    assert_eq!(
-        ids_with_status(&rt, "partial_pool", "ready"),
-        vec![4, 5],
-        "unclaimed rows remain ready"
-    );
+    assert_eq!(ids_with_status(&rt, "partial_pool", "ready"), vec![4, 5]);
 }
 
 #[test]
@@ -80,15 +72,9 @@ fn partial_claim_limit_over_supply_claims_only_available() {
          CLAIM LIMIT 10 ORDER BY id ASC RETURNING id",
     );
 
-    assert_eq!(
-        claimed.affected_rows, 2,
-        "only the two available are claimed"
-    );
+    assert_eq!(claimed.affected_rows, 2);
     assert_eq!(ids(&claimed), vec![1, 2]);
-    assert!(
-        ids_with_status(&rt, "partial_short", "ready").is_empty(),
-        "no ready rows remain"
-    );
+    assert!(ids_with_status(&rt, "partial_short", "ready").is_empty());
 }
 
 #[test]
@@ -115,11 +101,7 @@ fn partial_claim_rollback_releases_locks_for_reclaim() {
     clear_current_connection_id();
 
     assert_eq!(second.affected_rows, 2);
-    assert_eq!(
-        ids(&second),
-        first_ids,
-        "rolled-back claim releases the lock so the same rows reclaim"
-    );
+    assert_eq!(ids(&second), first_ids);
 }
 
 #[test]
@@ -149,23 +131,10 @@ fn exact_claim_misses_and_writes_nothing_when_short() {
          CLAIM EXACT 3 ORDER BY id ASC RETURNING id",
     );
 
-    assert_eq!(
-        claimed.affected_rows, 0,
-        "an exact miss applies zero writes"
-    );
-    assert!(
-        claimed.result.records.is_empty(),
-        "RETURNING empty on a miss"
-    );
-    assert_eq!(
-        ids_with_status(&rt, "exact_miss", "ready"),
-        vec![1, 2],
-        "every candidate stays ready after a miss"
-    );
-    assert!(
-        ids_with_status(&rt, "exact_miss", "claimed").is_empty(),
-        "no row is left claimed after a miss"
-    );
+    assert_eq!(claimed.affected_rows, 0);
+    assert!(claimed.result.records.is_empty());
+    assert_eq!(ids_with_status(&rt, "exact_miss", "ready"), vec![1, 2]);
+    assert!(ids_with_status(&rt, "exact_miss", "claimed").is_empty());
 }
 
 #[test]
@@ -181,35 +150,20 @@ fn exact_claim_in_explicit_transaction_commit_then_rollback() {
     );
     assert_eq!(committed.affected_rows, 2);
     exec(&rt, "COMMIT");
-    assert_eq!(
-        ids_with_status(&rt, "exact_txn", "claimed"),
-        vec![1, 2],
-        "COMMIT publishes the claimed state"
-    );
+    assert_eq!(ids_with_status(&rt, "exact_txn", "claimed"), vec![1, 2]);
     exec(&rt, "BEGIN");
     let rolled = exec(
         &rt,
         "UPDATE exact_txn SET status = 'claimed' WHERE status = 'ready' \
          CLAIM EXACT 2 ORDER BY id ASC RETURNING id",
     );
-    assert_eq!(
-        rolled.affected_rows, 2,
-        "the in-transaction claim reports n"
-    );
+    assert_eq!(rolled.affected_rows, 2);
     assert_eq!(ids(&rolled), vec![3, 4]);
     exec(&rt, "ROLLBACK");
     clear_current_connection_id();
 
-    assert_eq!(
-        ids_with_status(&rt, "exact_txn", "ready"),
-        vec![3, 4],
-        "ROLLBACK restores the rows the transaction claimed"
-    );
-    assert_eq!(
-        ids_with_status(&rt, "exact_txn", "claimed"),
-        vec![1, 2],
-        "only the committed claim survives"
-    );
+    assert_eq!(ids_with_status(&rt, "exact_txn", "ready"), vec![3, 4]);
+    assert_eq!(ids_with_status(&rt, "exact_txn", "claimed"), vec![1, 2]);
 }
 
 #[test]
@@ -235,20 +189,13 @@ fn two_connections_claim_disjoint_sets_from_one_pool() {
     );
     assert_eq!(b.affected_rows, 2);
     let b_ids = ids(&b);
-    assert_eq!(
-        b_ids,
-        vec![3, 4],
-        "the second claimer skips the rows the first still holds"
-    );
+    assert_eq!(b_ids, vec![3, 4]);
 
-    assert!(
-        a_ids.iter().all(|id| !b_ids.contains(id)),
-        "the two claim sets are disjoint: {a_ids:?} vs {b_ids:?}"
-    );
+    assert!(a_ids.iter().all(|id| !b_ids.contains(id)));
     let mut union: Vec<i64> = a_ids.iter().chain(&b_ids).copied().collect();
     union.sort_unstable();
     union.dedup();
-    assert_eq!(union, vec![1, 2, 3, 4], "no record was claimed twice");
+    assert_eq!(union, vec![1, 2, 3, 4]);
     exec(&rt, "COMMIT");
     set_current_connection_id(9001);
     exec(&rt, "COMMIT");
@@ -256,8 +203,7 @@ fn two_connections_claim_disjoint_sets_from_one_pool() {
 
     assert_eq!(
         ids_with_status(&rt, "claim_pool", "claimed"),
-        vec![1, 2, 3, 4],
-        "every row is claimed exactly once after both commit"
+        vec![1, 2, 3, 4]
     );
 }
 
@@ -291,25 +237,13 @@ fn claim_obeys_both_read_and_update_policy() {
     );
     clear_current_tenant();
 
-    assert_eq!(
-        ids(&claimed),
-        vec![1, 2],
-        "only rows admitted by both the read and the update policy are claimed"
-    );
+    assert_eq!(ids(&claimed), vec![1, 2]);
     assert_eq!(claimed.affected_rows, 2);
     set_current_tenant("globex".to_string());
-    assert_eq!(
-        ids_with_status(&rt, "claim_rls", "ready"),
-        vec![3],
-        "the other tenant's row is never claimed by acme"
-    );
+    assert_eq!(ids_with_status(&rt, "claim_rls", "ready"), vec![3]);
     clear_current_tenant();
     set_current_tenant("acme".to_string());
-    assert_eq!(
-        ids_with_status(&rt, "claim_rls", "done"),
-        vec![4],
-        "the update-policy-denied row stays untouched"
-    );
+    assert_eq!(ids_with_status(&rt, "claim_rls", "done"), vec![4]);
     clear_current_tenant();
 }
 
@@ -341,10 +275,7 @@ fn cross_tenant_claim_is_denied() {
          CLAIM LIMIT 10 ORDER BY id ASC RETURNING id",
     );
     clear_current_tenant();
-    assert_eq!(
-        cross.affected_rows, 0,
-        "a cross-tenant claim selects nothing"
-    );
+    assert_eq!(cross.affected_rows, 0);
     assert!(cross.result.records.is_empty());
     set_current_tenant("globex".to_string());
     let owned = exec(
@@ -352,10 +283,6 @@ fn cross_tenant_claim_is_denied() {
         "UPDATE claim_tenants SET status = 'claimed' WHERE status = 'ready' \
          CLAIM LIMIT 10 ORDER BY id ASC RETURNING id",
     );
-    assert_eq!(
-        ids(&owned),
-        vec![2, 3],
-        "globex claims its own rows once isolation admits them"
-    );
+    assert_eq!(ids(&owned), vec![2, 3]);
     clear_current_tenant();
 }

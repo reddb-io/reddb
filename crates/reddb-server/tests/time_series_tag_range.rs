@@ -20,13 +20,9 @@ fn run(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
 fn check(rt: &RedDBRuntime, tail: &str, expected: &[u64]) {
     let sql = format!("SELECT timestamp,value,tags FROM ticks WHERE {tail}");
     let rows = run(rt, &sql).result.records;
-    assert_eq!(rows.len(), expected.len(), "{sql}");
+    assert_eq!(rows.len(), expected.len());
     for (row, value) in rows.iter().zip(expected) {
-        assert_eq!(
-            row.get("value"),
-            Some(&Value::Float(*value as f64 + 0.25)),
-            "{sql}"
-        );
+        assert_eq!(row.get("value"), Some(&Value::Float(*value as f64 + 0.25)));
     }
 }
 
@@ -40,14 +36,14 @@ fn reads(rt: &RedDBRuntime, tail: &str) -> u64 {
 
 #[test]
 fn tagged_latest_skips_older_pages_and_merges_late_samples() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(dir.path().join("ticks.rdb"))
         .with_bounded_disk_residency(true)
         .with_memory_budget(64 << 20)
         .with_auto_checkpoint(0);
     let insert = "INSERT INTO ticks (metric,value,tags,timestamp) VALUES";
     {
-        let rt = RedDBRuntime::with_options(options.clone()).expect("create");
+        let rt = RedDBRuntime::with_options(options.clone()).expect("");
         run(&rt, "CREATE TIMESERIES ticks");
         for start in (0..4096).step_by(128) {
             let rows = (start..start + 128)
@@ -55,9 +51,9 @@ fn tagged_latest_skips_older_pages_and_merges_late_samples() {
                 .collect::<Vec<_>>();
             run(&rt, &format!("{insert} {}", rows.join(",")));
         }
-        rt.flush().expect("checkpoint");
+        rt.flush().expect("");
     }
-    let rt = RedDBRuntime::with_options(options).expect("reopen");
+    let rt = RedDBRuntime::with_options(options).expect("");
     run(&rt, "SET CONFIG runtime.result_cache.enabled = false");
     let latest = "tags.host='h0' ORDER BY timestamp DESC LIMIT 1";
     let bounded = format!(
@@ -93,7 +89,7 @@ fn tagged_latest_skips_older_pages_and_merges_late_samples() {
     assert!(reads(&rt, "timestamp >= 0 ORDER BY timestamp DESC LIMIT 1") * 2 < full);
     for tail in [latest, &bounded] {
         let pages = reads(&rt, tail);
-        assert!(pages * 2 < full, "{tail} read {pages} pages of {full}");
+        assert!(pages * 2 < full);
     }
     check(
         &rt,

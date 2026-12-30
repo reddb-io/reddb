@@ -4852,7 +4852,7 @@ mod tests {
     use reddb_types::Value;
 
     fn rt() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("in-memory runtime")
+        RedDBRuntime::in_memory().expect("")
     }
 
     #[test]
@@ -4864,7 +4864,7 @@ mod tests {
             .db()
             .store()
             .get_collection("bounded_keys")
-            .expect("manager");
+            .expect("");
         for (index, key) in ["z", "app.z", "a", "m", "a", "c", "app.a", "b"]
             .iter()
             .enumerate()
@@ -4879,15 +4879,15 @@ mod tests {
                 vec![Value::text(*key), Value::Integer(index as i64)],
                 vec!["key".into(), "value".into()],
             ));
-            manager.insert(entity).expect("version");
+            manager.insert(entity).expect("");
             if index == 3 {
-                manager.force_seal().expect("seal");
+                manager.force_seal().expect("");
             }
         }
         for versioned in [false, true] {
             runtime
                 .vcs_set_versioned("bounded_keys", versioned)
-                .expect("versioning");
+                .expect("");
             let ops = super::KvAtomicOps::new(&runtime);
             for prefix in [None, Some("app."), Some("missing")] {
                 let summarize = |entries: Vec<(String, UnifiedEntity)>| {
@@ -4898,12 +4898,12 @@ mod tests {
                 };
                 let expected = summarize(
                     ops.latest_kv_entries("bounded_keys", prefix, usize::MAX)
-                        .expect("full view"),
+                        .expect(""),
                 );
                 for count in [0, 1, 3, 100] {
                     let actual = summarize(
                         ops.latest_kv_entries("bounded_keys", prefix, count)
-                            .expect("bounded view"),
+                            .expect(""),
                     );
                     assert_eq!(
                         actual,
@@ -4932,7 +4932,7 @@ mod tests {
             .db()
             .store()
             .get_collection("payload_keys")
-            .expect("manager");
+            .expect("");
         for id in 0..128 {
             let mut entity =
                 UnifiedEntity::table_row(EntityId::new(1_000_000 + id), "payload_keys", id, vec![]);
@@ -4943,17 +4943,15 @@ mod tests {
                 ]))),
                 ..Default::default()
             });
-            manager.insert(entity).expect("key");
+            manager.insert(entity).expect("");
         }
         let ops = super::KvAtomicOps::new(&runtime);
         let (full, all_allocations) = measure_allocations(|| {
             ops.latest_kv_entries("payload_keys", None, usize::MAX)
-                .expect("full list")
+                .expect("")
         });
-        let (bounded, allocations) = measure_allocations(|| {
-            ops.latest_kv_entries("payload_keys", None, 3)
-                .expect("bounded list")
-        });
+        let (bounded, allocations) =
+            measure_allocations(|| ops.latest_kv_entries("payload_keys", None, 3).expect(""));
         assert_eq!(
             bounded
                 .iter()
@@ -4964,10 +4962,7 @@ mod tests {
                 .map(|(key, entity)| (key, entity.id))
                 .collect::<Vec<_>>()
         );
-        assert!(
-            allocations.peak_live_bytes < all_allocations.peak_live_bytes / 8,
-            "{allocations:?} / {all_allocations:?}"
-        );
+        assert!(allocations.peak_live_bytes < all_allocations.peak_live_bytes / 8);
         eprintln!(
             "KV list temporary peak bytes, full/3 keys: {} / {}",
             all_allocations.peak_live_bytes, allocations.peak_live_bytes
@@ -4981,23 +4976,22 @@ mod tests {
         use crate::storage::profile::StorageDeployPreset;
 
         for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
-            let directory = tempfile::tempdir().expect("directory");
+            let directory = tempfile::tempdir().expect("");
             let options = RedDBOptions::persistent(directory.path().join("keys.rdb"))
                 .with_durability_mode(mode)
                 .with_memory_budget(64 * 1024 * 1024)
                 .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-                .expect("paged profile");
+                .expect("");
             for generation in 0..3 {
-                let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+                let runtime = RedDBRuntime::with_options(options.clone()).expect("");
                 let ops = super::KvAtomicOps::new(&runtime);
                 if generation > 0 {
                     assert_eq!(
-                        ops.get(CollectionModel::KV, "keys", "item")
-                            .expect("cold read"),
+                        ops.get(CollectionModel::KV, "keys", "item").expect(""),
                         Some(Value::Integer(generation - 1))
                     );
                     assert_eq!(
-                        ops.existing_ttl_ms("keys", "item").expect("TTL"),
+                        ops.existing_ttl_ms("keys", "item").expect(""),
                         Some(600_000)
                     );
                     assert_eq!(
@@ -5007,13 +5001,13 @@ mod tests {
                 }
                 let batches = || {
                     crate::storage::wal::WalReader::open(reddb_file::unified_wal_path(
-                        options.data_path.as_ref().expect("persistent path"),
+                        options.data_path.as_ref().expect(""),
                     ))
-                    .expect("WAL")
+                    .expect("")
                     .iter()
                     .filter(|record| {
                         matches!(
-                            &record.as_ref().expect("record").1,
+                            &record.as_ref().expect("").1,
                             crate::storage::wal::WalRecord::TxCommitBatch { .. }
                         )
                     })
@@ -5028,29 +5022,24 @@ mod tests {
                     &["daily".into()],
                     false,
                 )
-                .expect("replacement");
+                .expect("");
                 if generation > 0 {
-                    assert_eq!(
-                        batches() - before,
-                        1,
-                        "value, deletion and metadata share one WAL batch"
-                    );
+                    assert_eq!(batches() - before, 1);
                 }
                 assert!(runtime.db().store().pager().is_some());
-                assert!(super::super::kv_write::atomic_available(&runtime, "keys")
-                    .expect("atomic path"));
+                assert!(super::super::kv_write::atomic_available(&runtime, "keys").expect(""));
                 assert_eq!(
-                    ops.get(CollectionModel::KV, "keys", "item").expect("read"),
+                    ops.get(CollectionModel::KV, "keys", "item").expect(""),
                     Some(Value::Integer(generation))
                 );
-                runtime.checkpoint().expect("checkpoint");
+                runtime.checkpoint().expect("");
             }
         }
     }
 
     #[test]
     fn keyed_overwrite_and_metadata_share_one_durable_publication() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("atomic.rdb");
         {
             let runtime = RedDBRuntime::with_options(
@@ -5058,7 +5047,7 @@ mod tests {
                     .with_bounded_disk_residency(false)
                     .with_durability_mode(crate::api::DurabilityMode::Strict),
             )
-            .expect("runtime");
+            .expect("");
             let ops = super::KvAtomicOps::new(&runtime);
             ops.set(
                 CollectionModel::KV,
@@ -5068,11 +5057,11 @@ mod tests {
                 None,
                 false,
             )
-            .expect("seed");
+            .expect("");
             let before_fsyncs = runtime.db().store().wal_fsync_count();
-            let before = crate::storage::EmbeddedRdbArtifact::try_open(&path).expect("before");
-            let before_payloads = crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&before)
-                .expect("before wal");
+            let before = crate::storage::EmbeddedRdbArtifact::try_open(&path).expect("");
+            let before_payloads =
+                crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&before).expect("");
             ops.set_with_tags(
                 "keys",
                 "item",
@@ -5081,18 +5070,18 @@ mod tests {
                 &["daily".into()],
                 false,
             )
-            .expect("replace");
+            .expect("");
             let after_fsyncs = runtime.db().store().wal_fsync_count();
-            let after = crate::storage::EmbeddedRdbArtifact::try_open(&path).expect("after");
+            let after = crate::storage::EmbeddedRdbArtifact::try_open(&path).expect("");
             let after_payloads =
-                crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&after).expect("after wal");
+                crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&after).expect("");
             assert_eq!(after_fsyncs, before_fsyncs + 1);
             assert_eq!(after_payloads.len(), before_payloads.len() + 1);
-            let envelope = after_payloads.last().expect("replacement envelope");
+            let envelope = after_payloads.last().expect("");
             assert!(reddb_file::is_store_wal_tx_batch_envelope(envelope));
             assert_eq!(
                 reddb_file::decode_store_wal_tx_batch_slices(envelope)
-                    .expect("decode envelope")
+                    .expect("")
                     .len(),
                 3
             );
@@ -5108,14 +5097,14 @@ mod tests {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
         )
-        .expect("reopen");
+        .expect("");
         let ops = super::KvAtomicOps::new(&runtime);
         assert_eq!(
-            ops.get(CollectionModel::KV, "keys", "item").expect("read"),
+            ops.get(CollectionModel::KV, "keys", "item").expect(""),
             Some(Value::Integer(2))
         );
         assert_eq!(
-            ops.existing_ttl_ms("keys", "item").expect("TTL read"),
+            ops.existing_ttl_ms("keys", "item").expect(""),
             Some(600_000)
         );
         assert_eq!(
@@ -5138,12 +5127,12 @@ mod tests {
                 &["daily".into()],
                 false,
             )
-            .expect("seed");
+            .expect("");
         let db = runtime.db();
         let store = db.store();
-        let manager = store.get_collection("projected").expect("collection");
-        let entity = manager.get(id).expect("stored row");
-        manager.force_seal().expect("seal row");
+        let manager = store.get_collection("projected").expect("");
+        let entity = manager.get(id).expect("");
+        manager.force_seal().expect("");
         let result = runtime.exec("KV GET projected.item");
         let record = &result.result.records[0];
         assert_eq!(record.iter_fields().count(), 9);
@@ -5164,27 +5153,22 @@ mod tests {
             ("value", value),
             ("tags", super::kv_tags_value(&["daily".into()])),
         ] {
-            assert_eq!(record.get(field), Some(&expected), "{field}");
+            assert_eq!(record.get(field), Some(&expected));
         }
         let missing = runtime.exec("KV GET projected.absent");
         let record = &missing.result.records[0];
         for field in ["rid", "created_at", "updated_at", "value", "tenant"] {
-            assert_eq!(
-                record.get(field),
-                Some(&reddb_types::Value::Null),
-                "{field}"
-            );
+            assert_eq!(record.get(field), Some(&reddb_types::Value::Null));
         }
         assert_eq!(record.get("tags"), Some(&super::kv_tags_value(&[])));
     }
 
     #[test]
     fn kv_key_lookup_rebuilds_after_reopen() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("keys.rdb");
         {
-            let runtime =
-                RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open");
+            let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
             for statement in [
                 "KV PUT indexed.alpha = 'first'",
                 "KV PUT indexed.beta = 'second'",
@@ -5195,7 +5179,7 @@ mod tests {
                 runtime.exec(statement);
             }
         }
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         let ops = super::KvAtomicOps::new(&runtime);
         for (key, expected) in [
             ("alpha", Some("updated")),
@@ -5204,7 +5188,7 @@ mod tests {
             ("absent", None),
         ] {
             assert_eq!(
-                ops.get(CollectionModel::KV, "indexed", key).expect("read"),
+                ops.get(CollectionModel::KV, "indexed", key).expect(""),
                 expected.map(reddb_types::Value::text)
             );
         }
@@ -5216,10 +5200,9 @@ mod tests {
             None,
             false,
         )
-        .expect("reuse deleted key");
+        .expect("");
         assert_eq!(
-            ops.get(CollectionModel::KV, "indexed", "beta")
-                .expect("read reused key"),
+            ops.get(CollectionModel::KV, "indexed", "beta").expect(""),
             Some(reddb_types::Value::text("reused"))
         );
     }
@@ -5251,21 +5234,17 @@ mod tests {
                         true,
                         Vec::new(),
                     )
-                    .expect("put should succeed");
+                    .expect("");
                 if inserted {
                     winners.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }));
         }
         for handle in handles {
-            handle.join().expect("worker should finish");
+            handle.join().expect("");
         }
 
-        assert_eq!(
-            winners.load(std::sync::atomic::Ordering::Relaxed),
-            1,
-            "exactly one racer may report having inserted the key"
-        );
+        assert_eq!(winners.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     fn run_as(
@@ -5282,12 +5261,12 @@ mod tests {
     fn counter(rt: &RedDBRuntime) -> Option<Value> {
         super::KvAtomicOps::new(rt)
             .get(CollectionModel::KV, "counts", "hits")
-            .expect("counter")
+            .expect("")
     }
 
     fn with_deleted_counter(directory: &std::path::Path) -> RedDBRuntime {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(directory.join("data.rdb")))
-            .expect("runtime");
+            .expect("");
         for sql in [
             "CREATE KV counts",
             "KV PUT counts.hits = 10",
@@ -5342,11 +5321,7 @@ mod tests {
             .env(CHILD, dir.path())
             .status()
             .unwrap();
-        assert_eq!(
-            status.code(),
-            Some(72),
-            "missing client reply or live comparison"
-        );
+        assert_eq!(status.code(), Some(72));
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("data.rdb")))
             .unwrap();
         check_counter(&rt, committed);
@@ -5387,7 +5362,7 @@ mod tests {
                         if phase == MutationTestPhase::TransactionWalCommitted {
                             let wait = hook.lock().take().unwrap();
                             logged.send(()).unwrap();
-                            wait.recv_timeout(LONG).expect("resume commit");
+                            wait.recv_timeout(LONG).expect("");
                         } else if collection == "counts"
                             && phase == MutationTestPhase::CounterKeyContended
                         {
@@ -5396,13 +5371,13 @@ mod tests {
                     })));
                 let value = std::thread::scope(|scope| {
                     let commit = scope.spawn(|| run_as(rt, 2, "COMMIT"));
-                    in_log.recv_timeout(LONG).expect("the COMMIT is in the log");
+                    in_log.recv_timeout(LONG).expect("");
                     let increment = scope.spawn(|| increment_hits(rt));
                     let collision = blocked.recv_timeout(Duration::from_secs(10));
-                    go_on.send(()).expect("go on");
-                    collision.expect("INCR must contend on the key");
-                    commit.join().expect("COMMIT").expect("deleted");
-                    increment.join().expect("INCR")
+                    go_on.send(()).expect("");
+                    collision.expect("");
+                    commit.join().expect("").expect("");
+                    increment.join().expect("")
                 });
                 rt.index_store_ref().set_mutation_test_hook(None);
                 value
@@ -5416,15 +5391,12 @@ mod tests {
             "a_commit_does_not_delete_a_counter_that_somebody_changed_meanwhile",
             false,
             |rt| {
-                let (before, id) = rt
-                    .get_kv("counts", "hits")
-                    .unwrap()
-                    .expect("seeded counter");
+                let (before, id) = rt.get_kv("counts", "hits").unwrap().expect("");
                 assert_eq!(before, Value::Integer(10));
                 let acknowledged = increment_hits(rt);
                 let error = run_as(rt, 2, "COMMIT").expect_err("both changed the key");
                 let crate::RedDBError::Query(reason) = &error else {
-                    panic!("expected a serialization refusal, got {error:?}");
+                    panic!("{error:?}");
                 };
                 let row = format!("serialization conflict: table row counts/{}", id.raw());
                 let modified = |target: &str| {
@@ -5438,8 +5410,7 @@ mod tests {
                 assert!(
                     modified("serialization conflict: key counts.hits")
                         || modified(&row)
-                        || reason == &format!("{row} was removed by another client"),
-                    "{error:?}"
+                        || reason == &format!("{row} was removed by another client")
                 );
                 eprintln!("\nrefused counts.hits: {reason}");
                 acknowledged
@@ -5572,7 +5543,7 @@ mod tests {
                 &["shared".to_string()],
                 false,
             )
-            .expect("seed key");
+            .expect("");
         }
         for query in [
             "CREATE POLICY watch_visible ON guarded_cache FOR SELECT USING (key='visible')",
@@ -5590,28 +5561,26 @@ mod tests {
         with_snapshot_bundle(&bundle, || {
             let events = runtime
                 .kv_watch_events_since_prefix("guarded_cache", "", 0, 100)
-                .expect("watch events");
+                .expect("");
             assert!(!events.is_empty());
             assert!(events.iter().all(|event| event.key == "visible"));
 
-            assert!(!runtime
-                .delete_kv("guarded_cache", "hidden")
-                .expect("hidden delete"));
+            assert!(!runtime.delete_kv("guarded_cache", "hidden").expect(""));
             assert_eq!(
                 ops.invalidate_tags("guarded_cache", &["shared".to_string()])
-                    .expect("invalidate visible rows"),
+                    .expect(""),
                 1
             );
         });
 
         assert_eq!(
             ops.get(CollectionModel::KV, "guarded_cache", "visible")
-                .expect("visible key"),
+                .expect(""),
             None
         );
         assert_eq!(
             ops.get(CollectionModel::KV, "guarded_cache", "hidden")
-                .expect("hidden key"),
+                .expect(""),
             Some(Value::text("hidden"))
         );
     }
@@ -5635,7 +5604,7 @@ mod tests {
                 false,
             )
             .unwrap();
-            let event = stream.poll_next().expect("watch event");
+            let event = stream.poll_next().expect("");
             assert_eq!(event.key, "watched");
             assert_eq!(r.stats().kv.watch_events_emitted, 1);
 
@@ -5649,7 +5618,7 @@ mod tests {
     #[test]
     fn counter_carries_metadata_without_resolving_the_key_again() {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
-        let runtime = RedDBRuntime::memory_only().expect("resident counters");
+        let runtime = RedDBRuntime::memory_only().expect("");
         let ops = super::KvAtomicOps::new(&runtime);
         let (_, id) = ops
             .set_with_tags(
@@ -5660,22 +5629,19 @@ mod tests {
                 &["daily".into()],
                 false,
             )
-            .expect("seed counter");
+            .expect("");
         let (expected, repeated) = measure_allocations(|| {
             (
-                ops.try_tags_for_key("rate", "user:minute").expect("tags"),
-                ops.existing_ttl_ms("rate", "user:minute").expect("TTL"),
+                ops.try_tags_for_key("rate", "user:minute").expect(""),
+                ops.existing_ttl_ms("rate", "user:minute").expect(""),
             )
         });
         let (actual, reused) = measure_allocations(|| {
             ops.resident_counter_metadata("rate", "user:minute", id, None)
-                .expect("counter metadata")
+                .expect("")
         });
         assert_eq!(expected, actual);
-        assert!(
-            reused.allocs < repeated.allocs,
-            "{reused:?} vs {repeated:?}"
-        );
+        assert!(reused.allocs < repeated.allocs);
         eprintln!("counter metadata, repeated key lookup {repeated:?}, selected RID {reused:?}");
     }
 
@@ -5684,9 +5650,7 @@ mod tests {
         let runtime = rt();
         let ops = super::KvAtomicOps::new(&runtime);
         runtime.exec("CREATE KV inventory");
-        runtime
-            .vcs_set_versioned("inventory", true)
-            .expect("version history");
+        runtime.vcs_set_versioned("inventory", true).expect("");
         for (value, tag) in [(12, "old"), (7, "current")] {
             ops.set_with_tags(
                 "inventory",
@@ -5696,33 +5660,33 @@ mod tests {
                 &[tag.into()],
                 false,
             )
-            .expect("seed version");
+            .expect("");
         }
         runtime.inner.kv_tag_index.remove("inventory", "stock");
         assert_eq!(
             ops.incr(CollectionModel::KV, "inventory", "stock", -2, None)
-                .expect("decrement"),
+                .expect(""),
             5
         );
         assert_eq!(
-            ops.existing_ttl_ms("inventory", "stock").expect("TTL"),
+            ops.existing_ttl_ms("inventory", "stock").expect(""),
             Some(60_000)
         );
         assert_eq!(
-            ops.try_tags_for_key("inventory", "stock").expect("tags"),
+            ops.try_tags_for_key("inventory", "stock").expect(""),
             ["current"]
         );
         assert_eq!(
             ops.incr(CollectionModel::KV, "inventory", "stock", 3, Some(120_000))
-                .expect("increment"),
+                .expect(""),
             8
         );
         assert_eq!(
-            ops.existing_ttl_ms("inventory", "stock").expect("new TTL"),
+            ops.existing_ttl_ms("inventory", "stock").expect(""),
             Some(120_000)
         );
         assert_eq!(
-            ops.try_tags_for_key("inventory", "stock").expect("tags"),
+            ops.try_tags_for_key("inventory", "stock").expect(""),
             ["current"]
         );
     }
@@ -5742,31 +5706,26 @@ mod tests {
             false,
             Vec::new(),
         )
-        .expect("seed put");
+        .expect("");
 
         ops.incr(CollectionModel::KV, "kv_default", "hits", 1, None)
-            .expect("incr");
+            .expect("");
         assert_eq!(
             r.inner.kv_tag_index.tags_for_key("kv_default", "hits"),
-            vec!["daily".to_string()],
-            "INCR must not drop the key's tags"
+            vec!["daily".to_string()]
         );
         let entity = ops
             .get_entity(CollectionModel::KV, "kv_default", "hits")
-            .expect("lookup")
-            .expect("key still present");
+            .expect("")
+            .expect("");
         let metadata = r
             .inner
             .db
             .snapshot()
             .store()
             .get_metadata("kv_default", entity.id)
-            .expect("kv entry carries metadata");
-        assert!(
-            metadata.get("_ttl_ms").is_some(),
-            "INCR without EXPIRE must not make an expiring key permanent; metadata was {:?}",
-            metadata
-        );
+            .expect("");
+        assert!(metadata.get("_ttl_ms").is_some());
     }
 
     #[test]
@@ -5784,7 +5743,7 @@ mod tests {
             false,
             Vec::new(),
         )
-        .expect("seed put");
+        .expect("");
 
         let (swapped, _) = ops
             .cas(
@@ -5795,30 +5754,25 @@ mod tests {
                 reddb_types::Value::Integer(2),
                 None,
             )
-            .expect("cas");
-        assert!(swapped, "expected value matched, so the swap must apply");
+            .expect("");
+        assert!(swapped);
 
         assert_eq!(
             r.inner.kv_tag_index.tags_for_key("kv_default", "flag"),
-            vec!["daily".to_string()],
-            "CAS must not drop the key's tags"
+            vec!["daily".to_string()]
         );
         let entity = ops
             .get_entity(CollectionModel::KV, "kv_default", "flag")
-            .expect("lookup")
-            .expect("key still present");
+            .expect("")
+            .expect("");
         let metadata = r
             .inner
             .db
             .snapshot()
             .store()
             .get_metadata("kv_default", entity.id)
-            .expect("kv entry carries metadata");
-        assert!(
-            metadata.get("_ttl_ms").is_some(),
-            "CAS without EXPIRE must not make an expiring key permanent; metadata was {:?}",
-            metadata
-        );
+            .expect("");
+        assert!(metadata.get("_ttl_ms").is_some());
     }
 
     #[test]
@@ -5870,7 +5824,7 @@ mod tests {
         }
 
         for handle in handles {
-            handle.join().expect("worker should finish");
+            handle.join().expect("");
         }
 
         let ops = super::KvAtomicOps::new(&runtime);
@@ -5898,7 +5852,7 @@ mod tests {
             .incr(CollectionModel::KV, "kv_default", "name", 1, None)
             .unwrap_err();
         assert!(err.to_string().contains("non-integer"));
-        assert!(!err.to_string().contains("alice"), "{err}");
+        assert!(!err.to_string().contains("alice"));
         let large = i64::MAX - 5;
         for value in [
             reddb_types::Value::Integer(large),
@@ -5917,7 +5871,7 @@ mod tests {
                 .incr(CollectionModel::KV, "kv_default", "large", 10, None)
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("INCR overflow in 'kv_default'"), "{err}");
+            assert!(err.contains("INCR overflow in 'kv_default'"));
             assert!(!err.contains(&large.to_string()) && !err.contains("4000"));
         }
     }
@@ -6003,7 +5957,7 @@ mod tests {
         }
 
         for handle in handles {
-            handle.join().expect("worker should finish");
+            handle.join().expect("");
         }
 
         assert_eq!(successes.load(std::sync::atomic::Ordering::SeqCst), ROUNDS);
@@ -6152,7 +6106,7 @@ mod tests {
         }
 
         for handle in handles {
-            handle.join().expect("worker should finish");
+            handle.join().expect("");
         }
 
         let selected = runtime.exec("SELECT n FROM counters WHERE id = 1");
@@ -6253,8 +6207,8 @@ mod tests {
         )
         .unwrap();
 
-        let first = stream.poll_next().expect("first prefix event");
-        let second = stream.poll_next().expect("second prefix event");
+        let first = stream.poll_next().expect("");
+        let second = stream.poll_next().expect("");
         assert_eq!(first.key, "acct:1");
         assert_eq!(second.key, "acct:2");
         assert!(stream.poll_next().is_none());
@@ -6277,7 +6231,7 @@ mod tests {
                 false,
             )
             .unwrap();
-            last_seen_lsn = stream.poll_next().expect("initial event").lsn;
+            last_seen_lsn = stream.poll_next().expect("").lsn;
         }
         drop(stream);
 
@@ -6295,7 +6249,7 @@ mod tests {
 
         let expected_lsns: Vec<u64> = r
             .kv_watch_events_since("kv_default", "resume", last_seen_lsn, 200)
-            .expect("watch events")
+            .expect("")
             .into_iter()
             .map(|event| event.lsn)
             .collect();
@@ -6334,7 +6288,7 @@ mod tests {
             .unwrap();
         }
 
-        let event = stream.poll_next().expect("tail event after drops");
+        let event = stream.poll_next().expect("");
         assert!(event.lsn > 1);
         assert!(event.dropped_event_count > 0);
         assert_eq!(stream.dropped_event_count(), event.dropped_event_count);
@@ -6368,7 +6322,7 @@ mod tests {
 
     #[test]
     fn b46_kv_gt_ram_bounded_disk_residency_overwrites_and_cold_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("kv_gt_ram.rdb");
         let budget = 32 * 1024 * 1024u64;
         let options = || {
@@ -6384,13 +6338,10 @@ mod tests {
         let total_keys = 10_000usize;
 
         {
-            let runtime = RedDBRuntime::with_options(options()).expect("runtime");
+            let runtime = RedDBRuntime::with_options(options()).expect("");
             let store = runtime.db().store();
             assert!(store.is_paged());
-            let resident_max = store
-                .config()
-                .resident_memory_bytes_max
-                .expect("automatic disk residency active");
+            let resident_max = store.config().resident_memory_bytes_max.expect("");
             let expected_cdc_cap = runtime.cdc_kv_payload_budget_bytes();
             assert_eq!(expected_cdc_cap, 512 * 1024);
 
@@ -6414,10 +6365,9 @@ mod tests {
             assert_eq!(cas.result.records[0].get("ok"), Some(&Value::Boolean(true)));
 
             let repub_ovr = crate::storage::unified::store::take_republished_collections();
-            assert!(
-                repub_ovr.iter().all(|entry| !entry.starts_with("bench_kv:")),
-                "cold KV overwrites/deletes must use sparse cold deltas without full republish: {repub_ovr:?}"
-            );
+            assert!(repub_ovr
+                .iter()
+                .all(|entry| !entry.starts_with("bench_kv:")));
 
             runtime.refresh_memory_accounting();
             let acc = runtime.memory_accounting();
@@ -6425,23 +6375,14 @@ mod tests {
             let total_used = acc.total_used_bytes();
             let cdc_bytes = runtime.inner.cdc.kv_payload_bytes();
             let plan_cache_size = runtime.inner.query_cache.read().stats().size;
-            let mgr = store.get_collection("bench_kv").expect("bench_kv");
+            let mgr = store.get_collection("bench_kv").expect("");
 
-            assert!(mgr.has_backing(), "KV collection must page to disk");
+            assert!(mgr.has_backing());
             assert_eq!(mgr.count(), total_keys - 500 + 1);
-            assert!(
-                seg <= resident_max,
-                "SegmentArena {seg} exceeded resident_max {resident_max}"
-            );
-            assert!(
-                total_used <= budget,
-                "total_used {total_used} exceeded budget {budget}"
-            );
-            assert!(
-                cdc_bytes <= expected_cdc_cap,
-                "CdcBuffer KV payload bytes {cdc_bytes} exceeded cap {expected_cdc_cap}"
-            );
-            assert_eq!(plan_cache_size, 0, "KV commands must not pollute PlanCache");
+            assert!(seg <= resident_max);
+            assert!(total_used <= budget);
+            assert!(cdc_bytes <= expected_cdc_cap);
+            assert_eq!(plan_cache_size, 0);
             let ops = super::KvAtomicOps::new(&runtime);
             assert_eq!(
                 ops.get(CollectionModel::KV, "bench_kv", "k000042").unwrap(),
@@ -6459,16 +6400,16 @@ mod tests {
                 ops.get(CollectionModel::KV, "bench_kv", "counter").unwrap(),
                 Some(Value::Integer(42))
             );
-            runtime.checkpoint().expect("final checkpoint");
+            runtime.checkpoint().expect("");
         }
         {
-            let reopened = RedDBRuntime::with_options(options()).expect("reopen");
+            let reopened = RedDBRuntime::with_options(options()).expect("");
             let ops = super::KvAtomicOps::new(&reopened);
             assert!(reopened
                 .db()
                 .store()
                 .get_collection("bench_kv")
-                .expect("bench_kv")
+                .expect("")
                 .has_backing());
             assert_eq!(
                 ops.get(CollectionModel::KV, "bench_kv", "k000042").unwrap(),
@@ -6491,7 +6432,7 @@ mod tests {
 
     #[test]
     fn b46_kv_gt_ram_json_and_tags_bound_plan_cache_cdc_and_tag_index() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("kv_gt_ram_tags.rdb");
         let budget = 32 * 1024 * 1024u64;
         let options = || {
@@ -6506,7 +6447,7 @@ mod tests {
         let expected_value = Value::text(format!("{{\"p\":\"{payload}\"}}"));
 
         {
-            let runtime = RedDBRuntime::with_options(options()).expect("runtime");
+            let runtime = RedDBRuntime::with_options(options()).expect("");
             for i in 0..3_200usize {
                 let shard = i % 16;
                 let sql = format!(
@@ -6515,28 +6456,12 @@ mod tests {
                 runtime.exec(&sql);
             }
             let store = runtime.db().store();
-            assert!(
-                store
-                    .get_collection("tagged_kv")
-                    .expect("tagged_kv")
-                    .has_backing(),
-                "tagged KV collection must page to disk under pressure"
-            );
-            assert_eq!(
-                runtime.inner.query_cache.read().stats().size,
-                0,
-                "JSON/tagged KV PUT must not retain copies in PlanCache"
-            );
-            assert!(
-                runtime.inner.kv_tag_index.is_empty(),
-                "disk-backed bounded KV collection must shed resident kv_tag_index entries"
-            );
-            assert!(
-                runtime.inner.cdc.kv_payload_bytes() <= runtime.cdc_kv_payload_budget_bytes(),
-                "CdcBuffer KV payload bytes must stay within budget"
-            );
+            assert!(store.get_collection("tagged_kv").expect("").has_backing());
+            assert_eq!(runtime.inner.query_cache.read().stats().size, 0);
+            assert!(runtime.inner.kv_tag_index.is_empty());
+            assert!(runtime.inner.cdc.kv_payload_bytes() <= runtime.cdc_kv_payload_budget_bytes());
             let ops = super::KvAtomicOps::new(&runtime);
-            let mut tags = ops.try_tags_for_key("tagged_kv", "k000005").expect("tags");
+            let mut tags = ops.try_tags_for_key("tagged_kv", "k000005").expect("");
             tags.sort();
             assert_eq!(tags, vec!["env:prod", "shard:s5"]);
             assert_eq!(
@@ -6546,7 +6471,7 @@ mod tests {
             );
             let removed = ops
                 .invalidate_tags("tagged_kv", &["shard:s5".to_string()])
-                .expect("invalidate tag");
+                .expect("");
             assert_eq!(removed, 3_200 / 16);
             assert_eq!(
                 ops.get(CollectionModel::KV, "tagged_kv", "k000005")
@@ -6558,10 +6483,10 @@ mod tests {
                     .unwrap(),
                 Some(expected_value.clone())
             );
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
         }
         {
-            let reopened = RedDBRuntime::with_options(options()).expect("reopen");
+            let reopened = RedDBRuntime::with_options(options()).expect("");
             let ops = super::KvAtomicOps::new(&reopened);
             assert_eq!(
                 ops.get(CollectionModel::KV, "tagged_kv", "k000005")
@@ -6573,7 +6498,7 @@ mod tests {
                     .unwrap(),
                 Some(expected_value)
             );
-            let mut tags = ops.try_tags_for_key("tagged_kv", "k000006").expect("tags");
+            let mut tags = ops.try_tags_for_key("tagged_kv", "k000006").expect("");
             tags.sort();
             assert_eq!(tags, vec!["env:prod", "shard:s6"]);
         }
@@ -6598,21 +6523,18 @@ mod tests {
             out
         }
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("kv_gt_ram_txn.rdb");
         let budget = 64 * 1024 * 1024u64;
         let mut opts = RedDBOptions::persistent(&path)
             .with_memory_budget(budget)
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
         opts.group_commit.window_us_override = Some(0);
-        let mut runtime = RedDBRuntime::with_options(opts.clone()).expect("runtime");
+        let mut runtime = RedDBRuntime::with_options(opts.clone()).expect("");
         runtime.stop_background_tasks_for_test();
         let store = runtime.db().store();
         assert!(store.is_paged());
-        let resident_max = store
-            .config()
-            .resident_memory_bytes_max
-            .expect("automatic disk residency active");
+        let resident_max = store.config().resident_memory_bytes_max.expect("");
         runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         runtime.exec("CREATE KV IF NOT EXISTS bench_kv");
 
@@ -6638,7 +6560,7 @@ mod tests {
             }
             runtime
                 .execute_query(&sql)
-                .unwrap_or_else(|err| panic!("batch {batch} insert failed: {err}"));
+                .unwrap_or_else(|err| panic!("{batch} {err}"));
             runtime.exec("COMMIT");
             if batch == 0 {
                 plan_cache_after_batch0 = runtime.inner.query_cache.read().stats().size;
@@ -6671,73 +6593,46 @@ mod tests {
             }
         }
 
-        let mgr = store.get_collection("bench_kv").expect("bench_kv");
-        assert!(
-            mgr.has_backing(),
-            "KV collection loaded via BEGIN/INSERT/COMMIT must page to disk before blowing SegmentArena (peak_live_segment_bytes={peak_live_segment_bytes}, peak_segment_bytes={peak_segment_bytes}, resident_max={resident_max})"
-        );
-        assert!(
-            peak_live_segment_bytes <= resident_max,
-            "live SegmentArena peak {peak_live_segment_bytes} exceeded resident_max {resident_max}"
-        );
-        assert!(
-            peak_segment_bytes <= resident_max,
-            "SegmentArena peak {peak_segment_bytes} exceeded resident_max {resident_max}"
-        );
-        assert!(
-            peak_total_bytes <= budget,
-            "total_used peak {peak_total_bytes} exceeded budget {budget}"
-        );
+        let mgr = store.get_collection("bench_kv").expect("");
+        assert!(mgr.has_backing());
+        assert!(peak_live_segment_bytes <= resident_max);
+        assert!(peak_segment_bytes <= resident_max);
+        assert!(peak_total_bytes <= budget);
         let plan_cache_final = runtime.inner.query_cache.read().stats().size;
-        assert!(
-            plan_cache_final <= 4 && plan_cache_final == plan_cache_after_batch0,
-            "plan cache grew across bulk KV inserts: after_batch0={plan_cache_after_batch0}, final={plan_cache_final}"
-        );
+        assert!(plan_cache_final <= 4 && plan_cache_final == plan_cache_after_batch0);
         for sample_id in [1usize, 1024, 4096, batches * batch_size] {
             let key = format!("g_{sample_id:06}");
             let expected = Value::text(incompressible_hex_8k(sample_id));
-            let actual = runtime
-                .get_kv("bench_kv", &key)
-                .expect("live get_kv")
-                .expect("key present live")
-                .0;
-            assert_eq!(actual, expected, "live mismatch for {key}");
+            let actual = runtime.get_kv("bench_kv", &key).expect("").expect("").0;
+            assert_eq!(actual, expected);
         }
 
         drop(mgr);
         drop(store);
-        runtime.checkpoint().expect("final checkpoint");
-        runtime.graceful_shutdown(true).expect("graceful shutdown");
+        runtime.checkpoint().expect("");
+        runtime.graceful_shutdown(true).expect("");
         drop(runtime);
 
-        let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub paged");
-        assert!(
-            scrub.trees.findings.is_empty(),
-            "scrub findings: {:?}",
-            scrub.trees.findings
-        );
+        let scrub = crate::storage::compact::scrub_paged(&path).expect("");
+        assert!(scrub.trees.findings.is_empty());
         assert!(scrub.assets_verified);
         assert_eq!(scrub.unclassified_pages, 0);
 
-        let reopened = RedDBRuntime::with_options(opts).expect("reopen runtime");
+        let reopened = RedDBRuntime::with_options(opts).expect("");
         for sample_id in [1usize, 1024, 4096, batches * batch_size] {
             let key = format!("g_{sample_id:06}");
             let expected = Value::text(incompressible_hex_8k(sample_id));
-            let actual = reopened
-                .get_kv("bench_kv", &key)
-                .expect("reopened get_kv")
-                .expect("key present after reopen")
-                .0;
-            assert_eq!(actual, expected, "reopened mismatch for {key}");
+            let actual = reopened.get_kv("bench_kv", &key).expect("").expect("").0;
+            assert_eq!(actual, expected);
         }
-        reopened.graceful_shutdown(true).expect("reopened shutdown");
+        reopened.graceful_shutdown(true).expect("");
     }
 
     #[test]
     fn b67_kv_expire_1s_anchors_exact_ms_and_never_expires_early() {
         use super::current_unix_ms_u64;
 
-        let mut runtime = RedDBRuntime::in_memory().expect("runtime");
+        let mut runtime = RedDBRuntime::in_memory().expect("");
         runtime.stop_background_tasks_for_test();
         runtime.exec("CREATE KV exact_ttl");
 
@@ -6746,44 +6641,32 @@ mod tests {
         let after_ms = current_unix_ms_u64();
 
         let store = runtime.db().store();
-        let manager = store.get_collection("exact_ttl").expect("manager");
+        let manager = store.get_collection("exact_ttl").expect("");
         let entries = manager.metadata_expiry_entries();
         assert_eq!(entries.len(), 1);
         let (deadline_ms, id) = entries[0];
         assert!(
             deadline_ms >= before_ms.saturating_add(1_000)
                 && deadline_ms <= after_ms.saturating_add(1_000),
-            "KV EXPIRE 1s deadline {deadline_ms} must be anchored in exact ms [{}, {}]",
+            "{deadline_ms} {} {}",
             before_ms.saturating_add(1_000),
             after_ms.saturating_add(1_000)
         );
-        let entity = manager.get(id).expect("entity");
-        assert!(
-            !runtime
-                .db()
-                .try_entity_expired_at("exact_ttl", &entity, before_ms.saturating_add(58))
-                .expect("check 58ms"),
-            "1s TTL must never expire at 58 ms"
-        );
-        assert!(
-            !runtime
-                .db()
-                .try_entity_expired_at("exact_ttl", &entity, before_ms.saturating_add(500))
-                .expect("check 500ms"),
-            "1s TTL must never expire at 500 ms"
-        );
-        assert!(
-            runtime
-                .db()
-                .try_entity_expired_at("exact_ttl", &entity, after_ms.saturating_add(1_000))
-                .expect("check 1000ms"),
-            "1s TTL must expire once 1000 ms has elapsed"
-        );
+        let entity = manager.get(id).expect("");
+        assert!(!runtime
+            .db()
+            .try_entity_expired_at("exact_ttl", &entity, before_ms.saturating_add(58))
+            .expect(""));
+        assert!(!runtime
+            .db()
+            .try_entity_expired_at("exact_ttl", &entity, before_ms.saturating_add(500))
+            .expect(""));
+        assert!(runtime
+            .db()
+            .try_entity_expired_at("exact_ttl", &entity, after_ms.saturating_add(1_000))
+            .expect(""));
         assert_eq!(
-            runtime
-                .get_kv("exact_ttl", "k1")
-                .expect("get_kv")
-                .map(|(v, _)| v),
+            runtime.get_kv("exact_ttl", "k1").expect("").map(|(v, _)| v),
             Some(Value::text("live_val"))
         );
         assert_eq!(runtime.exec("KV LIST exact_ttl").result.records.len(), 1);
@@ -6802,12 +6685,12 @@ mod tests {
         use reddb_engine::storage::collection_read::PagedCollection;
         use std::sync::Arc;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b67_list.rdb");
         let mut runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_memory_budget(128 * 1024 * 1024),
         )
-        .expect("persistent runtime");
+        .expect("");
         runtime.stop_background_tasks_for_test();
         runtime.exec("CREATE KV bench_kv");
 
@@ -6817,51 +6700,30 @@ mod tests {
         for i in 0..80usize {
             let key = format!("ttl_{i:03}");
             runtime.exec(&format!("KV PUT bench_kv.{key} = 'gone_{i}'"));
-            let (_, id) = runtime
-                .get_kv("bench_kv", &key)
-                .expect("get seeded")
-                .expect("present");
+            let (_, id) = runtime.get_kv("bench_kv", &key).expect("").expect("");
             let mut meta = Metadata::new();
             meta.set("_ttl_ms", MetadataValue::Int(1_000));
             meta.set("_expires_at", MetadataValue::Timestamp(expired_ms));
-            store
-                .set_metadata("bench_kv", id, meta)
-                .expect("stamp expired");
+            store.set_metadata("bench_kv", id, meta).expect("");
         }
         runtime.exec("KV PUT bench_kv.ttl_z = 'keep'");
 
         let assert_all_surfaces_only_ttl_z = |rt: &RedDBRuntime, label: &str| {
+            assert_eq!(rt.get_kv("bench_kv", "ttl_000").expect(""), None);
             assert_eq!(
-                rt.get_kv("bench_kv", "ttl_000").expect("get exp"),
-                None,
-                "{label}: KV GET must hide expired key"
-            );
-            assert_eq!(
-                rt.get_kv("bench_kv", "ttl_z")
-                    .expect("get live")
-                    .map(|(v, _)| v),
-                Some(Value::text("keep")),
-                "{label}: KV GET must return permanent ttl_z"
+                rt.get_kv("bench_kv", "ttl_z").expect("").map(|(v, _)| v),
+                Some(Value::text("keep"))
             );
 
             let list_all = rt.exec("KV LIST bench_kv PREFIX ttl_").result.records;
-            assert_eq!(
-                list_all.len(),
-                1,
-                "{label}: KV LIST PREFIX must return only ttl_z, got {}",
-                list_all.len()
-            );
+            assert_eq!(list_all.len(), 1);
             assert_eq!(list_all[0].get("key"), Some(&Value::text("ttl_z")));
 
             let list_limit1 = rt
                 .exec("KV LIST bench_kv PREFIX ttl_ LIMIT 1")
                 .result
                 .records;
-            assert_eq!(
-                list_limit1.len(),
-                1,
-                "{label}: KV LIST LIMIT 1 must refill past expired keys and return ttl_z"
-            );
+            assert_eq!(list_limit1.len(), 1);
             assert_eq!(list_limit1[0].get("key"), Some(&Value::text("ttl_z")));
 
             let list_json = rt
@@ -6872,34 +6734,26 @@ mod tests {
             let json_val = list_json[0]
                 .get("json")
                 .or_else(|| list_json[0].get("value"))
-                .expect("json column")
+                .expect("")
                 .to_json();
-            let obj = json_val.as_object().expect("json object");
-            assert_eq!(
-                obj.len(),
-                1,
-                "{label}: KV LIST AS JSON must contain only live key, got {obj:?}"
-            );
+            let obj = json_val.as_object().expect("");
+            assert_eq!(obj.len(), 1);
             assert_eq!(obj.get("z").and_then(|v| v.as_str()), Some("keep"));
 
             let sql_rows = rt
                 .exec("SELECT key, value FROM bench_kv ORDER BY key")
                 .result
                 .records;
-            assert_eq!(
-                sql_rows.len(),
-                1,
-                "{label}: SQL SELECT over KV must match KV LIST and hide expired keys"
-            );
+            assert_eq!(sql_rows.len(), 1);
             assert_eq!(sql_rows[0].get("key"), Some(&Value::text("ttl_z")));
             assert_eq!(sql_rows[0].get("value"), Some(&Value::text("keep")));
         };
         assert_all_surfaces_only_ttl_z(&runtime, "resident");
-        store.persist().expect("persist");
-        let manager = store.get_collection("bench_kv").expect("manager");
-        let root = store.collection_root_page("bench_kv").expect("root");
+        store.persist().expect("");
+        let manager = store.get_collection("bench_kv").expect("");
+        let root = store.collection_root_page("bench_kv").expect("");
         let base = PagedCollection::new(Arc::new(BTree::with_root(
-            Arc::clone(store.pager().expect("pager")),
+            Arc::clone(store.pager().expect("")),
             root,
         )));
         manager.install_backing(
@@ -6914,7 +6768,7 @@ mod tests {
         assert_eq!(
             runtime
                 .get_kv("bench_kv", "ttl_000")
-                .expect("get reborn")
+                .expect("")
                 .map(|(v, _)| v),
             Some(Value::text("reborn"))
         );
@@ -6937,70 +6791,49 @@ mod tests {
     fn b67_kv_legacy_relative_ttl_and_explicit_renewal_preserved() {
         use super::{kv_stored_ttl_ms, Metadata, MetadataValue};
 
-        let mut runtime = RedDBRuntime::in_memory().expect("runtime");
+        let mut runtime = RedDBRuntime::in_memory().expect("");
         runtime.stop_background_tasks_for_test();
         runtime.exec("CREATE KV renew_kv");
         runtime.exec("KV PUT renew_kv.ctr = 1 EXPIRE 2s");
-        let (_, id1) = runtime
-            .get_kv("renew_kv", "ctr")
-            .expect("get ctr")
-            .expect("ctr present");
+        let (_, id1) = runtime.get_kv("renew_kv", "ctr").expect("").expect("");
         let store = runtime.db().store();
         let meta1 = store
             .try_get_metadata("renew_kv", id1, usize::MAX)
-            .expect("meta1")
-            .expect("has meta1");
+            .expect("")
+            .expect("");
         let exp1 = match meta1.get("_expires_at") {
             Some(MetadataValue::Timestamp(ms)) => *ms,
-            other => panic!("expected Timestamp _expires_at, got {other:?}"),
+            other => panic!("{other:?}"),
         };
         assert_eq!(kv_stored_ttl_ms(&meta1), Some(2_000));
 
         std::thread::sleep(std::time::Duration::from_millis(25));
         runtime.exec("KV INCR renew_kv.ctr BY 1");
-        let (val2, id2) = runtime
-            .get_kv("renew_kv", "ctr")
-            .expect("get ctr 2")
-            .expect("ctr present 2");
+        let (val2, id2) = runtime.get_kv("renew_kv", "ctr").expect("").expect("");
         assert_eq!(val2, Value::Integer(2));
         let meta2 = store
             .try_get_metadata("renew_kv", id2, usize::MAX)
-            .expect("meta2")
-            .expect("has meta2");
+            .expect("")
+            .expect("");
         let exp2 = match meta2.get("_expires_at") {
             Some(MetadataValue::Timestamp(ms)) => *ms,
-            other => panic!("expected Timestamp _expires_at after INCR, got {other:?}"),
+            other => panic!("{other:?}"),
         };
         assert_eq!(kv_stored_ttl_ms(&meta2), Some(2_000));
-        assert!(
-            exp2 >= exp1.saturating_add(15),
-            "renewal must advance authoritative _expires_at ({exp1} -> {exp2})"
-        );
+        assert!(exp2 >= exp1.saturating_add(15));
         runtime.exec("KV PUT renew_kv.legacy = 'old'");
-        let (_, legacy_id) = runtime
-            .get_kv("renew_kv", "legacy")
-            .expect("get legacy")
-            .expect("legacy present");
+        let (_, legacy_id) = runtime.get_kv("renew_kv", "legacy").expect("").expect("");
         let mut legacy_meta = Metadata::new();
         legacy_meta.set("_ttl_ms", MetadataValue::Int(0));
         store
             .set_metadata("renew_kv", legacy_id, legacy_meta)
-            .expect("set legacy meta");
-        assert_eq!(
-            runtime
-                .get_kv("renew_kv", "legacy")
-                .expect("get expired legacy"),
-            None,
-            "legacy _ttl_ms-only row without _expires_at must still expire on KV GET"
-        );
+            .expect("");
+        assert_eq!(runtime.get_kv("renew_kv", "legacy").expect(""), None);
         let listed = runtime
             .exec("KV LIST renew_kv PREFIX legacy")
             .result
             .records;
-        assert!(
-            listed.is_empty(),
-            "legacy _ttl_ms-only row without _expires_at must still expire on KV LIST"
-        );
+        assert!(listed.is_empty());
     }
 
     fn b83_kv_get_value(runtime: &RedDBRuntime, collection: &str, key: &str) -> Value {
@@ -7020,7 +6853,7 @@ mod tests {
             .map(|r| {
                 let k = match r.get("key") {
                     Some(Value::Text(s)) => s.to_string(),
-                    other => panic!("expected text key in KV LIST, got {other:?}"),
+                    other => panic!("{other:?}"),
                 };
                 let v = r.get("value").cloned().unwrap_or(Value::Null);
                 (k, v)
@@ -7038,7 +6871,7 @@ mod tests {
             .map(|r| {
                 let k = match r.get("key") {
                     Some(Value::Text(s)) => s.to_string(),
-                    other => panic!("expected text key in SELECT, got {other:?}"),
+                    other => panic!("{other:?}"),
                 };
                 let v = r.get("value").cloned().unwrap_or(Value::Null);
                 (k, v)
@@ -7047,12 +6880,12 @@ mod tests {
     }
 
     fn b83_kv_expires_at_ms(runtime: &RedDBRuntime, collection: &str, key: &str) -> Option<u64> {
-        let (_, id) = runtime.get_kv(collection, key).expect("get_kv")?;
+        let (_, id) = runtime.get_kv(collection, key).expect("")?;
         let meta = runtime
             .db()
             .store()
             .try_get_metadata(collection, id, usize::MAX)
-            .expect("try_get_metadata")?;
+            .expect("")?;
         match meta.get("_expires_at") {
             Some(crate::storage::unified::MetadataValue::Timestamp(ms)) => Some(*ms),
             _ => None,
@@ -7061,17 +6894,16 @@ mod tests {
 
     #[test]
     fn b83_mixed_sql_and_kv_rollback_restores_old_key_and_survives_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(dir.path().join("b83_mixed.rdb"))
             .with_memory_budget(128 * 1024 * 1024);
 
         let orig_expires_at = {
-            let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+            let rt = RedDBRuntime::with_options(options.clone()).expect("");
             rt.exec("CREATE TABLE tx_control (id INT PRIMARY KEY)");
             rt.exec("CREATE KV scratch");
             rt.exec("KV PUT scratch.old_key = 'before' EXPIRE 600 s TAGS ['orig']");
-            let orig_exp =
-                b83_kv_expires_at_ms(&rt, "scratch", "old_key").expect("old_key has _expires_at");
+            let orig_exp = b83_kv_expires_at_ms(&rt, "scratch", "old_key").expect("");
             assert_eq!(
                 b83_kv_get_value(&rt, "scratch", "old_key"),
                 Value::text("before")
@@ -7121,17 +6953,16 @@ mod tests {
             assert_eq!(b83_sql_select_pairs(&rt, "scratch"), expected_after);
             assert_eq!(
                 b83_kv_expires_at_ms(&rt, "scratch", "old_key"),
-                Some(orig_exp),
-                "rollback must preserve exact original _expires_at ms deadline"
+                Some(orig_exp)
             );
             let ops = super::KvAtomicOps::new(&rt);
             assert_eq!(
-                ops.try_tags_for_key("scratch", "old_key").expect("tags"),
+                ops.try_tags_for_key("scratch", "old_key").expect(""),
                 vec!["orig".to_string()]
             );
             orig_exp
         };
-        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        let reopened = RedDBRuntime::with_options(options).expect("");
         assert_eq!(
             reopened
                 .exec("SELECT id FROM tx_control WHERE id = 101")
@@ -7162,7 +6993,7 @@ mod tests {
 
     #[test]
     fn b83_kv_only_put_del_incr_cas_ttl_savepoint_and_batch_insert_rollback_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         for (label, tx_stmt) in [
             ("put", "KV PUT scratch.old_key = 17"),
             ("del", "KV DELETE scratch.old_key"),
@@ -7174,61 +7005,50 @@ mod tests {
                 crate::RedDBOptions::persistent(dir.path().join(format!("b83_{label}.rdb")))
                     .with_memory_budget(128 * 1024 * 1024);
             let orig_exp = {
-                let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+                let rt = RedDBRuntime::with_options(options.clone()).expect("");
                 rt.exec("CREATE KV scratch");
                 rt.exec("KV PUT scratch.old_key = 10 EXPIRE 600 s");
-                let exp = b83_kv_expires_at_ms(&rt, "scratch", "old_key").expect("orig exp");
+                let exp = b83_kv_expires_at_ms(&rt, "scratch", "old_key").expect("");
                 rt.exec("BEGIN");
                 rt.execute_query(tx_stmt).expect(label);
                 rt.exec("ROLLBACK");
                 assert_eq!(
                     b83_kv_get_value(&rt, "scratch", "old_key"),
-                    Value::Integer(10),
-                    "{label}: KV GET after ROLLBACK"
+                    Value::Integer(10)
                 );
                 assert_eq!(
                     b83_kv_list_pairs(&rt, "scratch"),
-                    vec![("old_key".to_string(), Value::Integer(10))],
-                    "{label}: KV LIST after ROLLBACK"
+                    vec![("old_key".to_string(), Value::Integer(10))]
                 );
                 assert_eq!(
                     b83_sql_select_pairs(&rt, "scratch"),
-                    vec![("old_key".to_string(), Value::Integer(10))],
-                    "{label}: SELECT after ROLLBACK"
+                    vec![("old_key".to_string(), Value::Integer(10))]
                 );
-                assert_eq!(
-                    b83_kv_expires_at_ms(&rt, "scratch", "old_key"),
-                    Some(exp),
-                    "{label}: exact TTL after ROLLBACK"
-                );
+                assert_eq!(b83_kv_expires_at_ms(&rt, "scratch", "old_key"), Some(exp));
                 exp
             };
-            let reopened = RedDBRuntime::with_options(options).expect("reopen");
+            let reopened = RedDBRuntime::with_options(options).expect("");
             assert_eq!(
                 b83_kv_get_value(&reopened, "scratch", "old_key"),
-                Value::Integer(10),
-                "{label}: KV GET after reopen"
+                Value::Integer(10)
             );
             assert_eq!(
                 b83_kv_list_pairs(&reopened, "scratch"),
-                vec![("old_key".to_string(), Value::Integer(10))],
-                "{label}: KV LIST after reopen"
+                vec![("old_key".to_string(), Value::Integer(10))]
             );
             assert_eq!(
                 b83_sql_select_pairs(&reopened, "scratch"),
-                vec![("old_key".to_string(), Value::Integer(10))],
-                "{label}: SELECT after reopen"
+                vec![("old_key".to_string(), Value::Integer(10))]
             );
             assert_eq!(
                 b83_kv_expires_at_ms(&reopened, "scratch", "old_key"),
-                Some(orig_exp),
-                "{label}: exact TTL after reopen"
+                Some(orig_exp)
             );
         }
         let sp_opts = crate::RedDBOptions::persistent(dir.path().join("b83_savepoint.rdb"))
             .with_memory_budget(128 * 1024 * 1024);
         {
-            let rt = RedDBRuntime::with_options(sp_opts.clone()).expect("open sp");
+            let rt = RedDBRuntime::with_options(sp_opts.clone()).expect("");
             rt.exec("CREATE KV scratch");
             rt.exec("KV PUT scratch.old_key = 10");
             rt.exec("KV PUT scratch.del_key = 55");
@@ -7264,7 +7084,7 @@ mod tests {
             assert_eq!(b83_kv_list_pairs(&rt, "scratch"), expected);
             assert_eq!(b83_sql_select_pairs(&rt, "scratch"), expected);
         }
-        let sp_reopened = RedDBRuntime::with_options(sp_opts).expect("reopen sp");
+        let sp_reopened = RedDBRuntime::with_options(sp_opts).expect("");
         let expected_sp = vec![
             ("del_key".to_string(), Value::Integer(55)),
             ("new_key".to_string(), Value::Integer(33)),
@@ -7287,7 +7107,7 @@ mod tests {
         let batch_opts = crate::RedDBOptions::persistent(dir.path().join("b83_batch.rdb"))
             .with_memory_budget(128 * 1024 * 1024);
         {
-            let rt = RedDBRuntime::with_options(batch_opts.clone()).expect("open batch");
+            let rt = RedDBRuntime::with_options(batch_opts.clone()).expect("");
             rt.exec("CREATE KV scratch");
             rt.exec("KV PUT scratch.old_key = 10");
             rt.exec("BEGIN");
@@ -7307,11 +7127,7 @@ mod tests {
                 Value::Integer(23)
             );
             assert_eq!(b83_kv_list_pairs(&rt, "scratch"), expected_in_tx);
-            assert_eq!(
-                b83_sql_select_pairs(&rt, "scratch"),
-                expected_in_tx,
-                "SELECT inside open txn must not return duplicate old_key rows"
-            );
+            assert_eq!(b83_sql_select_pairs(&rt, "scratch"), expected_in_tx);
             rt.exec("ROLLBACK");
             let expected_after = vec![("old_key".to_string(), Value::Integer(10))];
             assert_eq!(
@@ -7332,7 +7148,7 @@ mod tests {
             assert_eq!(b83_kv_list_pairs(&rt, "scratch"), expected_after);
             assert_eq!(b83_sql_select_pairs(&rt, "scratch"), expected_after);
         }
-        let batch_reopened = RedDBRuntime::with_options(batch_opts).expect("reopen batch");
+        let batch_reopened = RedDBRuntime::with_options(batch_opts).expect("");
         let expected_final = vec![("old_key".to_string(), Value::Integer(10))];
         assert_eq!(
             b83_kv_get_value(&batch_reopened, "scratch", "old_key"),
@@ -7358,12 +7174,12 @@ mod tests {
 
     #[test]
     fn b83_mixed_sql_and_kv_commit_and_autocommit_controls_persist_across_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(dir.path().join("b83_commit.rdb"))
             .with_memory_budget(128 * 1024 * 1024);
 
         {
-            let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+            let rt = RedDBRuntime::with_options(options.clone()).expect("");
             rt.exec("CREATE TABLE tx_control (id INT PRIMARY KEY)");
             rt.exec("CREATE KV scratch");
             rt.exec("KV PUT scratch.old_key = 'before'");
@@ -7393,7 +7209,7 @@ mod tests {
             assert_eq!(b83_sql_select_pairs(&rt, "scratch"), expected);
         }
 
-        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        let reopened = RedDBRuntime::with_options(options).expect("");
         assert_eq!(
             reopened
                 .exec("SELECT id FROM tx_control WHERE id = 101")
@@ -7421,7 +7237,7 @@ mod tests {
     fn b83_concurrent_reader_isolation_during_uncommitted_kv_txn() {
         use std::sync::{Arc, Barrier};
 
-        let rt = Arc::new(RedDBRuntime::in_memory().expect("in_memory"));
+        let rt = Arc::new(RedDBRuntime::in_memory().expect(""));
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec("CREATE KV scratch");
         rt.exec("KV PUT scratch.old_key = 'before'");
@@ -7483,12 +7299,12 @@ mod tests {
 
     #[test]
     fn b83_versioned_kv_rollback_parity_and_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(dir.path().join("b83_versioned.rdb"))
             .with_memory_budget(128 * 1024 * 1024);
 
         {
-            let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+            let rt = RedDBRuntime::with_options(options.clone()).expect("");
             rt.exec("CREATE KV vscratch");
             rt.exec("ALTER TABLE vscratch SET VERSIONED = true");
             rt.exec("KV PUT vscratch.old_key = 10");
@@ -7521,7 +7337,7 @@ mod tests {
             assert_eq!(b83_sql_select_pairs(&rt, "vscratch"), expected);
         }
 
-        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        let reopened = RedDBRuntime::with_options(options).expect("");
         let expected = vec![
             ("del_key".to_string(), Value::Integer(50)),
             ("old_key".to_string(), Value::Integer(10)),

@@ -60,7 +60,7 @@ fn storage_deploy_profile_selection_is_visible_in_config() {
         .with_storage_profile(
             reddb::storage::StorageDeployPreset::PrimaryReplicaProductionHa.selection(),
         )
-        .expect("profile selection should validate");
+        .expect("");
     let rt = crate::config_tier_shared::open_runtime_with_options(
         options,
         "runtime should open in-memory",
@@ -88,7 +88,7 @@ fn storage_deploy_profile_selection_is_visible_in_config() {
 
 #[test]
 fn storage_deploy_profile_selection_reseeds_default_profile_on_reopen() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("data.rdb");
 
     {
@@ -96,7 +96,7 @@ fn storage_deploy_profile_selection_reseeds_default_profile_on_reopen() {
             .with_storage_profile(
                 reddb::storage::StorageDeployPreset::PrimaryReplicaProductionHa.selection(),
             )
-            .expect("profile selection should validate");
+            .expect("");
         let rt = crate::config_tier_shared::open_runtime_with_options(
             options,
             "first runtime should open",
@@ -128,10 +128,7 @@ fn storage_deploy_profile_selection_reseeds_default_profile_on_reopen() {
 fn tier_b_optional_keys_stay_silent_until_user_sets_them() {
     let rt = open_runtime();
     let pre = show_value(&rt, "concurrency.locking.deadlock_timeout_ms");
-    assert!(
-        pre.as_deref() == Some("Null") || pre.is_none(),
-        "Tier B key leaked a default into red.config: {pre:?}"
-    );
+    assert!(pre.as_deref() == Some("Null") || pre.is_none());
     rt.exec("SET CONFIG concurrency.locking.deadlock_timeout_ms = 7500");
     assert!(show_value(&rt, "concurrency.locking.deadlock_timeout_ms")
         .unwrap()
@@ -184,22 +181,16 @@ fn config_file_overlay_seeds_missing_keys() {
         ("concurrency.locking.deadlock_timeout_ms", "4321"),
     ] {
         let shown = show_value(&rt, key).unwrap();
-        assert!(shown.contains(value), "{key}: {shown}");
+        assert!(shown.contains(value));
     }
 
     let show_mode = show_value(&rt, "durability.mode").unwrap();
-    assert!(
-        show_mode.contains("sync"),
-        "expected matrix default: {show_mode}"
-    );
+    assert!(show_mode.contains("sync"));
     let show_rows = show_value(&rt, "storage.bulk_insert.max_buffered_rows");
-    assert!(
-        show_rows
-            .as_deref()
-            .map(|s| s.contains("42"))
-            .unwrap_or(false),
-        "file overlay should have seeded Tier B key: {show_rows:?}"
-    );
+    assert!(show_rows
+        .as_deref()
+        .map(|s| s.contains("42"))
+        .unwrap_or(false));
 
     unsafe {
         std::env::remove_var("REDDB_CONFIG_FILE");
@@ -234,7 +225,7 @@ fn a_configuration_file_does_not_change_an_existing_database() {
     };
     let rt = open();
     let before = settings(&rt);
-    assert!(before.len() > 50, "{before:?}");
+    assert!(before.len() > 50);
     drop(rt);
 
     std::fs::write(
@@ -251,10 +242,10 @@ fn a_configuration_file_does_not_change_an_existing_database() {
             "wal": { "archive": { "enabled": true } }
         }"#,
     )
-    .expect("write the file");
+    .expect("");
     for start in 1..=2 {
         let rt = open();
-        assert_eq!(settings(&rt), before, "start {start} with the file");
+        assert_eq!(settings(&rt), before);
     }
 }
 

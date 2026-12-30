@@ -19,10 +19,7 @@ fn control_evidence_matrix_separates_current_foundations_from_required_capabilit
         "`red.query_audit`",
         "`export_evidence`",
     ] {
-        assert!(
-            current.contains(implemented),
-            "implemented evidence surface should be a current foundation: {implemented}"
-        );
+        assert!(current.contains(implemented));
     }
 
     for required_surface in [
@@ -37,14 +34,8 @@ fn control_evidence_matrix_separates_current_foundations_from_required_capabilit
         "`red.config_events`",
         "`red.evidence_exports`",
     ] {
-        assert!(
-            required.contains(required_surface),
-            "unimplemented evidence surface should remain a required capability: {required_surface}"
-        );
-        assert!(
-            !current.contains(required_surface),
-            "unimplemented evidence surface must not be listed as current: {required_surface}"
-        );
+        assert!(required.contains(required_surface));
+        assert!(!current.contains(required_surface));
     }
 }
 
@@ -59,21 +50,16 @@ fn control_evidence_matrix_documents_presets_scope_and_minimization() {
         "Raw query text is absent by default",
         "Secret plaintext is absent by default",
     ] {
-        assert!(
-            MATRIX.contains(phrase),
-            "control evidence matrix should document: {phrase}"
-        );
+        assert!(MATRIX.contains(phrase));
     }
 }
 
 fn section_between(start: &str, end: &str) -> &'static str {
-    let start_index = MATRIX
-        .find(start)
-        .unwrap_or_else(|| panic!("missing section start `{start}`"));
+    let start_index = MATRIX.find(start).unwrap_or_else(|| panic!("{start}"));
     let after_start = start_index + start.len();
     let end_index = MATRIX[after_start..]
         .find(end)
         .map(|offset| after_start + offset)
-        .unwrap_or_else(|| panic!("missing section end `{end}`"));
+        .unwrap_or_else(|| panic!("{end}"));
     &MATRIX[after_start..end_index]
 }

@@ -62,10 +62,10 @@ mod tests {
     use crate::parser::Parser;
 
     fn update_query(sql: &str) -> UpdateQuery {
-        let mut parser = Parser::new(sql).expect("lexer");
-        match parser.parse().expect("parse should succeed") {
+        let mut parser = Parser::new(sql).expect("");
+        match parser.parse().expect("") {
             QueryExpr::Update(query) => query,
-            other => panic!("expected UPDATE, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -77,14 +77,8 @@ mod tests {
         );
         let err = check_claim_order_by_index_gate(&query, &[])
             .expect_err("claim without a covering index should be rejected");
-        assert!(
-            err.contains("rank"),
-            "message should name the column: {err}"
-        );
-        assert!(
-            err.contains("tasks"),
-            "message should name the collection: {err}"
-        );
+        assert!(err.contains("rank"));
+        assert!(err.contains("tasks"));
     }
 
     #[test]

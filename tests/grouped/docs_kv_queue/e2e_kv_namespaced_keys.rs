@@ -16,7 +16,7 @@ use support::{checkpoint_and_reopen, PersistentDbPath};
 fn text(row: &UnifiedRecord, column: &str) -> String {
     match row.get(column) {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text column {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -63,11 +63,8 @@ fn unquoted_namespaced_kv_dsl_key_suggests_quoting() {
 
     let err = rt.exec_err("KV GET characters:hansel");
     let message = err.to_string();
-    assert!(message.contains("quote"), "unexpected error: {message}");
-    assert!(
-        message.contains("'characters:hansel'"),
-        "unexpected error: {message}"
-    );
+    assert!(message.contains("quote"));
+    assert!(message.contains("'characters:hansel'"));
 }
 
 #[test]
@@ -132,9 +129,9 @@ fn kv_list_returns_keys_with_prefix_limit_and_offset() {
     assert_eq!(text(row, "collection"), "settings");
     assert_eq!(text(row, "prefix"), "feature.");
     let Some(Value::Json(bytes)) = row.get("value") else {
-        panic!("expected JSON value, got {row:?}");
+        panic!("{row:?}");
     };
-    let json: reddb::json::Value = reddb::json::from_slice(bytes).expect("valid kv tree json");
+    let json: reddb::json::Value = reddb::json::from_slice(bytes).expect("");
     assert_eq!(json["alpha"].as_str(), Some("A"));
     assert_eq!(json["beta"].as_str(), Some("B"));
     assert_eq!(json["gamma"].as_str(), Some("G"));
@@ -144,8 +141,8 @@ fn kv_list_returns_keys_with_prefix_limit_and_offset() {
 fn http_kv_endpoints_accept_url_encoded_namespaced_keys() {
     let (_db, rt) = support::persistent_runtime("kv-namespaced-http");
     let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("");
     server.serve_in_background_on(listener);
 
     let put = http_json(
@@ -154,7 +151,7 @@ fn http_kv_endpoints_accept_url_encoded_namespaced_keys() {
         "/collections/settings/kvs/characters%3Ahansel",
         Some(json!({"value":"trail"})),
     );
-    assert_eq!(put["ok"].as_bool(), Some(true), "{put}");
+    assert_eq!(put["ok"].as_bool(), Some(true));
 
     let get = http_json(
         addr,
@@ -172,7 +169,7 @@ fn http_kv_endpoints_accept_url_encoded_namespaced_keys() {
         "/collections/settings/kvs/characters%3Ahansel",
         None,
     );
-    assert_eq!(delete["deleted"], json!(true), "{delete}");
+    assert_eq!(delete["deleted"], json!(true));
 
     let v1_put = http_json(
         addr,
@@ -180,7 +177,7 @@ fn http_kv_endpoints_accept_url_encoded_namespaced_keys() {
         "/v1/kv/settings/characters%3Ahansel",
         Some(json!({"value":"trail"})),
     );
-    assert_eq!(v1_put["ok"].as_bool(), Some(true), "{v1_put}");
+    assert_eq!(v1_put["ok"].as_bool(), Some(true));
 
     let v1_get = http_json(addr, "GET", "/v1/kv/settings/characters%3Ahansel", None);
     assert_eq!(v1_get["collection"], json!("settings"));
@@ -188,7 +185,7 @@ fn http_kv_endpoints_accept_url_encoded_namespaced_keys() {
     assert_eq!(v1_get["value"], json!("trail"));
 
     let v1_delete = http_json(addr, "DELETE", "/v1/kv/settings/characters%3Ahansel", None);
-    assert_eq!(v1_delete["deleted"], json!(true), "{v1_delete}");
+    assert_eq!(v1_delete["deleted"], json!(true));
 }
 
 fn http_json(
@@ -210,24 +207,23 @@ fn http_json(
         body
     );
 
-    let mut stream = TcpStream::connect(addr).expect("connect");
+    let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set read timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.flush().expect("flush request");
+        .expect("");
+    stream.write_all(request.as_bytes()).expect("");
+    stream.flush().expect("");
 
     let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read response");
+    stream.read_to_string(&mut response).expect("");
     assert!(
         response.starts_with("HTTP/1.1 200")
             || response.starts_with("HTTP/1.1 201")
-            || response.starts_with("HTTP/1.1 204"),
-        "expected success for {method} {path}, got:\n{response}"
+            || response.starts_with("HTTP/1.1 204")
     );
     let body = response
         .split_once("\r\n\r\n")
         .map(|(_, body)| body)
-        .expect("HTTP response body");
-    serde_json::from_str(body).expect("json body")
+        .expect("");
+    serde_json::from_str(body).expect("")
 }

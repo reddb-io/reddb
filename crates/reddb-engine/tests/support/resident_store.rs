@@ -63,9 +63,9 @@ fn cross_collection_snapshot() {
             entity.xmax = xmax;
             entity.set_logical_id(EntityId::new(offset));
             store.register_entity_id(entity.id);
-            manager.insert(entity).expect("physical version");
+            manager.insert(entity).expect("");
             if i == 1 {
-                manager.force_seal().expect("seal history");
+                manager.force_seal().expect("");
             }
         }
     }
@@ -109,11 +109,7 @@ fn cross_collection_snapshot() {
             ("b".into(), 203),
         ]
     );
-    assert_eq!(
-        store.query_all(|_| true).len(),
-        8,
-        "maintenance reads retain every physical version"
-    );
+    assert_eq!(store.query_all(|_| true).len(), 8);
     assert_eq!(
         store
             .table_row_versions_by_logical_id("a", EntityId::new(100))
@@ -132,11 +128,11 @@ fn models_and_cache() {
         store.register_entity_id(entity.id);
         collection(&store, entity.kind.collection())
             .insert(entity.clone())
-            .expect("native shape");
+            .expect("");
     }
     assert_eq!(store.entity_cache_hit_rate(), None);
     for entity in &entities {
-        let (name, found) = store.get_any(entity.id).expect("canonical resident read");
+        let (name, found) = store.get_any(entity.id).expect("");
         assert_eq!(name, entity.kind.collection());
         assert_eq!(found.kind, entity.kind);
         assert_eq!(found.logical_id(), entity.logical_id());
@@ -161,7 +157,7 @@ fn graph_metadata_and_references() {
                 "person",
                 HashMap::new(),
             ))
-            .expect("node");
+            .expect("");
         store.update_graph_label_index(name, "Person", EntityId::new(id));
         manager
             .set_metadata(
@@ -171,7 +167,7 @@ fn graph_metadata_and_references() {
                     MetadataValue::String("offline".into()),
                 )])),
             )
-            .expect("metadata");
+            .expect("");
     }
     assert_eq!(
         store.lookup_graph_nodes_by_label_in("a", "Person"),
@@ -233,7 +229,7 @@ fn reference_write_boundaries() {
                 id,
                 vec![],
             ))
-            .expect("reference endpoint");
+            .expect("");
     }
     store.paged_registry_dirty.store(false, Ordering::Release);
     let called = Cell::new(false);
@@ -251,14 +247,11 @@ fn reference_write_boundaries() {
                 assert_eq!(entity.cross_refs().len(), 1);
                 assert_eq!(store.get_refs_from(entity.id).len(), 1);
                 assert_eq!(store.get_refs_to(EntityId::new(2)).len(), 1);
-                assert!(
-                    !store.paged_registry_dirty.load(Ordering::Acquire),
-                    "native pager hook precedes registry dirty publication"
-                );
+                assert!(!store.paged_registry_dirty.load(Ordering::Acquire));
                 Ok(())
             }
         )
-        .expect("add reference"));
+        .expect(""));
     assert!(called.get());
     assert!(store.paged_registry_dirty.load(Ordering::Acquire));
     store.paged_registry_dirty.store(false, Ordering::Release);
@@ -271,9 +264,9 @@ fn reference_write_boundaries() {
             RefType::RowToNode,
             0.5,
             1000,
-            |_| panic!("duplicate reference has no pager write")
+            |_| panic!()
         )
-        .expect("duplicate"));
+        .expect(""));
     assert!(!store.paged_registry_dirty.load(Ordering::Acquire));
     assert!(matches!(
         store.add_cross_ref_in_memory(
@@ -284,7 +277,7 @@ fn reference_write_boundaries() {
             RefType::RowToNode,
             0.5,
             1,
-            |_| panic!("limit precedes mutation")
+            |_| panic!()
         ),
         Err(StoreError::TooManyRefs(_))
     ));
@@ -297,7 +290,7 @@ fn reference_write_boundaries() {
             RefType::RowToNode,
             0.5,
             1000,
-            |_| panic!("missing endpoint")
+            |_| panic!()
         ),
         Err(StoreError::CollectionNotFound(_))
     ));

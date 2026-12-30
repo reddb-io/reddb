@@ -470,7 +470,7 @@ mod tests {
         if let Some(JsonValue::Array(arr)) = parsed.get("embedding") {
             assert_eq!(arr.len(), 3);
         } else {
-            panic!("Expected array");
+            panic!();
         }
     }
 
@@ -482,7 +482,7 @@ mod tests {
         if let Some(JsonValue::Object(obj)) = parsed.get("user") {
             assert_eq!(obj.get("name"), Some(&JsonValue::String("Bob".into())));
         } else {
-            panic!("Expected nested object");
+            panic!();
         }
     }
 

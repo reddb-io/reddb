@@ -2679,7 +2679,7 @@ mod telemetry_merge_tests {
     use crate::telemetry::{LogFormat, TelemetryConfig};
 
     fn fresh_runtime() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("runtime")
+        RedDBRuntime::in_memory().expect("")
     }
 
     fn set_str(runtime: &RedDBRuntime, key: &str, value: &str) {
@@ -2730,10 +2730,7 @@ mod telemetry_merge_tests {
         cli.log_dir = None;
         cli.log_file_disabled = true;
         let merged = merge_telemetry_with_config(cli, &runtime);
-        assert!(
-            merged.log_dir.is_none(),
-            "--no-log-file must veto config dir"
-        );
+        assert!(merged.log_dir.is_none());
     }
 
     #[test]
@@ -2964,9 +2961,8 @@ mod tests {
     fn server_runtime_receives_the_bootstrapped_auth_authority() {
         let mut options = RedDBOptions::in_memory();
         options.auth.enabled = true;
-        let (runtime, store, _telemetry) =
-            build_runtime_with_telemetry(options, None).expect("server runtime");
-        let installed = runtime.auth_store().expect("runtime auth authority");
+        let (runtime, store, _telemetry) = build_runtime_with_telemetry(options, None).expect("");
+        let installed = runtime.auth_store().expect("");
         assert!(Arc::ptr_eq(&store, &installed));
     }
 
@@ -2995,7 +2991,7 @@ mod tests {
         assert!(unit.contains("ExecStart=/usr/local/bin/red server --path /var/lib/reddb/data.rdb --grpc-bind 0.0.0.0:55055"));
         assert!(unit.contains("ReadWritePaths=/var/lib/reddb"));
         for word in ["Environment", "--vault", "--require-auth"] {
-            assert!(!unit.contains(word), "{word}");
+            assert!(!unit.contains(word));
         }
     }
 
@@ -3025,7 +3021,7 @@ mod tests {
 
     #[test]
     fn a_service_with_a_login_names_the_first_steps_until_the_certificate_exists() {
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let certificate = folder.path().join("my certificate");
         let mut config = SystemdServiceConfig {
             service_name: "reddb-api".to_string(),
@@ -3038,7 +3034,7 @@ mod tests {
             http_bind_addr: Some("127.0.0.1:5000".to_string()),
             login_certificate_file: Some(certificate.clone()),
         };
-        let steps = config.first_start_steps().expect("no certificate yet");
+        let steps = config.first_start_steps().expect("");
         for part in [
             "sudo -u reddb '/usr/local/bin/red' bootstrap --path '/srv/reddb/data.rdb' --vault",
             "--print-certificate) &&\n  printf '%s\\n' \"$certificate\" | sudo install",
@@ -3046,12 +3042,12 @@ mod tests {
             &format!("'{}'", certificate.display()),
             "sudo systemctl start reddb-api.service",
         ] {
-            assert!(steps.contains(part), "{part}: {steps}");
+            assert!(steps.contains(part));
         }
 
-        std::fs::write(&certificate, "").expect("empty file");
+        std::fs::write(&certificate, "").expect("");
         assert_eq!(config.first_start_steps(), Some(steps));
-        std::fs::write(&certificate, "certificate").expect("certificate");
+        std::fs::write(&certificate, "certificate").expect("");
         assert_eq!(config.first_start_steps(), None);
         config.login_certificate_file = None;
         assert_eq!(config.first_start_steps(), None);
@@ -3066,8 +3062,8 @@ mod tests {
             "MainPID=0\nActiveState=activating\n",
             "MainPID=0\nActiveState=failed\n",
         ] {
-            assert!(!service_stays_up(active, later), "{later}");
-            assert!(!service_stays_up(later, active), "{later}");
+            assert!(!service_stays_up(active, later));
+            assert!(!service_stays_up(later, active));
         }
         let waiting = "MainPID=0\nActiveState=activating\n";
         assert!(!service_stays_up(waiting, waiting));
@@ -3141,8 +3137,8 @@ mod tests {
 
     #[test]
     fn explicit_bind_collision_is_fatal() {
-        let held = TcpListener::bind("127.0.0.1:0").expect("hold test port");
-        let addr = held.local_addr().expect("held addr").to_string();
+        let held = TcpListener::bind("127.0.0.1:0").expect("");
+        let addr = held.local_addr().expect("").to_string();
         let mut readiness = TransportReadiness::default();
 
         let error = bind_listener_for_startup(&mut readiness, "http", &addr, true).unwrap_err();
@@ -3216,10 +3212,10 @@ mod tests {
         use crate::storage::{EntityData, EntityId, UnifiedEntity, UnifiedStore};
         use reddb_types::Value;
         let _guard = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let directory = tempfile::tempdir().expect("fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("old.rdb");
         {
-            let store = UnifiedStore::open(&path).expect("old store");
+            let store = UnifiedStore::open(&path).expect("");
             for (key, value) in [
                 ("system.bootstrap.completed", Value::Boolean(true)),
                 ("my.setting", Value::text("kept")),
@@ -3231,31 +3227,31 @@ mod tests {
                     let named = named.map(|(name, value)| (name.to_string(), value));
                     data.named = Some(Box::new(named.into_iter().collect()));
                 }
-                store.insert_auto("red_config", row).expect("old setting");
+                store.insert_auto("red_config", row).expect("");
             }
-            store.persist().expect("checkpoint");
+            store.persist().expect("");
         }
         let mut read_only = RedDBOptions::persistent(&path).with_read_only(true);
-        drop(RedDBRuntime::with_options(read_only.clone()).expect("a tool may read it"));
+        drop(RedDBRuntime::with_options(read_only.clone()).expect(""));
         read_only.auth.require_auth = true;
         let error = build_runtime_with_telemetry(read_only, None)
             .err()
-            .expect("a read-only server is refused");
-        assert!(error.contains("read-only server"), "{error}");
+            .expect("");
+        assert!(error.contains("read-only server"));
         for start in 1..=2 {
             let mut options = RedDBOptions::persistent(&path);
             options.auth.enabled = true;
             options.auth.require_auth = true;
             let auth = Arc::new(AuthStore::new(options.auth.clone()));
-            let runtime = RedDBRuntime::with_options(options).expect("open");
+            let runtime = RedDBRuntime::with_options(options).expect("");
             let store = runtime.db().store();
             assert_eq!(store.get_config("my.setting"), Some(Value::text("kept")));
             let completed = store.get_config(BOOTSTRAP_COMPLETED_KEY).is_some();
-            assert!(!completed, "start {start}");
-            ensure_persisted_auth_state(completed, true, auth.needs_bootstrap()).expect("start");
-            apply_preset(&runtime, &auth).expect("preset");
-            auth.bootstrap("root", "local-root").expect("administrator");
-            runtime.flush().expect("checkpoint");
+            assert!(!completed);
+            ensure_persisted_auth_state(completed, true, auth.needs_bootstrap()).expect("");
+            apply_preset(&runtime, &auth).expect("");
+            auth.bootstrap("root", "local-root").expect("");
+            runtime.flush().expect("");
         }
     }
 
@@ -3267,16 +3263,12 @@ mod tests {
             ..BootstrapConfig::default()
         };
 
-        let output = open_bootstrap_certificate_output(&bootstrap).expect("reserve output");
+        let output = open_bootstrap_certificate_output(&bootstrap).expect("");
         assert!(path.exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path)
-                .expect("certificate metadata")
-                .permissions()
-                .mode()
-                & 0o777;
+            let mode = std::fs::metadata(&path).expect("").permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
         drop(output);
@@ -3295,10 +3287,9 @@ mod tests {
         };
 
         let passphrase_dir = bootstrap_cert_path("passphrase-vault");
-        std::fs::create_dir_all(&passphrase_dir).expect("passphrase temp directory");
+        std::fs::create_dir_all(&passphrase_dir).expect("");
         let passphrase_pager = Arc::new(
-            Pager::open(passphrase_dir.join("test.rdb"), PagerConfig::default())
-                .expect("passphrase pager"),
+            Pager::open(passphrase_dir.join("test.rdb"), PagerConfig::default()).expect(""),
         );
         let passphrase_store = Arc::new(
             AuthStore::with_vault_passphrase(
@@ -3306,29 +3297,28 @@ mod tests {
                 Arc::clone(&passphrase_pager),
                 "test-passphrase",
             )
-            .expect("passphrase vault"),
+            .expect(""),
         );
         assert!(!passphrase_store.bootstrap_requires_certificate_delivery());
         bootstrap_with_certificate_output(&passphrase_store, "admin", "secret", &mut None)
-            .expect("passphrase bootstrap without certificate output");
+            .expect("");
         drop(passphrase_store);
         drop(passphrase_pager);
         let _ = std::fs::remove_dir_all(passphrase_dir);
 
         let certificate_dir = bootstrap_cert_path("certificate-vault");
-        std::fs::create_dir_all(&certificate_dir).expect("certificate temp directory");
+        std::fs::create_dir_all(&certificate_dir).expect("");
         let certificate_pager = Arc::new(
-            Pager::open(certificate_dir.join("test.rdb"), PagerConfig::default())
-                .expect("certificate pager"),
+            Pager::open(certificate_dir.join("test.rdb"), PagerConfig::default()).expect(""),
         );
         let certificate = "11".repeat(32);
         let certificate_store = Arc::new(
             AuthStore::with_vault_certificate(config, Arc::clone(&certificate_pager), &certificate)
-                .expect("certificate vault"),
+                .expect(""),
         );
         assert!(!certificate_store.bootstrap_requires_certificate_delivery());
         bootstrap_with_certificate_output(&certificate_store, "admin", "secret", &mut None)
-            .expect("certificate bootstrap without duplicate output");
+            .expect("");
         drop(certificate_store);
         drop(certificate_pager);
         let _ = std::fs::remove_dir_all(certificate_dir);
@@ -3337,7 +3327,7 @@ mod tests {
     #[test]
     fn required_auth_simple_preset_waits_for_durable_admin() {
         let _guard = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
             enabled: true,
             require_auth: true,
@@ -3345,12 +3335,12 @@ mod tests {
             ..crate::auth::AuthConfig::default()
         }));
 
-        apply_preset(&runtime, &auth_store).expect("pending simple preset");
+        apply_preset(&runtime, &auth_store).expect("");
         assert!(runtime
             .db()
             .store()
             .try_get_config(BOOTSTRAP_COMPLETED_KEY)
-            .expect("completion lookup")
+            .expect("")
             .is_none());
     }
 
@@ -3359,8 +3349,7 @@ mod tests {
     }
 
     fn server_with_one_row(config: &ServerCommandConfig, checkpoint: bool) {
-        let runtime =
-            RedDBRuntime::with_options(config.to_db_options().expect("options")).expect("runtime");
+        let runtime = RedDBRuntime::with_options(config.to_db_options().expect("")).expect("");
         runtime.exec("CREATE TABLE t (id INTEGER)");
         runtime.exec("INSERT INTO t (id) VALUES (1)");
         runtime.audit_log().record_event(
@@ -3372,43 +3361,40 @@ mod tests {
             .audit_log()
             .wait_idle(std::time::Duration::from_secs(10)));
         if checkpoint {
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
         }
     }
 
     #[test]
     fn temp_dir_env_on_the_data_volume_never_touches_the_database() {
         let _guard = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let volume = tempfile::tempdir().expect("data volume");
+        let volume = tempfile::tempdir().expect("");
         let data_path = volume.path().join("reddb.rdb");
         let mut config = no_auth_test_config(true);
         config.path = Some(data_path.clone());
         server_with_one_row(&config, true);
         let operator_file = volume.path().join("precious-operator-file.txt");
-        std::fs::write(&operator_file, b"keep me").expect("operator file");
+        std::fs::write(&operator_file, b"keep me").expect("");
         let support = reddb_file::layout::support_dir_for(&data_path);
         unsafe { std::env::set_var(reddb_file::host::SCRATCH_DIR_ENV, volume.path()) };
         let options = config.to_db_options();
         unsafe { std::env::remove_var(reddb_file::host::SCRATCH_DIR_ENV) };
-        let options = options.expect("options");
-        let scratch = options.scratch_dir.clone().expect("scratch dir");
+        let options = options.expect("");
+        let scratch = options.scratch_dir.clone().expect("");
         assert_eq!(scratch.parent(), Some(volume.path()));
         assert!(scratch
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with(reddb_file::host::SCRATCH_ENTRY_PREFIX)));
 
-        let runtime = RedDBRuntime::with_options(options).expect("reopen");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         assert_eq!(row_count(&runtime), 1);
-        assert_eq!(
-            std::fs::read(&operator_file).expect("operator file"),
-            b"keep me"
-        );
+        assert_eq!(std::fs::read(&operator_file).expect(""), b"keep me");
         assert!(support.join("logs").join("audit.log").is_file());
     }
 
     fn writable_server_store(checkpoint: bool) -> (tempfile::TempDir, std::path::PathBuf) {
-        let volume = tempfile::tempdir().expect("data volume");
+        let volume = tempfile::tempdir().expect("");
         let data_path = volume.path().join("reddb.rdb");
         let mut config = no_auth_test_config(true);
         config.path = Some(data_path.clone());
@@ -3423,8 +3409,8 @@ mod tests {
             support.join("logs"),
         ] {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&dir).expect("mode").permissions().mode();
-            assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+            let mode = std::fs::metadata(&dir).expect("").permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
         }
         (volume, data_path)
     }
@@ -3433,13 +3419,12 @@ mod tests {
         let output = destination.join("reddb.rdb");
         let support = reddb_file::layout::support_dir_for(&output);
         assert!(!support.join(reddb_file::host::SCRATCH_DIR_NAME).exists());
-        let audit = std::fs::read_to_string(support.join("logs").join("audit.log"))
-            .expect("audit log copied");
+        let audit = std::fs::read_to_string(support.join("logs").join("audit.log")).expect("");
         assert!(audit.contains("test/server_run"));
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&output).with_bounded_disk_residency(true),
         )
-        .expect("reopen output");
+        .expect("");
         assert_eq!(row_count(&runtime), 1);
     }
 
@@ -3449,19 +3434,19 @@ mod tests {
 
         let (volume, data_path) = writable_server_store(true);
         let destination = volume.path().join("compacted");
-        crate::storage::compact::compact_paged(&data_path, &destination).expect("compact");
+        crate::storage::compact::compact_paged(&data_path, &destination).expect("");
         assert_offline_output(&destination);
 
         let (volume, data_path) = writable_server_store(false);
         let destination = volume.path().join("recovered");
-        crate::storage::compact::recover_paged_wal(&data_path, &destination).expect("recover");
+        crate::storage::compact::recover_paged_wal(&data_path, &destination).expect("");
         assert_offline_output(&destination);
         let support = reddb_file::layout::support_dir_for(&data_path);
-        std::fs::write(support.join("logs").join("notes.txt"), b"x").expect("foreign log");
+        std::fs::write(support.join("logs").join("notes.txt"), b"x").expect("");
         let err =
             crate::storage::compact::recover_paged_wal(&data_path, &volume.path().join("rejected"))
                 .expect_err("unknown log file");
-        assert!(err.to_string().contains("support logs"), "{err}");
+        assert!(err.to_string().contains("support logs"));
     }
 
     #[test]
@@ -3477,8 +3462,8 @@ mod tests {
         assert_eq!(legacy.exists(), legacy_existed);
         let logs = reddb_file::layout::support_dir_for(&data_path).join("logs");
         let names: Vec<_> = std::fs::read_dir(&logs)
-            .expect("logs")
-            .map(|entry| entry.expect("entry").file_name())
+            .expect("")
+            .map(|entry| entry.expect("").file_name())
             .collect();
         assert_eq!(names, [std::ffi::OsString::from("audit.log")]);
         drop(volume);
@@ -3487,14 +3472,14 @@ mod tests {
     #[test]
     fn writable_server_keeps_scratch_and_audit_log_on_the_data_volume() {
         let _guard = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let volume = tempfile::tempdir().expect("data volume");
+        let volume = tempfile::tempdir().expect("");
         let data_path = volume.path().join("reddb.rdb");
         let support = reddb_file::layout::support_dir_for(&data_path);
         let scratch = support.join(reddb_file::host::SCRATCH_DIR_NAME);
         let mut config = no_auth_test_config(true);
         config.path = Some(data_path.clone());
 
-        let options = config.to_db_options().expect("server options");
+        let options = config.to_db_options().expect("");
         assert_eq!(options.scratch_dir.as_deref(), Some(scratch.as_path()));
         assert_eq!(
             options.layout_overrides.logs.audit_log,
@@ -3502,23 +3487,23 @@ mod tests {
                 support.join("logs").join("audit.log")
             ))
         );
-        drop(RedDBRuntime::with_options(options.clone()).expect("first run"));
+        drop(RedDBRuntime::with_options(options.clone()).expect(""));
         let stale = scratch.join("reddb-agg-stale");
-        std::fs::create_dir_all(&stale).expect("stale spill directory");
-        std::fs::write(stale.join("spill_0.bin"), b"batch").expect("stale spill");
+        std::fs::create_dir_all(&stale).expect("");
+        std::fs::write(stale.join("spill_0.bin"), b"batch").expect("");
 
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
-        assert!(!stale.exists(), "open must empty the scratch directory");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
+        assert!(!stale.exists());
         assert_eq!(reddb_file::host::scratch_dir(), scratch);
         let Err(second) = RedDBRuntime::with_options(options) else {
-            panic!("a second runtime must not claim the same scratch directory");
+            panic!();
         };
-        assert!(second.to_string().contains("scratch directory"), "{second}");
+        assert!(second.to_string().contains("scratch directory"));
         drop(runtime);
         assert_ne!(reddb_file::host::scratch_dir(), scratch);
 
         config.read_only = true;
-        let read_only = config.to_db_options().expect("read-only options");
+        let read_only = config.to_db_options().expect("");
         assert_eq!(read_only.scratch_dir, None);
     }
 
@@ -3534,13 +3519,13 @@ mod tests {
     #[test]
     fn replication_term_parser_defaults_and_rejects_unsafe_values() {
         assert_eq!(
-            parse_replication_term(None).expect("default term"),
+            parse_replication_term(None).expect(""),
             crate::replication::DEFAULT_REPLICATION_TERM
         );
-        assert_eq!(parse_replication_term(Some("8")).expect("explicit term"), 8);
+        assert_eq!(parse_replication_term(Some("8")).expect(""), 8);
         for raw in ["", "0", "-1", "abc"] {
             let error = parse_replication_term(Some(raw)).expect_err("invalid term");
-            assert!(error.contains("positive integer"), "{error}");
+            assert!(error.contains("positive integer"));
         }
     }
 
@@ -3548,11 +3533,11 @@ mod tests {
     fn replication_quorum_parser_handles_async_sync_regions_timeout_and_rejects_invalid() {
         use crate::replication::quorum::QuorumMode;
 
-        let default_q = parse_replication_quorum(None, None, None, None).expect("default async");
+        let default_q = parse_replication_quorum(None, None, None, None).expect("");
         assert!(default_q.is_async());
 
-        let sync_q = parse_replication_quorum(Some("sync"), Some("2"), None, Some("7500"))
-            .expect("sync quorum");
+        let sync_q =
+            parse_replication_quorum(Some("sync"), Some("2"), None, Some("7500")).expect("");
         assert_eq!(sync_q.mode, QuorumMode::Sync { min_replicas: 2 });
         assert_eq!(sync_q.timeout, Some(std::time::Duration::from_millis(7500)));
 
@@ -3562,14 +3547,14 @@ mod tests {
             Some(" us-east-1 , eu-west-1 "),
             Some("0"),
         )
-        .expect("regions quorum");
+        .expect("");
         match regions_q.mode {
             QuorumMode::Regions { required } => {
                 assert!(required.contains("us-east-1"));
                 assert!(required.contains("eu-west-1"));
                 assert_eq!(required.len(), 2);
             }
-            other => panic!("expected regions quorum, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         assert_eq!(regions_q.timeout, None);
 
@@ -3596,7 +3581,7 @@ mod tests {
             ]
         );
 
-        let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let mut config = no_auth_test_config(true);
         let server = apply_websocket_allowed_origins(RedDBServer::new(runtime.clone()), &config);
         assert!(server.websocket_allowed_origins().is_empty());
@@ -3676,18 +3661,12 @@ mod tests {
             std::env::set_var("REDDB_PASSWORD", "hunter2");
         }
         let config = no_auth_test_config(true);
-        let options = config.to_db_options().expect("to_db_options");
+        let options = config.to_db_options().expect("");
 
-        assert!(options.no_auth_active(), "metadata should be stamped");
-        assert!(!options.auth.enabled, "auth.enabled must be forced off");
-        assert!(
-            !options.auth.require_auth,
-            "require_auth must be forced off"
-        );
-        assert!(
-            !options.auth.vault_enabled,
-            "vault_enabled must be forced off (overrides --vault)"
-        );
+        assert!(options.no_auth_active());
+        assert!(!options.auth.enabled);
+        assert!(!options.auth.require_auth);
+        assert!(!options.auth.vault_enabled);
         assert_eq!(
             options.metadata.get(NO_AUTH_META).map(String::as_str),
             Some("true"),
@@ -3702,16 +3681,10 @@ mod tests {
     fn default_behaviour_without_no_auth_flag_is_unchanged() {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
         let config = no_auth_test_config(false);
-        let options = config.to_db_options().expect("to_db_options");
+        let options = config.to_db_options().expect("");
 
-        assert!(
-            !options.no_auth_active(),
-            "default boot must not be marked no-auth"
-        );
-        assert!(
-            options.metadata.get(NO_AUTH_META).is_none(),
-            "metadata key must be absent when flag is off"
-        );
+        assert!(!options.no_auth_active());
+        assert!(options.metadata.get(NO_AUTH_META).is_none());
         assert!(options.auth.vault_enabled);
     }
 
@@ -3723,18 +3696,13 @@ mod tests {
             std::env::set_var("REDDB_PASSWORD", "hunter2");
         }
 
-        let options = no_auth_test_config(true)
-            .to_db_options()
-            .expect("to_db_options");
+        let options = no_auth_test_config(true).to_db_options().expect("");
         let auth_store = AuthStore::new(options.auth.clone());
         if !options.no_auth_active() {
             auth_store.bootstrap_from_env();
         }
 
-        assert!(
-            auth_store.needs_bootstrap(),
-            "no admin user must be bootstrapped under --no-auth even with REDDB_USERNAME/PASSWORD set"
-        );
+        assert!(auth_store.needs_bootstrap());
         unsafe {
             std::env::remove_var("REDDB_USERNAME");
             std::env::remove_var("REDDB_PASSWORD");
@@ -3780,7 +3748,7 @@ mod tests {
     }
 
     fn fresh_runtime_and_store() -> (RedDBRuntime, Arc<AuthStore>) {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig::default()));
         (runtime, auth_store)
     }
@@ -3797,7 +3765,7 @@ mod tests {
 
         let mut config = no_auth_test_config(false);
         config.vault = false;
-        let options = config.to_db_options().expect("to_db_options");
+        let options = config.to_db_options().expect("");
 
         assert!(options.auth.enabled);
         assert!(options.auth.require_auth);
@@ -3816,13 +3784,10 @@ mod tests {
             config.vault = false;
             config.bootstrap.preset = Some(preset.to_string());
 
-            let options = config.to_db_options().expect("to_db_options");
-            assert!(options.auth.enabled, "{preset} should enable auth");
-            assert!(
-                options.auth.require_auth,
-                "{preset} should require authenticated requests"
-            );
-            assert!(options.auth.vault_enabled, "{preset} should enable vault");
+            let options = config.to_db_options().expect("");
+            assert!(options.auth.enabled);
+            assert!(options.auth.require_auth);
+            assert!(options.auth.vault_enabled);
             assert!(!options.no_auth_active());
         }
 
@@ -3841,7 +3806,7 @@ mod tests {
         let mut config = no_auth_test_config(false);
         config.auth = true;
         config.require_auth = true;
-        let options = config.to_db_options().expect("to_db_options");
+        let options = config.to_db_options().expect("");
 
         assert!(options.no_auth_active());
         assert!(!options.auth.enabled);
@@ -3857,22 +3822,15 @@ mod tests {
         clear_preset_env();
 
         let (runtime, auth_store) = fresh_runtime_and_store();
-        apply_preset(&runtime, &auth_store).expect("simple preset applies cleanly");
-        assert!(
-            auth_store.needs_bootstrap(),
-            "simple preset must not create an admin"
-        );
+        apply_preset(&runtime, &auth_store).expect("");
+        assert!(auth_store.needs_bootstrap());
         let store = runtime.db().store();
-        let completed = store
-            .get_config(BOOTSTRAP_COMPLETED_KEY)
-            .expect("completed key persisted");
+        let completed = store.get_config(BOOTSTRAP_COMPLETED_KEY).expect("");
         assert!(matches!(completed, reddb_types::Value::Boolean(true)));
-        let preset = store
-            .get_config(BOOTSTRAP_PRESET_KEY)
-            .expect("preset key persisted");
+        let preset = store.get_config(BOOTSTRAP_PRESET_KEY).expect("");
         match preset {
             reddb_types::Value::Text(s) => assert_eq!(s.as_ref(), PRESET_SIMPLE),
-            other => panic!("expected Text(simple), got {other:?}"),
+            other => panic!("{other:?}"),
         }
         assert!(!was_set_up_with_login(&store));
         for (preset, login) in [
@@ -3882,12 +3840,9 @@ mod tests {
         ] {
             let other = crate::storage::UnifiedStore::new();
             other.set_config_tree(BOOTSTRAP_PRESET_KEY, &crate::json!(preset));
-            assert_eq!(was_set_up_with_login(&other), login, "{preset}");
+            assert_eq!(was_set_up_with_login(&other), login);
         }
-        assert!(
-            store.get_config(BOOTSTRAP_FIRST_ADMIN_KEY).is_none(),
-            "simple preset must not record a first admin"
-        );
+        assert!(store.get_config(BOOTSTRAP_FIRST_ADMIN_KEY).is_none());
 
         clear_preset_env();
     }
@@ -3925,10 +3880,10 @@ mod tests {
             let (runtime, _) = fresh_runtime_and_store();
             for boot in ["first", "restart"] {
                 let auth_store = with_auth(require_auth);
-                apply_preset(&runtime, &auth_store).expect("simple preset applies");
+                apply_preset(&runtime, &auth_store).expect("");
                 let store = runtime.db().store();
                 assert!(store.get_config(BOOTSTRAP_COMPLETED_KEY).is_none());
-                assert_eq!(!auth_store.needs_bootstrap(), created, "{boot}");
+                assert_eq!(!auth_store.needs_bootstrap(), created);
                 if created {
                     assert!(auth_store.authenticate("ops", "test-password").is_ok());
                     assert!(auth_store.bootstrap("other", "other-password").is_err());
@@ -3953,22 +3908,16 @@ mod tests {
             std::env::set_var(BOOTSTRAP_CERT_OUT_ENV, &cert_out);
         }
         let (runtime, auth_store) = fresh_runtime_and_store();
-        apply_preset(&runtime, &auth_store).expect("production preset applies cleanly");
-        assert!(
-            !auth_store.needs_bootstrap(),
-            "production preset must seal bootstrap"
-        );
+        apply_preset(&runtime, &auth_store).expect("");
+        assert!(!auth_store.needs_bootstrap());
         let users = auth_store.list_users();
         assert_eq!(users.len(), 1);
         let admin = &users[0];
         assert_eq!(admin.username, "ops");
-        assert!(
-            admin.tenant_id.is_none(),
-            "first admin must be platform-scoped (tenant=None)"
-        );
+        assert!(admin.tenant_id.is_none());
         let policy = auth_store
             .get_policy(FIRST_ADMIN_ALLOW_ALL_POLICY)
-            .expect("allow-all policy installed");
+            .expect("");
         assert!(!policy.statements.is_empty());
         let actor = UserId::platform("ops");
         let ctx = EvalContext {
@@ -3978,21 +3927,15 @@ mod tests {
             ..Default::default()
         };
         let arbitrary_resource = ResourceRef::new("config", "red.config.audit.enabled");
-        assert!(
-            auth_store.check_policy_authz(&actor, "config:write", &arbitrary_resource, &ctx),
-            "allow-all policy must grant arbitrary actions via the evaluator"
-        );
+        assert!(auth_store.check_policy_authz(&actor, "config:write", &arbitrary_resource, &ctx));
         let store = runtime.db().store();
-        match store
-            .get_config(BOOTSTRAP_FIRST_ADMIN_KEY)
-            .expect("first_admin_id persisted")
-        {
+        match store.get_config(BOOTSTRAP_FIRST_ADMIN_KEY).expect("") {
             reddb_types::Value::Text(s) => assert_eq!(s.as_ref(), "ops"),
-            other => panic!("expected Text(ops), got {other:?}"),
+            other => panic!("{other:?}"),
         }
         match store.get_config(BOOTSTRAP_PRESET_KEY).unwrap() {
             reddb_types::Value::Text(s) => assert_eq!(s.as_ref(), PRESET_PRODUCTION),
-            other => panic!("expected Text(production), got {other:?}"),
+            other => panic!("{other:?}"),
         }
 
         clear_preset_env();
@@ -4008,13 +3951,8 @@ mod tests {
             std::env::set_var(PRESET_ENV, PRESET_SIMPLE);
         }
 
-        let options = no_auth_test_config(false)
-            .to_db_options()
-            .expect("regulated options");
-        assert!(
-            options.control_events.compliance_mode,
-            "canonical REDDB_BOOTSTRAP_PRESET should win over REDDB_PRESET"
-        );
+        let options = no_auth_test_config(false).to_db_options().expect("");
+        assert!(options.control_events.compliance_mode);
         assert!(options.query_audit.enabled);
 
         clear_preset_env();
@@ -4037,15 +3975,11 @@ mod tests {
             std::env::set_var(BOOTSTRAP_CERT_OUT_ENV, &cert_out);
         }
         let (runtime, auth_store) = fresh_runtime_and_store();
-        apply_preset(&runtime, &auth_store).expect("cloud preset applies cleanly");
+        apply_preset(&runtime, &auth_store).expect("");
 
-        let head = auth_store
-            .get_user(None, "head")
-            .expect("head admin should exist");
+        let head = auth_store.get_user(None, "head").expect("");
         assert_eq!(head.tenant_id, None);
-        let customer = auth_store
-            .get_user(None, "customer")
-            .expect("customer admin should exist");
+        let customer = auth_store.get_user(None, "customer").expect("");
         assert_eq!(customer.tenant_id, None);
 
         let ctx = EvalContext {
@@ -4060,33 +3994,24 @@ mod tests {
             &ResourceRef::new("config", "red.config.customer.enabled"),
             &ctx,
         ));
-        assert!(
-            auth_store.check_policy_authz(
-                &UserId::platform("head"),
-                "config:write",
-                &ResourceRef::new("config", "red.config.cloud.enabled"),
-                &ctx,
-            ),
-            "cloud head keeps allow-all authority over managed cloud config"
-        );
-        assert!(
-            !auth_store.check_policy_authz(
-                &UserId::platform("customer"),
-                "config:write",
-                &ResourceRef::new("config", "red.config.cloud.enabled"),
-                &ctx,
-            ),
-            "cloud customer must be denied managed cloud config writes"
-        );
-        assert!(
-            !auth_store.check_policy_authz(
-                &UserId::platform("customer"),
-                "policy:drop",
-                &ResourceRef::new("policy", CLOUD_PROTECT_MANAGED_POLICY),
-                &ctx,
-            ),
-            "cloud customer must be denied mutations of the managed guardrail policy"
-        );
+        assert!(auth_store.check_policy_authz(
+            &UserId::platform("head"),
+            "config:write",
+            &ResourceRef::new("config", "red.config.cloud.enabled"),
+            &ctx,
+        ));
+        assert!(!auth_store.check_policy_authz(
+            &UserId::platform("customer"),
+            "config:write",
+            &ResourceRef::new("config", "red.config.cloud.enabled"),
+            &ctx,
+        ));
+        assert!(!auth_store.check_policy_authz(
+            &UserId::platform("customer"),
+            "policy:drop",
+            &ResourceRef::new("policy", CLOUD_PROTECT_MANAGED_POLICY),
+            &ctx,
+        ));
 
         assert!(auth_store.get_user(None, "head").is_some());
         assert!(auth_store
@@ -4098,16 +4023,13 @@ mod tests {
             .is_some());
 
         let store = runtime.db().store();
-        match store
-            .get_config(BOOTSTRAP_FIRST_ADMIN_KEY)
-            .expect("head admin id persisted")
-        {
+        match store.get_config(BOOTSTRAP_FIRST_ADMIN_KEY).expect("") {
             reddb_types::Value::Text(s) => assert_eq!(s.as_ref(), "head"),
-            other => panic!("expected Text(head), got {other:?}"),
+            other => panic!("{other:?}"),
         }
         match store.get_config(BOOTSTRAP_PRESET_KEY).unwrap() {
             reddb_types::Value::Text(s) => assert_eq!(s.as_ref(), PRESET_CLOUD),
-            other => panic!("expected Text(cloud), got {other:?}"),
+            other => panic!("{other:?}"),
         }
 
         clear_preset_env();
@@ -4132,8 +4054,7 @@ mod tests {
             ..BootstrapConfig::default()
         };
         let (runtime, auth_store) = fresh_runtime_and_store();
-        apply_preset_from_config(&runtime, &auth_store, &bootstrap)
-            .expect("cloud preset applies cleanly");
+        apply_preset_from_config(&runtime, &auth_store, &bootstrap).expect("");
         runtime.set_auth_store(Arc::clone(&auth_store));
 
         set_current_auth_identity("admin".to_string(), Role::Admin);
@@ -4145,37 +4066,19 @@ mod tests {
         clear_current_auth_identity();
 
         let disable_head_err = disable_head.expect_err("customer admin must not disable red_admin");
-        assert!(
-            disable_head_err.to_string().contains("user:disable"),
-            "error should name the denied lifecycle action: {disable_head_err}"
-        );
-        assert!(
-            auth_store
-                .get_user(None, "red_admin")
-                .expect("red_admin should still exist")
-                .enabled,
-            "denied mutation must leave red_admin enabled"
-        );
+        assert!(disable_head_err.to_string().contains("user:disable"));
+        assert!(auth_store.get_user(None, "red_admin").expect("").enabled);
 
         let drop_guardrail_err =
             drop_guardrail.expect_err("customer admin must not drop cloud guardrail policy");
-        assert!(
-            drop_guardrail_err.to_string().contains("managed policy"),
-            "error should name the managed policy guardrail: {drop_guardrail_err}"
-        );
+        assert!(drop_guardrail_err.to_string().contains("managed policy"));
         assert!(auth_store
             .get_policy(CLOUD_PROTECT_MANAGED_POLICY)
             .is_some());
 
-        create_user.expect("customer admin should retain normal create-user authority");
-        disable_user.expect("customer admin should retain normal user-disable authority");
-        assert!(
-            !auth_store
-                .get_user(None, "app_user")
-                .expect("app_user should exist")
-                .enabled,
-            "normal capability should still apply outside the reserved head admin"
-        );
+        create_user.expect("");
+        disable_user.expect("");
+        assert!(!auth_store.get_user(None, "app_user").expect("").enabled);
 
         let _ = bootstrap.cert_out.as_ref().map(std::fs::remove_file);
         clear_preset_env();
@@ -4199,16 +4102,10 @@ mod tests {
             ..BootstrapConfig::default()
         };
         let (runtime, auth_store) = fresh_runtime_and_store();
-        apply_preset_from_config(&runtime, &auth_store, &bootstrap)
-            .expect("cloud preset applies cleanly");
+        apply_preset_from_config(&runtime, &auth_store, &bootstrap).expect("");
 
-        auth_store
-            .authenticate("head", "cli-head-pass")
-            .expect("CLI alias password should win");
-        assert!(
-            auth_store.authenticate("head", "env-head-pass").is_err(),
-            "cloud-specific env password must not beat CLI alias"
-        );
+        auth_store.authenticate("head", "cli-head-pass").expect("");
+        assert!(auth_store.authenticate("head", "env-head-pass").is_err());
 
         let _ = bootstrap.cert_out.as_ref().map(std::fs::remove_file);
         clear_preset_env();
@@ -4219,12 +4116,12 @@ mod tests {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
         clear_preset_env();
 
-        let manifest_dir = tempfile::tempdir().expect("create manifest test dir");
+        let manifest_dir = tempfile::tempdir().expect("");
         let head_password = manifest_dir.path().join("head.secret");
         let customer_password = manifest_dir.path().join("customer.secret");
         let manifest_path = manifest_dir.path().join("intent.json");
-        std::fs::write(&head_password, "head-pass\n").expect("write head secret");
-        std::fs::write(&customer_password, "customer-pass\n").expect("write customer secret");
+        std::fs::write(&head_password, "head-pass\n").expect("");
+        std::fs::write(&customer_password, "customer-pass\n").expect("");
         let manifest = ::serde_json::json!({
             "bootstrap": {
                 "preset": "cloud",
@@ -4238,29 +4135,22 @@ mod tests {
                 },
             },
         });
-        std::fs::write(
-            &manifest_path,
-            ::serde_json::to_vec(&manifest).expect("serialize manifest"),
-        )
-        .expect("write manifest");
+        std::fs::write(&manifest_path, ::serde_json::to_vec(&manifest).expect("")).expect("");
 
         let mut config = no_auth_test_config(false);
         config.bootstrap.manifest = Some(manifest_path.clone());
-        let options = config.to_db_options().expect("manifest options");
+        let options = config.to_db_options().expect("");
         assert!(options.auth.enabled);
         assert!(options.auth.require_auth);
         assert!(options.auth.vault_enabled);
 
         let (runtime, auth_store) = fresh_runtime_and_store();
-        apply_preset_from_config(&runtime, &auth_store, &config.bootstrap)
-            .expect("manifest intent applies cleanly");
+        apply_preset_from_config(&runtime, &auth_store, &config.bootstrap).expect("");
 
-        auth_store
-            .authenticate("head", "head-pass")
-            .expect("head password comes from file");
+        auth_store.authenticate("head", "head-pass").expect("");
         auth_store
             .authenticate("customer", "customer-pass")
-            .expect("customer password comes from file");
+            .expect("");
         assert!(auth_store.get_user(None, "head").is_some());
         assert!(auth_store.get_user(None, "customer").is_some());
         assert!(auth_store
@@ -4270,14 +4160,13 @@ mod tests {
             .db()
             .store()
             .get_config(BOOTSTRAP_PRESET_KEY)
-            .expect("preset key persisted")
+            .expect("")
         {
             reddb_types::Value::Text(s) => assert_eq!(s.as_ref(), PRESET_CLOUD),
-            other => panic!("expected Text(cloud), got {other:?}"),
+            other => panic!("{other:?}"),
         }
 
-        apply_preset_from_config(&runtime, &auth_store, &config.bootstrap)
-            .expect("second boot is idempotent");
+        apply_preset_from_config(&runtime, &auth_store, &config.bootstrap).expect("");
 
         clear_preset_env();
     }
@@ -4290,18 +4179,15 @@ mod tests {
             std::env::set_var(PRESET_ENV, PRESET_REGULATED);
         }
         let (runtime, auth_store) = fresh_runtime_and_store();
-        apply_preset(&runtime, &auth_store).expect("regulated preset applies cleanly");
+        apply_preset(&runtime, &auth_store).expect("");
 
         assert!(runtime.query_audit().is_enabled());
         assert!(runtime.query_audit().rules().is_empty());
-        assert!(
-            runtime
-                .db()
-                .store()
-                .get_collection(crate::runtime::query_audit::QUERY_AUDIT_COLLECTION)
-                .is_some(),
-            "regulated preset should create the query-audit stream"
-        );
+        assert!(runtime
+            .db()
+            .store()
+            .get_collection(crate::runtime::query_audit::QUERY_AUDIT_COLLECTION)
+            .is_some());
 
         runtime.exec("CREATE TABLE docs (id INT)");
         runtime.exec("INSERT INTO docs (id) VALUES (1)");
@@ -4310,12 +4196,9 @@ mod tests {
             .db()
             .store()
             .get_collection(crate::runtime::query_audit::QUERY_AUDIT_COLLECTION)
-            .expect("query audit collection")
+            .expect("")
             .query_all(|_| true);
-        assert!(
-            rows.is_empty(),
-            "regulated preset must not globally audit every query"
-        );
+        assert!(rows.is_empty());
 
         clear_preset_env();
     }
@@ -4337,8 +4220,8 @@ mod tests {
         config.storage_profile = crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection();
 
         let err = config.to_db_options().unwrap_err();
-        assert!(err.contains("managed backup"), "got: {err}");
-        assert!(err.contains("operational-directory"), "got: {err}");
+        assert!(err.contains("managed backup"));
+        assert!(err.contains("operational-directory"));
 
         clear_backup_env();
     }
@@ -4356,7 +4239,7 @@ mod tests {
         config.role = "primary".to_string();
         config.storage_profile = crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection();
 
-        let options = config.to_db_options().expect("lease-only backend options");
+        let options = config.to_db_options().expect("");
         assert!(options.remote_backend_atomic.is_some());
         assert_eq!(
             options.storage_profile,
@@ -4382,21 +4265,13 @@ mod tests {
             std::env::set_var(PRESET_ENV, PRESET_REGULATED);
         }
 
-        let options = no_auth_test_config(false)
-            .to_db_options()
-            .expect("regulated options");
-        assert!(
-            options.control_events.compliance_mode,
-            "regulated preset must enable fail-closed control evidence before runtime boot"
-        );
-        assert!(
-            options.query_audit.enabled && options.query_audit.rules.is_empty(),
-            "regulated preset must enable query-audit infrastructure without global rules"
-        );
+        let options = no_auth_test_config(false).to_db_options().expect("");
+        assert!(options.control_events.compliance_mode);
+        assert!(options.query_audit.enabled && options.query_audit.rules.is_empty());
 
-        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig::default()));
-        apply_preset(&runtime, &auth_store).expect("regulated preset applies cleanly");
+        apply_preset(&runtime, &auth_store).expect("");
         runtime.set_auth_store(Arc::clone(&auth_store));
 
         assert!(runtime.control_events_require_persistence());
@@ -4409,14 +4284,14 @@ mod tests {
         let managed_policy = runtime
             .config_registry()
             .get_active(REGULATED_PROTECT_MANAGED_POLICY)
-            .expect("regulated managed policy registry entry");
+            .expect("");
         assert!(managed_policy.managed);
         assert_eq!(managed_policy.resource_type, "policy");
         assert!(
             runtime
                 .config_registry()
                 .get_active(REGULATED_AUDIT_CONFIG_NAMESPACE)
-                .expect("regulated audit config namespace")
+                .expect("")
                 .managed
         );
 
@@ -4440,9 +4315,7 @@ mod tests {
             .exec("SELECT action FROM red.control_capabilities WHERE action = 'evidence:export'");
         assert_eq!(capability_rows.result.records.len(), 1);
 
-        auth_store
-            .create_user("alice", "p", Role::Admin)
-            .expect("create ordinary admin");
+        auth_store.create_user("alice", "p", Role::Admin).expect("");
         let allow_all = Policy::from_json_str(
             r#"{
                 "id": "alice-allow-all",
@@ -4454,29 +4327,26 @@ mod tests {
                 }]
             }"#,
         )
-        .expect("allow-all policy");
-        auth_store.put_policy(allow_all).expect("install allow-all");
+        .expect("");
+        auth_store.put_policy(allow_all).expect("");
         auth_store
             .attach_policy(
                 PrincipalRef::User(UserId::platform("alice")),
                 "alice-allow-all",
             )
-            .expect("attach allow-all");
+            .expect("");
         let ctx = EvalContext {
             now_ms: 1_700_000_000_000,
             principal_is_admin_role: true,
             principal_is_platform_scoped: true,
             ..Default::default()
         };
-        assert!(
-            !auth_store.check_policy_authz(
-                &UserId::platform("alice"),
-                "policy:drop",
-                &ResourceRef::new("policy", REGULATED_PROTECT_MANAGED_POLICY),
-                &ctx,
-            ),
-            "managed guardrail deny policy must be effective for ordinary admins"
-        );
+        assert!(!auth_store.check_policy_authz(
+            &UserId::platform("alice"),
+            "policy:drop",
+            &ResourceRef::new("policy", REGULATED_PROTECT_MANAGED_POLICY),
+            &ctx,
+        ));
 
         set_current_auth_identity("alice".to_string(), Role::Admin);
         let denied = runtime.execute_query(&format!(
@@ -4485,16 +4355,10 @@ mod tests {
         ));
         clear_current_auth_identity();
         let err = denied.expect_err("managed policy guardrail must deny ordinary admin");
-        assert!(
-            err.to_string().contains("managed policy"),
-            "error should name the managed guardrail: {err}"
-        );
-        assert!(
-            auth_store
-                .get_policy(REGULATED_PROTECT_MANAGED_POLICY)
-                .is_some(),
-            "denied mutation must leave managed policy installed"
-        );
+        assert!(err.to_string().contains("managed policy"));
+        assert!(auth_store
+            .get_policy(REGULATED_PROTECT_MANAGED_POLICY)
+            .is_some());
 
         let denied_events = runtime.exec(&format!(
             "SELECT action, resource, outcome FROM red.control_events \
@@ -4511,10 +4375,7 @@ mod tests {
         let config_denied = runtime.execute_query("SET CONFIG audit.enabled = true");
         clear_current_auth_identity();
         let err = config_denied.expect_err("managed config guardrail must deny ordinary admin");
-        assert!(
-            err.to_string().contains("managed config"),
-            "error should name the managed config guardrail: {err}"
-        );
+        assert!(err.to_string().contains("managed config"));
 
         let denied_config_events = runtime.exec(
             "SELECT action, resource, outcome FROM red.control_events \
@@ -4532,12 +4393,9 @@ mod tests {
             .db()
             .store()
             .get_collection(crate::runtime::query_audit::QUERY_AUDIT_COLLECTION)
-            .expect("query audit collection")
+            .expect("")
             .query_all(|_| true);
-        assert!(
-            audit_rows.is_empty(),
-            "regulated preset must not globally audit data-plane queries"
-        );
+        assert!(audit_rows.is_empty());
 
         clear_preset_env();
     }
@@ -4551,7 +4409,7 @@ mod tests {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
         clear_preset_env();
 
-        let manifest_dir = tempfile::tempdir().expect("create manifest test dir");
+        let manifest_dir = tempfile::tempdir().expect("");
         let manifest_path = manifest_dir.path().join("reddb-bootstrap-manifest.json");
         std::fs::write(
             &manifest_path,
@@ -4612,7 +4470,7 @@ mod tests {
                 "actor": "ops"
             }"#,
         )
-        .expect("write manifest");
+        .expect("");
         unsafe {
             std::env::set_var("REDDB_BOOTSTRAP_MANIFEST", &manifest_path);
         }
@@ -4623,7 +4481,7 @@ mod tests {
             require_auth: true,
             ..crate::auth::AuthConfig::default()
         }));
-        apply_preset(&runtime, &auth_store).expect("manifest applies cleanly");
+        apply_preset(&runtime, &auth_store).expect("");
 
         let users = auth_store.list_users();
         assert_eq!(users.len(), 1);
@@ -4647,61 +4505,43 @@ mod tests {
         let managed_policy = runtime
             .config_registry()
             .get_active("managed-deny-drop")
-            .expect("managed policy registry entry");
+            .expect("");
         assert!(managed_policy.managed);
         assert_eq!(managed_policy.resource_type, "policy");
-        let managed_config = runtime
-            .config_registry()
-            .get_active("red.ai")
-            .expect("managed config namespace registry entry");
+        let managed_config = runtime.config_registry().get_active("red.ai").expect("");
         assert!(managed_config.managed);
         assert_eq!(managed_config.resource_type, "config_namespace");
 
         let store = runtime.db().store();
-        match store
-            .get_config("ai.default.provider")
-            .expect("plain config persisted")
-        {
+        match store.get_config("ai.default.provider").expect("") {
             Value::Text(s) => assert_eq!(s.as_ref(), "openai"),
-            other => panic!("expected provider text, got {other:?}"),
+            other => panic!("{other:?}"),
         }
-        let Value::Json(bytes) = store
-            .get_config("ai.openai.default.secret_ref")
-            .expect("secret ref config persisted")
-        else {
-            panic!("secret ref must be stored as structured JSON");
+        let Value::Json(bytes) = store.get_config("ai.openai.default.secret_ref").expect("") else {
+            panic!();
         };
-        let reference: crate::serde_json::Value =
-            crate::serde_json::from_slice(&bytes).expect("secret ref json");
+        let reference: crate::serde_json::Value = crate::serde_json::from_slice(&bytes).expect("");
         assert_eq!(
             reference.get("type").and_then(|v| v.as_str()),
             Some("secret_ref")
         );
-        assert!(
-            !String::from_utf8_lossy(&bytes).contains("hunter2"),
-            "manifest password must not leak into secret ref config"
-        );
+        assert!(!String::from_utf8_lossy(&bytes).contains("hunter2"));
 
-        let completed = store
-            .get_config(BOOTSTRAP_COMPLETED_KEY)
-            .expect("bootstrap completion persisted");
+        let completed = store.get_config(BOOTSTRAP_COMPLETED_KEY).expect("");
         assert!(matches!(completed, Value::Boolean(true)));
-        assert!(
-            store
-                .get_config("system.bootstrap.manifest.registry_entries")
-                .is_some(),
-            "managed registry entries must be persisted internally"
-        );
+        assert!(store
+            .get_config("system.bootstrap.manifest.registry_entries")
+            .is_some());
 
-        std::fs::remove_file(&manifest_path).expect("remove manifest after first boot");
+        std::fs::remove_file(&manifest_path).expect("");
         let restored_registry = Arc::new(crate::auth::registry::ConfigRegistry::new());
         crate::cli::bootstrap_manifest::rehydrate_manifest_registry(&runtime, &restored_registry)
-            .expect("registry rehydrates without manifest file");
+            .expect("");
         assert!(restored_registry.get_active("managed-deny-drop").is_some());
         assert!(restored_registry.get_active("red.ai").is_some());
 
         let fresh = Arc::new(AuthStore::new(crate::auth::AuthConfig::default()));
-        apply_preset(&runtime, &fresh).expect("re-run must not need manifest file");
+        apply_preset(&runtime, &fresh).expect("");
         assert!(fresh.needs_bootstrap());
 
         clear_preset_env();
@@ -4710,15 +4550,15 @@ mod tests {
     #[test]
     fn a_manifest_with_a_preset_works_as_option_and_as_variable() {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let password = directory.path().join("password");
-        std::fs::write(&password, "hunter2\n").expect("password");
+        std::fs::write(&password, "hunter2\n").expect("");
         let manifest = directory.path().join("manifest.json");
         let content = ::serde_json::json!({"bootstrap": {
             "preset": "production",
             "admin": {"username": "ops", "password_file": password},
         }});
-        std::fs::write(&manifest, content.to_string()).expect("manifest");
+        std::fs::write(&manifest, content.to_string()).expect("");
 
         for (name, as_variable) in [("option", false), ("variable", true)] {
             clear_preset_env();
@@ -4739,16 +4579,16 @@ mod tests {
                     .with_storage_profile(
                         crate::storage::StorageDeployPreset::Serverless.selection(),
                     )
-                    .expect("profile"),
+                    .expect(""),
             )
-            .expect("runtime");
-            let pager = runtime.db().store().pager().cloned().expect("pager");
+            .expect("");
+            let pager = runtime.db().store().pager().cloned().expect("");
             let auth_store = Arc::new(
-                AuthStore::with_vault(crate::auth::AuthConfig::default(), pager).expect("vault"),
+                AuthStore::with_vault(crate::auth::AuthConfig::default(), pager).expect(""),
             );
             apply_preset_from_config(&runtime, &auth_store, &bootstrap).expect(name);
-            assert!(auth_store.authenticate("ops", "hunter2").is_ok(), "{name}");
-            assert!(cert_out.exists(), "{name}");
+            assert!(auth_store.authenticate("ops", "hunter2").is_ok());
+            assert!(cert_out.exists());
         }
         clear_preset_env();
     }
@@ -4756,9 +4596,9 @@ mod tests {
     #[test]
     fn a_manifest_with_an_administrator_needs_a_login() {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let password = directory.path().join("password");
-        std::fs::write(&password, "hunter2\n").expect("password");
+        std::fs::write(&password, "hunter2\n").expect("");
         let path = directory.path().join("manifest.json");
         let admin = ::serde_json::json!({"username": "ops", "password_file": password});
         let users = ::serde_json::json!({
@@ -4810,28 +4650,28 @@ mod tests {
             (intent(::serde_json::json!({"preset": "simple"})), false),
             (intent(::serde_json::json!({"preset": "regulated"})), false),
         ] {
-            std::fs::write(&path, manifest.to_string()).expect("manifest");
+            std::fs::write(&path, manifest.to_string()).expect("");
             for as_variable in [false, true] {
                 let (runtime, auth_store) = fresh_runtime_and_store();
                 let result = start(&runtime, &auth_store, as_variable);
-                assert_eq!(result.is_err(), refused, "{manifest}: {result:?}");
-                assert_eq!(completed(&runtime), !refused, "{manifest}");
+                assert_eq!(result.is_err(), refused);
+                assert_eq!(completed(&runtime), !refused);
                 if let Err(error) = result {
-                    assert!(error.contains("doesn't require a login"), "{error}");
-                    assert!(auth_store.list_users().is_empty(), "{manifest}");
+                    assert!(error.contains("doesn't require a login"));
+                    assert!(auth_store.list_users().is_empty());
                 }
             }
         }
         for manifest in [&by_intent, &users] {
-            std::fs::write(&path, manifest.to_string()).expect("manifest");
+            std::fs::write(&path, manifest.to_string()).expect("");
             for as_variable in [false, true] {
                 let (runtime, _) = fresh_runtime_and_store();
                 let auth_store = Arc::new(AuthStore::new(required()));
-                start(&runtime, &auth_store, as_variable).expect("without a vault");
+                start(&runtime, &auth_store, as_variable).expect("");
                 assert!(auth_store.authenticate("ops", "hunter2").is_ok());
             }
         }
-        std::fs::write(&path, by_intent.to_string()).expect("manifest");
+        std::fs::write(&path, by_intent.to_string()).expect("");
         for (name, as_variable) in [("option", false), ("variable", true)] {
             let _ = std::fs::remove_file(directory.path().join("certificate"));
             let runtime = RedDBRuntime::with_options(
@@ -4839,21 +4679,21 @@ mod tests {
                     .with_storage_profile(
                         crate::storage::StorageDeployPreset::Serverless.selection(),
                     )
-                    .expect("profile"),
+                    .expect(""),
             )
-            .expect("runtime");
-            let pager = runtime.db().store().pager().cloned().expect("pager");
-            let auth_store = Arc::new(AuthStore::with_vault(required(), pager).expect("vault"));
+            .expect("");
+            let pager = runtime.db().store().pager().cloned().expect("");
+            let auth_store = Arc::new(AuthStore::with_vault(required(), pager).expect(""));
             start(&runtime, &auth_store, as_variable).expect(name);
-            assert!(auth_store.authenticate("ops", "hunter2").is_ok(), "{name}");
+            assert!(auth_store.authenticate("ops", "hunter2").is_ok());
         }
         let (runtime, auth_store) = fresh_runtime_and_store();
         clear_preset_env();
-        apply_preset(&runtime, &auth_store).expect("first start");
+        apply_preset(&runtime, &auth_store).expect("");
         for manifest in [&by_intent, &users] {
-            std::fs::write(&path, manifest.to_string()).expect("manifest");
+            std::fs::write(&path, manifest.to_string()).expect("");
             let (_, auth_store) = fresh_runtime_and_store();
-            start(&runtime, &auth_store, true).expect("second start");
+            start(&runtime, &auth_store, true).expect("");
             assert!(auth_store.list_users().is_empty());
         }
     }
@@ -4870,10 +4710,7 @@ mod tests {
         }
         let (runtime, auth_store) = fresh_runtime_and_store();
         let err = apply_preset(&runtime, &auth_store).expect_err("must reject missing password");
-        assert!(
-            err.contains("REDDB_PASSWORD"),
-            "error must name the missing env: {err}"
-        );
+        assert!(err.contains("REDDB_PASSWORD"));
         assert!(auth_store.needs_bootstrap());
         assert!(runtime
             .db()
@@ -4897,18 +4734,12 @@ mod tests {
             std::env::set_var(BOOTSTRAP_CERT_OUT_ENV, &cert_out);
         }
         let (runtime, auth_store) = fresh_runtime_and_store();
-        apply_preset(&runtime, &auth_store).expect("first apply");
+        apply_preset(&runtime, &auth_store).expect("");
         assert_eq!(auth_store.list_users().len(), 1);
         let fresh = Arc::new(AuthStore::new(crate::auth::AuthConfig::default()));
-        apply_preset(&runtime, &fresh).expect("re-run is silent-skip");
-        assert!(
-            fresh.needs_bootstrap(),
-            "re-run must not create a second admin"
-        );
-        assert!(
-            fresh.get_policy(FIRST_ADMIN_ALLOW_ALL_POLICY).is_none(),
-            "re-run must not re-install the allow-all policy on the fresh store"
-        );
+        apply_preset(&runtime, &fresh).expect("");
+        assert!(fresh.needs_bootstrap());
+        assert!(fresh.get_policy(FIRST_ADMIN_ALLOW_ALL_POLICY).is_none());
 
         clear_preset_env();
         let _ = std::fs::remove_file(cert_out);
@@ -4923,7 +4754,7 @@ mod tests {
         }
         let (runtime, auth_store) = fresh_runtime_and_store();
         let err = apply_preset(&runtime, &auth_store).expect_err("must reject unknown preset");
-        assert!(err.contains("weird"), "error must echo the value: {err}");
+        assert!(err.contains("weird"));
         assert!(auth_store.needs_bootstrap());
         let error = no_auth_test_config(false).to_db_options().err();
         assert_eq!(error, Some(err));
@@ -4941,10 +4772,10 @@ mod tests {
                 std::env::set_var(PRESET_ENV, second);
             }
             let options = no_auth_test_config(false).to_db_options();
-            assert_eq!(options.is_ok(), starts, "{first:?} {second:?}");
+            assert_eq!(options.is_ok(), starts);
             let login = options.is_ok_and(|options| options.auth.require_auth);
             let wanted = starts && preset_requires_login(first);
-            assert_eq!(login, wanted, "{first:?} {second:?}");
+            assert_eq!(login, wanted);
         }
 
         clear_preset_env();
@@ -4960,39 +4791,30 @@ mod tests {
             std::env::set_var("REDDB_PASSWORD", "hunter2");
         }
 
-        let options = no_auth_test_config(true)
-            .to_db_options()
-            .expect("to_db_options");
+        let options = no_auth_test_config(true).to_db_options().expect("");
         assert!(options.no_auth_active());
         let (runtime, auth_store) = fresh_runtime_and_store();
         if !options.no_auth_active() {
-            apply_preset(&runtime, &auth_store).expect("would apply preset");
+            apply_preset(&runtime, &auth_store).expect("");
         }
 
-        assert!(
-            auth_store.needs_bootstrap(),
-            "--no-auth must prevent any admin creation"
-        );
-        assert!(
-            runtime
-                .db()
-                .store()
-                .get_config(BOOTSTRAP_COMPLETED_KEY)
-                .is_none(),
-            "--no-auth must skip bootstrap-state persistence"
-        );
+        assert!(auth_store.needs_bootstrap());
+        assert!(runtime
+            .db()
+            .store()
+            .get_config(BOOTSTRAP_COMPLETED_KEY)
+            .is_none());
 
         clear_preset_env();
     }
 
     #[test]
     fn implicit_bind_collision_degrades() {
-        let held = TcpListener::bind("127.0.0.1:0").expect("hold test port");
-        let addr = held.local_addr().expect("held addr").to_string();
+        let held = TcpListener::bind("127.0.0.1:0").expect("");
+        let addr = held.local_addr().expect("").to_string();
         let mut readiness = TransportReadiness::default();
 
-        let listener =
-            bind_listener_for_startup(&mut readiness, "http", &addr, false).expect("nonfatal");
+        let listener = bind_listener_for_startup(&mut readiness, "http", &addr, false).expect("");
 
         assert!(listener.is_none());
         assert_eq!(readiness.active.len(), 0);
@@ -5039,24 +4861,23 @@ mod tests {
         ] {
             clear();
             unsafe { std::env::set_var("RED_BACKEND", backend) };
-            let options = no_auth_test_config(true).to_db_options().expect("options");
-            let runtime = RedDBRuntime::with_options(options).expect("the server still starts");
+            let options = no_auth_test_config(true).to_db_options().expect("");
+            let runtime = RedDBRuntime::with_options(options).expect("");
             let error = runtime.trigger_backup().expect_err(backend).to_string();
             assert!(
                 error.contains(&format!("`{}`", backend.to_lowercase()))
-                    && error.contains(expected),
-                "{backend}: {error}"
+                    && error.contains(expected)
             );
-            assert_eq!(runtime.backup_status().total_backups, 0, "{backend}");
+            assert_eq!(runtime.backup_status().total_backups, 0);
         }
         for backend in [None, Some("none")] {
             clear();
             if let Some(backend) = backend {
                 unsafe { std::env::set_var("RED_BACKEND", backend) };
             }
-            let options = no_auth_test_config(true).to_db_options().expect("options");
-            let runtime = RedDBRuntime::with_options(options).expect("runtime");
-            assert!(!runtime.trigger_backup().expect("snapshot").uploaded);
+            let options = no_auth_test_config(true).to_db_options().expect("");
+            let runtime = RedDBRuntime::with_options(options).expect("");
+            assert!(!runtime.trigger_backup().expect("").uploaded);
         }
         clear();
     }

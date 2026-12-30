@@ -29,8 +29,8 @@ use reddb_types::Value;
 use reddb_wire::replication::{ChangeOperation, ChangeRecord};
 
 fn bind_free_tcp() -> (TcpListener, u16) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let port = listener.local_addr().expect("").port();
     (listener, port)
 }
 
@@ -53,18 +53,18 @@ fn http_request_as(
     content_type: &str,
     body: Option<&str>,
 ) -> (u16, String, String) {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect http");
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("timeout");
+        .expect("");
     let payload = body.unwrap_or("");
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
     );
-    stream.write_all(req.as_bytes()).expect("write http");
+    stream.write_all(req.as_bytes()).expect("");
     let mut resp = String::new();
-    stream.read_to_string(&mut resp).expect("read http");
+    stream.read_to_string(&mut resp).expect("");
     let (headers, body) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
     let status = headers
         .lines()
@@ -154,12 +154,12 @@ async fn boot_three_node_cluster_with_lease_and_auth(
 
     for (node_id, grpc_l, grpc_port, http_l, http_port, grpc_addr) in listeners {
         let db_path = dir.join(&node_id).join("data.rdb");
-        std::fs::create_dir_all(db_path.parent().unwrap()).expect("mkdir node dir");
+        std::fs::create_dir_all(db_path.parent().unwrap()).expect("");
         let opts = RedDBOptions::persistent(&db_path);
         let runtime = tokio::task::spawn_blocking(move || RedDBRuntime::with_options(opts))
             .await
-            .expect("join")
-            .expect("open runtime");
+            .expect("")
+            .expect("");
 
         let sup_cfg = SupervisorConfig::from_failover_profile(
             node_id.clone(),
@@ -206,14 +206,14 @@ async fn boot_three_node_cluster_with_lease_and_auth(
                     "b98-test-password",
                     reddb_server::auth::Role::Read,
                 )
-                .expect("create read-role user");
+                .expect("");
             auth_store
                 .create_user(
                     "b98_writer",
                     "b98-test-password",
                     reddb_server::auth::Role::Write,
                 )
-                .expect("create write-role user");
+                .expect("");
             auth_store
                 .create_user_in_tenant(
                     Some("acme"),
@@ -221,7 +221,7 @@ async fn boot_three_node_cluster_with_lease_and_auth(
                     "b98-test-password",
                     reddb_server::auth::Role::Write,
                 )
-                .expect("create tenant write-role user");
+                .expect("");
             runtime.set_auth_store(Arc::clone(&auth_store));
         }
         let grpc_server = RedDBGrpcServer::with_options(
@@ -271,8 +271,7 @@ async fn boot_three_node_cluster_with_lease_and_auth(
     assert!(
         nodes.iter().any(|n| {
             n.supervisor.is_control_leader() && n.supervisor.handle_status().peers_reachable >= 2
-        }) && nodes.iter().all(|n| n.supervisor.has_valid_cluster_lease()),
-        "cluster supervisor leader must reach both peers and grant leases before tests start"
+        }) && nodes.iter().all(|n| n.supervisor.has_valid_cluster_lease())
     );
 
     nodes
@@ -319,7 +318,7 @@ async fn remote_write_quorum_survives_owner_loss_and_preserves_tenant() {
     };
     let deadline = Instant::now() + Duration::from_secs(5);
     while !nodes.iter().all(|node| owner(node).is_some()) {
-        assert!(Instant::now() < deadline, "missing metrics placement");
+        assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let (first_owner, epoch) = owner(&nodes[0]).unwrap();
@@ -340,7 +339,7 @@ async fn remote_write_quorum_survives_owner_loss_and_preserves_tenant() {
     let (status, body) = tokio::task::spawn_blocking(move || write(rt, 1_704_067_200_000))
         .await
         .unwrap();
-    assert_eq!(status, 204, "{body}");
+    assert_eq!(status, 204);
     nodes.remove(index).kill();
 
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -348,7 +347,7 @@ async fn remote_write_quorum_survives_owner_loss_and_preserves_tenant() {
         .iter()
         .all(|node| owner(node).is_some_and(|(id, current)| id != first_owner && current > epoch))
     {
-        assert!(Instant::now() < deadline, "metrics owner was not promoted");
+        assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let (promoted, _) = owner(&nodes[0]).unwrap();
@@ -363,16 +362,16 @@ async fn remote_write_quorum_survives_owner_loss_and_preserves_tenant() {
             format!("/api/v1/query_range?query={selector}&start=1704067200&end=1704067260&step=60");
         let read = |tenant: &str| {
             let (status, body) = get_with_headers(rt.clone(), &path, &[("X-RedDB-Tenant", tenant)]);
-            assert_eq!(status, 200, "{body}");
+            assert_eq!(status, 200);
             serde_json::from_str::<serde_json::Value>(&body).unwrap()["data"]["result"].clone()
         };
         assert_eq!(read("north"), serde_json::json!([]));
         let series = read("south");
-        assert_eq!(series[0]["values"][0][1], "42", "{series}");
+        assert_eq!(series[0]["values"][0][1], "42");
         assert_eq!(series[0]["metric"]["database_id"], "orders");
         assert_eq!(read_count_star(&rt, "telemetry"), 1);
         let (status, body) = prometheus::get(rt, &path);
-        assert_eq!(status, 200, "{body}");
+        assert_eq!(status, 200);
         let data: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(data["data"]["result"], serde_json::json!([]));
     })
@@ -382,14 +381,14 @@ async fn remote_write_quorum_survives_owner_loss_and_preserves_tenant() {
     let last = nodes.pop().unwrap();
     let deadline = Instant::now() + Duration::from_secs(6);
     while last.supervisor.has_valid_cluster_lease() {
-        assert!(Instant::now() < deadline, "isolated owner kept its lease");
+        assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let rt = last.runtime.clone();
     let (status, body) = tokio::task::spawn_blocking(move || write(rt, 1_704_067_260_000))
         .await
         .unwrap();
-    assert!(!matches!(status, 200..=299), "{status} {body}");
+    assert!(!matches!(status, 200..=299));
     let store = last.runtime.db().store();
     assert_eq!(store.get_collection("telemetry").unwrap().count(), 1);
     last.kill();
@@ -410,7 +409,7 @@ async fn remote_write_forwards_whole_batch_across_ranges_without_truncation() {
         .iter()
         .all(|n| n.coordinator.catalog_snapshot().range_count() == 3)
     {
-        assert!(Instant::now() < deadline, "missing metrics ranges");
+        assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     for (index, node) in nodes.iter().enumerate() {
@@ -431,15 +430,15 @@ async fn remote_write_forwards_whole_batch_across_ranges_without_truncation() {
             let headers = [("X-RedDB-Tenant", "south"), ("X-RedDB-Namespace", "prod")];
             let (status, body) =
                 post_remote_write_with_headers(rt.clone(), "telemetry", &request, &headers);
-            assert_eq!(status, 204, "ingress {index}: {body}");
+            assert_eq!(status, 204);
             let mut invalid = request;
             invalid.timeseries[0].samples = vec![sample(2.0, 1_704_067_300_000), sample(1.0, -1)];
             let (status, body) =
                 post_remote_write_with_headers(rt.clone(), "telemetry", &invalid, &headers);
-            assert_eq!(status, 400, "ingress {index}: {body}");
-            assert!(body.contains("timestamp must be non-negative"), "{body}");
+            assert_eq!(status, 400);
+            assert!(body.contains("timestamp must be non-negative"));
             let (status, body) = prometheus::post_remote_write(rt, "telemetry", &invalid);
-            assert_eq!(status, 400, "{body}");
+            assert_eq!(status, 400);
         })
         .await
         .unwrap();
@@ -449,12 +448,7 @@ async fn remote_write_forwards_whole_batch_across_ranges_without_truncation() {
         let store = node.runtime.db().store();
         let metrics = store.get_collection("telemetry").unwrap();
         while metrics.count() != 4099 {
-            assert!(
-                Instant::now() < deadline,
-                "{} has {} samples",
-                node.node_id,
-                metrics.count()
-            );
+            assert!(Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     }
@@ -482,7 +476,7 @@ async fn a_cluster_read_returns_more_than_four_mebibytes_per_server() {
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while nodes[0].coordinator.catalog_snapshot().range_count() != 6 {
-        assert!(Instant::now() < deadline, "missing ranges");
+        assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let blobs = keys_owned_by(&nodes[0].coordinator, "blobs", &nodes[1].node_id, 0, 49);
@@ -507,7 +501,7 @@ async fn a_cluster_read_returns_more_than_four_mebibytes_per_server() {
                     .iter()
                     .filter_map(|row| val_as_i64(row.get("id")))
                     .collect();
-                assert_eq!(ids.len(), records.len(), "{sql}");
+                assert_eq!(ids.len(), records.len());
                 ids
             };
             assert_eq!(ids("SELECT * FROM pages"), (0..1500).collect());
@@ -524,8 +518,8 @@ async fn a_cluster_read_returns_more_than_four_mebibytes_per_server() {
             .expect_err("larger than one message")
             .to_string();
         let waited = started.elapsed();
-        assert!(refusal.contains("too large for one message"), "{refusal}");
-        assert!(waited < Duration::from_secs(10), "{waited:?}");
+        assert!(refusal.contains("too large for one message"));
+        assert!(waited < Duration::from_secs(10));
         assert_eq!(read_count_star(first, "blobs"), 49);
         let answer = exec_sql(first, "SELECT id FROM blobs").unwrap();
         assert_eq!(answer.result.records.len(), 49);
@@ -539,12 +533,12 @@ async fn a_cluster_read_returns_more_than_four_mebibytes_per_server() {
         ] {
             let sql = format!("SELECT * FROM blobs {rest}");
             let answer = exec_sql(first, &sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
-            assert_eq!(answer.result.records.len(), rows, "{sql}");
+            assert_eq!(answer.result.records.len(), rows);
         }
         let refusal = exec_sql(first, "SELECT * FROM blobs LIMIT 1 OFFSET 48")
             .expect_err("the offset still needs all 49 rows")
             .to_string();
-        assert!(refusal.contains("too large for one message"), "{refusal}");
+        assert!(refusal.contains("too large for one message"));
     })
     .await
     .unwrap();
@@ -572,7 +566,7 @@ async fn split_inserts_write_to_a_declared_keyword_column() {
         n.coordinator.catalog_snapshot().range_count() == 3
             && n.runtime.db().collection_contract("logs").is_some()
     }) {
-        assert!(Instant::now() < deadline, "missing ranges or definition");
+        assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let mut keys = keys_owned_by(&nodes[0].coordinator, "logs", &nodes[1].node_id, 1, 2);
@@ -607,7 +601,7 @@ async fn split_inserts_write_to_a_declared_keyword_column() {
         let store = node.runtime.db().store();
         let logs = store.get_collection("logs").unwrap();
         while logs.count() != keys.len() {
-            assert!(Instant::now() < deadline, "{} misses rows", node.node_id);
+            assert!(Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
         let rt = node.runtime.clone();
@@ -637,17 +631,14 @@ fn val_as_i64(val: Option<&Value>) -> Option<i64> {
 }
 
 fn read_count_star(runtime: &RedDBRuntime, table: &str) -> i64 {
-    let res = exec_sql(runtime, &format!("SELECT COUNT(*) FROM {table}")).expect("count query");
-    let first = res.result.records.first().expect("count row");
+    let res = exec_sql(runtime, &format!("SELECT COUNT(*) FROM {table}")).expect("");
+    let first = res.result.records.first().expect("");
     for (_k, v) in first.iter_fields() {
         if let Some(n) = val_as_i64(Some(v)) {
             return n;
         }
     }
-    panic!(
-        "no integer count column in result: {:?}",
-        res.result.records
-    );
+    panic!("{:?}", res.result.records);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
@@ -684,7 +675,7 @@ async fn former_owner_resumes_mirroring_after_each_range_transfer() {
                 .route_shard_key(&coll, b"1")
                 .is_some_and(|r| r.owner().as_str() == format!("CN={}", target.node_id))
         }) {
-            assert!(Instant::now() < deadline, "ownership did not converge");
+            assert!(Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         execute(
@@ -696,11 +687,7 @@ async fn former_owner_resumes_mirroring_after_each_range_transfer() {
         let deadline = Instant::now() + Duration::from_secs(3);
         for n in &nodes {
             while n.coordinator.local_range_applied_lsn("handoff", 1) < round as u64 + 1 {
-                assert!(
-                    Instant::now() < deadline,
-                    "{} stalled in round {round}",
-                    n.node_id
-                );
+                assert!(Instant::now() < deadline);
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
@@ -713,22 +700,20 @@ async fn former_owner_resumes_mirroring_after_each_range_transfer() {
 async fn b98_connect_bearer(addr: std::net::SocketAddr, token: &str) -> tokio::net::TcpStream {
     use tokio::io::AsyncWriteExt;
 
-    let mut stream = tokio::net::TcpStream::connect(addr)
-        .await
-        .expect("connect authenticated RedWire");
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("");
     stream
         .write_all(&[reddb_wire::redwire::REDWIRE_MAGIC, 1])
         .await
-        .expect("write RedWire preface");
-    let hello = reddb_wire::redwire::build_client_hello_frame(1, ["bearer"], 0, Some("b98"))
-        .expect("build bearer hello");
+        .expect("");
+    let hello =
+        reddb_wire::redwire::build_client_hello_frame(1, ["bearer"], 0, Some("b98")).expect("");
     reddb_wire::redwire::write_frame_async(&mut stream, &hello)
         .await
-        .expect("write bearer hello");
+        .expect("");
     assert_eq!(
         reddb_wire::redwire::read_frame_async(&mut stream)
             .await
-            .expect("read hello ack")
+            .expect("")
             .kind,
         reddb_wire::redwire::MessageKind::HelloAck
     );
@@ -736,14 +721,14 @@ async fn b98_connect_bearer(addr: std::net::SocketAddr, token: &str) -> tokio::n
         2,
         reddb_wire::redwire::build_auth_response_bearer_payload(token),
     )
-    .expect("build bearer proof");
+    .expect("");
     reddb_wire::redwire::write_frame_async(&mut stream, &auth)
         .await
-        .expect("write bearer proof");
+        .expect("");
     assert_eq!(
         reddb_wire::redwire::read_frame_async(&mut stream)
             .await
-            .expect("read auth result")
+            .expect("")
             .kind,
         reddb_wire::redwire::MessageKind::AuthOk
     );
@@ -758,16 +743,15 @@ async fn b98_send_bulk(
     columns: &[&str],
     rows: &[Vec<reddb_wire::legacy::WireValue>],
 ) -> reddb_wire::redwire::Frame {
-    let payload = reddb_wire::redwire::encode_bulk_binary_payload(collection, columns, rows)
-        .expect("encode binary batch");
-    let frame = reddb_wire::redwire::build_request_frame(correlation_id, kind, payload)
-        .expect("build binary batch frame");
+    let payload =
+        reddb_wire::redwire::encode_bulk_binary_payload(collection, columns, rows).expect("");
+    let frame = reddb_wire::redwire::build_request_frame(correlation_id, kind, payload).expect("");
     reddb_wire::redwire::write_frame_async(stream, &frame)
         .await
-        .expect("send binary batch");
+        .expect("");
     reddb_wire::redwire::read_frame_async(stream)
         .await
-        .expect("read binary batch response")
+        .expect("")
 }
 
 async fn b103_send_sql(
@@ -780,13 +764,13 @@ async fn b103_send_sql(
         reddb_wire::redwire::MessageKind::Query,
         sql.as_bytes().to_vec(),
     )
-    .expect("build SQL frame");
+    .expect("");
     reddb_wire::redwire::write_frame_async(stream, &frame)
         .await
-        .expect("send SQL frame");
+        .expect("");
     reddb_wire::redwire::read_frame_async(stream)
         .await
-        .expect("read SQL response")
+        .expect("")
 }
 
 async fn b103_select_ids(
@@ -794,32 +778,27 @@ async fn b103_select_ids(
     correlation_id: u64,
     sql: &str,
 ) -> Vec<i64> {
-    let payload =
-        reddb_wire::query_with_params::encode_query_with_params(sql, &[]).expect("encode SELECT");
-    let frame = reddb_wire::redwire::build_query_with_params_frame(correlation_id, payload)
-        .expect("build SELECT frame");
+    let payload = reddb_wire::query_with_params::encode_query_with_params(sql, &[]).expect("");
+    let frame =
+        reddb_wire::redwire::build_query_with_params_frame(correlation_id, payload).expect("");
     reddb_wire::redwire::write_frame_async(stream, &frame)
         .await
-        .expect("send SELECT frame");
+        .expect("");
     let reply = reddb_wire::redwire::read_frame_async(stream)
         .await
-        .expect("read SELECT response");
+        .expect("");
     let text = String::from_utf8_lossy(&reply.payload);
-    assert_eq!(
-        reply.kind,
-        reddb_wire::redwire::MessageKind::Result,
-        "{sql}: {text}"
-    );
-    let answer: serde_json::Value = serde_json::from_str(&text).expect("SELECT answer");
+    assert_eq!(reply.kind, reddb_wire::redwire::MessageKind::Result);
+    let answer: serde_json::Value = serde_json::from_str(&text).expect("");
     let mut ids: Vec<i64> = answer["result"]["records"]
         .as_array()
-        .unwrap_or_else(|| panic!("no rows field, {sql}: {text}"))
+        .unwrap_or_else(|| panic!("{sql} {text}"))
         .iter()
         .map(|record| {
             let id = &record["values"]["id"];
             id.as_i64()
                 .or_else(|| id.as_f64().map(|id| id as i64))
-                .unwrap_or_else(|| panic!("row without id, {sql}: {text}"))
+                .unwrap_or_else(|| panic!("{sql} {text}"))
         })
         .collect();
     ids.sort_unstable();
@@ -830,7 +809,7 @@ async fn b103_select_ids(
 async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies() {
     use reddb_wire::redwire::MessageKind;
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let nodes = boot_three_node_cluster_with_lease_and_auth(
         dir.path(),
         CommitPolicy::Quorum,
@@ -846,27 +825,27 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
             &rt,
             "CREATE TABLE b103_events (id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH (id)",
         )
-        .expect("create ordinary collection");
+        .expect("");
         exec_sql(
             &rt,
             "CREATE TABLE b103_tenant_events (id BIGINT PRIMARY KEY, tenant_id TEXT, v BIGINT) PARTITION BY HASH (id) TENANT BY (tenant_id)",
         )
-        .expect("create tenant collection");
+        .expect("");
         exec_sql(
             &rt,
             "CREATE TABLE b103_rls_events (id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH (id)",
         )
-        .expect("create RLS collection");
+        .expect("");
         exec_sql(
             &rt,
             "CREATE POLICY b103_small_only ON b103_rls_events FOR INSERT USING (v < 10)",
         )
-        .expect("create insert RLS policy");
+        .expect("");
         exec_sql(&rt, "ALTER TABLE b103_rls_events ENABLE ROW LEVEL SECURITY")
-            .expect("enable insert RLS");
+            .expect("");
     })
     .await
-    .expect("join DDL");
+    .expect("");
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline
@@ -907,37 +886,37 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
     for node in &nodes {
         node.runtime
             .auth_store()
-            .expect("runtime auth store")
+            .expect("")
             .create_user_in_tenant(
                 Some("globex"),
                 "b103_other_tenant",
                 "b98-test-password",
                 reddb_server::auth::Role::Read,
             )
-            .expect("create other tenant's user");
+            .expect("");
     }
-    let auth = nodes[0].runtime.auth_store().expect("runtime auth store");
+    let auth = nodes[0].runtime.auth_store().expect("");
     let reader_token = auth
         .authenticate("b98_reader", "b98-test-password")
-        .expect("read login")
+        .expect("")
         .token;
     let writer_token = auth
         .authenticate("b98_writer", "b98-test-password")
-        .expect("write login")
+        .expect("")
         .token;
     let tenant_token = auth
         .authenticate_in_tenant(Some("acme"), "b98_tenant_writer", "b98-test-password")
-        .expect("tenant login")
+        .expect("")
         .token;
     let other_token = auth
         .authenticate_in_tenant(Some("globex"), "b103_other_tenant", "b98-test-password")
-        .expect("other tenant login")
+        .expect("")
         .token;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind RedWire");
-    let addr = listener.local_addr().expect("RedWire address");
+        .expect("");
+    let addr = listener.local_addr().expect("");
     let rw_runtime = Arc::new(nodes[0].runtime.clone());
     let rw_task = tokio::spawn(async move {
         let _ = reddb_server::wire::redwire::start_redwire_listener_on(listener, rw_runtime).await;
@@ -955,12 +934,7 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
     ] {
         let sql = format!("INSERT INTO b103_events (id, v) VALUES ({key}, 7)");
         let reply = b103_send_sql(&mut writer, cid, &sql).await;
-        assert_eq!(
-            reply.kind,
-            MessageKind::Result,
-            "Write role could not insert key={key}: {}",
-            String::from_utf8_lossy(&reply.payload)
-        );
+        assert_eq!(reply.kind, MessageKind::Result);
     }
 
     let mut cid = 20;
@@ -971,12 +945,7 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
             format!("DELETE FROM b103_events WHERE id={key}"),
         ] {
             let reply = b103_send_sql(&mut reader, cid, &sql).await;
-            assert_eq!(
-                reply.kind,
-                MessageKind::Error,
-                "Read role executed {sql}: {}",
-                String::from_utf8_lossy(&reply.payload)
-            );
+            assert_eq!(reply.kind, MessageKind::Error);
             cid += 1;
         }
     }
@@ -985,7 +954,7 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
         assert_eq!(read_count_star(&rt, "b103_events"), 4);
     })
     .await
-    .expect("join denied-write verification");
+    .expect("");
 
     let tenant_allowed = b103_send_sql(
         &mut tenant_writer,
@@ -997,7 +966,7 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
     .await;
     assert_eq!(tenant_allowed.kind, MessageKind::Result);
     let [foreign, own, refused] = tenant_remote[..] else {
-        panic!("three remote tenant keys expected");
+        panic!();
     };
     let owner = nodes[1].runtime.clone();
     tokio::task::spawn_blocking(move || {
@@ -1007,10 +976,10 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
                 "INSERT INTO b103_tenant_events (id, tenant_id, v) VALUES ({foreign}, 'globex', 7)"
             ),
         )
-        .expect("store another tenant's row on its owner");
+        .expect("");
     })
     .await
-    .expect("join other tenant's row");
+    .expect("");
 
     let reply = b103_send_sql(
         &mut tenant_writer,
@@ -1023,8 +992,7 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
     assert_eq!(reply.kind, MessageKind::Error);
     let text = String::from_utf8_lossy(&reply.payload).into_owned();
     assert!(
-        text.contains("INSERT tenant discriminator 'tenant_id' must match active tenant 'acme'"),
-        "unexpected tenant denial: {text}"
+        text.contains("INSERT tenant discriminator 'tenant_id' must match active tenant 'acme'")
     );
 
     let reply = b103_send_sql(
@@ -1033,12 +1001,7 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
         &format!("INSERT INTO b103_tenant_events (id, tenant_id, v) VALUES ({own}, 'acme', 7)"),
     )
     .await;
-    assert_eq!(
-        reply.kind,
-        MessageKind::Result,
-        "own row on another node: {}",
-        String::from_utf8_lossy(&reply.payload)
-    );
+    assert_eq!(reply.kind, MessageKind::Result);
     for (cid, filter, expected) in [
         (33, format!("WHERE id = {own}"), vec![own]),
         (34, format!("WHERE id = {foreign}"), vec![]),
@@ -1049,8 +1012,7 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
         let sql = format!("SELECT id FROM b103_tenant_events {filter}");
         assert_eq!(
             b103_select_ids(&mut tenant_writer, cid, &sql).await,
-            expected,
-            "{sql}"
+            expected
         );
     }
     for (cid, sql) in [
@@ -1068,8 +1030,7 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
     let sql = format!("SELECT id FROM b103_tenant_events WHERE id = {foreign} AND v = 7");
     assert_eq!(
         b103_select_ids(&mut other_tenant, 45, &sql).await,
-        [foreign],
-        "another tenant's row was changed or deleted"
+        [foreign]
     );
     let stored = |node: &LiveClusterNode, table: &str, key: i64| {
         let mut found = Vec::new();
@@ -1077,7 +1038,7 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
             .db()
             .store()
             .get_collection(table)
-            .expect("collection on every node")
+            .expect("")
             .scan_for_each(None, |entity| {
                 if let Some(row) = entity.data.as_row() {
                     if val_as_i64(row.get_field("id")) == Some(key) {
@@ -1088,22 +1049,14 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
             });
         found
     };
-    assert_eq!(
-        stored(&nodes[1], "b103_tenant_events", foreign),
-        [Some(7)],
-        "another tenant's row changed"
-    );
+    assert_eq!(stored(&nodes[1], "b103_tenant_events", foreign), [Some(7)]);
     assert_eq!(stored(&nodes[1], "b103_tenant_events", own), [Some(7)]);
     for node in &nodes {
-        assert!(
-            stored(node, "b103_tenant_events", refused).is_empty(),
-            "{} stored a refused row",
-            node.node_id
-        );
+        assert!(stored(node, "b103_tenant_events", refused).is_empty());
     }
 
     let [rls_refused, rls_other] = rls_remote[..] else {
-        panic!("two remote policy keys expected");
+        panic!();
     };
     for (cid, key, v, allowed) in [
         (40, rls_local, 7, true),
@@ -1114,21 +1067,14 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
         let reply = b103_send_sql(&mut writer, cid, &sql).await;
         let text = String::from_utf8_lossy(&reply.payload).into_owned();
         if allowed {
-            assert_eq!(reply.kind, MessageKind::Result, "{sql}: {text}");
+            assert_eq!(reply.kind, MessageKind::Result);
         } else {
-            assert_eq!(reply.kind, MessageKind::Error, "{sql}: {text}");
-            assert!(
-                text.contains("row-level security"),
-                "unexpected RLS denial: {text}"
-            );
+            assert_eq!(reply.kind, MessageKind::Error);
+            assert!(text.contains("row-level security"));
         }
     }
     for node in &nodes {
-        assert!(
-            stored(node, "b103_rls_events", rls_refused).is_empty(),
-            "{} stored a row its policy refuses",
-            node.node_id
-        );
+        assert!(stored(node, "b103_rls_events", rls_refused).is_empty());
     }
     assert_eq!(stored(&nodes[1], "b103_rls_events", rls_other), [Some(7)]);
     for (cid, filter) in [
@@ -1137,10 +1083,7 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
         (46, String::new()),
     ] {
         let sql = format!("SELECT id FROM b103_rls_events {filter}");
-        assert!(
-            b103_select_ids(&mut writer, cid, &sql).await.is_empty(),
-            "{sql}"
-        );
+        assert!(b103_select_ids(&mut writer, cid, &sql).await.is_empty());
     }
 
     rw_task.abort();
@@ -1151,7 +1094,7 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn b103_no_auth_cluster_remote_sql_still_works() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
     let rt = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
@@ -1159,10 +1102,10 @@ async fn b103_no_auth_cluster_remote_sql_still_works() {
             &rt,
             "CREATE TABLE b103_open_events (id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH (id)",
         )
-        .expect("create unauthenticated collection");
+        .expect("");
     })
     .await
-    .expect("join DDL");
+    .expect("");
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline
         && nodes
@@ -1181,11 +1124,11 @@ async fn b103_no_auth_cluster_remote_sql_still_works() {
             &rt,
             &format!("INSERT INTO b103_open_events (id, v) VALUES ({key}, 7)"),
         )
-        .expect("unauthenticated remote insert");
+        .expect("");
         assert_eq!(read_count_star(&rt, "b103_open_events"), 1);
     })
     .await
-    .expect("join unauthenticated query");
+    .expect("");
     for node in nodes {
         node.kill();
     }
@@ -1196,7 +1139,7 @@ async fn b98_authenticated_cluster_binary_bulk_preserves_role_tenant_and_rls() {
     use reddb_wire::legacy::WireValue;
     use reddb_wire::redwire::MessageKind;
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let nodes = boot_three_node_cluster_with_lease_and_auth(
         dir.path(),
         CommitPolicy::Quorum,
@@ -1212,27 +1155,27 @@ async fn b98_authenticated_cluster_binary_bulk_preserves_role_tenant_and_rls() {
             &rt,
             "CREATE TABLE b98_events (id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH (id)",
         )
-        .expect("create ordinary collection");
+        .expect("");
         exec_sql(
             &rt,
             "CREATE TABLE b98_tenant_events (id BIGINT PRIMARY KEY, tenant_id TEXT, v BIGINT) PARTITION BY HASH (id) TENANT BY (tenant_id)",
         )
-        .expect("create tenant collection");
+        .expect("");
         exec_sql(
             &rt,
             "CREATE TABLE b98_rls_events (id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH (id)",
         )
-        .expect("create RLS collection");
+        .expect("");
         exec_sql(
             &rt,
             "CREATE POLICY b98_small_only ON b98_rls_events FOR INSERT USING (v < 10)",
         )
-        .expect("create insert RLS policy");
+        .expect("");
         exec_sql(&rt, "ALTER TABLE b98_rls_events ENABLE ROW LEVEL SECURITY")
-            .expect("enable insert RLS");
+            .expect("");
     })
     .await
-    .expect("join DDL");
+    .expect("");
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline
@@ -1242,12 +1185,9 @@ async fn b98_authenticated_cluster_binary_bulk_preserves_role_tenant_and_rls() {
     {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(
-        nodes
-            .iter()
-            .all(|node| node.coordinator.catalog_snapshot().range_count() == 18),
-        "all three collections must be placed before the auth differential"
-    );
+    assert!(nodes
+        .iter()
+        .all(|node| node.coordinator.catalog_snapshot().range_count() == 18));
 
     let ordinary_local = keys_owned_by(&nodes[0].coordinator, "b98_events", "node-1", 1, 3);
     let ordinary_remote = keys_owned_by(&nodes[0].coordinator, "b98_events", "node-2", 1000, 4);
@@ -1268,24 +1208,24 @@ async fn b98_authenticated_cluster_binary_bulk_preserves_role_tenant_and_rls() {
     let rls_local = keys_owned_by(&nodes[0].coordinator, "b98_rls_events", "node-1", 4000, 1)[0];
     let rls_remote = keys_owned_by(&nodes[0].coordinator, "b98_rls_events", "node-2", 5000, 1)[0];
 
-    let auth = nodes[0].runtime.auth_store().expect("runtime auth store");
+    let auth = nodes[0].runtime.auth_store().expect("");
     let reader_token = auth
         .authenticate("b98_reader", "b98-test-password")
-        .expect("read login")
+        .expect("")
         .token;
     let writer_token = auth
         .authenticate("b98_writer", "b98-test-password")
-        .expect("write login")
+        .expect("")
         .token;
     let tenant_token = auth
         .authenticate_in_tenant(Some("acme"), "b98_tenant_writer", "b98-test-password")
-        .expect("tenant write login")
+        .expect("")
         .token;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind RedWire");
-    let addr = listener.local_addr().expect("RedWire address");
+        .expect("");
+    let addr = listener.local_addr().expect("");
     let rw_runtime = Arc::new(nodes[0].runtime.clone());
     let rw_task = tokio::spawn(async move {
         let _ = reddb_server::wire::redwire::start_redwire_listener_on(listener, rw_runtime).await;
@@ -1308,11 +1248,7 @@ async fn b98_authenticated_cluster_binary_bulk_preserves_role_tenant_and_rls() {
             &[vec![WireValue::I64(key), WireValue::I64(7)]],
         )
         .await;
-        assert_eq!(
-            reply.kind,
-            MessageKind::Error,
-            "Read role inserted key={key}"
-        );
+        assert_eq!(reply.kind, MessageKind::Error);
     }
     let mixed_read = b98_send_bulk(
         &mut reader,
@@ -1326,21 +1262,13 @@ async fn b98_authenticated_cluster_binary_bulk_preserves_role_tenant_and_rls() {
         ],
     )
     .await;
-    assert_eq!(
-        mixed_read.kind,
-        MessageKind::Error,
-        "Read role inserted a mixed-owner batch"
-    );
+    assert_eq!(mixed_read.kind, MessageKind::Error);
     let rt = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
-        assert_eq!(
-            read_count_star(&rt, "b98_events"),
-            0,
-            "Read role left rows behind"
-        );
+        assert_eq!(read_count_star(&rt, "b98_events"), 0);
     })
     .await
-    .expect("join denied-write verification");
+    .expect("");
 
     for (cid, kind, keys) in [
         (20, MessageKind::BulkInsertBinary, vec![ordinary_local[1]]),
@@ -1361,12 +1289,7 @@ async fn b98_authenticated_cluster_binary_bulk_preserves_role_tenant_and_rls() {
             .map(|key| vec![WireValue::I64(*key), WireValue::I64(7)])
             .collect();
         let reply = b98_send_bulk(&mut writer, cid, kind, "b98_events", &["id", "v"], &rows).await;
-        assert_eq!(
-            reply.kind,
-            MessageKind::BulkOk,
-            "Write role could not insert {keys:?}: {}",
-            String::from_utf8_lossy(&reply.payload)
-        );
+        assert_eq!(reply.kind, MessageKind::BulkOk);
     }
 
     let tenant_allowed = b98_send_bulk(
@@ -1396,11 +1319,7 @@ async fn b98_authenticated_cluster_binary_bulk_preserves_role_tenant_and_rls() {
         ]],
     )
     .await;
-    assert_eq!(
-        tenant_denied.kind,
-        MessageKind::Error,
-        "remote tenant mismatch was accepted"
-    );
+    assert_eq!(tenant_denied.kind, MessageKind::Error);
 
     let rls_allowed = b98_send_bulk(
         &mut writer,
@@ -1421,11 +1340,7 @@ async fn b98_authenticated_cluster_binary_bulk_preserves_role_tenant_and_rls() {
         &[vec![WireValue::I64(rls_remote), WireValue::I64(99)]],
     )
     .await;
-    assert_eq!(
-        rls_denied.kind,
-        MessageKind::Error,
-        "remote RLS rejection was bypassed"
-    );
+    assert_eq!(rls_denied.kind, MessageKind::Error);
 
     rw_task.abort();
     for node in nodes {
@@ -1435,7 +1350,7 @@ async fn b98_authenticated_cluster_binary_bulk_preserves_role_tenant_and_rls() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
@@ -1443,10 +1358,10 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
             &rt0,
             "CREATE TABLE orders (id BIGINT PRIMARY KEY, tenant TEXT, amount BIGINT) PARTITION BY HASH (id)",
         )
-        .expect("create orders");
+        .expect("");
     })
     .await
-    .expect("join create");
+    .expect("");
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if nodes
@@ -1458,28 +1373,23 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     for n in &nodes {
-        assert_eq!(
-            n.coordinator.catalog_snapshot().range_count(),
-            6,
-            "{} must materialize all 6 hash-slot ranges",
-            n.node_id
-        );
+        assert_eq!(n.coordinator.catalog_snapshot().range_count(), 6);
     }
     let (status, _hdrs, topo_body) =
         http_request(nodes[1].http_port, "GET", "/cluster/topology", None);
-    assert_eq!(status, 200, "GET /cluster/topology failed: {topo_body}");
-    let topo_json: serde_json::Value = serde_json::from_str(&topo_body).expect("topology json");
+    assert_eq!(status, 200);
+    let topo_json: serde_json::Value = serde_json::from_str(&topo_body).expect("");
     assert_eq!(topo_json["ranges"].as_array().unwrap().len(), 6);
     assert_eq!(topo_json["peers"].as_array().unwrap().len(), 3);
     let mut sup_client = RedDbSupervisorClient::connect(nodes[2].grpc_addr.clone())
         .await
-        .expect("connect supervisor");
+        .expect("");
     let topo_rpc = sup_client
         .get_cluster_topology(ClusterTopologyRequest {
             collection: "orders".into(),
         })
         .await
-        .expect("get_cluster_topology")
+        .expect("")
         .into_inner();
     assert_eq!(topo_rpc.ranges.len(), 6);
     let keys_n1 = keys_owned_by(&nodes[0].coordinator, "orders", "node-1", 1, 40);
@@ -1499,12 +1409,12 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
                     "INSERT INTO orders (id, tenant, amount) VALUES ({k}, '{tag}', {})",
                     k * 10
                 );
-                exec_sql(&rt, &sql).expect("local range quorum insert");
+                exec_sql(&rt, &sql).expect("");
             }
         }));
     }
     for w in writers {
-        w.await.expect("writer join");
+        w.await.expect("");
     }
     let extra_n2_key = keys_owned_by(&nodes[0].coordinator, "orders", "node-2", 50_000, 1)[0];
     let rt0 = nodes[0].runtime.clone();
@@ -1516,13 +1426,13 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
                 "INSERT INTO orders (id, tenant, amount) VALUES ({extra_n2_key}, 'forwarded', 999)"
             ),
         )
-        .expect("forwarded write via node-1 to node-2");
+        .expect("");
 
         let read_n2 = exec_sql(
             &rt0,
             &format!("SELECT id, tenant, amount FROM orders WHERE id = {extra_n2_key}"),
         )
-        .expect("forwarded point read of node-2 key via node-1");
+        .expect("");
         assert_eq!(read_n2.result.records.len(), 1);
         assert_eq!(
             val_as_i64(read_n2.result.records[0].get("amount")),
@@ -1533,7 +1443,7 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
             &rt0,
             &format!("SELECT id, tenant, amount FROM orders WHERE id = {sample_n3_key}"),
         )
-        .expect("forwarded point read of node-3 key via node-1");
+        .expect("");
         assert_eq!(read_n3.result.records.len(), 1);
         assert_eq!(
             val_as_i64(read_n3.result.records[0].get("amount")),
@@ -1541,22 +1451,16 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
         );
     })
     .await
-    .expect("join forwarding");
+    .expect("");
 
-    assert!(
-        nodes[0].coordinator.forward_metrics().succeeded() >= 3,
-        "node-1 must have recorded >= 3 successful forwards"
-    );
+    assert!(nodes[0].coordinator.forward_metrics().succeeded() >= 3);
     for node in &nodes {
         let rt = node.runtime.clone();
         let node_id = node.node_id.clone();
         let count = tokio::task::spawn_blocking(move || read_count_star(&rt, "orders"))
             .await
-            .expect("join count");
-        assert_eq!(
-            count, 121,
-            "scatter-gather COUNT(*) on {node_id} must equal exact 121 with zero hot-mirror duplication"
-        );
+            .expect("");
+        assert_eq!(count, 121, "{node_id}");
     }
     nodes[0]
         .coordinator
@@ -1570,18 +1474,15 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
         "/query",
         Some(&format!(r#"{{"query":"{redirect_sql}"}}"#)),
     );
-    assert_eq!(status, 421, "expected HTTP 421 MOVED, got {status}: {body}");
-    assert!(
-        headers.to_ascii_lowercase().contains("x-reddb-moved:"),
-        "expected X-RedDB-Moved header in response: {headers}"
-    );
-    let moved_env: serde_json::Value = serde_json::from_str(&body).expect("moved json");
+    assert_eq!(status, 421);
+    assert!(headers.to_ascii_lowercase().contains("x-reddb-moved:"));
+    let moved_env: serde_json::Value = serde_json::from_str(&body).expect("");
     assert_eq!(moved_env["code"], "MOVED");
     assert_eq!(moved_env["moved"]["owner_addr"], expected_owner_addr);
-    let expected_slot = moved_env["moved"]["slot"].as_u64().expect("slot") as u16;
+    let expected_slot = moved_env["moved"]["slot"].as_u64().expect("") as u16;
     let mut grpc_client = RedDbClient::connect(nodes[0].grpc_addr.clone())
         .await
-        .expect("connect grpc RedDb");
+        .expect("");
     let grpc_err = grpc_client
         .query(GrpcQueryRequest {
             query: redirect_sql.clone(),
@@ -1591,19 +1492,14 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
         })
         .await
         .expect_err("gRPC query in redirect_only mode must return MOVED status");
-    assert_eq!(
-        grpc_err.code(),
-        tonic::Code::FailedPrecondition,
-        "expected gRPC FailedPrecondition for MOVED, got {grpc_err:?}"
-    );
+    assert_eq!(grpc_err.code(), tonic::Code::FailedPrecondition);
     let grpc_moved_hdr = grpc_err
         .metadata()
         .get("x-reddb-moved")
-        .expect("gRPC MOVED status must carry x-reddb-moved metadata")
+        .expect("")
         .to_str()
-        .expect("ascii metadata");
-    let grpc_moved_json: serde_json::Value =
-        serde_json::from_str(grpc_moved_hdr).expect("parse x-reddb-moved metadata json");
+        .expect("");
+    let grpc_moved_json: serde_json::Value = serde_json::from_str(grpc_moved_hdr).expect("");
     assert_eq!(grpc_moved_json["owner_addr"], expected_owner_addr);
     assert_eq!(
         grpc_moved_json["slot"].as_u64(),
@@ -1611,8 +1507,8 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
     );
     let rw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind redwire listener");
-    let rw_addr = rw_listener.local_addr().expect("redwire local addr");
+        .expect("");
+    let rw_addr = rw_listener.local_addr().expect("");
     let rw_runtime = Arc::new(nodes[0].runtime.clone());
     let rw_task = tokio::spawn(async move {
         let _ =
@@ -1620,13 +1516,11 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
     });
     {
         use tokio::io::AsyncWriteExt;
-        let mut rw_stream = tokio::net::TcpStream::connect(rw_addr)
-            .await
-            .expect("connect redwire");
+        let mut rw_stream = tokio::net::TcpStream::connect(rw_addr).await.expect("");
         rw_stream
             .write_all(&[reddb_wire::redwire::REDWIRE_MAGIC, 1])
             .await
-            .expect("write redwire magic + minor version");
+            .expect("");
         let hello = reddb_wire::redwire::handshake::Hello {
             versions: vec![1],
             auth_methods: vec!["anonymous".into()],
@@ -1639,26 +1533,26 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
             reddb_wire::redwire::MessageKind::Hello,
             hello.to_payload(),
         )
-        .expect("build hello");
+        .expect("");
         reddb_wire::redwire::write_frame_async(&mut rw_stream, &hello_frame)
             .await
-            .expect("send hello");
+            .expect("");
         let hello_ack = reddb_wire::redwire::read_frame_async(&mut rw_stream)
             .await
-            .expect("read hello_ack");
+            .expect("");
         assert_eq!(hello_ack.kind, reddb_wire::redwire::MessageKind::HelloAck);
         let auth_resp = reddb_wire::redwire::build_request_frame(
             2,
             reddb_wire::redwire::MessageKind::AuthResponse,
             b"{}".to_vec(),
         )
-        .expect("build auth resp");
+        .expect("");
         reddb_wire::redwire::write_frame_async(&mut rw_stream, &auth_resp)
             .await
-            .expect("send auth resp");
+            .expect("");
         let auth_ok = reddb_wire::redwire::read_frame_async(&mut rw_stream)
             .await
-            .expect("read auth_ok");
+            .expect("");
         assert_eq!(auth_ok.kind, reddb_wire::redwire::MessageKind::AuthOk);
 
         let query_frame = reddb_wire::redwire::build_request_frame(
@@ -1666,22 +1560,19 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
             reddb_wire::redwire::MessageKind::Query,
             redirect_sql.as_bytes().to_vec(),
         )
-        .expect("build query");
+        .expect("");
         reddb_wire::redwire::write_frame_async(&mut rw_stream, &query_frame)
             .await
-            .expect("send query");
+            .expect("");
         let moved_frame = reddb_wire::redwire::read_frame_async(&mut rw_stream)
             .await
-            .expect("read moved redirect frame");
+            .expect("");
         assert_eq!(
             moved_frame.kind,
-            reddb_wire::redwire::MessageKind::MovedRedirect,
-            "RedWire must emit MessageKind::MovedRedirect (0x31), got {:?}",
-            moved_frame.kind
+            reddb_wire::redwire::MessageKind::MovedRedirect
         );
         assert_eq!(moved_frame.correlation_id, 42);
-        let decoded = reddb_wire::decode_moved_redirect(&moved_frame.payload)
-            .expect("decode MovedRedirect frame payload");
+        let decoded = reddb_wire::decode_moved_redirect(&moved_frame.payload).expect("");
         assert_eq!(decoded.slot, Some(u64::from(expected_slot)));
         assert_eq!(decoded.owner_addr, expected_owner_addr);
     }
@@ -1694,7 +1585,7 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn collection_replication_factor_is_checked_at_placement_and_survives_splits() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
     let port = nodes[0].http_port;
     let policy = |collection: &str, rf: u16| {
@@ -1709,20 +1600,20 @@ async fn collection_replication_factor_is_checked_at_placement_and_survives_spli
         })
     };
     for rf in [0, 4] {
-        let (status, _, body) = policy("events", rf).await.expect("invalid policy");
-        assert_eq!(status, 400, "{body}");
-        assert!(body.contains("replication_factor"), "{body}");
+        let (status, _, body) = policy("events", rf).await.expect("");
+        assert_eq!(status, 400);
+        assert!(body.contains("replication_factor"));
     }
-    let (status, _, body) = policy("events", 2).await.expect("set policy");
-    assert_eq!(status, 200, "{body}");
-    let saved: serde_json::Value = serde_json::from_str(&body).expect("policy JSON");
+    let (status, _, body) = policy("events", 2).await.expect("");
+    assert_eq!(status, 200);
+    let saved: serde_json::Value = serde_json::from_str(&body).expect("");
     assert_eq!(saved["policy"]["replication_factor"], 2);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !nodes.iter().all(|n| {
         let policies = n.coordinator.tiering_policies();
         policies.len() == 1 && policies[0].replication_factor == Some(2)
     }) {
-        assert!(Instant::now() < deadline, "policy failed to replicate");
+        assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let stale = serde_json::json!({
@@ -1742,9 +1633,9 @@ async fn collection_replication_factor_is_checked_at_placement_and_survives_spli
             stale.to_string().into_bytes(),
         )
         .await
-        .expect("stale placement response");
+        .expect("");
     assert!(!reply.committed);
-    assert!(reply.error.contains("replication_factor 2"), "{reply:?}");
+    assert!(reply.error.contains("replication_factor 2"));
     let rt = nodes[1].runtime.clone();
     tokio::task::spawn_blocking(move || {
         for table in ["orders", "events"] {
@@ -1752,23 +1643,19 @@ async fn collection_replication_factor_is_checked_at_placement_and_survives_spli
                 &rt,
                 &format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY) PARTITION BY HASH (id)"),
             )
-            .expect("create collection");
+            .expect("");
             for id in 1..=12 {
-                exec_sql(&rt, &format!("INSERT INTO {table} (id) VALUES ({id})"))
-                    .expect("write with quorum");
+                exec_sql(&rt, &format!("INSERT INTO {table} (id) VALUES ({id})")).expect("");
             }
         }
     })
     .await
-    .expect("join create");
+    .expect("");
     let coord = &nodes[1].coordinator;
-    let (left, right) = coord
-        .split_range_online("events", 2, None)
-        .await
-        .expect("split without adding a mirror");
+    let (left, right) = coord.split_range_online("events", 2, None).await.expect("");
     assert_eq!(left.hot_mirror_replicas, right.hot_mirror_replicas);
     for (name, rf, count) in [("orders", 3, 3), ("events", 2, 4)] {
-        let id = CollectionId::new(name).expect("collection");
+        let id = CollectionId::new(name).expect("");
         let catalog = coord.catalog_snapshot();
         assert_eq!(catalog.ranges_for(&id).count(), count);
         for range in catalog.ranges_for(&id) {
@@ -1780,7 +1667,7 @@ async fn collection_replication_factor_is_checked_at_placement_and_survives_spli
             let mut rows = 0;
             for node in &nodes {
                 let db = node.runtime.db();
-                let table = db.store().get_collection(name).expect("local collection");
+                let table = db.store().get_collection(name).expect("");
                 table.scan_for_each(None, |_| {
                     rows += 1;
                     true
@@ -1789,17 +1676,17 @@ async fn collection_replication_factor_is_checked_at_placement_and_survives_spli
             if rows == 12 * rf {
                 break;
             }
-            assert!(Instant::now() < deadline, "{name} has {rows} physical rows");
+            assert!(Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
     for (name, rf) in [("events", 3), ("orders", 2)] {
-        let (status, _, body) = policy(name, rf).await.expect("change placed RF");
-        assert_eq!(status, 400, "{body}");
-        assert!(body.contains("already placed"), "{body}");
+        let (status, _, body) = policy(name, rf).await.expect("");
+        assert_eq!(status, 400);
+        assert!(body.contains("already placed"));
     }
-    let (status, _, body) = policy("events", 2).await.expect("same RF");
-    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = policy("events", 2).await.expect("");
+    assert_eq!(status, 200);
     for node in nodes {
         node.kill();
     }
@@ -1807,14 +1694,14 @@ async fn collection_replication_factor_is_checked_at_placement_and_survives_spli
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn multiple_collections_share_owners_before_and_after_a_node_loss() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 4).await;
     let leader = &nodes[0].coordinator;
     for collection in ["orders", "events", "metrics"] {
         leader
             .ensure_collection_placed(collection, "id")
             .await
-            .expect("place four ranges per collection");
+            .expect("");
     }
     async fn wait_for_owners(nodes: &[LiveClusterNode], expected: [usize; 3]) {
         let deadline = Instant::now() + Duration::from_secs(6);
@@ -1826,7 +1713,7 @@ async fn multiple_collections_share_owners_before_and_after_a_node_loss() {
                     "CN=node-1" => counts[0] += 1,
                     "CN=node-2" => counts[1] += 1,
                     "CN=node-3" => counts[2] += 1,
-                    other => panic!("unexpected owner {other}"),
+                    other => panic!("{other}"),
                 }
             }
             let agree = nodes[1..].iter().all(|n| {
@@ -1837,10 +1724,7 @@ async fn multiple_collections_share_owners_before_and_after_a_node_loss() {
             if counts == expected && agree {
                 return;
             }
-            assert!(
-                Instant::now() < deadline,
-                "expected {expected:?}, got {counts:?}, catalogs agree = {agree}"
-            );
+            assert!(Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
@@ -1867,7 +1751,7 @@ async fn compressed_third_replica_can_take_over_and_accept_quorum_writes() {
     })
     .await
     .unwrap();
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 200);
     let rt = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -1894,10 +1778,7 @@ async fn compressed_third_replica_can_take_over_and_accept_quorum_writes() {
                         == Some(nodes[0].coordinator.local_identity())
             })
     }) {
-        assert!(
-            Instant::now() < deadline,
-            "policy or placement did not converge"
-        );
+        assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let id = keys_owned_by(&nodes[0].coordinator, "logs", "node-2", 1, 1)[0];
@@ -1912,7 +1793,7 @@ async fn compressed_third_replica_can_take_over_and_accept_quorum_writes() {
         .iter()
         .all(|n| n.coordinator.local_range_applied_lsn("logs", 2) > 0)
     {
-        assert!(Instant::now() < deadline, "replicas did not catch up");
+        assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let rt = nodes[0].runtime.clone();
@@ -1928,7 +1809,7 @@ async fn compressed_third_replica_can_take_over_and_accept_quorum_writes() {
                 .range(&coll, rid)
                 .is_some_and(|r| r.owner().as_str() == "CN=node-1" && r.epoch().value() > 1)
     }) {
-        assert!(Instant::now() < deadline, "third replica was not promoted");
+        assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let rt = nodes[0].runtime.clone();
@@ -1956,7 +1837,7 @@ async fn compressed_third_replica_can_take_over_and_accept_quorum_writes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fencing() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
 
     let rt0 = nodes[0].runtime.clone();
@@ -1965,10 +1846,10 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
             &rt0,
             "CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT) PARTITION BY HASH (id)",
         )
-        .expect("create accounts");
+        .expect("");
     })
     .await
-    .expect("join create");
+    .expect("");
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if nodes
@@ -1997,18 +1878,18 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
                         k * 100
                     ),
                 )
-                .expect("quorum insert");
+                .expect("");
             }
         })
         .await
-        .expect("join insert");
+        .expect("");
     }
     tokio::time::sleep(Duration::from_millis(80)).await;
     let n2_range_id = {
         let cat = nodes[0].coordinator.catalog_snapshot();
         let coll_id = CollectionId::new("accounts").unwrap();
         cat.route_shard_key(&coll_id, keys_n2[0].to_string().as_bytes())
-            .expect("route")
+            .expect("")
             .range_id()
             .value()
     };
@@ -2019,11 +1900,7 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
     let point_rt = nodes[0].runtime.clone();
     let point = tokio::task::spawn_blocking(move || {
         let sql = format!("SELECT id, balance FROM accounts WHERE id = {key}");
-        exec_sql(&point_rt, &sql)
-            .expect("point read during owner loss")
-            .result
-            .records
-            .len()
+        exec_sql(&point_rt, &sql).expect("").result.records.len()
     });
     let scan_rt = nodes[1].runtime.clone();
     let scan = tokio::task::spawn_blocking(move || read_count_star(&scan_rt, "accounts"));
@@ -2043,10 +1920,7 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let failover_ms = kill_started.elapsed().as_millis();
-    assert!(
-        !promoted_owner.is_empty() && new_epoch >= 2,
-        "node-2 range {n2_range_id} must auto-failover to a surviving hot-mirror at epoch>=2"
-    );
+    assert!(!promoted_owner.is_empty() && new_epoch >= 2);
     eprintln!(
         "[phase-c-e2e] node-2 range {n2_range_id} auto-failed over to {promoted_owner} at epoch={new_epoch} in {failover_ms} ms"
     );
@@ -2063,8 +1937,8 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let (found, total) = tokio::join!(point, scan);
-    assert_eq!(found.expect("point task"), 1);
-    assert_eq!(total.expect("scatter task"), 90);
+    assert_eq!(found.expect(""), 1);
+    assert_eq!(total.expect(""), 90);
     let rt0 = nodes[0].runtime.clone();
     let check_keys = keys_n2.clone();
     tokio::task::spawn_blocking(move || {
@@ -2073,40 +1947,33 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
                 &rt0,
                 &format!("SELECT id, balance FROM accounts WHERE id = {k}"),
             )
-            .expect("post-failover point read");
-            assert_eq!(
-                res.result.records.len(),
-                1,
-                "committed row id={k} from dead node-2 must survive on promoted hot-mirror"
-            );
+            .expect("");
+            assert_eq!(res.result.records.len(), 1);
             assert_eq!(
                 val_as_i64(res.result.records[0].get("balance")),
                 Some(*k * 100)
             );
         }
         let total = read_count_star(&rt0, "accounts");
-        assert_eq!(
-            total, 90,
-            "total cluster rows must be exact 90 after node-2 crash"
-        );
+        assert_eq!(total, 90);
         let post_key = check_keys[0];
         exec_sql(
             &rt0,
             &format!("UPDATE accounts SET balance = 777777 WHERE id = {post_key}"),
         )
-        .expect("post-failover write to promoted range must succeed");
+        .expect("");
         let after = exec_sql(
             &rt0,
             &format!("SELECT balance FROM accounts WHERE id = {post_key}"),
         )
-        .expect("read updated post-failover row");
+        .expect("");
         assert_eq!(
             val_as_i64(after.result.records[0].get("balance")),
             Some(777777)
         );
     })
     .await
-    .expect("join post-failover verification");
+    .expect("");
     let stale_record = ChangeRecord {
         term: 1,
         lsn: 9999,
@@ -2120,7 +1987,7 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
     };
     let mut survivor_client = RedDbSupervisorClient::connect(nodes[1].grpc_addr.clone())
         .await
-        .expect("connect survivor");
+        .expect("");
     let fence_reply = survivor_client
         .replicate_range_batch(ClusterRangeBatchRequest {
             collection: "accounts".into(),
@@ -2132,12 +1999,9 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
             ..Default::default()
         })
         .await
-        .expect("replicate_range_batch rpc")
+        .expect("")
         .into_inner();
-    assert!(
-        !fence_reply.accepted && fence_reply.fenced,
-        "stale epoch=1 batch from deposed node-2 must be fenced; got {fence_reply:?}"
-    );
+    assert!(!fence_reply.accepted && fence_reply.fenced);
 
     for n in nodes {
         n.kill();
@@ -2163,7 +2027,7 @@ async fn an_upsert_by_another_column_is_refused_and_changes_nothing() {
         n.coordinator.catalog_snapshot().range_count() == 3
             && n.runtime.db().collection_contract("people").is_some()
     }) {
-        assert!(Instant::now() < deadline, "missing ranges or definition");
+        assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let key = |node: &str| keys_owned_by(&nodes[0].coordinator, "people", node, 1, 2);
@@ -2218,7 +2082,7 @@ async fn an_upsert_by_another_column_is_refused_and_changes_nothing() {
                     upsert(id, "email").replace("a@x", "new@x"),
                 ] {
                     let error = exec_sql(rt, &sql).expect_err(&sql).to_string();
-                    assert!(error.contains("must name the column `id`"), "{error}");
+                    assert!(error.contains("must name the column `id`"));
                 }
             }
             let text = "INSERT INTO people (id, email, visits) VALUES ($1, $2, $3) \
@@ -2244,7 +2108,7 @@ async fn an_upsert_by_another_column_is_refused_and_changes_nothing() {
                     .execute(request)
                     .expect_err("refused")
                     .to_string();
-                assert!(error.contains("must name the column `id`"), "{error}");
+                assert!(error.contains("must name the column `id`"));
             }
             exec_sql(
                 rt,
@@ -2287,7 +2151,7 @@ async fn an_upsert_by_another_column_is_refused_and_changes_nothing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn cross_range_write_transaction_rejected_explicitly() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Local, 3).await;
 
     let rt0 = nodes[0].runtime.clone();
@@ -2296,59 +2160,50 @@ async fn cross_range_write_transaction_rejected_explicitly() {
             &rt0,
             "CREATE TABLE ledger (id BIGINT PRIMARY KEY, delta BIGINT) PARTITION BY HASH (id)",
         )
-        .expect("create ledger");
+        .expect("");
     })
     .await
-    .expect("join create");
+    .expect("");
 
     let k1 = keys_owned_by(&nodes[0].coordinator, "ledger", "node-1", 1, 1)[0];
     let k2 = keys_owned_by(&nodes[0].coordinator, "ledger", "node-2", 1, 1)[0];
 
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
-        exec_sql(&rt0, "BEGIN").expect("begin 1");
+        exec_sql(&rt0, "BEGIN").expect("");
         let single_err = exec_sql(
             &rt0,
             &format!("INSERT INTO ledger (id, delta) VALUES ({k1}, 10)"),
         )
         .expect_err("explicit BEGIN write on sharded collection must fail closed");
         let single_msg = single_err.to_string().to_ascii_lowercase();
-        assert!(
-            single_msg.contains("unsupported") && single_msg.contains("transaction"),
-            "expected explicit unsupported cluster transaction error, got: {single_msg}"
-        );
+        assert!(single_msg.contains("unsupported") && single_msg.contains("transaction"));
         let commit_err = exec_sql(&rt0, "COMMIT")
             .expect_err("COMMIT after rejected cluster transaction write must fail closed");
-        assert!(
-            commit_err
-                .to_string()
-                .to_ascii_lowercase()
-                .contains("aborted"),
-            "expected abort-only error on COMMIT, got: {commit_err}"
-        );
-        exec_sql(&rt0, "ROLLBACK").expect("rollback 1");
-        exec_sql(&rt0, "BEGIN").expect("begin 2");
+        assert!(commit_err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("aborted"));
+        exec_sql(&rt0, "ROLLBACK").expect("");
+        exec_sql(&rt0, "BEGIN").expect("");
         let err = exec_sql(
             &rt0,
             &format!("INSERT INTO ledger (id, delta) VALUES ({k1}, 10), ({k2}, -10)"),
         )
         .expect_err("cross-writer write inside BEGIN transaction must be rejected");
         let msg = err.to_string();
-        assert!(
-            msg.contains("cross-range write transaction spans") && msg.contains("unsupported"),
-            "expected explicit WriteTransactionReject::CrossRange message, got: {msg}"
-        );
-        exec_sql(&rt0, "ROLLBACK").expect("rollback 2");
-        let count_res = exec_sql(&rt0, "SELECT COUNT(*) FROM ledger").expect("count ledger");
+        assert!(msg.contains("cross-range write transaction spans") && msg.contains("unsupported"));
+        exec_sql(&rt0, "ROLLBACK").expect("");
+        let count_res = exec_sql(&rt0, "SELECT COUNT(*) FROM ledger").expect("");
         let count = count_res.result.records[0]
             .get("count(*)")
             .or_else(|| count_res.result.records[0].get("count"))
-            .expect("count column")
+            .expect("")
             .display_string();
-        assert_eq!(count, "0", "rejected BEGIN writes must leave 0 rows");
+        assert_eq!(count, "0");
     })
     .await
-    .expect("join txn test");
+    .expect("");
 
     for n in nodes {
         n.kill();
@@ -2357,7 +2212,7 @@ async fn cross_range_write_transaction_rejected_explicitly() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn rf3_quorum_and_async_one_converge_all_three_mirrors_without_lsn_gaps() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let profile = FailoverProfile::AGGRESSIVE;
     let nodes = boot_three_node_cluster_with_lease(
         dir.path(),
@@ -2373,20 +2228,17 @@ async fn rf3_quorum_and_async_one_converge_all_three_mirrors_without_lsn_gaps() 
             &rt0,
             "CREATE TABLE events (id BIGINT PRIMARY KEY, payload TEXT) PARTITION BY HASH (id)",
         )
-        .expect("create events");
+        .expect("");
     })
     .await
-    .expect("join create");
+    .expect("");
 
     let deadline = Instant::now() + Duration::from_secs(15);
     while !nodes.iter().all(|node| {
         node.coordinator.catalog_snapshot().range_count() == 12
             && node.supervisor.has_valid_cluster_lease()
     }) {
-        assert!(
-            Instant::now() < deadline,
-            "all three nodes must have the 12 ranges and a valid lease before writes"
-        );
+        assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let mut handles = Vec::new();
@@ -2399,12 +2251,12 @@ async fn rf3_quorum_and_async_one_converge_all_three_mirrors_without_lsn_gaps() 
                     &rt,
                     &format!("INSERT INTO events (id, payload) VALUES ({id}, 'q-{id}')"),
                 )
-                .expect("quorum burst insert");
+                .expect("");
             }
         }));
     }
     for h in handles {
-        h.await.expect("join quorum burst");
+        h.await.expect("");
     }
     let mut one_handles = Vec::new();
     for idx in 0..3 {
@@ -2419,12 +2271,12 @@ async fn rf3_quorum_and_async_one_converge_all_three_mirrors_without_lsn_gaps() 
                     Vec::new(),
                 )
                 .with_commit_policy(CommitPolicy::Local);
-                executor.execute(req).expect("async ONE burst insert");
+                executor.execute(req).expect("");
             }
         }));
     }
     for h in one_handles {
-        h.await.expect("join one burst");
+        h.await.expect("");
     }
     let conv_deadline = Instant::now() + Duration::from_secs(5);
     let mut converged = false;
@@ -2466,16 +2318,13 @@ async fn rf3_quorum_and_async_one_converge_all_three_mirrors_without_lsn_gaps() 
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
-    assert!(
-        converged,
-        "all 3 RF=3 nodes must converge to exact owner LSN watermarks (total=240) with zero LSN gaps"
-    );
+    assert!(converged);
     for node in &nodes {
         let rt = node.runtime.clone();
         let count = tokio::task::spawn_blocking(move || read_count_star(&rt, "events"))
             .await
-            .expect("join count");
-        assert_eq!(count, 240, "expected exact 240 rows on {}", node.node_id);
+            .expect("");
+        assert_eq!(count, 240);
     }
 
     for n in nodes {
@@ -2485,7 +2334,7 @@ async fn rf3_quorum_and_async_one_converge_all_three_mirrors_without_lsn_gaps() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn parallel_multi_owner_batch_ingest_uses_fenced_batch_apply() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 12).await;
 
     let rt0 = nodes[0].runtime.clone();
@@ -2494,10 +2343,10 @@ async fn parallel_multi_owner_batch_ingest_uses_fenced_batch_apply() {
             &rt0,
             "CREATE TABLE bulk_items (id BIGINT PRIMARY KEY, val BIGINT) PARTITION BY HASH (id)",
         )
-        .expect("create bulk_items");
+        .expect("");
     })
     .await
-    .expect("join create");
+    .expect("");
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if nodes
@@ -2516,13 +2365,10 @@ async fn parallel_multi_owner_batch_ingest_uses_fenced_batch_apply() {
         values.join(",")
     );
     let rt0 = nodes[0].runtime.clone();
-    let affected = tokio::task::spawn_blocking(move || {
-        exec_sql(&rt0, &batch_sql)
-            .expect("parallel 60-row multi-owner batch insert")
-            .affected_rows
-    })
-    .await
-    .expect("join batch");
+    let affected =
+        tokio::task::spawn_blocking(move || exec_sql(&rt0, &batch_sql).expect("").affected_rows)
+            .await
+            .expect("");
     assert_eq!(affected, 60);
     let conv_deadline = Instant::now() + Duration::from_secs(5);
     let mut converged = false;
@@ -2564,16 +2410,13 @@ async fn parallel_multi_owner_batch_ingest_uses_fenced_batch_apply() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert!(
-        converged,
-        "all 3 RF=3 nodes must converge to 60/60 after parallel multi-owner batch"
-    );
+    assert!(converged);
     for node in &nodes {
         let rt = node.runtime.clone();
         let count = tokio::task::spawn_blocking(move || read_count_star(&rt, "bulk_items"))
             .await
-            .expect("join count");
-        assert_eq!(count, 60, "expected exact 60 rows on {}", node.node_id);
+            .expect("");
+        assert_eq!(count, 60);
     }
     let retry = format!(
         "INSERT INTO bulk_items (id, val) VALUES {}, (61, 671), (62, 682) ON CONFLICT (id) DO NOTHING",
@@ -2582,13 +2425,10 @@ async fn parallel_multi_owner_batch_ingest_uses_fenced_batch_apply() {
     for (ingress, expected) in [(1, 2), (2, 0)] {
         let rt = nodes[ingress].runtime.clone();
         let sql = retry.clone();
-        let affected = tokio::task::spawn_blocking(move || {
-            exec_sql(&rt, &sql)
-                .expect("retry by shard key")
-                .affected_rows
-        })
-        .await
-        .expect("join retry");
+        let affected =
+            tokio::task::spawn_blocking(move || exec_sql(&rt, &sql).expect("").affected_rows)
+                .await
+                .expect("");
         assert_eq!(affected, expected);
     }
     let writer = nodes[0].runtime.clone();
@@ -2605,22 +2445,16 @@ async fn parallel_multi_owner_batch_ingest_uses_fenced_batch_apply() {
             values.join(",")
         );
         let error = exec_sql(&writer, &invalid).expect_err("nullable key cannot be retried");
-        assert!(error.to_string().contains("non-null shard key"), "{error}");
+        assert!(error.to_string().contains("non-null shard key"));
         let wrong_target = retry.replace("CONFLICT (id)", "CONFLICT (val)");
         let error = exec_sql(&writer, &wrong_target).expect_err("not the partition key");
-        assert!(
-            error.to_string().contains("DO NOTHING on the shard key"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("DO NOTHING on the shard key"));
         let update = retry.replace("DO NOTHING", "DO UPDATE SET val = 1");
         let error = exec_sql(&writer, &update).expect_err("cannot silently drop DO UPDATE");
-        assert!(
-            error.to_string().contains("DO NOTHING on the shard key"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("DO NOTHING on the shard key"));
     })
     .await
-    .expect("replay after update");
+    .expect("");
     let mut positions = std::collections::BTreeMap::<u64, Vec<u64>>::new();
     for node in &nodes {
         for w in node.coordinator.local_range_watermarks_proto() {
@@ -2632,20 +2466,17 @@ async fn parallel_multi_owner_batch_ingest_uses_fenced_batch_apply() {
     let quorum_rows: u64 = positions
         .values_mut()
         .map(|lsns| {
-            assert!(lsns.len() >= 2, "missing mirror watermark");
+            assert!(lsns.len() >= 2);
             lsns.sort_unstable_by(|a, b| b.cmp(a));
             lsns[1]
         })
         .sum();
-    assert!(
-        quorum_rows >= 60 + 3 * 62,
-        "missing replay ACKs: {quorum_rows}"
-    );
+    assert!(quorum_rows >= 60 + 3 * 62);
     for node in &nodes {
         let rt = node.runtime.clone();
         let count = tokio::task::spawn_blocking(move || read_count_star(&rt, "bulk_items"))
             .await
-            .expect("join count after retries");
+            .expect("");
         assert_eq!(count, 62);
     }
 
@@ -2656,7 +2487,7 @@ async fn parallel_multi_owner_batch_ingest_uses_fenced_batch_apply() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
@@ -2664,10 +2495,10 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
             &rt0,
             "CREATE TABLE prep_tbl (id BIGINT PRIMARY KEY, val BIGINT) PARTITION BY HASH (id)",
         )
-        .expect("create prep_tbl");
+        .expect("");
     })
     .await
-    .expect("join create");
+    .expect("");
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if nodes
@@ -2684,8 +2515,8 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
 
     let rw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind redwire");
-    let rw_addr = rw_listener.local_addr().expect("rw addr");
+        .expect("");
+    let rw_addr = rw_listener.local_addr().expect("");
     let rw_runtime = Arc::new(nodes[0].runtime.clone());
     let rw_task = tokio::spawn(async move {
         let _ =
@@ -2694,14 +2525,12 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
 
     {
         use tokio::io::AsyncWriteExt;
-        let mut stream = tokio::net::TcpStream::connect(rw_addr)
-            .await
-            .expect("connect redwire");
-        stream.set_nodelay(true).expect("nodelay");
+        let mut stream = tokio::net::TcpStream::connect(rw_addr).await.expect("");
+        stream.set_nodelay(true).expect("");
         stream
             .write_all(&[reddb_wire::redwire::REDWIRE_MAGIC, 1])
             .await
-            .expect("magic");
+            .expect("");
         let hello = reddb_wire::redwire::handshake::Hello {
             versions: vec![1],
             auth_methods: vec!["anonymous".into()],
@@ -2714,13 +2543,13 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
             reddb_wire::redwire::MessageKind::Hello,
             hello.to_payload(),
         )
-        .expect("hello");
+        .expect("");
         reddb_wire::redwire::write_frame_async(&mut stream, &hello_f)
             .await
-            .expect("send hello");
+            .expect("");
         let ack = reddb_wire::redwire::read_frame_async(&mut stream)
             .await
-            .expect("hello ack");
+            .expect("");
         assert_eq!(ack.kind, reddb_wire::redwire::MessageKind::HelloAck);
 
         let auth_f = reddb_wire::redwire::build_request_frame(
@@ -2728,13 +2557,13 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
             reddb_wire::redwire::MessageKind::AuthResponse,
             b"{}".to_vec(),
         )
-        .expect("auth");
+        .expect("");
         reddb_wire::redwire::write_frame_async(&mut stream, &auth_f)
             .await
-            .expect("send auth");
+            .expect("");
         let auth_ok = reddb_wire::redwire::read_frame_async(&mut stream)
             .await
-            .expect("auth ok");
+            .expect("");
         assert_eq!(auth_ok.kind, reddb_wire::redwire::MessageKind::AuthOk);
         let prep_ins = reddb_wire::redwire::build_request_frame(
             10,
@@ -2743,15 +2572,15 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
                 1,
                 "INSERT INTO prep_tbl (id, val) VALUES ($1, $2)",
             )
-            .expect("prep ins"),
+            .expect(""),
         )
-        .expect("prep ins frame");
+        .expect("");
         reddb_wire::redwire::write_frame_async(&mut stream, &prep_ins)
             .await
-            .expect("send prep ins");
+            .expect("");
         let prep_ins_ok = reddb_wire::redwire::read_frame_async(&mut stream)
             .await
-            .expect("prep ins ok");
+            .expect("");
         assert_eq!(
             prep_ins_ok.kind,
             reddb_wire::redwire::MessageKind::PreparedOk
@@ -2764,15 +2593,15 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
                 2,
                 "SELECT id, val FROM prep_tbl WHERE id = $1",
             )
-            .expect("prep sel"),
+            .expect(""),
         )
-        .expect("prep sel frame");
+        .expect("");
         reddb_wire::redwire::write_frame_async(&mut stream, &prep_sel)
             .await
-            .expect("send prep sel");
+            .expect("");
         let prep_sel_ok = reddb_wire::redwire::read_frame_async(&mut stream)
             .await
-            .expect("prep sel ok");
+            .expect("");
         assert_eq!(
             prep_sel_ok.kind,
             reddb_wire::redwire::MessageKind::PreparedOk
@@ -2788,22 +2617,16 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
                         reddb_wire::legacy::WireValue::I64(v),
                     ],
                 )
-                .expect("exec ins"),
+                .expect(""),
             )
-            .expect("exec ins frame");
+            .expect("");
             reddb_wire::redwire::write_frame_async(&mut stream, &exec_f)
                 .await
-                .expect("send exec ins");
+                .expect("");
             let reply = reddb_wire::redwire::read_frame_async(&mut stream)
                 .await
-                .expect("exec ins reply");
-            assert_eq!(
-                reply.kind,
-                reddb_wire::redwire::MessageKind::Result,
-                "prepared INSERT for key {k} must succeed; got {:?}: {}",
-                reply.kind,
-                String::from_utf8_lossy(&reply.payload)
-            );
+                .expect("");
+            assert_eq!(reply.kind, reddb_wire::redwire::MessageKind::Result);
         }
         nodes[0]
             .coordinator
@@ -2815,23 +2638,20 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
                 2,
                 &[reddb_wire::legacy::WireValue::I64(k_n2)],
             )
-            .expect("exec sel"),
+            .expect(""),
         )
-        .expect("exec sel frame");
+        .expect("");
         reddb_wire::redwire::write_frame_async(&mut stream, &exec_sel_remote)
             .await
-            .expect("send exec sel remote");
+            .expect("");
         let moved_reply = reddb_wire::redwire::read_frame_async(&mut stream)
             .await
-            .expect("exec sel moved reply");
+            .expect("");
         assert_eq!(
             moved_reply.kind,
-            reddb_wire::redwire::MessageKind::MovedRedirect,
-            "ExecutePrepared on non-owner in redirect_only must emit MovedRedirect (0x31), got {:?}",
-            moved_reply.kind
+            reddb_wire::redwire::MessageKind::MovedRedirect
         );
-        let decoded =
-            reddb_wire::decode_moved_redirect(&moved_reply.payload).expect("decode moved");
+        let decoded = reddb_wire::decode_moved_redirect(&moved_reply.payload).expect("");
         assert_eq!(
             decoded.owner_addr,
             format!("http://127.0.0.1:{}", nodes[1].http_port)
@@ -2841,7 +2661,7 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
     let rt1 = nodes[1].runtime.clone();
     let count = tokio::task::spawn_blocking(move || read_count_star(&rt1, "prep_tbl"))
         .await
-        .expect("join count");
+        .expect("");
     assert_eq!(count, 2);
 
     for n in nodes {
@@ -2851,13 +2671,11 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
 
 async fn redwire_connect_anonymous(addr: std::net::SocketAddr) -> tokio::net::TcpStream {
     use tokio::io::AsyncWriteExt;
-    let mut stream = tokio::net::TcpStream::connect(addr)
-        .await
-        .expect("connect redwire");
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("");
     stream
         .write_all(&[reddb_wire::redwire::REDWIRE_MAGIC, 1])
         .await
-        .expect("write redwire preface");
+        .expect("");
     let hello = reddb_wire::redwire::handshake::Hello {
         versions: vec![1],
         auth_methods: vec!["anonymous".into()],
@@ -2870,13 +2688,13 @@ async fn redwire_connect_anonymous(addr: std::net::SocketAddr) -> tokio::net::Tc
         reddb_wire::redwire::MessageKind::Hello,
         hello.to_payload(),
     )
-    .expect("build hello");
+    .expect("");
     reddb_wire::redwire::write_frame_async(&mut stream, &hello_frame)
         .await
-        .expect("send hello");
+        .expect("");
     let ack = reddb_wire::redwire::read_frame_async(&mut stream)
         .await
-        .expect("read hello_ack");
+        .expect("");
     assert_eq!(ack.kind, reddb_wire::redwire::MessageKind::HelloAck);
 
     let auth_frame = reddb_wire::redwire::build_request_frame(
@@ -2884,20 +2702,20 @@ async fn redwire_connect_anonymous(addr: std::net::SocketAddr) -> tokio::net::Tc
         reddb_wire::redwire::MessageKind::AuthResponse,
         b"{}".to_vec(),
     )
-    .expect("build auth");
+    .expect("");
     reddb_wire::redwire::write_frame_async(&mut stream, &auth_frame)
         .await
-        .expect("send auth");
+        .expect("");
     let auth_ok = reddb_wire::redwire::read_frame_async(&mut stream)
         .await
-        .expect("read auth_ok");
+        .expect("");
     assert_eq!(auth_ok.kind, reddb_wire::redwire::MessageKind::AuthOk);
     stream
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn cluster_bulk_insert_binary_multi_owner_quorum_converges_all_three_nodes() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 12).await;
 
     let rt0 = nodes[0].runtime.clone();
@@ -2906,10 +2724,10 @@ async fn cluster_bulk_insert_binary_multi_owner_quorum_converges_all_three_nodes
             &rt0,
             "CREATE TABLE bulk_events (id BIGINT PRIMARY KEY, host TEXT, v BIGINT) PARTITION BY HASH (id)",
         )
-        .expect("create bulk_events");
+        .expect("");
     })
     .await
-    .expect("join create");
+    .expect("");
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if nodes
@@ -2922,8 +2740,8 @@ async fn cluster_bulk_insert_binary_multi_owner_quorum_converges_all_three_nodes
     }
     let rw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind redwire");
-    let rw_addr = rw_listener.local_addr().expect("addr");
+        .expect("");
+    let rw_addr = rw_listener.local_addr().expect("");
     let rw_rt = Arc::new(nodes[0].runtime.clone());
     let rw_task = tokio::spawn(async move {
         let _ = reddb_server::wire::redwire::start_redwire_listener_on(rw_listener, rw_rt).await;
@@ -2946,27 +2764,22 @@ async fn cluster_bulk_insert_binary_multi_owner_quorum_converges_all_three_nodes
             &["id", "host", "v"],
             &rows1,
         )
-        .expect("encode bulk1");
+        .expect("");
         let f1 = reddb_wire::redwire::build_request_frame(
             10,
             reddb_wire::redwire::MessageKind::BulkInsertBinary,
             payload1,
         )
-        .expect("frame1");
+        .expect("");
         reddb_wire::redwire::write_frame_async(&mut stream, &f1)
             .await
-            .expect("send bulk1");
+            .expect("");
         let r1 = reddb_wire::redwire::read_frame_async(&mut stream)
             .await
-            .expect("reply1");
+            .expect("");
+        assert_eq!(r1.kind, reddb_wire::redwire::MessageKind::BulkOk);
         assert_eq!(
-            r1.kind,
-            reddb_wire::redwire::MessageKind::BulkOk,
-            "BulkInsertBinary failed: {:?}",
-            String::from_utf8_lossy(&r1.payload)
-        );
-        assert_eq!(
-            reddb_wire::redwire::decode_bulk_ok_count_payload(&r1.payload).expect("count1"),
+            reddb_wire::redwire::decode_bulk_ok_count_payload(&r1.payload).expect(""),
             120
         );
 
@@ -2984,27 +2797,22 @@ async fn cluster_bulk_insert_binary_multi_owner_quorum_converges_all_three_nodes
             &["id", "host", "v"],
             &rows2,
         )
-        .expect("encode bulk2");
+        .expect("");
         let f2 = reddb_wire::redwire::build_request_frame(
             11,
             reddb_wire::redwire::MessageKind::BulkInsertPrevalidated,
             payload2,
         )
-        .expect("frame2");
+        .expect("");
         reddb_wire::redwire::write_frame_async(&mut stream, &f2)
             .await
-            .expect("send bulk2");
+            .expect("");
         let r2 = reddb_wire::redwire::read_frame_async(&mut stream)
             .await
-            .expect("reply2");
+            .expect("");
+        assert_eq!(r2.kind, reddb_wire::redwire::MessageKind::BulkOk);
         assert_eq!(
-            r2.kind,
-            reddb_wire::redwire::MessageKind::BulkOk,
-            "BulkInsertPrevalidated failed: {:?}",
-            String::from_utf8_lossy(&r2.payload)
-        );
-        assert_eq!(
-            reddb_wire::redwire::decode_bulk_ok_count_payload(&r2.payload).expect("count2"),
+            reddb_wire::redwire::decode_bulk_ok_count_payload(&r2.payload).expect(""),
             60
         );
     }
@@ -3020,19 +2828,15 @@ async fn cluster_bulk_insert_binary_multi_owner_quorum_converges_all_three_nodes
                     &rt,
                     &format!("SELECT v FROM bulk_events WHERE id = {probe}"),
                 )
-                .expect("point read after bulk");
-                assert_eq!(
-                    res.result.records.len(),
-                    1,
-                    "missing id={probe} on {node_id_inner}"
-                );
+                .expect("");
+                assert_eq!(res.result.records.len(), 1, "{probe} {node_id_inner}");
                 assert_eq!(val_as_i64(res.result.records[0].get("v")), Some(probe * 7));
             }
             count
         })
         .await
-        .expect("join verify");
-        assert_eq!(total, 180, "exact 180 rows expected on {node_id}");
+        .expect("");
+        assert_eq!(total, 180);
     }
 
     for n in nodes {
@@ -3042,7 +2846,7 @@ async fn cluster_bulk_insert_binary_multi_owner_quorum_converges_all_three_nodes
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
 
     let rt0 = nodes[0].runtime.clone();
@@ -3051,10 +2855,10 @@ async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
             &rt0,
             "CREATE TABLE scale_tbl (id BIGINT PRIMARY KEY, payload TEXT) PARTITION BY HASH (id)",
         )
-        .expect("create scale_tbl");
+        .expect("");
     })
     .await
-    .expect("join create");
+    .expect("");
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if nodes
@@ -3072,11 +2876,11 @@ async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
                 &rt0,
                 &format!("INSERT INTO scale_tbl (id, payload) VALUES ({k}, 'v-{k}')"),
             )
-            .expect("pre-scale insert");
+            .expect("");
         }
     })
     .await
-    .expect("join pre-scale inserts");
+    .expect("");
     tokio::time::sleep(Duration::from_millis(80)).await;
     let (grpc4_l, grpc4_port) = bind_free_tcp();
     let (http4_l, http4_port) = bind_free_tcp();
@@ -3102,13 +2906,13 @@ async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
         .collect();
 
     let db4_path = dir.path().join("node-4").join("data.rdb");
-    std::fs::create_dir_all(db4_path.parent().unwrap()).expect("mkdir node-4");
+    std::fs::create_dir_all(db4_path.parent().unwrap()).expect("");
     let rt4 = tokio::task::spawn_blocking(move || {
         RedDBRuntime::with_options(RedDBOptions::persistent(&db4_path))
     })
     .await
-    .expect("join rt4")
-    .expect("open rt4");
+    .expect("")
+    .expect("");
     let sup4_cfg = SupervisorConfig::from_failover_profile(
         "node-4",
         grpc4_addr.clone(),
@@ -3169,25 +2973,15 @@ async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
         grpc_task: grpc4_task,
         _http_thread: http4_thread,
     });
-    let topo = nodes[0]
-        .coordinator
-        .join_member(peer4)
-        .await
-        .expect("live join_member node-4");
-    assert_eq!(topo.peers.len(), 4, "topology must include all 4 peers");
+    let topo = nodes[0].coordinator.join_member(peer4).await.expect("");
+    assert_eq!(topo.peers.len(), 4);
     let moved = nodes[0]
         .coordinator
         .rebalance_cluster_online(Some("scale_tbl"))
         .await
-        .expect("rebalance_cluster_online");
-    assert!(
-        !moved.is_empty(),
-        "rebalance must transfer at least one range to newly joined node-4"
-    );
-    assert!(
-        moved.iter().any(|r| r.owner_id == "node-4"),
-        "node-4 must become owner of a rebalanced range: {moved:?}"
-    );
+        .expect("");
+    assert!(!moved.is_empty());
+    assert!(moved.iter().any(|r| r.owner_id == "node-4"));
     let sync_deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < sync_deadline {
         if nodes.iter().all(|n| {
@@ -3200,28 +2994,16 @@ async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
     }
     for n in &nodes {
         let snap = n.coordinator.catalog_snapshot();
-        assert_eq!(
-            snap.range_count(),
-            4,
-            "{} must observe 4 ranges after auto-split + rebalance",
-            n.node_id
-        );
-        assert!(
-            snap.entries().any(|r| r.owner().as_str() == "CN=node-4"),
-            "{} must observe node-4 owning a range",
-            n.node_id
-        );
+        assert_eq!(snap.range_count(), 4);
+        assert!(snap.entries().any(|r| r.owner().as_str() == "CN=node-4"));
     }
     for node in &nodes {
         let rt = node.runtime.clone();
         let node_id = node.node_id.clone();
         let count = tokio::task::spawn_blocking(move || read_count_star(&rt, "scale_tbl"))
             .await
-            .expect("join count");
-        assert_eq!(
-            count, 90,
-            "{node_id} must report exact 90 rows post-rebalance"
-        );
+            .expect("");
+        assert_eq!(count, 90);
     }
     let rt4 = nodes[3].runtime.clone();
     tokio::task::spawn_blocking(move || {
@@ -3230,12 +3012,8 @@ async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
                 &rt4,
                 &format!("SELECT payload FROM scale_tbl WHERE id = {k}"),
             )
-            .expect("read via node-4");
-            assert_eq!(
-                res.result.records.len(),
-                1,
-                "missing id={k} after rebalance"
-            );
+            .expect("");
+            assert_eq!(res.result.records.len(), 1);
             assert_eq!(
                 res.result.records[0].get("payload"),
                 Some(&Value::text(format!("v-{k}")))
@@ -3243,7 +3021,7 @@ async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
         }
     })
     .await
-    .expect("join read-all via node-4");
+    .expect("");
     let keys_n4 = keys_owned_by(&nodes[3].coordinator, "scale_tbl", "node-4", 10_000, 10);
     let rt0 = nodes[0].runtime.clone();
     let keys_write = keys_n4.clone();
@@ -3253,20 +3031,17 @@ async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
                 &rt0,
                 &format!("INSERT INTO scale_tbl (id, payload) VALUES ({k}, 'post-{k}')"),
             )
-            .expect("post-rebalance write routed to node-4");
+            .expect("");
         }
     })
     .await
-    .expect("join post-rebalance writes");
+    .expect("");
 
     let rt4 = nodes[3].runtime.clone();
     let post_count = tokio::task::spawn_blocking(move || read_count_star(&rt4, "scale_tbl"))
         .await
-        .expect("join post count");
-    assert_eq!(
-        post_count, 100,
-        "exact 100 rows after 10 post-rebalance writes"
-    );
+        .expect("");
+    assert_eq!(post_count, 100);
     nodes[0]
         .coordinator
         .set_routing_policy(RoutingPolicy::redirect_only());
@@ -3279,11 +3054,8 @@ async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
             r#"{{"query":"SELECT * FROM scale_tbl WHERE id = {probe_n4}"}}"#
         )),
     );
-    assert_eq!(
-        status, 421,
-        "expected HTTP 421 MOVED to node-4, got {status}: {body}"
-    );
-    let moved_json: serde_json::Value = serde_json::from_str(&body).expect("moved json");
+    assert_eq!(status, 421);
+    let moved_json: serde_json::Value = serde_json::from_str(&body).expect("");
     assert_eq!(
         moved_json["moved"]["owner_addr"],
         format!("http://127.0.0.1:{http4_port}")
@@ -3297,7 +3069,7 @@ async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sealing_and_failover()
 {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
 
     const HOUR_NS: i64 = 3_600_000_000_000;
@@ -3312,16 +3084,16 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
             &rt0,
             "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' PARTITION BY HASH (host)",
         )
-        .expect("create 2d hypertable metrics");
+        .expect("");
         exec_sql(
             &rt0,
             "CREATE HYPERTABLE bucket_metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'",
         )
-        .expect("create time-bucketed hypertable");
-        exec_sql(&rt0, "CREATE TIMESERIES cpu_series").expect("create timeseries");
+        .expect("");
+        exec_sql(&rt0, "CREATE TIMESERIES cpu_series").expect("");
     })
     .await
-    .expect("join create hypertables");
+    .expect("");
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if nodes.iter().all(|n| {
@@ -3335,11 +3107,7 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
     }
     for n in &nodes {
         assert_eq!(n.coordinator.shard_column_for("metrics"), "host");
-        assert!(
-            n.runtime.db().hypertables().get("metrics").is_some(),
-            "{} must register HypertableSpec for metrics",
-            n.node_id
-        );
+        assert!(n.runtime.db().hypertables().get("metrics").is_some());
     }
     let mut sql_writers = Vec::new();
     for node_idx in 0..3 {
@@ -3356,18 +3124,18 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
                             20 + h_idx as i64 + sample
                         ),
                     )
-                    .expect("sql hypertable insert");
+                    .expect("");
                 }
             }
         }));
     }
     for w in sql_writers {
-        w.await.expect("join sql writers");
+        w.await.expect("");
     }
     let rw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind rw");
-    let rw_addr = rw_listener.local_addr().expect("rw addr");
+        .expect("");
+    let rw_addr = rw_listener.local_addr().expect("");
     let rw_rt = Arc::new(nodes[1].runtime.clone());
     let rw_task = tokio::spawn(async move {
         let _ = reddb_server::wire::redwire::start_redwire_listener_on(rw_listener, rw_rt).await;
@@ -3393,19 +3161,19 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
             &["host", "ts", "cpu"],
             &bulk_rows,
         )
-        .expect("encode ht bulk");
+        .expect("");
         let frame = reddb_wire::redwire::build_request_frame(
             7,
             reddb_wire::redwire::MessageKind::BulkInsertBinary,
             payload,
         )
-        .expect("ht bulk frame");
+        .expect("");
         reddb_wire::redwire::write_frame_async(&mut stream, &frame)
             .await
-            .expect("send ht bulk");
+            .expect("");
         let reply = reddb_wire::redwire::read_frame_async(&mut stream)
             .await
-            .expect("read ht bulk reply");
+            .expect("");
         assert_eq!(reply.kind, reddb_wire::redwire::MessageKind::BulkOk);
         assert_eq!(
             reddb_wire::redwire::decode_bulk_ok_count_payload(&reply.payload).unwrap(),
@@ -3416,25 +3184,19 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
     tokio::time::sleep(Duration::from_millis(80)).await;
     for n in &nodes {
         let chunks = n.runtime.db().hypertables().show_chunks("metrics");
-        assert_eq!(
-            chunks.len(),
-            3,
-            "{} must have all 3 hypertable chunks registered (owners + mirrors), got {:?}",
-            n.node_id,
-            chunks
-        );
+        assert_eq!(chunks.len(), 3);
     }
     for n in &nodes {
         let rt = n.runtime.clone();
         let nid = n.node_id.clone();
         tokio::task::spawn_blocking(move || {
-            assert_eq!(read_count_star(&rt, "metrics"), 108, "total on {nid}");
+            assert_eq!(read_count_star(&rt, "metrics"), 108);
 
             let h1_res = exec_sql(
                 &rt,
                 &format!("SELECT COUNT(*) FROM metrics WHERE ts >= {h1} AND ts < {h2}"),
             )
-            .expect("time-window count");
+            .expect("");
             let h1_cnt = h1_res
                 .result
                 .records
@@ -3442,32 +3204,28 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
                 .and_then(|r| r.iter_fields().next().and_then(|(_, v)| val_as_i64(Some(v))))
                 .unwrap_or(-1);
             assert_eq!(
-                h1_cnt, 36,
-                "filtered time-window COUNT(*) on {nid} must equal exact 36 (zero mirror double-counting)"
-            );
+                h1_cnt, 36);
             let host_res = exec_sql(
                 &rt,
                 &format!(
                     "SELECT host, ts, cpu FROM metrics WHERE host = 'srv-05' AND ts >= {h1} AND ts < {h2}"
                 ),
             )
-            .expect("1-hop host+time query");
+            .expect("");
             assert_eq!(
                 host_res.result.records.len(),
-                3,
-                "1-hop host+time window on {nid} must return exact 3 rows"
-            );
+                3);
         })
         .await
-        .expect("join ht queries");
+        .expect("");
     }
     for n in &nodes {
         let rt = n.runtime.clone();
         tokio::task::spawn_blocking(move || {
-            let _ = rt.seal_hypertable_chunks("metrics").expect("seal chunks");
+            let _ = rt.seal_hypertable_chunks("metrics").expect("");
         })
         .await
-        .expect("join seal");
+        .expect("");
     }
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
@@ -3475,7 +3233,7 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
             &rt0,
             &format!("SELECT COUNT(*) FROM metrics WHERE ts >= {h1} AND ts < {h2}"),
         )
-        .expect("post-seal time-window count");
+        .expect("");
         let h1_cnt = h1_res
             .result
             .records
@@ -3486,13 +3244,10 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
                     .and_then(|(_, v)| val_as_i64(Some(v)))
             })
             .unwrap_or(-1);
-        assert_eq!(
-            h1_cnt, 36,
-            "exact 36 rows after RDCC columnar chunk sealing"
-        );
+        assert_eq!(h1_cnt, 36);
     })
     .await
-    .expect("join post-seal check");
+    .expect("");
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         for i in 0..6i64 {
@@ -3501,36 +3256,30 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
                 &rt0,
                 &format!("INSERT INTO bucket_metrics (ts, val) VALUES ({ts}, {i})"),
             )
-            .expect("bucket insert");
+            .expect("");
         }
         let one_hop = exec_sql(
             &rt0,
             &format!("SELECT ts, val FROM bucket_metrics WHERE ts >= {h2} AND ts < {h3}"),
         )
-        .expect("single-chunk 1-hop read");
+        .expect("");
         assert_eq!(one_hop.result.records.len(), 6);
     })
     .await
-    .expect("join bucket_metrics");
+    .expect("");
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(
             &rt0,
             &format!("SELECT HYPERTABLE_DROP_CHUNKS_BEFORE('metrics', {h1})"),
         )
-        .expect("cluster drop_chunks_before");
+        .expect("");
     })
     .await
-    .expect("join drop_chunks");
+    .expect("");
     for n in &nodes {
         let remaining = n.runtime.db().hypertables().show_chunks("metrics");
-        assert_eq!(
-            remaining.len(),
-            2,
-            "{} must have dropped Hour 0 chunk leaving 2 chunks, got {:?}",
-            n.node_id,
-            remaining
-        );
+        assert_eq!(remaining.len(), 2);
     }
     let dead_n2 = nodes.remove(1);
     dead_n2.kill();
@@ -3553,7 +3302,7 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
             &rt0,
             &format!("SELECT COUNT(*) FROM metrics WHERE ts >= {h2} AND ts < {h3}"),
         )
-        .expect("post-failover time-window count");
+        .expect("");
         let h2_cnt = h2_res
             .result
             .records
@@ -3564,13 +3313,10 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
                     .and_then(|(_, v)| val_as_i64(Some(v)))
             })
             .unwrap_or(-1);
-        assert_eq!(
-            h2_cnt, 36,
-            "exact 36 Hour-2 telemetry points after node-2 crash"
-        );
+        assert_eq!(h2_cnt, 36);
     })
     .await
-    .expect("join post-failover ht check");
+    .expect("");
 
     for n in nodes {
         n.kill();
@@ -3579,7 +3325,7 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn distributed_metrics_aggregations_sum_avg_min_max_group_by_and_order_limit() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
 
     const HOUR_NS: i64 = 3_600_000_000_000;
@@ -3594,10 +3340,10 @@ async fn distributed_metrics_aggregations_sum_avg_min_max_group_by_and_order_lim
             &rt0,
             "CREATE HYPERTABLE customer_metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' PARTITION BY HASH (db_id)",
         )
-        .expect("create 2D customer_metrics hypertable");
+        .expect("");
     })
     .await
-    .expect("join create");
+    .expect("");
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if nodes
@@ -3658,11 +3404,11 @@ async fn distributed_metrics_aggregations_sum_avg_min_max_group_by_and_order_lim
                         "INSERT INTO customer_metrics (ts, db_id, cpu, reqs) VALUES ({ts}, '{db_id}', {cpu:.4}, {reqs})"
                     ),
                 )
-                .expect("insert metric");
+                .expect("");
             }
         })
         .await
-        .expect("join hour insert");
+        .expect("");
     }
     tokio::time::sleep(Duration::from_millis(80)).await;
 
@@ -3680,38 +3426,23 @@ async fn distributed_metrics_aggregations_sum_avg_min_max_group_by_and_order_lim
                      FROM customer_metrics WHERE ts >= {h1} AND ts < {h2}"
                 ),
             )
-            .expect("global multi-agg");
-            assert_eq!(
-                global.result.records.len(),
-                1,
-                "single global agg row on {nid}"
-            );
+            .expect("");
+            assert_eq!(global.result.records.len(), 1);
             let r = &global.result.records[0];
-            assert_eq!(
-                val_as_i64(r.get("cnt")),
-                Some(expected_h1_cnt),
-                "cnt on {nid}"
-            );
-            assert_eq!(
-                val_as_i64(r.get("total_reqs")),
-                Some(expected_h1_reqs),
-                "total_reqs on {nid}"
-            );
+            assert_eq!(val_as_i64(r.get("cnt")), Some(expected_h1_cnt));
+            assert_eq!(val_as_i64(r.get("total_reqs")), Some(expected_h1_reqs));
             let mean_cpu = match r.get("mean_cpu") {
                 Some(Value::Float(f)) => *f,
-                other => panic!("expected Float mean_cpu on {nid}, got {other:?}"),
+                other => panic!("{nid} {other:?}"),
             };
-            assert!(
-                (mean_cpu - expected_h1_avg).abs() < 1e-6,
-                "mean_cpu mismatch on {nid}: got {mean_cpu}, expected {expected_h1_avg}"
-            );
+            assert!((mean_cpu - expected_h1_avg).abs() < 1e-6);
             let min_cpu = match r.get("min_cpu") {
                 Some(Value::Float(f)) => *f,
-                other => panic!("expected Float min_cpu on {nid}, got {other:?}"),
+                other => panic!("{nid} {other:?}"),
             };
             let max_cpu = match r.get("max_cpu") {
                 Some(Value::Float(f)) => *f,
-                other => panic!("expected Float max_cpu on {nid}, got {other:?}"),
+                other => panic!("{nid} {other:?}"),
             };
             assert!((min_cpu - expected_h1_cpu_min).abs() < 1e-6);
             assert!((max_cpu - expected_h1_cpu_max).abs() < 1e-6);
@@ -3721,12 +3452,8 @@ async fn distributed_metrics_aggregations_sum_avg_min_max_group_by_and_order_lim
                  AVG(cpu) AS avg_cpu, MIN(cpu) AS min_cpu, MAX(cpu) AS max_cpu \
                  FROM customer_metrics GROUP BY db_id ORDER BY avg_cpu DESC LIMIT 4 OFFSET 1",
             )
-            .expect("grouped metrics agg");
-            assert_eq!(
-                grouped.result.records.len(),
-                4,
-                "top-4 after offset 1 on {nid}"
-            );
+            .expect("");
+            assert_eq!(grouped.result.records.len(), 4);
 
             let mut expected_ranked: Vec<(String, i64, i64, f64, f64, f64)> = per_db_clone
                 .iter()
@@ -3741,22 +3468,16 @@ async fn distributed_metrics_aggregations_sum_avg_min_max_group_by_and_order_lim
                 let row = &grouped.result.records[idx];
                 let got_db: &str = match row.get("db_id") {
                     Some(Value::Text(s)) => s.as_ref(),
-                    other => panic!("expected Text db_id, got {other:?}"),
+                    other => panic!("{other:?}"),
                 };
-                assert_eq!(got_db, exp.0.as_str(), "rank {idx} db_id on {nid}");
+                assert_eq!(got_db, exp.0.as_str());
                 assert_eq!(val_as_i64(row.get("pts")), Some(exp.1));
                 assert_eq!(val_as_i64(row.get("total_reqs")), Some(exp.2));
                 let got_avg = match row.get("avg_cpu") {
                     Some(Value::Float(f)) => *f,
-                    other => panic!("expected Float avg_cpu, got {other:?}"),
+                    other => panic!("{other:?}"),
                 };
-                assert!(
-                    (got_avg - exp.3).abs() < 1e-6,
-                    "db {} avg mismatch: got {}, expected {}",
-                    exp.0,
-                    got_avg,
-                    exp.3
-                );
+                assert!((got_avg - exp.3).abs() < 1e-6);
             }
             let empty_res = exec_sql(
                 &rt,
@@ -3766,7 +3487,7 @@ async fn distributed_metrics_aggregations_sum_avg_min_max_group_by_and_order_lim
                     h3 + 36_000_000_000_000
                 ),
             )
-            .expect("empty window agg");
+            .expect("");
             assert_eq!(empty_res.result.records.len(), 1);
             assert_eq!(val_as_i64(empty_res.result.records[0].get("cnt")), Some(0));
             assert_eq!(
@@ -3779,7 +3500,7 @@ async fn distributed_metrics_aggregations_sum_avg_min_max_group_by_and_order_lim
             );
         })
         .await
-        .expect("join agg check");
+        .expect("");
     }
 
     for n in nodes {
@@ -3789,7 +3510,7 @@ async fn distributed_metrics_aggregations_sum_avg_min_max_group_by_and_order_lim
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
@@ -3797,10 +3518,10 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
             &rt0,
             "CREATE TABLE telemetry (id BIGINT PRIMARY KEY, val TEXT) PARTITION BY HASH (id)",
         )
-        .expect("create telemetry");
+        .expect("");
     })
     .await
-    .expect("join create");
+    .expect("");
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if nodes
@@ -3818,11 +3539,11 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
                 &rt0,
                 &format!("INSERT INTO telemetry (id, val) VALUES ({k}, 'row-{k}')"),
             )
-            .expect("insert telemetry");
+            .expect("");
         }
     })
     .await
-    .expect("join inserts");
+    .expect("");
     tokio::time::sleep(Duration::from_millis(120)).await;
     let (grpc4_l, grpc4_port) = bind_free_tcp();
     let (http4_l, http4_port) = bind_free_tcp();
@@ -3848,13 +3569,13 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
         .collect();
 
     let db4_path = dir.path().join("node-4").join("data.rdb");
-    std::fs::create_dir_all(db4_path.parent().unwrap()).expect("mkdir node-4");
+    std::fs::create_dir_all(db4_path.parent().unwrap()).expect("");
     let rt4 = tokio::task::spawn_blocking(move || {
         RedDBRuntime::with_options(RedDBOptions::persistent(&db4_path))
     })
     .await
-    .expect("join rt4")
-    .expect("open rt4");
+    .expect("")
+    .expect("");
     let sup4_cfg = SupervisorConfig::from_failover_profile(
         "node-4",
         grpc4_addr.clone(),
@@ -3919,11 +3640,8 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
         .coordinator
         .join_member_with_options(peer4, true)
         .await
-        .expect("auto-rebalance join_member_with_options");
-    assert!(
-        topo.ranges.iter().any(|r| r.owner_id == "node-4"),
-        "node-4 must automatically own live ranges immediately after join"
-    );
+        .expect("");
+    assert!(topo.ranges.iter().any(|r| r.owner_id == "node-4"));
     let mut copies = Vec::new();
     for node in &nodes {
         let count = topo
@@ -3939,7 +3657,7 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
         .coordinator
         .rebalance_cluster_online(None)
         .await
-        .expect("repeat rebalance")
+        .expect("")
         .is_empty());
     let evict_deadline = Instant::now() + Duration::from_secs(4);
     let mut total_evicted = 0u64;
@@ -3955,7 +3673,7 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
         physical_rows = 0;
         for node in &nodes {
             let db = node.runtime.db();
-            let table = db.store().get_collection("telemetry").expect("telemetry");
+            let table = db.store().get_collection("telemetry").expect("");
             table.scan_for_each(None, |_| {
                 physical_rows += 1;
                 true
@@ -3966,21 +3684,15 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
-    assert_eq!(physical_rows, 96 * 3, "physical row count after eviction");
-    assert!(
-        total_evicted > 0,
-        "nodes leaving a range's replica set after 3->4 rebalance must automatically evict unowned rows"
-    );
+    assert_eq!(physical_rows, 96 * 3);
+    assert!(total_evicted > 0);
     for n in &nodes {
         let rt = n.runtime.clone();
         let nid = n.node_id.clone();
         let cnt = tokio::task::spawn_blocking(move || read_count_star(&rt, "telemetry"))
             .await
-            .expect("join count");
-        assert_eq!(
-            cnt, 96,
-            "exact 96 rows on {nid} after auto-rebalance + eviction"
-        );
+            .expect("");
+        assert_eq!(cnt, 96);
     }
     let dead_n2 = nodes.remove(1);
     dead_n2.kill();
@@ -4002,17 +3714,17 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
     }
     assert!(
         all_rf3_restored,
-        "after killing node-2 in a 4-node cluster, self-healing must restore full RF=3 on {{node-1, node-3, node-4}}; topology={:?}",
-        nodes[0].coordinator.build_topology_reply("telemetry").ranges
+        "{:?}",
+        nodes[0]
+            .coordinator
+            .build_topology_reply("telemetry")
+            .ranges
     );
     let total_healed: u64 = nodes
         .iter()
         .map(|n| n.coordinator.healed_ranges_total())
         .sum();
-    assert!(
-        total_healed > 0,
-        "healed_ranges_total must reflect automatic under-replicated RF=3 repairs"
-    );
+    assert!(total_healed > 0);
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         for k in 97..=120i64 {
@@ -4020,22 +3732,19 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
                 &rt0,
                 &format!("INSERT INTO telemetry (id, val) VALUES ({k}, 'post-heal-{k}')"),
             )
-            .expect("post-heal insert");
+            .expect("");
         }
     })
     .await
-    .expect("join post-heal inserts");
+    .expect("");
     tokio::time::sleep(Duration::from_millis(80)).await;
     for n in &nodes {
         let rt = n.runtime.clone();
         let nid = n.node_id.clone();
         let cnt = tokio::task::spawn_blocking(move || read_count_star(&rt, "telemetry"))
             .await
-            .expect("join count");
-        assert_eq!(
-            cnt, 120,
-            "exact 120 rows on survivor {nid} after RF=3 self-healing"
-        );
+            .expect("");
+        assert_eq!(cnt, 120);
     }
 
     for n in nodes {
@@ -4073,14 +3782,14 @@ async fn spawn_node(
     peers: Vec<ClusterPeerInfo>,
 ) -> GrpcOnlyNode {
     let grpc_addr = format!("http://127.0.0.1:{grpc_port}");
-    std::fs::create_dir_all(db_path.parent().unwrap()).expect("mkdir node");
+    std::fs::create_dir_all(db_path.parent().unwrap()).expect("");
     let db_open = db_path.clone();
     let runtime = tokio::task::spawn_blocking(move || {
         RedDBRuntime::with_options(RedDBOptions::persistent(&db_open))
     })
     .await
-    .expect("join open")
-    .expect("open runtime");
+    .expect("")
+    .expect("");
 
     let sup_peers: Vec<_> = peers
         .iter()
@@ -4185,10 +3894,7 @@ async fn check_return_balance(tables: &'static [&'static str]) {
     while !nodes.iter().any(|n| {
         n.supervisor.is_control_leader() && n.supervisor.handle_status().peers_reachable == 3
     }) {
-        assert!(
-            Instant::now() < deadline,
-            "four peers did not form a quorum"
-        );
+        assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let rt = nodes[0].runtime.clone();
@@ -4231,10 +3937,7 @@ async fn check_return_balance(tables: &'static [&'static str]) {
         {
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "RF3 did not heal during the outage"
-        );
+        assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let rt = nodes[0].runtime.clone();
@@ -4275,10 +3978,7 @@ async fn check_return_balance(tables: &'static [&'static str]) {
         if balanced {
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "healthy RF3 left a returning member idle"
-        );
+        assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     for node in &nodes {
@@ -4309,7 +4009,7 @@ async fn check_return_balance(tables: &'static [&'static str]) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let mut listeners = Vec::new();
     let mut peers = Vec::new();
     for idx in 1..=3usize {
@@ -4339,10 +4039,10 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
             &rt0,
             "CREATE TABLE events (id BIGINT PRIMARY KEY, body TEXT) PARTITION BY HASH (id)",
         )
-        .expect("create events");
+        .expect("");
     })
     .await
-    .expect("join create");
+    .expect("");
 
     let place_deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < place_deadline {
@@ -4361,11 +4061,11 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
                 &rt0,
                 &format!("INSERT INTO events (id, body) VALUES ({k}, 'init-{k}')"),
             )
-            .expect("init insert");
+            .expect("");
         }
     })
     .await
-    .expect("join init inserts");
+    .expect("");
     tokio::time::sleep(Duration::from_millis(120)).await;
     let killed_n2 = nodes.remove(1);
     let n2_port = killed_n2.grpc_port;
@@ -4386,27 +4086,22 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
                 &rt0,
                 &format!("INSERT INTO events (id, body) VALUES ({k}, 'while-down-{k}')"),
             )
-            .expect("insert while node-2 down");
+            .expect("");
         }
         for k in 1..=10i64 {
-            exec_sql(&rt0, &format!("DELETE FROM events WHERE id = {k}"))
-                .expect("delete while node-2 down");
+            exec_sql(&rt0, &format!("DELETE FROM events WHERE id = {k}")).expect("");
         }
     })
     .await
-    .expect("join down-period mutations");
+    .expect("");
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let rt0 = nodes[0].runtime.clone();
     let down_count = tokio::task::spawn_blocking(move || read_count_star(&rt0, "events"))
         .await
-        .expect("join count");
-    assert_eq!(
-        down_count, 90,
-        "expected 60 + 40 - 10 = 90 rows while node-2 is dead"
-    );
-    let std_rebind = std::net::TcpListener::bind(("127.0.0.1", n2_port))
-        .expect("rebind node-2 exact same grpc port");
+        .expect("");
+    assert_eq!(down_count, 90);
+    let std_rebind = std::net::TcpListener::bind(("127.0.0.1", n2_port)).expect("");
     let restarted_n2 = spawn_node("node-2", n2_port, std_rebind, n2_db_path, peers.clone()).await;
     nodes.insert(1, restarted_n2);
     let rejoin_deadline = Instant::now() + Duration::from_secs(10);
@@ -4459,16 +4154,25 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
         .unwrap_or(0);
     assert!(
         healed_exact,
-        "restarted node-2 must reach two primary ranges, RF=3 and exactly 90 physical rows (no deleted-row resurrection!); \
-         n2_rows={last_n2_rows}, leaders=[{},{},{}], healed=[{},{},{}], n1_rf={:?}, n3_rf={:?}, n2_wms={:?}, ranges={:?}",
+        "{last_n2_rows} {} {} {} {} {} {} {:?} {:?} {:?} {:?}",
         nodes[0].supervisor.is_control_leader(),
         nodes[1].supervisor.is_control_leader(),
         nodes[2].supervisor.is_control_leader(),
         nodes[0].coordinator.healed_ranges_total(),
         nodes[1].coordinator.healed_ranges_total(),
         nodes[2].coordinator.healed_ranges_total(),
-        nodes[0].coordinator.catalog_snapshot().entries().map(|r| (r.range_id().value(), r.placement().replication_factor())).collect::<Vec<_>>(),
-        nodes[2].coordinator.catalog_snapshot().entries().map(|r| (r.range_id().value(), r.placement().replication_factor())).collect::<Vec<_>>(),
+        nodes[0]
+            .coordinator
+            .catalog_snapshot()
+            .entries()
+            .map(|r| (r.range_id().value(), r.placement().replication_factor()))
+            .collect::<Vec<_>>(),
+        nodes[2]
+            .coordinator
+            .catalog_snapshot()
+            .entries()
+            .map(|r| (r.range_id().value(), r.placement().replication_factor()))
+            .collect::<Vec<_>>(),
         nodes[1].coordinator.local_range_watermarks_proto(),
         last_topo.ranges
     );
@@ -4479,11 +4183,11 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
                 &rt0,
                 &format!("INSERT INTO events (id, body) VALUES ({k}, 'post-rejoin-{k}')"),
             )
-            .expect("post-rejoin insert");
+            .expect("");
         }
     })
     .await
-    .expect("join post-rejoin inserts");
+    .expect("");
     tokio::time::sleep(Duration::from_millis(120)).await;
     let killed_n3 = nodes.remove(2);
     killed_n3.shutdown().await;
@@ -4502,25 +4206,16 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
 
     let rt_n2 = nodes[1].runtime.clone();
     tokio::task::spawn_blocking(move || {
-        assert_eq!(
-            read_count_star(&rt_n2, "events"),
-            110,
-            "node-1 + healed node-2 must serve exact 110 rows after second failure (node-3 kill)"
-        );
-        let del_res = exec_sql(&rt_n2, "SELECT id FROM events WHERE id = 5").expect("read deleted");
-        assert!(
-            del_res.result.records.is_empty(),
-            "deleted row id=5 must never resurrect!"
-        );
-        let miss_res =
-            exec_sql(&rt_n2, "SELECT body FROM events WHERE id = 88").expect("read missed");
+        assert_eq!(read_count_star(&rt_n2, "events"), 110);
+        let del_res = exec_sql(&rt_n2, "SELECT id FROM events WHERE id = 5").expect("");
+        assert!(del_res.result.records.is_empty());
+        let miss_res = exec_sql(&rt_n2, "SELECT body FROM events WHERE id = 88").expect("");
         assert_eq!(miss_res.result.records.len(), 1);
-        let post_res =
-            exec_sql(&rt_n2, "SELECT body FROM events WHERE id = 115").expect("read post");
+        let post_res = exec_sql(&rt_n2, "SELECT body FROM events WHERE id = 115").expect("");
         assert_eq!(post_res.result.records.len(), 1);
     })
     .await
-    .expect("join post-second-kill verify");
+    .expect("");
 
     for n in nodes {
         n.shutdown().await;
@@ -4529,7 +4224,7 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
@@ -4537,10 +4232,10 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
             &rt0,
             "CREATE HYPERTABLE telemetry_cold TIME_COLUMN ts CHUNK_INTERVAL '1h' PARTITION BY HASH (db_id)",
         )
-        .expect("create telemetry_cold hypertable");
+        .expect("");
     })
     .await
-    .expect("join create");
+    .expect("");
 
     let place_deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < place_deadline {
@@ -4566,18 +4261,18 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
                         "INSERT INTO telemetry_cold (db_id, ts, cpu, mem) VALUES ({db}, {ts}, {cpu}, {mem})"
                     ),
                 )
-                .expect("insert telemetry");
+                .expect("");
             }
         }
     })
     .await
-    .expect("join ingest");
+    .expect("");
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     let rt0 = nodes[0].runtime.clone();
     let total_before = tokio::task::spawn_blocking(move || read_count_star(&rt0, "telemetry_cold"))
         .await
-        .expect("count before");
+        .expect("");
     assert_eq!(total_before, 180);
     let topo = nodes[0].coordinator.build_topology_reply("telemetry_cold");
     let mut chosen_range = None;
@@ -4592,13 +4287,13 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
                 Some(format!("cold-rs21-r{}", r.range_id)),
             )
             .await
-            .expect("seal RS 2+1 archive");
+            .expect("");
         if manifest.records_count > 0 {
             chosen_range = Some((r.clone(), manifest));
             break;
         }
     }
-    let (target_range, manifest) = chosen_range.expect("at least one range must contain rows");
+    let (target_range, manifest) = chosen_range.expect("");
     let rid = target_range.range_id;
     let expected_range_rows = manifest.records_count;
     assert_eq!(manifest.data_shards, 2);
@@ -4606,19 +4301,10 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
     assert_eq!(manifest.shard_nodes.len(), 3);
     let distinct_nodes: std::collections::BTreeSet<&str> =
         manifest.shard_nodes.iter().map(String::as_str).collect();
-    assert_eq!(
-        distinct_nodes.len(),
-        3,
-        "every erasure shard must live on a distinct node"
-    );
+    assert_eq!(distinct_nodes.len(), 3);
     let rf3_bytes = manifest.compressed_bytes_len * 3;
     let ratio = manifest.total_erasure_bytes as f64 / manifest.compressed_bytes_len.max(1) as f64;
-    assert!(
-        ratio <= 1.55 && manifest.total_erasure_bytes < rf3_bytes,
-        "RS 2+1 total_erasure_bytes={} vs compressed={} (ratio={ratio:.3}, RF=3={rf3_bytes})",
-        manifest.total_erasure_bytes,
-        manifest.compressed_bytes_len
-    );
+    assert!(ratio <= 1.55 && manifest.total_erasure_bytes < rf3_bytes);
     let sync_deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < sync_deadline {
         if nodes.iter().all(|n| {
@@ -4632,10 +4318,7 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     for (shard_idx, node_id) in manifest.shard_nodes.iter().enumerate() {
-        let node = nodes
-            .iter()
-            .find(|n| n.node_id == *node_id)
-            .expect("shard node");
+        let node = nodes.iter().find(|n| n.node_id == *node_id).expect("");
         let shard_path = node
             .coordinator
             .archive_shard_file_path(
@@ -4644,30 +4327,26 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
                 &manifest.archive_id,
                 shard_idx as u32,
             )
-            .expect("shard path");
-        assert!(
-            shard_path.exists(),
-            "expected on-disk erasure shard at {}",
-            shard_path.display()
-        );
+            .expect("");
+        assert!(shard_path.exists());
     }
     let shard0_node_id = manifest.shard_nodes[0].clone();
     let shard0_node = nodes
         .iter()
         .find(|n| n.node_id == shard0_node_id)
-        .expect("shard0 node");
+        .expect("");
     let shard0_path = shard0_node
         .coordinator
         .archive_shard_file_path("telemetry_cold", rid, &manifest.archive_id, 0)
-        .expect("shard0 path");
-    let mut corrupt_bytes = std::fs::read(&shard0_path).expect("read shard0");
+        .expect("");
+    let mut corrupt_bytes = std::fs::read(&shard0_path).expect("");
     let last_idx = corrupt_bytes.len() - 1;
     corrupt_bytes[last_idx] ^= 0x5a;
-    std::fs::write(&shard0_path, &corrupt_bytes).expect("write bit-rotted shard0");
+    std::fs::write(&shard0_path, &corrupt_bytes).expect("");
     let owner_node = nodes
         .iter()
         .find(|n| n.node_id == target_range.owner_id)
-        .expect("owner node");
+        .expect("");
     let quarantined = owner_node
         .coordinator
         .quarantine_local_range_rows("telemetry_cold", rid);
@@ -4677,12 +4356,8 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
     let damaged_count =
         tokio::task::spawn_blocking(move || read_count_star(&rt0, "telemetry_cold"))
             .await
-            .expect("damaged count");
-    assert_eq!(
-        damaged_count,
-        180 - expected_range_rows as i64,
-        "quarantining owner range R must drop cluster count by exact range rows"
-    );
+            .expect("");
+    assert_eq!(damaged_count, 180 - expected_range_rows as i64);
     let bitrot_restore = nodes[0]
         .coordinator
         .restore_range_from_erasure_archive(
@@ -4694,7 +4369,7 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
             Some("heal corrupt owner range despite shard-0 bitrot"),
         )
         .await
-        .expect("RS 2+1 must heal bit-rotted shard and repair owner range");
+        .expect("");
     assert_eq!(bitrot_restore.records_restored, expected_range_rows);
     assert_eq!(bitrot_restore.corrupt_shards_rejected, 1);
     assert_eq!(bitrot_restore.parity_shards_used, 1);
@@ -4704,11 +4379,8 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
     let rt0 = nodes[0].runtime.clone();
     let healed_count = tokio::task::spawn_blocking(move || read_count_star(&rt0, "telemetry_cold"))
         .await
-        .expect("healed count");
-    assert_eq!(
-        healed_count, 180,
-        "all 180 rows must be restored with zero loss"
-    );
+        .expect("");
+    assert_eq!(healed_count, 180);
     let fresh_manifest = nodes[0]
         .coordinator
         .seal_range_to_erasure_archive(
@@ -4719,12 +4391,12 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
             Some("cold-rs21-nodekill".to_string()),
         )
         .await
-        .expect("seal fresh RS 2+1 archive");
+        .expect("");
     let kill_node_id = fresh_manifest.shard_nodes[0].clone();
     let kill_pos = nodes
         .iter()
         .position(|n| n.node_id == kill_node_id)
-        .expect("find shard0 node");
+        .expect("");
     let killed = nodes.remove(kill_pos);
     killed.kill();
     let leader_deadline = Instant::now() + Duration::from_secs(6);
@@ -4764,7 +4436,7 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
             Some("disaster recovery after data-shard node loss"),
         )
         .await
-        .expect("RS 2+1 must reconstruct after losing shard-0 node and promote survivor");
+        .expect("");
     assert_eq!(dr_outcome.records_restored, expected_range_rows);
     assert_eq!(dr_outcome.parity_shards_used, 1);
     assert_eq!(dr_outcome.data_shards_used, 1);
@@ -4772,11 +4444,7 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
         dr_outcome.ownership_promoted_to.as_deref(),
         Some(survivor_id.as_str())
     );
-    assert!(
-        dr_outcome.new_ownership_epoch > prev_epoch,
-        "archive recovery must bump ownership epoch ({} > {prev_epoch})",
-        dr_outcome.new_ownership_epoch
-    );
+    assert!(dr_outcome.new_ownership_epoch > prev_epoch);
     assert!(dr_outcome.is_zero_rpo);
     let fo_deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < fo_deadline {
@@ -4793,17 +4461,14 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
     let post_dr_count =
         tokio::task::spawn_blocking(move || read_count_star(&rt_surv, "telemetry_cold"))
             .await
-            .expect("post DR count");
+            .expect("");
     assert_eq!(post_dr_count, 180);
     let deleted_shards = nodes[survivor_idx]
         .coordinator
         .delete_erasure_archive(&fresh_manifest.archive_id)
         .await
-        .expect("delete archive shards");
-    assert_eq!(
-        deleted_shards, 2,
-        "both surviving shard files should be deleted"
-    );
+        .expect("");
+    assert_eq!(deleted_shards, 2);
 
     for n in nodes {
         n.kill();
@@ -4812,7 +4477,7 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let profile = FailoverProfile::AGGRESSIVE;
     let nodes = boot_three_node_cluster_with_lease(
         dir.path(),
@@ -4828,15 +4493,15 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
             &rt0,
             "CREATE TABLE metrics_a (id BIGINT PRIMARY KEY, val BIGINT, tag TEXT) PARTITION BY HASH (id)",
         )
-        .expect("create metrics_a");
+        .expect("");
         exec_sql(
             &rt0,
             "CREATE TABLE metrics_b (id BIGINT PRIMARY KEY, note TEXT) PARTITION BY HASH (id)",
         )
-        .expect("create metrics_b");
+        .expect("");
     })
     .await
-    .expect("join ddl");
+    .expect("");
 
     tokio::time::timeout(Duration::from_secs(30), async {
         while !nodes.iter().all(|node| {
@@ -4847,7 +4512,7 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
         }
     })
     .await
-    .expect("all nodes must have both placements and a valid lease");
+    .expect("");
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         for id in 1..=120i64 {
@@ -4858,18 +4523,18 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
                     id * 10
                 ),
             )
-            .expect("insert metrics_a");
+            .expect("");
         }
         for id in 1..=40i64 {
             exec_sql(
                 &rt0,
                 &format!("INSERT INTO metrics_b (id, note) VALUES ({id}, 'b-{id}')"),
             )
-            .expect("insert metrics_b");
+            .expect("");
         }
     })
     .await
-    .expect("join inserts");
+    .expect("");
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     let http_port = nodes[0].http_port;
@@ -4888,36 +4553,33 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
             http_request(http_port, "POST", "/cluster/range/backup", Some(&req_body))
         })
         .await
-        .expect("join http backup");
-        assert_eq!(status, 200, "backup failed: {body}");
-        let parsed: serde_json::Value = serde_json::from_str(&body).expect("backup json");
+        .expect("");
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("");
         let rec_count = parsed["backup"]["records_count"].as_u64().unwrap_or(0);
         if rec_count > 0 {
             backed_up_range = Some((r.clone(), rec_count));
             break;
         }
     }
-    let (target_range, range_rows) = backed_up_range.expect("non-empty metrics_a range");
+    let (target_range, range_rows) = backed_up_range.expect("");
     let rid = target_range.range_id;
-    assert!(
-        backup_file.exists(),
-        "physical RDAR backup file must exist on disk"
-    );
+    assert!(backup_file.exists());
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(
             &rt0,
             "INSERT INTO metrics_b (id, note) VALUES (999, 'post-backup-sentinel')",
         )
-        .expect("insert sentinel in metrics_b");
+        .expect("");
     })
     .await
-    .expect("join sentinel");
+    .expect("");
 
     let owner_node = nodes
         .iter()
         .find(|n| n.node_id == target_range.owner_id)
-        .expect("owner node");
+        .expect("");
     let wiped = owner_node
         .coordinator
         .quarantine_local_range_rows("metrics_a", rid);
@@ -4931,7 +4593,7 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
         )
     })
     .await
-    .expect("join damaged counts");
+    .expect("");
     assert_eq!(cnt_a_damaged, 120 - range_rows as i64);
     assert_eq!(cnt_b_intact, 41);
     let restore_body = serde_json::json!({
@@ -4949,9 +4611,9 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
         )
     })
     .await
-    .expect("join http restore");
-    assert_eq!(status, 200, "isolated range restore failed: {body}");
-    let parsed: serde_json::Value = serde_json::from_str(&body).expect("restore json");
+    .expect("");
+    assert_eq!(status, 200);
+    let parsed: serde_json::Value = serde_json::from_str(&body).expect("");
     assert_eq!(
         parsed["restore"]["records_restored"].as_u64(),
         Some(range_rows)
@@ -4967,15 +4629,9 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
         )
     })
     .await
-    .expect("join repaired counts");
-    assert_eq!(
-        cnt_a_repaired, 120,
-        "metrics_a range R must be 100% restored"
-    );
-    assert_eq!(
-        cnt_b_after, 41,
-        "isolated range repair must leave metrics_b and post-backup sentinel untouched"
-    );
+    .expect("");
+    assert_eq!(cnt_a_repaired, 120);
+    assert_eq!(cnt_b_after, 41);
     let mut keys_in_r = Vec::new();
     for id in 500..2000i64 {
         let slot = reddb_server::cluster::hash_shard_key_to_slot(id.to_string().as_bytes()).value();
@@ -4986,11 +4642,7 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
             }
         }
     }
-    assert_eq!(
-        keys_in_r.len(),
-        5,
-        "should find 5 keys hashing into range R"
-    );
+    assert_eq!(keys_in_r.len(), 5);
     let rt0 = nodes[0].runtime.clone();
     let keys_clone = keys_in_r.clone();
     tokio::task::spawn_blocking(move || {
@@ -4999,11 +4651,11 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
                 &rt0,
                 &format!("INSERT INTO metrics_a (id, val, tag) VALUES ({id}, 777, 'post-{id}')"),
             )
-            .expect("insert post-backup row in range R");
+            .expect("");
         }
     })
     .await
-    .expect("join post-backup inserts");
+    .expect("");
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     let refuse_body = serde_json::json!({
@@ -5020,11 +4672,8 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
         )
     })
     .await
-    .expect("join refuse restore");
-    assert_eq!(
-        refuse_status, 400,
-        "stale archive without force_with_rpo_evidence must be rejected: {refuse_resp}"
-    );
+    .expect("");
+    assert_eq!(refuse_status, 400);
 
     let force_body = serde_json::json!({
         "path": backup_file.to_string_lossy(),
@@ -5041,17 +4690,11 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
         )
     })
     .await
-    .expect("join force restore");
-    assert_eq!(
-        force_status, 200,
-        "forced RPO restore must succeed: {force_resp}"
-    );
-    let force_json: serde_json::Value = serde_json::from_str(&force_resp).expect("force json");
+    .expect("");
+    assert_eq!(force_status, 200);
+    let force_json: serde_json::Value = serde_json::from_str(&force_resp).expect("");
     assert_eq!(force_json["restore"]["is_zero_rpo"].as_bool(), Some(false));
-    assert!(
-        force_json["restore"]["rpo_lsn"].as_u64().unwrap_or(0) >= 5,
-        "forced restore must report RPO LSN gap >= 5: {force_resp}"
-    );
+    assert!(force_json["restore"]["rpo_lsn"].as_u64().unwrap_or(0) >= 5);
     let ec_body = serde_json::json!({
         "collection": "metrics_a",
         "range_id": rid,
@@ -5065,8 +4708,8 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
         http_request(http_port, "POST", "/cluster/range/backup", Some(&ec_body))
     })
     .await
-    .expect("join http ec backup");
-    assert_eq!(ec_status, 200, "HTTP erasure backup failed: {ec_resp}");
+    .expect("");
+    assert_eq!(ec_status, 200);
 
     let (topo_status, _, topo_body) = tokio::task::spawn_blocking(move || {
         http_request(
@@ -5077,16 +4720,13 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
         )
     })
     .await
-    .expect("join http topo");
+    .expect("");
     assert_eq!(topo_status, 200);
-    let topo_json: serde_json::Value = serde_json::from_str(&topo_body).expect("topo json");
-    let archives = topo_json["archives"].as_array().expect("archives array");
-    assert!(
-        archives
-            .iter()
-            .any(|a| a["archive_id"].as_str() == Some("http-ec-metrics-a")),
-        "GET /cluster/topology must surface registered cold-tier erasure archives: {topo_body}"
-    );
+    let topo_json: serde_json::Value = serde_json::from_str(&topo_body).expect("");
+    let archives = topo_json["archives"].as_array().expect("");
+    assert!(archives
+        .iter()
+        .any(|a| a["archive_id"].as_str() == Some("http-ec-metrics-a")));
 
     for n in nodes {
         n.kill();
@@ -5095,7 +4735,7 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
 
     const HOUR_NS: i64 = 3_600_000_000_000;
@@ -5107,10 +4747,10 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
             &rt0,
             "CREATE HYPERTABLE telemetry_auto TIME_COLUMN ts CHUNK_INTERVAL '1h' PARTITION BY HASH (host)",
         )
-        .expect("create telemetry_auto hypertable");
+        .expect("");
     })
     .await
-    .expect("join create hypertable");
+    .expect("");
 
     let place_deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < place_deadline {
@@ -5153,11 +4793,8 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
         )
     })
     .await
-    .expect("join bad policy");
-    assert_eq!(
-        bad_status, 400,
-        "invalid policy should return 400: {bad_resp}"
-    );
+    .expect("");
+    assert_eq!(bad_status, 400);
     let policy_body = serde_json::json!({
         "collection": "telemetry_auto",
         "enabled": true,
@@ -5178,8 +4815,8 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
         )
     })
     .await
-    .expect("join set policy");
-    assert_eq!(pol_status, 200, "set tiering policy failed: {pol_resp}");
+    .expect("");
+    assert_eq!(pol_status, 200);
     let repl_deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < repl_deadline {
         if nodes.iter().all(|n| {
@@ -5193,14 +4830,11 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     for n in &nodes {
-        assert!(
-            n.coordinator
-                .tiering_policies()
-                .iter()
-                .any(|p| p.collection == "telemetry_auto" && p.retain_archives_max == 1),
-            "node {} must replicate tiering policy from FileControlPlaneLog",
-            n.node_id
-        );
+        assert!(n
+            .coordinator
+            .tiering_policies()
+            .iter()
+            .any(|p| p.collection == "telemetry_auto" && p.retain_archives_max == 1));
     }
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
@@ -5214,12 +4848,12 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
                         10 + h + sample
                     ),
                 )
-                .expect("wave 1 insert");
+                .expect("");
             }
         }
     })
     .await
-    .expect("join wave 1");
+    .expect("");
     let auto_deadline = Instant::now() + Duration::from_secs(18);
     while Instant::now() < auto_deadline {
         let range_count = nodes[0]
@@ -5250,44 +4884,28 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
         )
     })
     .await
-    .expect("join topo wave 1");
+    .expect("");
     assert_eq!(topo_status, 200);
-    let topo1: serde_json::Value = serde_json::from_str(&topo_body).expect("topo1 json");
-    let ranges1 = topo1["ranges"].as_array().expect("ranges array");
-    let archives1 = topo1["archives"].as_array().expect("archives array");
-    let policies1 = topo1["tiering_policies"]
-        .as_array()
-        .expect("tiering_policies array");
+    let topo1: serde_json::Value = serde_json::from_str(&topo_body).expect("");
+    let ranges1 = topo1["ranges"].as_array().expect("");
+    let archives1 = topo1["archives"].as_array().expect("");
+    let policies1 = topo1["tiering_policies"].as_array().expect("");
     assert_eq!(policies1.len(), 1);
-    assert!(
-        ranges1.len() > 3,
-        "auto_split_rows=25 must automatically split hot ranges above 3, got {}: {topo_body}",
-        ranges1.len()
-    );
-    assert!(
-        ranges1.iter().all(|r| r["ownership_epoch"] == 1),
-        "automatic splits must preserve the writer during ingestion"
-    );
-    assert!(
-        !archives1.is_empty(),
-        "tiering policy must automatically seal at least one RS 2+1 archive: {topo_body}"
-    );
+    assert!(ranges1.len() > 3);
+    assert!(ranges1.iter().all(|r| r["ownership_epoch"] == 1));
+    assert!(!archives1.is_empty());
     for a in archives1 {
         assert_eq!(a["data_shards"].as_u64(), Some(2));
         assert_eq!(a["parity_shards"].as_u64(), Some(1));
         let comp = a["compressed_bytes_len"].as_u64().unwrap_or(1).max(1) as f64;
         let ec = a["total_erasure_bytes"].as_u64().unwrap_or(0) as f64;
-        assert!(
-            ec / comp <= 1.75,
-            "auto-sealed RS 2+1 archive should stay near 1.5x overhead, got {:.3}x",
-            ec / comp
-        );
+        assert!(ec / comp <= 1.75);
     }
     let rt0 = nodes[0].runtime.clone();
     let count_w1 = tokio::task::spawn_blocking(move || read_count_star(&rt0, "telemetry_auto"))
         .await
-        .expect("join count wave 1");
-    assert_eq!(count_w1, 90, "live auto-split must preserve all 90 rows");
+        .expect("");
+    assert_eq!(count_w1, 90);
 
     let first_gen_ids: std::collections::HashSet<String> = archives1
         .iter()
@@ -5309,11 +4927,11 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
                     50 + h
                 ),
             )
-            .expect("wave 2 insert");
+            .expect("");
         }
     })
     .await
-    .expect("join wave 2");
+    .expect("");
 
     let rot_deadline = Instant::now() + Duration::from_secs(18);
     while Instant::now() < rot_deadline {
@@ -5322,7 +4940,7 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
             .map(|n| n.coordinator.auto_sealed_archives_total())
             .sum();
         let topo = nodes[0].coordinator.topology_json("telemetry_auto");
-        let parsed: serde_json::Value = serde_json::from_str(&topo.to_string()).expect("topo json");
+        let parsed: serde_json::Value = serde_json::from_str(&topo.to_string()).expect("");
         let has_new_gen = parsed["archives"].as_array().is_some_and(|arr| {
             arr.iter().any(|a| {
                 a["archive_id"]
@@ -5345,38 +4963,29 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
         )
     })
     .await
-    .expect("join topo wave 2");
+    .expect("");
     assert_eq!(topo2_status, 200);
-    let topo2: serde_json::Value = serde_json::from_str(&topo2_body).expect("topo2 json");
-    let archives2 = topo2["archives"].as_array().expect("archives2 array");
-    assert!(
-        archives2.iter().any(|a| {
-            a["archive_id"]
-                .as_str()
-                .is_some_and(|id| !first_gen_ids.contains(id))
-        }),
-        "wave 2 must trigger at least one newer auto-sealed archive generation: {topo2_body}"
-    );
+    let topo2: serde_json::Value = serde_json::from_str(&topo2_body).expect("");
+    let archives2 = topo2["archives"].as_array().expect("");
+    assert!(archives2.iter().any(|a| {
+        a["archive_id"]
+            .as_str()
+            .is_some_and(|id| !first_gen_ids.contains(id))
+    }));
     let mut per_range_counts: std::collections::HashMap<u64, usize> =
         std::collections::HashMap::new();
     for a in archives2 {
-        let rid = a["range_id"].as_u64().expect("range_id");
+        let rid = a["range_id"].as_u64().expect("");
         *per_range_counts.entry(rid).or_insert(0) += 1;
     }
     for (rid, cnt) in &per_range_counts {
-        assert!(
-            *cnt <= 1,
-            "retain_archives_max=1 must prune older archive generations for range {rid}, found {cnt}: {topo2_body}"
-        );
+        assert!(*cnt <= 1);
     }
     let rt0 = nodes[0].runtime.clone();
     let count_w2 = tokio::task::spawn_blocking(move || read_count_star(&rt0, "telemetry_auto"))
         .await
-        .expect("join count wave 2");
-    assert_eq!(
-        count_w2, 120,
-        "all 120 rows across Wave 1 + Wave 2 must be readable with zero loss"
-    );
+        .expect("");
+    assert_eq!(count_w2, 120);
 
     for n in nodes {
         n.kill();
@@ -5385,7 +4994,7 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn cluster_replicates_and_fails_over_all_five_aux_models() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
 
     let rt0 = nodes[0].runtime.clone();
@@ -5407,11 +5016,11 @@ async fn cluster_replicates_and_fails_over_all_five_aux_models() {
             "FILTER ADD processados 'pedido-42'",
             "FILTER ADD processados 'pedido-99'",
         ] {
-            exec_sql(&rt0, q).unwrap_or_else(|err| panic!("node-0 query `{q}` failed: {err}"));
+            exec_sql(&rt0, q).unwrap_or_else(|err| panic!("{q} {err}"));
         }
     })
     .await
-    .expect("join initial aux writes");
+    .expect("");
 
     let assert_all_five = |rt: &RedDBRuntime,
                            label: &str,
@@ -5420,78 +5029,70 @@ async fn cluster_replicates_and_fails_over_all_five_aux_models() {
                            expected_hll: &str,
                            expected_sketch: &str,
                            expected_p99: &str| {
-        let cfg = exec_sql(rt, "GET CONFIG preferencias moeda")
-            .unwrap_or_else(|e| panic!("{label}: config get failed: {e}"));
+        let cfg =
+            exec_sql(rt, "GET CONFIG preferencias moeda").unwrap_or_else(|e| panic!("{label} {e}"));
         assert_eq!(
             cfg.result.records[0]
                 .get("value")
-                .expect("config value")
+                .expect("")
                 .display_string()
                 .trim_matches('\''),
-            expected_moeda,
-            "{label}: config moeda mismatch"
+            expected_moeda
         );
-        let qlen = exec_sql(rt, "QUEUE LEN expedicao")
-            .unwrap_or_else(|e| panic!("{label}: queue len failed: {e}"));
+        let qlen = exec_sql(rt, "QUEUE LEN expedicao").unwrap_or_else(|e| panic!("{label} {e}"));
         assert_eq!(
             qlen.result.records[0]
                 .get("len")
-                .expect("queue len")
+                .expect("")
                 .display_string(),
-            expected_qlen,
-            "{label}: queue len mismatch"
+            expected_qlen
         );
         let qcount = exec_sql(rt, "SELECT COUNT(*) FROM expedicao")
-            .unwrap_or_else(|e| panic!("{label}: queue count(*) failed: {e}"));
+            .unwrap_or_else(|e| panic!("{label} {e}"));
         assert_eq!(
             qcount.result.records[0]
                 .get("count(*)")
                 .or_else(|| qcount.result.records[0].get("count"))
                 .or_else(|| qcount.result.records[0].get("COUNT(*)"))
-                .expect("queue count")
+                .expect("")
                 .display_string(),
-            expected_qlen,
-            "{label}: queue SELECT COUNT(*) mismatch"
+            expected_qlen
         );
-        let hll = exec_sql(rt, "HLL COUNT clientes_unicos")
-            .unwrap_or_else(|e| panic!("{label}: hll count failed: {e}"));
+        let hll =
+            exec_sql(rt, "HLL COUNT clientes_unicos").unwrap_or_else(|e| panic!("{label} {e}"));
         assert_eq!(
             hll.result.records[0]
                 .get("count")
-                .expect("hll count")
+                .expect("")
                 .display_string(),
-            expected_hll,
-            "{label}: hll count mismatch"
+            expected_hll
         );
         let sketch = exec_sql(rt, "SKETCH COUNT popularidade 'racao'")
-            .unwrap_or_else(|e| panic!("{label}: sketch count failed: {e}"));
+            .unwrap_or_else(|e| panic!("{label} {e}"));
         assert_eq!(
             sketch.result.records[0]
                 .get("estimate")
-                .expect("sketch estimate")
+                .expect("")
                 .display_string(),
-            expected_sketch,
-            "{label}: sketch estimate mismatch"
+            expected_sketch
         );
         let f42 = exec_sql(rt, "FILTER CHECK processados 'pedido-42'")
-            .unwrap_or_else(|e| panic!("{label}: filter check 42 failed: {e}"));
+            .unwrap_or_else(|e| panic!("{label} {e}"));
         assert_eq!(
             f42.result.records[0]
                 .get("exists")
-                .expect("filter 42 exists")
+                .expect("")
                 .display_string(),
-            "true",
-            "{label}: filter pedido-42 mismatch"
+            "true"
         );
         let f99 = exec_sql(rt, "FILTER CHECK processados 'pedido-99'")
-            .unwrap_or_else(|e| panic!("{label}: filter check 99 failed: {e}"));
+            .unwrap_or_else(|e| panic!("{label} {e}"));
         assert_eq!(
             f99.result.records[0]
                 .get("exists")
-                .expect("filter 99 exists")
+                .expect("")
                 .display_string(),
-            expected_p99,
-            "{label}: filter pedido-99 mismatch"
+            expected_p99
         );
     };
     for (idx, node) in nodes.iter().enumerate() {
@@ -5501,7 +5102,7 @@ async fn cluster_replicates_and_fails_over_all_five_aux_models() {
             assert_all_five(&rt, &label, "USD", "3", "5", "7", "true");
         })
         .await
-        .expect("join pre-failover check");
+        .expect("");
     }
     let dead = nodes.remove(0);
     let dead_id = dead.node_id.clone();
@@ -5518,7 +5119,7 @@ async fn cluster_replicates_and_fails_over_all_five_aux_models() {
                 && exec_sql(&rt_check, "FILTER CHECK processados 'pedido-42'").is_ok()
         })
         .await
-        .expect("join failover probe");
+        .expect("");
         let catalog = nodes[0].coordinator.catalog_snapshot();
         let still_owner = [
             "preferencias",
@@ -5529,7 +5130,7 @@ async fn cluster_replicates_and_fails_over_all_five_aux_models() {
         ]
         .iter()
         .any(|coll| {
-            let cid = CollectionId::new(coll).expect("collection id");
+            let cid = CollectionId::new(coll).expect("");
             catalog
                 .ranges_for(&cid)
                 .any(|r| r.owner().as_str().contains(&dead_id))
@@ -5537,10 +5138,7 @@ async fn cluster_replicates_and_fails_over_all_five_aux_models() {
         if ok && !still_owner {
             break;
         }
-        assert!(
-            Instant::now() < failover_deadline,
-            "timed out waiting for failover away from {dead_id}"
-        );
+        assert!(Instant::now() < failover_deadline);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let rt1 = nodes[0].runtime.clone();
@@ -5552,11 +5150,11 @@ async fn cluster_replicates_and_fails_over_all_five_aux_models() {
             "SKETCH ADD popularidade 'racao' 5",
             "FILTER DELETE processados 'pedido-99'",
         ] {
-            exec_sql(&rt1, q).unwrap_or_else(|err| panic!("degraded query `{q}` failed: {err}"));
+            exec_sql(&rt1, q).unwrap_or_else(|err| panic!("{q} {err}"));
         }
     })
     .await
-    .expect("join degraded writes");
+    .expect("");
     for (idx, node) in nodes.iter().enumerate() {
         let rt = node.runtime.clone();
         let label = format!("post-failover survivor-{idx}");
@@ -5564,7 +5162,7 @@ async fn cluster_replicates_and_fails_over_all_five_aux_models() {
             assert_all_five(&rt, &label, "EUR", "2", "6", "12", "false");
         })
         .await
-        .expect("join post-failover check");
+        .expect("");
     }
 
     for n in nodes {
@@ -5574,7 +5172,7 @@ async fn cluster_replicates_and_fails_over_all_five_aux_models() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn cluster_scatter_executes_tier_b_approx_aggregates_across_shards() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
 
     let rt0 = nodes[0].runtime.clone();
@@ -5583,7 +5181,7 @@ async fn cluster_scatter_executes_tier_b_approx_aggregates_across_shards() {
             &rt0,
             "CREATE TABLE kpis (id INTEGER PRIMARY KEY, tenant TEXT, revenue_cents INTEGER)",
         )
-        .expect("create kpis");
+        .expect("");
         for i in 1..=120i64 {
             let tenant = format!("t-{:02}", i % 10);
             exec_sql(
@@ -5593,11 +5191,11 @@ async fn cluster_scatter_executes_tier_b_approx_aggregates_across_shards() {
                     i * 100
                 ),
             )
-            .expect("insert kpi");
+            .expect("");
         }
     })
     .await
-    .expect("join seed");
+    .expect("");
     for (idx, node) in nodes.iter().enumerate() {
         let rt = node.runtime.clone();
         tokio::task::spawn_blocking(move || {
@@ -5607,41 +5205,35 @@ async fn cluster_scatter_executes_tier_b_approx_aggregates_across_shards() {
                  APPROX_PERCENTILE(revenue_cents, 0.99) AS p99_rev, \
                  APPROX_TOP_K(tenant, 3) AS top_tenants FROM kpis",
             )
-            .unwrap_or_else(|e| panic!("node-{idx} approx query failed: {e}"));
+            .unwrap_or_else(|e| panic!("{idx} {e}"));
             assert_eq!(res.result.records.len(), 1);
             let row = &res.result.records[0];
             let approx_tenants = match row.get("approx_tenants") {
                 Some(Value::Integer(n)) => *n,
-                other => panic!("node-{idx} unexpected approx_tenants: {other:?}"),
+                other => panic!("{idx} {other:?}"),
             };
-            assert!(
-                (9..=11).contains(&approx_tenants),
-                "node-{idx} expected ~10 distinct tenants, got {approx_tenants}"
-            );
+            assert!((9..=11).contains(&approx_tenants));
             let p99 = match row.get("p99_rev") {
                 Some(Value::Float(f)) => *f,
-                other => panic!("node-{idx} unexpected p99_rev: {other:?}"),
+                other => panic!("{idx} {other:?}"),
             };
-            assert!(
-                (11_000.0..=12_000.0).contains(&p99),
-                "node-{idx} expected p99 ~11880, got {p99}"
-            );
+            assert!((11_000.0..=12_000.0).contains(&p99));
             let top = match row.get("top_tenants") {
                 Some(Value::Array(arr)) => arr.len(),
-                other => panic!("node-{idx} unexpected top_tenants: {other:?}"),
+                other => panic!("{idx} {other:?}"),
             };
-            assert_eq!(top, 3, "node-{idx} expected 3 top_tenants");
+            assert_eq!(top, 3);
 
             let grp = exec_sql(
                 &rt,
                 "SELECT tenant, APPROX_PERCENTILE(revenue_cents, 0.5) AS p50_rev \
                  FROM kpis GROUP BY tenant",
             )
-            .unwrap_or_else(|e| panic!("node-{idx} grouped approx query failed: {e}"));
+            .unwrap_or_else(|e| panic!("{idx} {e}"));
             assert_eq!(grp.result.records.len(), 10);
         })
         .await
-        .expect("join verify");
+        .expect("");
     }
 
     for n in nodes {
@@ -5651,7 +5243,7 @@ async fn cluster_scatter_executes_tier_b_approx_aggregates_across_shards() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn cluster_singleflight_coalesces_hot_key_reads_without_stale_reads() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
 
     let rt0 = nodes[0].runtime.clone();
@@ -5660,15 +5252,15 @@ async fn cluster_singleflight_coalesces_hot_key_reads_without_stale_reads() {
             &rt0,
             "CREATE TABLE hot_accounts (id INTEGER PRIMARY KEY, balance INTEGER)",
         )
-        .expect("create hot_accounts");
+        .expect("");
         exec_sql(
             &rt0,
             "INSERT INTO hot_accounts (id, balance) VALUES (42, 100)",
         )
-        .expect("insert hot key");
+        .expect("");
     })
     .await
-    .expect("join seed");
+    .expect("");
     for round in 0..3usize {
         let expected = 100 + (round as i64) * 50;
         if round > 0 {
@@ -5678,10 +5270,10 @@ async fn cluster_singleflight_coalesces_hot_key_reads_without_stale_reads() {
                     &rt_w,
                     &format!("UPDATE hot_accounts SET balance = {expected} WHERE id = 42"),
                 )
-                .expect("update hot key");
+                .expect("");
             })
             .await
-            .expect("join update");
+            .expect("");
         }
 
         let target_rt = nodes[(round + 1) % nodes.len()].runtime.clone();
@@ -5692,18 +5284,17 @@ async fn cluster_singleflight_coalesces_hot_key_reads_without_stale_reads() {
             let b = std::sync::Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
                 b.wait();
-                let res = exec_sql(&rt, "SELECT balance FROM hot_accounts WHERE id = 42")
-                    .expect("hot key select");
+                let res =
+                    exec_sql(&rt, "SELECT balance FROM hot_accounts WHERE id = 42").expect("");
                 assert_eq!(res.result.records.len(), 1);
                 assert_eq!(
                     res.result.records[0].get("balance"),
-                    Some(&Value::Integer(expected)),
-                    "strict linearizability: every coalesced reader must observe {expected}"
+                    Some(&Value::Integer(expected))
                 );
             }));
         }
         for h in handles {
-            h.join().expect("reader thread join");
+            h.join().expect("");
         }
     }
 
@@ -5711,10 +5302,7 @@ async fn cluster_singleflight_coalesces_hot_key_reads_without_stale_reads() {
         .iter()
         .map(|n| n.coordinator.singleflight_read_metrics().1)
         .sum();
-    assert!(
-        total_coalesced > 0,
-        "expected hot-key storm to coalesce at least some concurrent reads, got 0"
-    );
+    assert!(total_coalesced > 0);
 
     for n in nodes {
         n.kill();
@@ -5725,10 +5313,10 @@ struct PlainPg(TcpStream);
 
 impl PlainPg {
     fn connect(port: u16, user: &str, tenant: Option<&str>) -> Self {
-        let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect PostgreSQL");
+        let stream = TcpStream::connect(("127.0.0.1", port)).expect("");
         stream
             .set_read_timeout(Some(Duration::from_secs(20)))
-            .expect("timeout");
+            .expect("");
         let mut client = Self(stream);
         let mut startup = (3u32 << 16).to_be_bytes().to_vec();
         startup.extend_from_slice(format!("user\0{user}\0database\0reddb\0").as_bytes());
@@ -5737,14 +5325,14 @@ impl PlainPg {
         }
         startup.push(0);
         let length = (startup.len() as u32 + 4).to_be_bytes();
-        client.0.write_all(&length).expect("startup length");
-        client.0.write_all(&startup).expect("startup");
+        client.0.write_all(&length).expect("");
+        client.0.write_all(&startup).expect("");
         loop {
             match client.read() {
                 (b'R', body) if body == 3u32.to_be_bytes() => {
                     client.send(b'p', b"b98-test-password\0");
                 }
-                (b'E', body) => panic!("login of {user}: {}", String::from_utf8_lossy(&body)),
+                (b'E', body) => panic!("{user} {}", String::from_utf8_lossy(&body)),
                 (b'Z', _) => return client,
                 _ => {}
             }
@@ -5755,15 +5343,15 @@ impl PlainPg {
         let mut frame = vec![tag];
         frame.extend_from_slice(&(body.len() as u32 + 4).to_be_bytes());
         frame.extend_from_slice(body);
-        self.0.write_all(&frame).expect("send");
+        self.0.write_all(&frame).expect("");
     }
 
     fn read(&mut self) -> (u8, Vec<u8>) {
         let mut head = [0u8; 5];
-        self.0.read_exact(&mut head).expect("answer");
+        self.0.read_exact(&mut head).expect("");
         let length = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
         let mut body = vec![0; length - 4];
-        self.0.read_exact(&mut body).expect("answer body");
+        self.0.read_exact(&mut body).expect("");
         (head[0], body)
     }
 
@@ -5834,8 +5422,8 @@ impl PlainPg {
 async fn serve_postgres(runtime: &RedDBRuntime) -> (u16, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind PostgreSQL");
-    let address = listener.local_addr().expect("address");
+        .expect("");
+    let address = listener.local_addr().expect("");
     let runtime = Arc::new(runtime.clone());
     let config = reddb_server::wire::postgres::PgWireConfig {
         bind_addr: address.to_string(),
@@ -5849,7 +5437,7 @@ async fn serve_postgres(runtime: &RedDBRuntime) -> (u16, tokio::task::JoinHandle
 }
 
 fn ids_and_values(runtime: &RedDBRuntime, table: &str) -> Vec<String> {
-    let answer = exec_sql(runtime, &format!("SELECT id, v FROM {table}")).expect("read");
+    let answer = exec_sql(runtime, &format!("SELECT id, v FROM {table}")).expect("");
     let mut rows: Vec<(i64, String)> = answer
         .result
         .records
@@ -5859,7 +5447,7 @@ fn ids_and_values(runtime: &RedDBRuntime, table: &str) -> Vec<String> {
                 Some(Value::Text(text)) => text.to_string(),
                 other => format!("{other:?}"),
             };
-            (val_as_i64(row.get("id")).expect("id"), text)
+            (val_as_i64(row.get("id")).expect(""), text)
         })
         .collect();
     rows.sort();
@@ -5874,13 +5462,13 @@ fn assert_stored(runtime: &RedDBRuntime, table: &str, wanted: &[String]) {
             .db()
             .store()
             .get_collection(table)
-            .expect("table")
+            .expect("")
             .scan_for_each(None, |entity| {
                 if let Some(row) = entity.data.as_row() {
-                    let id = val_as_i64(row.get_field("id")).expect("id");
+                    let id = val_as_i64(row.get_field("id")).expect("");
                     let text = match row.get_field("v") {
                         Some(Value::Text(text)) => text.to_string(),
-                        other => val_as_i64(other).expect("v").to_string(),
+                        other => val_as_i64(other).expect("").to_string(),
                     };
                     rows.push((id, text));
                 }
@@ -5891,7 +5479,7 @@ fn assert_stored(runtime: &RedDBRuntime, table: &str, wanted: &[String]) {
         if rows == wanted {
             return;
         }
-        assert!(Instant::now() < deadline, "{table}: {rows:?}");
+        assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -5934,7 +5522,7 @@ fn direct_http_writes(table: &str, rid: u64) -> Vec<(&'static str, String, &'sta
 async fn every_write_reaches_all_rows_or_is_refused() {
     use reddb_wire::redwire::MessageKind;
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
     for (index, node) in nodes.iter().enumerate() {
         let table = format!("w{index}");
@@ -5946,15 +5534,15 @@ async fn every_write_reaches_all_rows_or_is_refused() {
             pg.run(&format!(
                 "CREATE TABLE {table} (id BIGINT PRIMARY KEY, v TEXT)"
             ))
-            .expect("CREATE TABLE");
+            .expect("");
             pg.run(&format!(
                 "INSERT INTO {table} (id, v) VALUES (1, 'a'), (2, 'a'), (3, 'a'), (4, 'a'), \
                  (5, 'a'), (6, 'a'), (7, 'a'), (8, 'a')"
             ))
-            .expect("INSERT of many rows");
+            .expect("");
             for id in 9..=16 {
                 pg.run(&format!("INSERT INTO {table} (id, v) VALUES ({id}, 'a')"))
-                    .expect("INSERT of one row");
+                    .expect("");
             }
             assert_eq!(
                 pg.run(&format!("UPDATE {table} SET v = 'b' WHERE id > 8")),
@@ -5970,18 +5558,14 @@ async fn every_write_reaches_all_rows_or_is_refused() {
             pg
         })
         .await
-        .expect("PostgreSQL");
+        .expect("");
         for other in &nodes {
-            assert!(
-                other.runtime.db().store().get_collection(&table).is_some(),
-                "a table made over PostgreSQL is missing on {}",
-                other.node_id
-            );
+            assert!(other.runtime.db().store().get_collection(&table).is_some());
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("bind redwire");
-        let address = listener.local_addr().expect("address");
+            .expect("");
+        let address = listener.local_addr().expect("");
         let shared = Arc::new(node.runtime.clone());
         let wire_task = tokio::spawn(async move {
             let _ = reddb_server::wire::redwire::start_redwire_listener_on(listener, shared).await;
@@ -5990,14 +5574,14 @@ async fn every_write_reaches_all_rows_or_is_refused() {
         let mut correlation = 10;
         let mut ask = async |kind: MessageKind, payload: Vec<u8>| {
             correlation += 1;
-            let frame = reddb_wire::redwire::build_request_frame(correlation, kind, payload)
-                .expect("frame");
+            let frame =
+                reddb_wire::redwire::build_request_frame(correlation, kind, payload).expect("");
             reddb_wire::redwire::write_frame_async(&mut wire, &frame)
                 .await
-                .expect("send");
+                .expect("");
             let answer = reddb_wire::redwire::read_frame_async(&mut wire)
                 .await
-                .expect("answer");
+                .expect("");
             (
                 answer.kind,
                 String::from_utf8_lossy(&answer.payload).into_owned(),
@@ -6014,25 +5598,25 @@ async fn every_write_reaches_all_rows_or_is_refused() {
             ),
         ] {
             let (kind, text) = ask(MessageKind::BulkInsert, body.into_bytes()).await;
-            assert_eq!(kind, MessageKind::BulkOk, "{text}");
+            assert_eq!(kind, MessageKind::BulkOk);
         }
         let (runtime, name) = (node.runtime.clone(), table.clone());
         let rids: Vec<u64> = tokio::task::spawn_blocking(move || {
             exec_sql(&runtime, &format!("SELECT rid FROM {name} WHERE id > 24"))
-                .expect("rids")
+                .expect("")
                 .result
                 .records
                 .iter()
-                .map(|row| val_as_i64(row.get("rid")).expect("rid") as u64)
+                .map(|row| val_as_i64(row.get("rid")).expect("") as u64)
                 .collect()
         })
         .await
-        .expect("join");
+        .expect("");
         assert_eq!(rids.len(), 5);
         for rid in &rids[..4] {
             let body = format!(r#"{{"collection":"{table}","id":"{rid}"}}"#);
             let (kind, text) = ask(MessageKind::Delete, body.into_bytes()).await;
-            assert_eq!(kind, MessageKind::DeleteOk, "{text}");
+            assert_eq!(kind, MessageKind::DeleteOk);
         }
         let typed =
             reddb_wire::redwire::encode_typed_insert(&reddb_wire::redwire::TypedInsertRequest {
@@ -6042,13 +5626,13 @@ async fn every_write_reaches_all_rows_or_is_refused() {
                     value: reddb_wire::query_with_params::ParamValue::Int(903),
                 }],
             })
-            .expect("typed insert");
+            .expect("");
         let (kind, text) = ask(MessageKind::TypedInsert, typed).await;
-        assert_eq!(kind, MessageKind::Error, "{text}");
-        assert!(text.contains("query()"), "{text}");
+        assert_eq!(kind, MessageKind::Error);
+        assert!(text.contains("query()"));
 
-        let start = reddb_wire::redwire::encode_bulk_stream_start_payload(&table, &["id", "v"])
-            .expect("stream start");
+        let start =
+            reddb_wire::redwire::encode_bulk_stream_start_payload(&table, &["id", "v"]).expect("");
         assert_eq!(
             ask(MessageKind::BulkStreamStart, start).await.0,
             MessageKind::BulkStreamAck
@@ -6060,21 +5644,21 @@ async fn every_write_reaches_all_rows_or_is_refused() {
             ]],
             2,
         )
-        .expect("stream rows");
+        .expect("");
         let frame = reddb_wire::redwire::build_request_frame(5, MessageKind::BulkStreamRows, rows)
-            .expect("frame");
+            .expect("");
         reddb_wire::redwire::write_frame_async(&mut wire, &frame)
             .await
-            .expect("send rows");
+            .expect("");
         let commit =
             reddb_wire::redwire::build_request_frame(6, MessageKind::BulkStreamCommit, Vec::new())
-                .expect("frame");
+                .expect("");
         reddb_wire::redwire::write_frame_async(&mut wire, &commit)
             .await
-            .expect("send commit");
+            .expect("");
         let answer = reddb_wire::redwire::read_frame_async(&mut wire)
             .await
-            .expect("answer");
+            .expect("");
         assert_eq!(answer.kind, MessageKind::Error);
 
         let (port, runtime, name) = (node.http_port, node.runtime.clone(), table.clone());
@@ -6082,32 +5666,27 @@ async fn every_write_reaches_all_rows_or_is_refused() {
         tokio::task::spawn_blocking(move || {
             for (method, path, body) in direct_http_writes(&name, kept) {
                 let (status, _, text) = http_request(port, method, &path, Some(body));
-                assert_eq!(status, 400, "{method} {path}: {text}");
-                assert!(text.contains("POST /query"), "{method} {path}: {text}");
+                assert_eq!(status, 400);
+                assert!(text.contains("POST /query"));
             }
             let refused = pg.copy(&format!("COPY {name} (id, v) FROM STDIN"), "905\tx\n");
-            assert!(
-                refused
-                    .as_ref()
-                    .is_err_and(|error| error.contains("POST /query")),
-                "COPY: {refused:?}"
-            );
-            pg.run("BEGIN").expect("BEGIN");
+            assert!(refused
+                .as_ref()
+                .is_err_and(|error| error.contains("POST /query")));
+            pg.run("BEGIN").expect("");
             for id in 906..=909 {
                 let refused = pg.run(&format!("INSERT INTO {name} (id, v) VALUES ({id}, 'x')"));
-                assert!(refused.is_err(), "a write in a transaction: {refused:?}");
+                assert!(refused.is_err());
             }
-            pg.run("ROLLBACK").expect("ROLLBACK");
+            pg.run("ROLLBACK").expect("");
             pg.run(&format!("INSERT INTO {name} (id, v) VALUES (30, 'd')"))
-                .expect("INSERT after a refused transaction");
+                .expect("");
 
             let rows = ids_and_values(&runtime, &name);
-            assert_eq!(rows.len(), 12 + 13 - 4 + 1, "{rows:?}");
-            assert!(
-                rows.iter()
-                    .all(|row| row.split('=').next().unwrap().parse::<i64>().unwrap() <= 30),
-                "a refused row was stored: {rows:?}"
-            );
+            assert_eq!(rows.len(), 12 + 13 - 4 + 1);
+            assert!(rows
+                .iter()
+                .all(|row| row.split('=').next().unwrap().parse::<i64>().unwrap() <= 30));
             let lines: String = (31..=42)
                 .map(|id| format!("{{\"row\":{{\"id\":{id},\"v\":\"e\"}}}}\n"))
                 .collect();
@@ -6121,42 +5700,34 @@ async fn every_write_reaches_all_rows_or_is_refused() {
                 "application/x-ndjson",
                 Some(&body),
             );
-            assert_eq!(status, 200, "{text}");
-            assert_eq!(
-                ids_and_values(&runtime, &name).len(),
-                rows.len() + 12,
-                "{text}"
-            );
+            assert_eq!(status, 200);
+            assert_eq!(ids_and_values(&runtime, &name).len(), rows.len() + 12);
             pg.run(&format!("ALTER TABLE {name} ADD COLUMN extra TEXT"))
-                .expect("ALTER TABLE");
+                .expect("");
         })
         .await
-        .expect("refusals");
+        .expect("");
         for other in &nodes {
             let columns = other
                 .runtime
                 .db()
                 .collection_contract(&table)
-                .expect("definition")
+                .expect("")
                 .declared_columns
                 .len();
-            assert_eq!(columns, 3, "ALTER TABLE did not reach {}", other.node_id);
+            assert_eq!(columns, 3);
         }
         let (runtime, name) = (node.runtime.clone(), table.clone());
         tokio::task::spawn_blocking(move || {
             PlainPg::connect(pg_port, "reddb", None)
                 .run(&format!("DROP TABLE {name}"))
-                .expect("DROP TABLE");
+                .expect("");
             drop(runtime);
         })
         .await
-        .expect("drop");
+        .expect("");
         for other in &nodes {
-            assert!(
-                other.runtime.db().store().get_collection(&table).is_none(),
-                "DROP TABLE did not reach {}",
-                other.node_id
-            );
+            assert!(other.runtime.db().store().get_collection(&table).is_none());
         }
         pg_task.abort();
         wire_task.abort();
@@ -6169,14 +5740,14 @@ async fn every_write_reaches_all_rows_or_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn reads_by_key_find_the_rows_of_other_servers() {
     const ROWS: i64 = 60;
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
     let (port, runtime) = (nodes[0].http_port, nodes[0].runtime.clone());
     tokio::task::spawn_blocking(move || {
         let one_copy = r#"{"collection":"part","replication_factor":1}"#;
         let path = "/cluster/tiering/policy";
         let (status, _, body) = http_request(port, "POST", path, Some(one_copy));
-        assert_eq!(status, 200, "{body}");
+        assert_eq!(status, 200);
         for sql in [
             "CREATE TABLE part (id BIGINT PRIMARY KEY, grp BIGINT NOT NULL, n BIGINT NOT NULL)",
             "CREATE INDEX part_grp ON part (grp, n)",
@@ -6185,16 +5756,16 @@ async fn reads_by_key_find_the_rows_of_other_servers() {
         }
         for id in 1..=ROWS {
             let sql = format!("INSERT INTO part (id, grp, n) VALUES ({id}, 7, {id})");
-            exec_sql(&runtime, &sql).expect("row");
+            exec_sql(&runtime, &sql).expect("");
         }
     })
     .await
-    .expect("table");
+    .expect("");
     let hold_a_part = nodes.iter().filter(|node| {
         let table = node.runtime.db().store().get_collection("part");
-        table.expect("table").count() < ROWS as usize
+        table.expect("").count() < ROWS as usize
     });
-    assert!(hold_a_part.count() >= 2, "every server has every row");
+    assert!(hold_a_part.count() >= 2);
     for node in &nodes {
         let (pg_port, pg_task) = serve_postgres(&node.runtime).await;
         let (name, http_port) = (node.node_id.clone(), node.http_port);
@@ -6203,22 +5774,22 @@ async fn reads_by_key_find_the_rows_of_other_servers() {
             for id in 1..=ROWS {
                 let row = Ok(vec![id.to_string()]);
                 let sql = "SELECT n FROM part WHERE id = $1";
-                assert_eq!(pg.prepared(sql, &[id]), row, "{name}, prepared");
+                assert_eq!(pg.prepared(sql, &[id]), row);
                 let sql = format!("SELECT n FROM part WHERE id = {id}");
-                assert_eq!(pg.run(&sql), Ok("SELECT 1".into()), "{name}, plain, {id}");
+                assert_eq!(pg.run(&sql), Ok("SELECT 1".into()));
                 let body = format!(
                     r#"{{"query":"SELECT n AS found FROM part WHERE id = $1","params":[{id}]}}"#
                 );
                 let (status, _, body) = http_request(http_port, "POST", "/query", Some(&body));
-                assert_eq!(status, 200, "{body}");
-                assert!(body.contains(&format!(r#""found":{id}"#)), "{name}: {body}");
+                assert_eq!(status, 200);
+                assert!(body.contains(&format!(r#""found":{id}"#)));
             }
             let sql = "SELECT n FROM part WHERE grp = $1 AND n BETWEEN $2 AND $3                        ORDER BY n ASC LIMIT 100";
             let wanted: Vec<String> = (11..=50).map(|n| n.to_string()).collect();
-            assert_eq!(pg.prepared(sql, &[7, 11, 50]), Ok(wanted), "{name}, range");
+            assert_eq!(pg.prepared(sql, &[7, 11, 50]), Ok(wanted));
         })
         .await
-        .expect("reads");
+        .expect("");
         pg_task.abort();
     }
     for node in nodes {
@@ -6228,7 +5799,7 @@ async fn reads_by_key_find_the_rows_of_other_servers() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn plain_postgres_statements_keep_the_rights_of_the_connection() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let nodes = boot_three_node_cluster_with_lease_and_auth(
         dir.path(),
         CommitPolicy::Quorum,
@@ -6251,18 +5822,18 @@ async fn plain_postgres_statements_keep_the_rights_of_the_connection() {
         }
     })
     .await
-    .expect("tables");
+    .expect("");
     for node in &nodes {
         node.runtime
             .auth_store()
-            .expect("auth store")
+            .expect("")
             .create_user_in_tenant(
                 Some("globex"),
                 "b635_other_tenant",
                 "b98-test-password",
                 reddb_server::auth::Role::Write,
             )
-            .expect("a user of another tenant");
+            .expect("");
     }
     let (port, task) = serve_postgres(&nodes[0].runtime).await;
     let runtime = nodes[0].runtime.clone();
@@ -6276,30 +5847,30 @@ async fn plain_postgres_statements_keep_the_rights_of_the_connection() {
                 .run(&format!(
                     "INSERT INTO owned (id, tenant_id, v) VALUES ({id}, 'globex', 'theirs')"
                 ))
-                .expect("rows of another tenant");
+                .expect("");
         }
         for id in 1..=12 {
             writer
                 .run(&format!("INSERT INTO plain (id, v) VALUES ({id}, 'a')"))
-                .expect("a user who may write");
+                .expect("");
             for sql in [
                 format!("INSERT INTO plain (id, v) VALUES ({}, 'x')", id + 100),
                 format!("UPDATE plain SET v = 'x' WHERE id = {id}"),
                 format!("DELETE FROM plain WHERE id = {id}"),
             ] {
-                assert!(reader.run(&sql).is_err(), "a user who may only read: {sql}");
+                assert!(reader.run(&sql).is_err());
             }
 
             acme.run(&format!(
                 "INSERT INTO owned (id, tenant_id, v) VALUES ({}, 'acme', 'ours')",
                 id + 100
             ))
-            .expect("a row of the own tenant");
+            .expect("");
             let foreign = format!(
                 "INSERT INTO owned (id, tenant_id, v) VALUES ({}, 'globex', 'x')",
                 id + 200
             );
-            assert!(acme.run(&foreign).is_err(), "{foreign}");
+            assert!(acme.run(&foreign).is_err());
             for sql in [
                 format!("UPDATE owned SET v = 'x' WHERE id = {id}"),
                 format!("DELETE FROM owned WHERE id = {id}"),
@@ -6309,9 +5880,9 @@ async fn plain_postgres_statements_keep_the_rights_of_the_connection() {
 
             writer
                 .run(&format!("INSERT INTO small (id, v) VALUES ({id}, 7)"))
-                .expect("a row that the policy allows");
+                .expect("");
             let large = format!("INSERT INTO small (id, v) VALUES ({}, 70)", id + 100);
-            assert!(writer.run(&large).is_err(), "{large}");
+            assert!(writer.run(&large).is_err());
         }
         assert_eq!(
             acme.run("UPDATE owned SET v = 'changed'"),
@@ -6327,7 +5898,7 @@ async fn plain_postgres_statements_keep_the_rights_of_the_connection() {
         assert_stored(&runtime, "small", &small);
     })
     .await
-    .expect("statements");
+    .expect("");
     task.abort();
     for node in nodes {
         node.kill();
@@ -6336,7 +5907,7 @@ async fn plain_postgres_statements_keep_the_rights_of_the_connection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn postgres_reads_give_every_row_or_an_error() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
     let port = nodes[0].http_port;
     let (status, _, body) = tokio::task::spawn_blocking(move || {
@@ -6344,14 +5915,14 @@ async fn postgres_reads_give_every_row_or_an_error() {
         http_request(port, "POST", "/cluster/tiering/policy", Some(policy))
     })
     .await
-    .expect("policy");
-    assert_eq!(status, 200, "{body}");
+    .expect("");
+    assert_eq!(status, 200);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !nodes
         .iter()
         .all(|node| node.coordinator.tiering_policies().len() == 1)
     {
-        assert!(Instant::now() < deadline, "the policy did not arrive");
+        assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let wanted: Vec<String> = (1..=30).map(|id| format!("{id}=a")).collect();
@@ -6363,13 +5934,13 @@ async fn postgres_reads_give_every_row_or_an_error() {
                 &runtimes[0],
                 &format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY, v TEXT)"),
             )
-            .expect("CREATE TABLE");
+            .expect("");
             for id in 1..=30 {
                 exec_sql(
                     &runtimes[0],
                     &format!("INSERT INTO {table} (id, v) VALUES ({id}, 'a')"),
                 )
-                .expect("INSERT");
+                .expect("");
             }
         }
         for runtime in &runtimes {
@@ -6377,7 +5948,7 @@ async fn postgres_reads_give_every_row_or_an_error() {
         }
     })
     .await
-    .expect("tables");
+    .expect("");
 
     for (server, node) in nodes.iter().enumerate() {
         let (pg_port, task) = serve_postgres(&node.runtime).await;
@@ -6392,16 +5963,16 @@ async fn postgres_reads_give_every_row_or_an_error() {
                 }
                 for (table, count) in [("three", rows), ("two", 30)] {
                     let read = pg.run(&format!("SELECT id, v FROM {table}"));
-                    assert_eq!(read, Ok(format!("SELECT {count}")), "{table} {begin:?}");
+                    assert_eq!(read, Ok(format!("SELECT {count}")));
                 }
                 for table in ["three", "two"] {
                     for id in 1..=6 {
                         let read = pg.run(&format!("SELECT id, v FROM {table} WHERE id = {id}"));
-                        assert_eq!(read, Ok("SELECT 1".to_string()), "{table} {id} {begin:?}");
+                        assert_eq!(read, Ok("SELECT 1".to_string()));
                     }
                 }
                 if begin.is_some() {
-                    pg.run("COMMIT").expect("COMMIT");
+                    pg.run("COMMIT").expect("");
                 }
             }
             for level in ["", "REPEATABLE READ", "SERIALIZABLE"] {
@@ -6409,17 +5980,17 @@ async fn postgres_reads_give_every_row_or_an_error() {
                     "" => "BEGIN".to_string(),
                     level => format!("BEGIN ISOLATION LEVEL {level}"),
                 };
-                pg.run(&begin).expect("BEGIN");
+                pg.run(&begin).expect("");
                 for sql in [
                     "SELECT id, v FROM three",
                     "SELECT id FROM three WHERE id IN (SELECT id FROM three)",
                     "WITH all_rows AS (SELECT id FROM three) SELECT id FROM all_rows",
                 ] {
-                    assert_eq!(pg.run(sql), Ok(format!("SELECT {rows}")), "{level} {sql}");
+                    assert_eq!(pg.run(sql), Ok(format!("SELECT {rows}")));
                 }
                 for id in 1..=6 {
                     let read = pg.run(&format!("SELECT id, v FROM three WHERE id = {id}"));
-                    assert_eq!(read, Ok("SELECT 1".to_string()), "{id} {level}");
+                    assert_eq!(read, Ok("SELECT 1".to_string()));
                 }
                 if level == "SERIALIZABLE" {
                     let id = 101 + server;
@@ -6427,42 +5998,42 @@ async fn postgres_reads_give_every_row_or_an_error() {
                         &writer,
                         &format!("INSERT INTO three (id, v) VALUES ({id}, 'a')"),
                     )
-                    .expect("INSERT of another client");
+                    .expect("");
                     let mut now: Vec<String> = (1..=30).map(|id| format!("{id}=a")).collect();
                     now.extend((101..=id).map(|id| format!("{id}=a")));
                     assert_stored(&own, "three", &now);
                     let read = pg.run("SELECT id, v FROM three");
-                    assert_eq!(read, Ok(format!("SELECT {rows}")), "{level}");
+                    assert_eq!(read, Ok(format!("SELECT {rows}")));
                 }
-                pg.run("COMMIT").expect("COMMIT");
+                pg.run("COMMIT").expect("");
                 for sql in [
                     "SELECT id, v FROM two",
                     "SELECT id FROM three WHERE id IN (SELECT id FROM two)",
                     "SELECT id FROM three WHERE id NOT IN (SELECT id FROM two)",
                 ] {
-                    pg.run(&begin).expect("BEGIN");
+                    pg.run(&begin).expect("");
                     let refused = pg.run(sql).expect_err(sql);
-                    assert!(refused.contains("READ COMMITTED"), "{sql}: {refused}");
-                    pg.run("ROLLBACK").expect("ROLLBACK");
+                    assert!(refused.contains("READ COMMITTED"));
+                    pg.run("ROLLBACK").expect("");
                 }
 
                 let mut refusals = 0;
                 for id in 1..=30 {
-                    pg.run(&begin).expect("BEGIN");
+                    pg.run(&begin).expect("");
                     match pg.run(&format!("SELECT id, v FROM two WHERE id = {id}")) {
-                        Ok(read) => assert_eq!(read, "SELECT 1", "{id} {level}"),
+                        Ok(read) => assert_eq!(read, "SELECT 1"),
                         Err(refused) => {
-                            assert!(refused.contains("READ COMMITTED"), "{refused}");
+                            assert!(refused.contains("READ COMMITTED"));
                             refusals += 1;
                         }
                     }
-                    pg.run("ROLLBACK").expect("ROLLBACK");
+                    pg.run("ROLLBACK").expect("");
                 }
-                assert!((1..30).contains(&refusals), "{refusals} {level}");
+                assert!((1..30).contains(&refusals));
             }
         })
         .await
-        .expect("reads");
+        .expect("");
         task.abort();
     }
     for node in nodes {
@@ -6472,7 +6043,7 @@ async fn postgres_reads_give_every_row_or_an_error() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn no_statement_takes_a_part_of_a_table_for_the_whole() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
     let port = nodes[0].http_port;
     tokio::task::spawn_blocking(move || {
@@ -6480,17 +6051,17 @@ async fn no_statement_takes_a_part_of_a_table_for_the_whole() {
             let policy = format!(r#"{{"collection":"{table}","replication_factor":2}}"#);
             let (status, _, body) =
                 http_request(port, "POST", "/cluster/tiering/policy", Some(&policy));
-            assert_eq!(status, 200, "{body}");
+            assert_eq!(status, 200);
         }
     })
     .await
-    .expect("policies");
+    .expect("");
     let deadline = Instant::now() + Duration::from_secs(5);
     while !nodes
         .iter()
         .all(|node| node.coordinator.tiering_policies().len() == 2)
     {
-        assert!(Instant::now() < deadline, "the policies did not arrive");
+        assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let runtimes: Vec<RedDBRuntime> = nodes.iter().map(|node| node.runtime.clone()).collect();
@@ -6498,14 +6069,14 @@ async fn no_statement_takes_a_part_of_a_table_for_the_whole() {
         let first = &runtimes[0];
         for table in ["whole", "other_whole", "part", "other_part"] {
             let sql = format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY, n BIGINT, v TEXT)");
-            exec_sql(first, &sql).expect("CREATE TABLE");
+            exec_sql(first, &sql).expect("");
             for id in 1..=30 {
                 let n = 31 - id;
                 let sql = format!("INSERT INTO {table} (id, n, v) VALUES ({id}, {n}, 'a')");
-                exec_sql(first, &sql).expect("INSERT");
+                exec_sql(first, &sql).expect("");
             }
         }
-        exec_sql(first, "CREATE VIEW seen AS SELECT id FROM part").expect("CREATE VIEW");
+        exec_sql(first, "CREATE VIEW seen AS SELECT id FROM part").expect("");
         let rows: Vec<String> = (1..=30).map(|id| format!("{id}=a")).collect();
         for runtime in &runtimes {
             for table in ["whole", "other_whole"] {
@@ -6533,9 +6104,7 @@ async fn no_statement_takes_a_part_of_a_table_for_the_whole() {
             for sql in refused {
                 let error = exec_sql(runtime, sql).expect_err(sql).to_string();
                 assert!(
-                    error.contains("part` on one server"),
-                    "{server}: {sql}: {error}"
-                );
+                    error.contains("part` on one server"));
             }
             for (sql, count) in [
                 ("SELECT id FROM part", 30),
@@ -6567,7 +6136,7 @@ async fn no_statement_takes_a_part_of_a_table_for_the_whole() {
                 ),
             ] {
                 let found = exec_sql(runtime, sql).expect(sql).result.records.len();
-                assert_eq!(found, count, "{server}: {sql}");
+                assert_eq!(found, count);
             }
         }
         for table in ["whole", "part"] {
@@ -6576,7 +6145,7 @@ async fn no_statement_takes_a_part_of_a_table_for_the_whole() {
         }
     })
     .await
-    .expect("statements");
+    .expect("");
     for node in nodes {
         node.kill();
     }
@@ -6584,22 +6153,22 @@ async fn no_statement_takes_a_part_of_a_table_for_the_whole() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn a_window_function_sees_the_rows_of_every_server() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
     let port = nodes[0].http_port;
     tokio::task::spawn_blocking(move || {
         let policy = r#"{"collection":"part","replication_factor":2}"#;
         let (status, _, body) = http_request(port, "POST", "/cluster/tiering/policy", Some(policy));
-        assert_eq!(status, 200, "{body}");
+        assert_eq!(status, 200);
     })
     .await
-    .expect("policy");
+    .expect("");
     let deadline = Instant::now() + Duration::from_secs(5);
     while !nodes
         .iter()
         .all(|node| node.coordinator.tiering_policies().len() == 1)
     {
-        assert!(Instant::now() < deadline, "the policy did not arrive");
+        assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let runtimes: Vec<RedDBRuntime> = nodes.iter().map(|node| node.runtime.clone()).collect();
@@ -6607,11 +6176,11 @@ async fn a_window_function_sees_the_rows_of_every_server() {
         let first = &runtimes[0];
         for table in ["whole", "part"] {
             let sql = format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY, n BIGINT, v TEXT)");
-            exec_sql(first, &sql).expect("CREATE TABLE");
+            exec_sql(first, &sql).expect("");
             for id in 1..=30 {
                 let n = id % 3;
                 let sql = format!("INSERT INTO {table} (id, n, v) VALUES ({id}, {n}, 'a')");
-                exec_sql(first, &sql).expect("INSERT");
+                exec_sql(first, &sql).expect("");
             }
         }
         let rows: Vec<String> = (1..=30).map(|id| format!("{id}=a")).collect();
@@ -6656,7 +6225,7 @@ async fn a_window_function_sees_the_rows_of_every_server() {
                         .collect(),
                 ),
             ] {
-                assert_eq!(read(runtime, sql), wanted, "{server}: {sql}");
+                assert_eq!(read(runtime, sql), wanted);
             }
             for (sql, count) in [
                 ("SELECT DISTINCT n FROM whole", 3),
@@ -6674,7 +6243,7 @@ async fn a_window_function_sees_the_rows_of_every_server() {
                 ),
             ] {
                 let found = exec_sql(runtime, sql).expect(sql).result.records.len();
-                assert_eq!(found, count, "{server}: {sql}");
+                assert_eq!(found, count);
             }
             for sql in [
                 "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS w FROM part",
@@ -6683,15 +6252,12 @@ async fn a_window_function_sees_the_rows_of_every_server() {
                 "SELECT DISTINCT ON (n) n, id FROM part ORDER BY n, id",
             ] {
                 let error = exec_sql(runtime, sql).expect_err(sql).to_string();
-                assert!(
-                    error.contains("every row of `part` on one server"),
-                    "{server}: {sql}: {error}"
-                );
+                assert!(error.contains("every row of `part` on one server"));
             }
         }
     })
     .await
-    .expect("statements");
+    .expect("");
     for node in nodes {
         node.kill();
     }
@@ -6701,17 +6267,17 @@ async fn a_window_function_sees_the_rows_of_every_server() {
 async fn writes_without_sql_work_outside_a_cluster() {
     use reddb_server::replication::ReplicationConfig;
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     for (name, primary) in [("single", false), ("primary", true)] {
         let mut options = RedDBOptions::persistent(dir.path().join(name).join("data.rdb"));
-        std::fs::create_dir_all(dir.path().join(name)).expect("folder");
+        std::fs::create_dir_all(dir.path().join(name)).expect("");
         if primary {
             options = options.with_replication(ReplicationConfig::primary());
         }
         let runtime = tokio::task::spawn_blocking(move || RedDBRuntime::with_options(options))
             .await
-            .expect("join")
-            .expect("open");
+            .expect("")
+            .expect("");
         let (listener, port) = bind_free_tcp();
         let server = RedDBServer::with_options(
             runtime.clone(),
@@ -6725,15 +6291,14 @@ async fn writes_without_sql_work_outside_a_cluster() {
         tokio::task::spawn_blocking(move || {
             let mut pg = PlainPg::connect(pg_port, "reddb", None);
             pg.run("CREATE TABLE t (id BIGINT PRIMARY KEY, v TEXT)")
-                .expect("CREATE TABLE");
+                .expect("");
             pg.run("INSERT INTO t (id, v) VALUES (1, 'a'), (2, 'a')")
-                .expect("INSERT");
+                .expect("");
             pg.copy("COPY t (id, v) FROM STDIN", "3\ta\n4\ta\n")
-                .expect("COPY");
-            pg.run("BEGIN").expect("BEGIN");
-            pg.run("INSERT INTO t (id, v) VALUES (5, 'a')")
-                .expect("INSERT in a transaction");
-            pg.run("COMMIT").expect("COMMIT");
+                .expect("");
+            pg.run("BEGIN").expect("");
+            pg.run("INSERT INTO t (id, v) VALUES (5, 'a')").expect("");
+            pg.run("COMMIT").expect("");
             for (path, body) in [
                 ("/collections/t/rows", r#"{"fields":{"id":6,"v":"a"}}"#),
                 (
@@ -6743,13 +6308,13 @@ async fn writes_without_sql_work_outside_a_cluster() {
                 ("/collections", r#"{"name":"made"}"#),
             ] {
                 let (status, _, text) = http_request(port, "POST", path, Some(body));
-                assert_eq!(status, 200, "{name} {path}: {text}");
+                assert_eq!(status, 200);
             }
             let wanted: Vec<String> = (1..=7).map(|id| format!("{id}=a")).collect();
-            assert_eq!(ids_and_values(&runtime, "t"), wanted, "{name}");
+            assert_eq!(ids_and_values(&runtime, "t"), wanted);
         })
         .await
-        .expect("statements");
+        .expect("");
         task.abort();
     }
 }

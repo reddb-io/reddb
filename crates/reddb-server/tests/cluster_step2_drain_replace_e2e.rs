@@ -21,8 +21,8 @@ use reddb_server::server::RedDBServer;
 use reddb_types::Value;
 
 fn bind_free_tcp() -> (TcpListener, u16) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let port = listener.local_addr().expect("").port();
     (listener, port)
 }
 
@@ -32,7 +32,7 @@ async fn bind_tcp_with_retry(port: u16) -> TcpListener {
         match TcpListener::bind(&addr) {
             Ok(listener) => return listener,
             Err(_) if attempt < 39 => tokio::time::sleep(Duration::from_millis(25)).await,
-            Err(err) => panic!("rebind {addr} failed after retries: {err}"),
+            Err(err) => panic!("{addr} {err}"),
         }
     }
     unreachable!("retry loop returns or panics")
@@ -45,11 +45,11 @@ async fn open_runtime_with_retry(db_path: PathBuf) -> RedDBRuntime {
             RedDBRuntime::with_options(RedDBOptions::persistent(&path_clone))
         })
         .await
-        .expect("join open runtime");
+        .expect("");
         match res {
             Ok(rt) => return rt,
             Err(_) if attempt < 39 => tokio::time::sleep(Duration::from_millis(25)).await,
-            Err(err) => panic!("open runtime {} failed: {err}", db_path.display()),
+            Err(err) => panic!("{} {err}", db_path.display()),
         }
     }
     unreachable!("retry loop returns or panics")
@@ -72,24 +72,24 @@ fn val_as_i64(val: Option<&Value>) -> Option<i64> {
 }
 
 fn http_request(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(addr).expect("connect test http server");
+    let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("set http read timeout");
+        .expect("");
     write!(
         stream,
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
-    .expect("write http request");
+    .expect("");
     let mut raw = String::new();
-    stream.read_to_string(&mut raw).expect("read http response");
+    stream.read_to_string(&mut raw).expect("");
     let status = raw
         .split(' ')
         .nth(1)
         .and_then(|code| code.parse::<u16>().ok())
-        .unwrap_or_else(|| panic!("malformed HTTP response: {raw}"));
+        .unwrap_or_else(|| panic!("{raw}"));
     let body_text = raw
         .split_once("\r\n\r\n")
         .map(|(_, b)| b.to_owned())
@@ -105,7 +105,7 @@ fn keys_owned_by(
     count: usize,
 ) -> Vec<i64> {
     let catalog = coord.catalog_snapshot();
-    let coll_id = CollectionId::new(collection).expect("collection id");
+    let coll_id = CollectionId::new(collection).expect("");
     let mut found = Vec::with_capacity(count);
     let mut key = start;
     while found.len() < count {
@@ -197,7 +197,7 @@ struct NodeBootParams {
 
 async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
     if let Some(parent) = params.db_path.parent() {
-        std::fs::create_dir_all(parent).expect("mkdir node dir");
+        std::fs::create_dir_all(parent).expect("");
     }
     let runtime = open_runtime_with_retry(params.db_path.clone()).await;
     let grpc_addr = format!("http://127.0.0.1:{}", params.grpc_port);
@@ -244,13 +244,13 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
         .worker_threads(2)
         .enable_all()
         .build()
-        .expect("build per-node tokio runtime");
+        .expect("");
     let node_handle = node_rt.handle().clone();
 
     let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
     coordinator
         .attach_runtime(runtime.clone(), node_handle.clone())
-        .expect("attach runtime");
+        .expect("");
 
     let auth_store = Arc::new(AuthStore::new(AuthConfig {
         enabled: false,
@@ -297,14 +297,14 @@ async fn wait_for_cluster_ready(nodes: &[LiveClusterNode], min_peers_reachable: 
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("cluster failed to elect leader with {min_peers_reachable} reachable peers and leases");
+    panic!("{min_peers_reachable}");
 }
 
 fn find_leader(nodes: &[LiveClusterNode]) -> &LiveClusterNode {
     nodes
         .iter()
         .find(|n| n.supervisor.is_control_leader())
-        .expect("active control leader")
+        .expect("")
 }
 
 async fn boot_zoned_cluster(
@@ -325,7 +325,7 @@ async fn boot_zoned_cluster(
     let mut peers = Vec::with_capacity(node_specs.len());
 
     for (node_id, fd_spec) in node_specs {
-        let fd = FailureDomainMap::parse_member_spec(fd_spec).expect("valid member spec");
+        let fd = FailureDomainMap::parse_member_spec(fd_spec).expect("");
         let (listener, port) = bind_free_tcp();
         let grpc_addr = format!("http://127.0.0.1:{port}");
         peers.push(
@@ -359,7 +359,7 @@ async fn boot_zoned_cluster(
         nodes.push(node);
     }
 
-    let expected_remote = u32::try_from(node_specs.len().saturating_sub(1)).expect("peer count");
+    let expected_remote = u32::try_from(node_specs.len().saturating_sub(1)).expect("");
     wait_for_cluster_ready(&nodes, expected_remote).await;
     (nodes, peers, domains)
 }
@@ -376,7 +376,7 @@ async fn boot_and_join_replacement(
     ranges_per_collection: usize,
     failover_unreachable_ms: u64,
 ) {
-    let fd = FailureDomainMap::parse_member_spec(fd_spec).expect("valid replacement spec");
+    let fd = FailureDomainMap::parse_member_spec(fd_spec).expect("");
     let (listener, port) = bind_free_tcp();
     let grpc_addr = format!("http://127.0.0.1:{port}");
     let peer =
@@ -403,14 +403,10 @@ async fn boot_and_join_replacement(
     .await;
 
     let leader = find_leader(existing_nodes);
-    leader
-        .coordinator
-        .join_member(peer)
-        .await
-        .expect("join replacement member");
+    leader.coordinator.join_member(peer).await.expect("");
     existing_nodes.push(new_node);
 
-    let expected_remote = u32::try_from(existing_nodes.len().saturating_sub(1)).expect("peers");
+    let expected_remote = u32::try_from(existing_nodes.len().saturating_sub(1)).expect("");
     wait_for_cluster_ready(existing_nodes, expected_remote).await;
 
     let sync_deadline = Instant::now() + Duration::from_secs(8);
@@ -431,13 +427,13 @@ fn read_all_orders(runtime: &RedDBRuntime, table: &str) -> BTreeMap<i64, String>
         runtime,
         &format!("SELECT id, label FROM {table} ORDER BY id"),
     )
-    .expect("select");
+    .expect("");
     let mut rows = BTreeMap::new();
     for rec in &res.result.records {
-        let id = val_as_i64(rec.get("id")).expect("id col");
-        let label = match rec.get("label").expect("label col") {
+        let id = val_as_i64(rec.get("id")).expect("");
+        let label = match rec.get("label").expect("") {
             Value::Text(t) => t.to_string(),
-            other => panic!("expected Value::Text for label, got {other:?}"),
+            other => panic!("{other:?}"),
         };
         rows.insert(id, label);
     }
@@ -446,7 +442,7 @@ fn read_all_orders(runtime: &RedDBRuntime, table: &str) -> BTreeMap<i64, String>
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_restart() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let initial_specs = [
         ("node-1", "region=us-east-1,zone=z1,host=h1,disk=d1"),
         ("node-2", "region=us-east-1,zone=z2,host=h2,disk=d2"),
@@ -470,27 +466,23 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
         expected_rows.insert(id, format!("pre-{id}"));
     }
     tokio::task::spawn_blocking(move || {
-        exec_sql(&rt0, "CREATE TABLE orders (id INT PRIMARY KEY, label TEXT)")
-            .expect("create orders");
+        exec_sql(&rt0, "CREATE TABLE orders (id INT PRIMARY KEY, label TEXT)").expect("");
         for id in 1..=18i64 {
             exec_sql(
                 &rt0,
                 &format!("INSERT INTO orders (id, label) VALUES ({id}, 'pre-{id}')"),
             )
-            .expect("seed pre-drain row");
+            .expect("");
         }
     })
     .await
-    .expect("join seed writes");
+    .expect("");
     let err_3node = find_leader(&nodes)
         .coordinator
         .drain_member("node-3")
         .await
         .expect_err("3-node RF=3 drain must fail closed");
-    assert!(
-        err_3node.to_string().contains("below required RF 3"),
-        "unexpected 3-node drain refusal: {err_3node}"
-    );
+    assert!(err_3node.to_string().contains("below required RF 3"));
     assert!(!find_leader(&nodes).coordinator.is_member_draining("node-3"));
     boot_and_join_replacement(
         dir.path(),
@@ -511,12 +503,9 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
         .drain_member("node-3")
         .await
         .expect_err("wrong-zone replacement must still refuse drain of sole z3 member");
-    assert!(
-        err_wrong_zone
-            .to_string()
-            .contains("distinct \"zone\" domains"),
-        "unexpected wrong-zone drain refusal: {err_wrong_zone}"
-    );
+    assert!(err_wrong_zone
+        .to_string()
+        .contains("distinct \"zone\" domains"));
     assert!(!find_leader(&nodes).coordinator.is_member_draining("node-3"));
     boot_and_join_replacement(
         dir.path(),
@@ -539,7 +528,7 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
     let rf_dropped_observer = Arc::clone(&rf_dropped);
     let observer_coord = Arc::clone(&find_leader(&nodes).coordinator);
     let observer_task = tokio::spawn(async move {
-        let coll = CollectionId::new("orders").expect("orders coll");
+        let coll = CollectionId::new("orders").expect("");
         while !stop_observer.load(Ordering::Acquire) {
             observer_coord.sync_from_supervisor_log();
             let snap = observer_coord.catalog_snapshot();
@@ -583,59 +572,35 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
                             committed = true;
                             break;
                         }
-                        panic!("unexpected non-retryable live write error for id={id}: {err}");
+                        panic!("{id} {err}");
                     }
                 }
             }
-            assert!(committed, "live write id={id} must commit during drain");
-            writer_committed
-                .lock()
-                .expect("lock committed")
-                .insert(id, label);
+            assert!(committed);
+            writer_committed.lock().expect("").insert(id, label);
             std::thread::sleep(Duration::from_millis(15));
         }
     });
 
     let leader_coord = Arc::clone(&find_leader(&nodes).coordinator);
-    let report = leader_coord
-        .drain_member("node-3")
-        .await
-        .expect("drain node-3 with valid z3 replacement must succeed");
+    let report = leader_coord.drain_member("node-3").await.expect("");
 
     stop_live.store(true, Ordering::Release);
-    writer_task.await.expect("join live writer");
-    observer_task.await.expect("join rf observer");
+    writer_task.await.expect("");
+    observer_task.await.expect("");
 
-    assert!(
-        !rf_dropped.load(Ordering::Acquire),
-        "RF must NEVER drop below 3 at any instant during online member drain"
-    );
-    assert!(report.status.is_draining, "node-3 must be draining");
-    assert!(
-        report.status.owned_ranges.is_empty(),
-        "node-3 must own 0 ranges after drain: {:?}",
-        report.status.owned_ranges
-    );
-    assert!(
-        report.status.replicated_ranges.is_empty(),
-        "node-3 must replicate 0 ranges after drain: {:?}",
-        report.status.replicated_ranges
-    );
-    assert!(report.status.removable, "drained node-3 must be removable");
-    assert!(
-        report.handoffs_completed >= 1,
-        "at least 1 owned range handoff expected"
-    );
-    assert!(
-        report.evacuations_completed >= 1,
-        "at least 1 mirror evacuation expected"
-    );
+    assert!(!rf_dropped.load(Ordering::Acquire));
+    assert!(report.status.is_draining);
+    assert!(report.status.owned_ranges.is_empty());
+    assert!(report.status.replicated_ranges.is_empty());
+    assert!(report.status.removable);
+    assert!(report.handoffs_completed >= 1);
+    assert!(report.evacuations_completed >= 1);
     let topo_draining: serde_json::Value =
-        serde_json::from_str(&leader_coord.topology_json("orders").to_string())
-            .expect("parse draining topology");
+        serde_json::from_str(&leader_coord.topology_json("orders").to_string()).expect("");
     let peer3_state = topo_draining["peers"]
         .as_array()
-        .expect("peers")
+        .expect("")
         .iter()
         .find(|p| p["node_id"].as_str() == Some("node-3"))
         .and_then(|p| p["state"].as_str());
@@ -644,18 +609,15 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
         .coordinator
         .remove_drained_member("node-3")
         .await
-        .expect("remove drained node-3");
-    let node3_idx = nodes
-        .iter()
-        .position(|n| n.node_id == "node-3")
-        .expect("node-3 present");
+        .expect("");
+    let node3_idx = nodes.iter().position(|n| n.node_id == "node-3").expect("");
     let removed_node3 = nodes.remove(node3_idx);
     removed_node3.kill_and_release().await;
 
     wait_for_cluster_ready(&nodes, 3).await;
     let expected_zones: BTreeSet<String> =
         ["z1", "z2", "z3"].into_iter().map(str::to_owned).collect();
-    let coll_id = CollectionId::new("orders").expect("orders coll");
+    let coll_id = CollectionId::new("orders").expect("");
     let surviving_leader = find_leader(&nodes);
     surviving_leader.coordinator.sync_from_supervisor_log();
     let snap = surviving_leader.coordinator.catalog_snapshot();
@@ -668,15 +630,15 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
             .map(node_id_from_identity)
             .collect();
         let holders: Vec<String> = std::iter::once(owner).chain(mirrors).collect();
-        assert_eq!(holders.len(), 3, "every range must remain RF=3");
+        assert_eq!(holders.len(), 3);
         assert!(
             !holders.iter().any(|id| id == "node-3"),
-            "removed node-3 must not hold range {}",
+            "{}",
             range.range_id().value()
         );
         assert!(
             holders.iter().any(|id| id == "node-5"),
-            "replacement node-5 (z3) must hold range {}",
+            "{}",
             range.range_id().value()
         );
         let zones: BTreeSet<String> = holders
@@ -685,19 +647,13 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
                 domains
                     .get(id)
                     .and_then(FailureDomainMap::zone)
-                    .expect("zone label")
+                    .expect("")
                     .to_owned()
             })
             .collect();
-        assert_eq!(
-            zones, expected_zones,
-            "every RF=3 range must span {{z1, z2, z3}}"
-        );
+        assert_eq!(zones, expected_zones);
     }
-    let node2_idx = nodes
-        .iter()
-        .position(|n| n.node_id == "node-2")
-        .expect("node-2 present");
+    let node2_idx = nodes.iter().position(|n| n.node_id == "node-2").expect("");
     let node2 = nodes.remove(node2_idx);
     let node2_port = node2.grpc_port;
     let node2_path = node2.db_path.clone();
@@ -724,20 +680,11 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
     nodes.push(restarted_node2);
     wait_for_cluster_ready(&nodes, 3).await;
 
-    let node2_ref = nodes
-        .iter()
-        .find(|n| n.node_id == "node-2")
-        .expect("restarted node-2");
+    let node2_ref = nodes.iter().find(|n| n.node_id == "node-2").expect("");
     node2_ref.coordinator.sync_from_supervisor_log();
-    assert!(
-        node2_ref.coordinator.peer_info("node-3").is_none(),
-        "restarted node-2 must keep node-3 removed via FileControlPlaneLog"
-    );
-    assert!(
-        node2_ref.coordinator.peer_info("node-5").is_some(),
-        "restarted node-2 must recover joined node-5"
-    );
-    for (id, label) in live_committed.lock().expect("lock committed").iter() {
+    assert!(node2_ref.coordinator.peer_info("node-3").is_none());
+    assert!(node2_ref.coordinator.peer_info("node-5").is_some());
+    for (id, label) in live_committed.lock().expect("").iter() {
         expected_rows.insert(*id, label.clone());
     }
     let rt_post = nodes[0].runtime.clone();
@@ -750,20 +697,17 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
                 &rt_post,
                 &format!("INSERT INTO orders (id, label) VALUES ({id}, 'post-{id}')"),
             )
-            .expect("post-removal write");
+            .expect("");
         }
     })
     .await
-    .expect("join post-removal writes");
+    .expect("");
 
     let rt_read = nodes[0].runtime.clone();
     let observed = tokio::task::spawn_blocking(move || read_all_orders(&rt_read, "orders"))
         .await
-        .expect("join final read");
-    assert_eq!(
-        observed, expected_rows,
-        "100% key+value parity must hold across pre-drain, live-drain, removal, and restart"
-    );
+        .expect("");
+    assert_eq!(observed, expected_rows);
 
     for node in nodes {
         node.kill_and_release().await;
@@ -772,7 +716,7 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn step2_drain_excludes_new_tables_and_refuses_premature_removal() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let specs = [
         ("node-1", "region=us-east-1,zone=z1,host=h1,disk=d1"),
         ("node-2", "region=us-east-1,zone=z2,host=h2,disk=d2"),
@@ -791,18 +735,17 @@ async fn step2_drain_excludes_new_tables_and_refuses_premature_removal() {
     .await;
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
-        exec_sql(&rt0, "CREATE TABLE t_before (id INT PRIMARY KEY, v INT)")
-            .expect("create t_before");
+        exec_sql(&rt0, "CREATE TABLE t_before (id INT PRIMARY KEY, v INT)").expect("");
         for id in 1..=12i64 {
             exec_sql(
                 &rt0,
                 &format!("INSERT INTO t_before (id, v) VALUES ({id}, {})", id * 10),
             )
-            .expect("insert t_before");
+            .expect("");
         }
     })
     .await
-    .expect("join t_before");
+    .expect("");
 
     let leader = find_leader(&nodes);
     let err_not_draining = leader
@@ -810,17 +753,14 @@ async fn step2_drain_excludes_new_tables_and_refuses_premature_removal() {
         .remove_drained_member("node-3")
         .await
         .expect_err("non-draining removal must fail closed");
-    assert!(
-        err_not_draining
-            .to_string()
-            .contains("must be marked draining"),
-        "unexpected non-draining error: {err_not_draining}"
-    );
+    assert!(err_not_draining
+        .to_string()
+        .contains("must be marked draining"));
     leader
         .coordinator
         .begin_drain_member("node-3")
         .await
-        .expect("begin drain node-3");
+        .expect("");
     let sync_deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < sync_deadline {
         if nodes.iter().all(|n| {
@@ -832,27 +772,23 @@ async fn step2_drain_excludes_new_tables_and_refuses_premature_removal() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     for node in &nodes {
-        assert!(
-            node.coordinator.is_member_draining("node-3"),
-            "{} must observe node-3 draining",
-            node.node_id
-        );
+        assert!(node.coordinator.is_member_draining("node-3"));
     }
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
-        exec_sql(&rt0, "CREATE TABLE t_after (id INT PRIMARY KEY, v INT)").expect("create t_after");
+        exec_sql(&rt0, "CREATE TABLE t_after (id INT PRIMARY KEY, v INT)").expect("");
         for id in 1..=12i64 {
             exec_sql(
                 &rt0,
                 &format!("INSERT INTO t_after (id, v) VALUES ({id}, {})", id * 20),
             )
-            .expect("insert t_after");
+            .expect("");
         }
     })
     .await
-    .expect("join t_after");
+    .expect("");
 
-    let t_after_coll = CollectionId::new("t_after").expect("t_after coll");
+    let t_after_coll = CollectionId::new("t_after").expect("");
     let snap = leader.coordinator.catalog_snapshot();
     assert_eq!(snap.ranges_for(&t_after_coll).count(), 4);
     for range in snap.ranges_for(&t_after_coll) {
@@ -862,12 +798,9 @@ async fn step2_drain_excludes_new_tables_and_refuses_premature_removal() {
             .iter()
             .map(node_id_from_identity)
             .collect();
-        assert_ne!(owner, "node-3", "draining node-3 must own 0 t_after ranges");
-        assert!(
-            !mirrors.iter().any(|m| m == "node-3"),
-            "draining node-3 must mirror 0 t_after ranges"
-        );
-        assert_eq!(1 + mirrors.len(), 3, "t_after must still be placed at RF=3");
+        assert_ne!(owner, "node-3");
+        assert!(!mirrors.iter().any(|m| m == "node-3"));
+        assert_eq!(1 + mirrors.len(), 3);
     }
     let err_premature = leader
         .coordinator
@@ -875,13 +808,10 @@ async fn step2_drain_excludes_new_tables_and_refuses_premature_removal() {
         .await
         .expect_err("premature removal while ranges remain must fail closed");
     let err_msg = err_premature.to_string();
-    assert!(
-        err_msg.contains("still owns") || err_msg.contains("still replicates"),
-        "unexpected premature removal error: {err_msg}"
-    );
+    assert!(err_msg.contains("still owns") || err_msg.contains("still replicates"));
     assert!(leader.coordinator.peer_info("node-3").is_some());
     let (http_listener, _) = bind_free_tcp();
-    let http_addr = http_listener.local_addr().expect("http addr");
+    let http_addr = http_listener.local_addr().expect("");
     let _http_handle =
         RedDBServer::new(leader.runtime.clone()).serve_in_background_on(http_listener);
     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -916,26 +846,16 @@ async fn step2_drain_excludes_new_tables_and_refuses_premature_removal() {
             (s1, b1, s2, s3, s4, s5)
         })
         .await
-        .expect("join http checks");
+        .expect("");
 
-    assert_eq!(st_status, 200, "drain status body: {body_status}");
-    assert_eq!(st_v1, 200, "canonical v1 drain status must return 200");
-    let parsed_status: serde_json::Value =
-        serde_json::from_str(&body_status).expect("parse drain status json");
+    assert_eq!(st_status, 200);
+    assert_eq!(st_v1, 200);
+    let parsed_status: serde_json::Value = serde_json::from_str(&body_status).expect("");
     assert_eq!(parsed_status["is_draining"].as_bool(), Some(true));
     assert_eq!(parsed_status["removable"].as_bool(), Some(false));
-    assert_eq!(
-        st_rem, 409,
-        "POST /cluster/remove with remaining ranges must return 409 Conflict"
-    );
-    assert_eq!(
-        st_force_blank, 400,
-        "POST /v1/admin/cluster/remove with blank force reason must return 400"
-    );
-    assert_eq!(
-        st_bad_fd, 400,
-        "POST /cluster/join with invalid uppercase failure_domains key must return 400"
-    );
+    assert_eq!(st_rem, 409);
+    assert_eq!(st_force_blank, 400);
+    assert_eq!(st_bad_fd, 400);
 
     for node in nodes {
         node.kill_and_release().await;
@@ -944,7 +864,7 @@ async fn step2_drain_excludes_new_tables_and_refuses_premature_removal() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn step2_leader_kill_mid_drain_persists_state_and_resumes_cleanly() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let specs = [
         ("node-1", "region=us-east-1,zone=z1,host=h1,disk=d1"),
         ("node-2", "region=us-east-1,zone=z2,host=h2,disk=d2"),
@@ -967,22 +887,21 @@ async fn step2_leader_kill_mid_drain_persists_state_and_resumes_cleanly() {
     }
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
-        exec_sql(&rt0, "CREATE TABLE orders (id INT PRIMARY KEY, label TEXT)")
-            .expect("create orders");
+        exec_sql(&rt0, "CREATE TABLE orders (id INT PRIMARY KEY, label TEXT)").expect("");
         for id in 1..=16i64 {
             exec_sql(
                 &rt0,
                 &format!("INSERT INTO orders (id, label) VALUES ({id}, 'pre-{id}')"),
             )
-            .expect("seed orders");
+            .expect("");
         }
     })
     .await
-    .expect("join seed writes");
+    .expect("");
     let leader_idx = nodes
         .iter()
         .position(|n| n.supervisor.is_control_leader())
-        .expect("active leader");
+        .expect("");
     let drain_target = if nodes[leader_idx].node_id == "node-3" {
         "node-4".to_owned()
     } else {
@@ -992,7 +911,7 @@ async fn step2_leader_kill_mid_drain_persists_state_and_resumes_cleanly() {
         .coordinator
         .begin_drain_member(&drain_target)
         .await
-        .expect("commit BeginDrainMember");
+        .expect("");
     let sync_deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < sync_deadline {
         if nodes.iter().all(|n| {
@@ -1016,11 +935,11 @@ async fn step2_leader_kill_mid_drain_persists_state_and_resumes_cleanly() {
                 &rt_mid,
                 &format!("INSERT INTO orders (id, label) VALUES ({id}, 'mid-{id}')"),
             )
-            .expect("mid-drain insert");
+            .expect("");
         }
     })
     .await
-    .expect("join mid-drain writes");
+    .expect("");
     let killed_leader = nodes.remove(leader_idx);
     let killed_id = killed_leader.node_id.clone();
     let killed_port = killed_leader.grpc_port;
@@ -1038,11 +957,7 @@ async fn step2_leader_kill_mid_drain_persists_state_and_resumes_cleanly() {
     }
     let new_leader = find_leader(&nodes);
     new_leader.coordinator.sync_from_supervisor_log();
-    assert!(
-        new_leader.coordinator.is_member_draining(&drain_target),
-        "new leader {} must preserve draining_peers={{{drain_target}}} from FileControlPlaneLog",
-        new_leader.node_id
-    );
+    assert!(new_leader.coordinator.is_member_draining(&drain_target));
     let listener = bind_tcp_with_retry(killed_port).await;
     let restarted_leader = boot_single_node(NodeBootParams {
         cluster_id: "step2-leader-kill-drain-cluster".to_owned(),
@@ -1061,20 +976,13 @@ async fn step2_leader_kill_mid_drain_persists_state_and_resumes_cleanly() {
         lease_safety_margin_ms: 2_200,
     })
     .await;
-    assert!(
-        restarted_leader
-            .coordinator
-            .is_member_draining(&drain_target),
-        "restarted {killed_id} must recover draining_peers={{{drain_target}}} \
-         from FileControlPlaneLog on boot"
-    );
+    assert!(restarted_leader
+        .coordinator
+        .is_member_draining(&drain_target));
     nodes.push(restarted_leader);
     wait_for_cluster_ready(&nodes, 3).await;
     let resume_coord = Arc::clone(&find_leader(&nodes).coordinator);
-    let report = resume_coord
-        .drain_member(&drain_target)
-        .await
-        .expect("resumed drain must complete cleanly");
+    let report = resume_coord.drain_member(&drain_target).await.expect("");
     assert!(report.status.owned_ranges.is_empty());
     assert!(report.status.replicated_ranges.is_empty());
     assert!(report.status.removable);
@@ -1083,18 +991,18 @@ async fn step2_leader_kill_mid_drain_persists_state_and_resumes_cleanly() {
         &nodes
             .iter()
             .find(|n| n.node_id != drain_target)
-            .expect("surviving node")
+            .expect("")
             .coordinator,
     );
     survivor_coord
         .remove_drained_member(&drain_target)
         .await
-        .expect("remove drained member after leader kill");
+        .expect("");
 
     let drained_idx = nodes
         .iter()
         .position(|n| n.node_id == drain_target)
-        .expect("drained node");
+        .expect("");
     let drained_node = nodes.remove(drained_idx);
     drained_node.kill_and_release().await;
 
@@ -1109,20 +1017,17 @@ async fn step2_leader_kill_mid_drain_persists_state_and_resumes_cleanly() {
                 &rt_post,
                 &format!("INSERT INTO orders (id, label) VALUES ({id}, 'post-{id}')"),
             )
-            .expect("post-removal insert");
+            .expect("");
         }
     })
     .await
-    .expect("join post-removal writes");
+    .expect("");
 
     let rt_read = nodes[0].runtime.clone();
     let observed = tokio::task::spawn_blocking(move || read_all_orders(&rt_read, "orders"))
         .await
-        .expect("join parity read");
-    assert_eq!(
-        observed, expected_rows,
-        "all 32 rows must survive leader kill mid-drain, resume, and removal"
-    );
+        .expect("");
+    assert_eq!(observed, expected_rows);
 
     for node in nodes {
         node.kill_and_release().await;
@@ -1131,7 +1036,7 @@ async fn step2_leader_kill_mid_drain_persists_state_and_resumes_cleanly() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn step2_crash_member_force_remove_audit_and_fencing() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let specs = [
         ("node-1", "region=us-east-1,zone=z1,host=h1,disk=d1"),
         ("node-2", "region=us-east-1,zone=z2,host=h2,disk=d2"),
@@ -1153,37 +1058,30 @@ async fn step2_crash_member_force_remove_audit_and_fencing() {
     }
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
-        exec_sql(&rt0, "CREATE TABLE orders (id INT PRIMARY KEY, label TEXT)")
-            .expect("create orders");
+        exec_sql(&rt0, "CREATE TABLE orders (id INT PRIMARY KEY, label TEXT)").expect("");
         for id in 1..=18i64 {
             exec_sql(
                 &rt0,
                 &format!("INSERT INTO orders (id, label) VALUES ({id}, 'seed-{id}')"),
             )
-            .expect("seed orders");
+            .expect("");
         }
     })
     .await
-    .expect("join seed writes");
+    .expect("");
 
-    let coll_id = CollectionId::new("orders").expect("orders coll");
+    let coll_id = CollectionId::new("orders").expect("");
     let snap_before = nodes[0].coordinator.catalog_snapshot();
     let node3_owned: Vec<(u64, u64)> = snap_before
         .ranges_for(&coll_id)
         .filter(|r| node_id_from_identity(r.owner()) == "node-3")
         .map(|r| (r.range_id().value(), r.epoch().value()))
         .collect();
-    assert!(
-        !node3_owned.is_empty(),
-        "node-3 must own at least 1 range before crash"
-    );
+    assert!(!node3_owned.is_empty());
     let (fenced_range_id, old_epoch) = node3_owned[0];
     let fenced_key = keys_owned_by(&nodes[0].coordinator, "orders", "node-3", 5_000, 1)[0];
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let node3_idx = nodes
-        .iter()
-        .position(|n| n.node_id == "node-3")
-        .expect("node-3 present");
+    let node3_idx = nodes.iter().position(|n| n.node_id == "node-3").expect("");
     let dead_node3 = nodes.remove(node3_idx);
     let node3_port = dead_node3.grpc_port;
     let node3_path = dead_node3.db_path.clone();
@@ -1199,35 +1097,22 @@ async fn step2_crash_member_force_remove_audit_and_fencing() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let leader_coord = Arc::clone(&find_leader(&nodes).coordinator);
-    assert!(
-        leader_coord.remove_drained_member("node-3").await.is_err(),
-        "planned removal of crashed node-3 must refuse fail-closed"
-    );
+    assert!(leader_coord.remove_drained_member("node-3").await.is_err());
     let blank_err = leader_coord
         .force_remove_member("node-3", "ops:oncall", "   ")
         .await
         .expect_err("blank reason must be rejected");
-    assert!(
-        blank_err.to_string().contains("explicit operator reason"),
-        "unexpected blank reason error: {blank_err}"
-    );
+    assert!(blank_err.to_string().contains("explicit operator reason"));
     assert!(leader_coord.peer_info("node-3").is_some());
     let audit = leader_coord
         .force_remove_member("node-3", "ops:oncall", "node-3 unrecoverable disk failure")
         .await
-        .expect("force_remove_member with valid reason must succeed");
+        .expect("");
     assert_eq!(audit.capability_holder, "ops:oncall");
     assert_eq!(audit.reason, "node-3 unrecoverable disk failure");
-    assert_eq!(
-        audit.promotions.len(),
-        node3_owned.len(),
-        "every range owned by dead node-3 must be force-promoted"
-    );
+    assert_eq!(audit.promotions.len(), node3_owned.len());
     assert!(audit.unrecoverable.is_empty());
-    assert!(
-        audit.replica_copies_dropped >= 1,
-        "stale replica copies on dead node-3 must be dropped"
-    );
+    assert!(audit.replica_copies_dropped >= 1);
     let audit_line = audit.to_string();
     assert!(audit_line.contains("FORCE remove"));
     assert!(audit_line.contains("ops:oncall"));
@@ -1243,11 +1128,7 @@ async fn step2_crash_member_force_remove_audit_and_fencing() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     for n in &nodes {
-        assert!(
-            n.coordinator.peer_info("node-3").is_none(),
-            "{} must remove node-3 from peers",
-            n.node_id
-        );
+        assert!(n.coordinator.peer_info("node-3").is_none());
         let snap = n.coordinator.catalog_snapshot();
         for range in snap.ranges_for(&coll_id) {
             assert_ne!(node_id_from_identity(range.owner()), "node-3");
@@ -1256,10 +1137,7 @@ async fn step2_crash_member_force_remove_audit_and_fencing() {
                 .iter()
                 .any(|m| node_id_from_identity(m) == "node-3"));
             if range.range_id().value() == fenced_range_id {
-                assert!(
-                    range.epoch().value() > old_epoch,
-                    "promoted range {fenced_range_id} must bump epoch past {old_epoch}"
-                );
+                assert!(range.epoch().value() > old_epoch);
             }
         }
     }
@@ -1273,11 +1151,11 @@ async fn step2_crash_member_force_remove_audit_and_fencing() {
                 &rt_surv,
                 &format!("INSERT INTO orders (id, label) VALUES ({id}, 'post-force-{id}')"),
             )
-            .expect("surviving cluster quorum write");
+            .expect("");
         }
     })
     .await
-    .expect("join post-force writes");
+    .expect("");
     let listener3 = bind_tcp_with_retry(node3_port).await;
     let restarted_node3 = boot_single_node(NodeBootParams {
         cluster_id: "step2-force-remove-cluster".to_owned(),
@@ -1306,15 +1184,8 @@ async fn step2_crash_member_force_remove_audit_and_fencing() {
             owner_id: "node-3".to_owned(),
             ..Default::default()
         });
-    assert!(
-        !stale_reply.accepted && stale_reply.fenced,
-        "surviving node must fence stale epoch {old_epoch}: {stale_reply:?}"
-    );
-    assert!(
-        stale_reply.error.contains("stale ownership epoch"),
-        "unexpected fencing error: {}",
-        stale_reply.error
-    );
+    assert!(!stale_reply.accepted && stale_reply.fenced);
+    assert!(stale_reply.error.contains("stale ownership epoch"));
     let rt_zombie = restarted_node3.runtime.clone();
     let zombie_res = tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -1323,19 +1194,13 @@ async fn step2_crash_member_force_remove_audit_and_fencing() {
         )
     })
     .await
-    .expect("join zombie write attempt");
-    assert!(
-        zombie_res.is_err(),
-        "restarted force-removed node-3 must be fenced from committing writes on its old epoch"
-    );
+    .expect("");
+    assert!(zombie_res.is_err());
     let rt_read = nodes[0].runtime.clone();
     let observed = tokio::task::spawn_blocking(move || read_all_orders(&rt_read, "orders"))
         .await
-        .expect("join surviving read");
-    assert_eq!(
-        observed, expected_rows,
-        "surviving cluster must preserve all committed rows and reject fenced zombie writes"
-    );
+        .expect("");
+    assert_eq!(observed, expected_rows);
 
     restarted_node3.kill_and_release().await;
     for node in nodes {

@@ -17,18 +17,14 @@ fn native_goldens() {
     let metadata = metadata_corpus::metadata();
     assert_eq!(serialize_metadata(Some(&metadata)), golden);
     assert_eq!(
-        deserialize_metadata(golden)
-            .expect("native metadata")
-            .fields,
+        deserialize_metadata(golden).expect("").fields,
         metadata.fields
     );
-    let decoded = deserialize_metadata(golden).expect("native metadata");
+    let decoded = deserialize_metadata(golden).expect("");
     assert_eq!(serialize_metadata(Some(&decoded)), golden);
     assert!(serialize_metadata(None).is_empty());
     assert!(serialize_metadata(Some(&Metadata::new())).is_empty());
-    assert!(deserialize_metadata(&[0; 4])
-        .expect("zero fields")
-        .is_empty());
+    assert!(deserialize_metadata(&[0; 4]).expect("").is_empty());
 }
 
 fn record_envelopes() {
@@ -43,17 +39,16 @@ fn record_envelopes() {
                     &bare,
                     metadata.map(|_| include_bytes!("../fixtures/native-metadata.bin").as_slice()),
                 );
-                assert_eq!(record, expected, "original native framing V{version}");
+                assert_eq!(record, expected);
                 let (decoded, decoded_metadata) =
-                    deserialize_entity_record(&record, version).expect("framed record");
+                    deserialize_entity_record(&record, version).expect("");
                 assert_eq!(decoded.id, entity.id);
                 assert_eq!(
                     decoded_metadata.as_ref().map(|m| &m.fields),
                     metadata.map(|m| &m.fields)
                 );
             }
-            let (decoded, metadata) =
-                deserialize_entity_record(&bare, version).expect("legacy bare entity");
+            let (decoded, metadata) = deserialize_entity_record(&bare, version).expect("");
             assert_eq!(decoded.id, entity.id);
             assert!(metadata.is_none());
         }
@@ -63,19 +58,13 @@ fn record_envelopes() {
 fn malformed_payloads() {
     let golden = include_bytes!("../fixtures/native-metadata.bin");
     for end in 0..golden.len() {
-        assert!(
-            deserialize_metadata(&golden[..end]).is_err(),
-            "truncated at {end}"
-        );
+        assert!(deserialize_metadata(&golden[..end]).is_err());
     }
     assert!(deserialize_metadata(&u32::MAX.to_le_bytes()).is_err());
     for tag in [6, 7, 11] {
         let mut bytes = vec![1, 0, 0, 0, 0, 0, 0, 0, tag];
         bytes.extend_from_slice(&u32::MAX.to_le_bytes());
-        assert!(
-            deserialize_metadata(&bytes).is_err(),
-            "invalid count for tag {tag}"
-        );
+        assert!(deserialize_metadata(&bytes).is_err());
     }
     for tail in [vec![255], vec![10, 255], vec![4, 1, 0, 0, 0, 255]] {
         let mut bytes = vec![1, 0, 0, 0, 0, 0, 0, 0];
@@ -98,9 +87,7 @@ fn depth_boundary() {
     metadata.set("nested", value.clone());
     let bytes = serialize_metadata(Some(&metadata));
     assert_eq!(
-        deserialize_metadata(&bytes)
-            .expect("supported depth")
-            .fields,
+        deserialize_metadata(&bytes).expect("").fields,
         metadata.fields
     );
     metadata.set("nested", MetadataValue::Array(vec![value]));

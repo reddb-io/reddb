@@ -9,27 +9,23 @@ use support::PersistentDbPath;
 
 fn run_components(rt: &RedDBRuntime, graph: &str) -> BTreeMap<String, i64> {
     let sql = format!("SELECT * FROM components({graph})");
-    let result = rt.execute_query(&sql).expect("components query");
-    assert_eq!(
-        result.engine, "runtime-graph-tvf",
-        "components(...) must route through the TVF executor"
-    );
+    let result = rt.execute_query(&sql).expect("");
+    assert_eq!(result.engine, "runtime-graph-tvf");
     let unified = result.result;
     assert_eq!(
         unified.columns,
-        vec!["node_id".to_string(), "island_id".to_string()],
-        "columns must be node_id, island_id"
+        vec!["node_id".to_string(), "island_id".to_string()]
     );
 
     let mut map = BTreeMap::new();
     for rec in &unified.records {
-        let node = match rec.get("node_id").expect("node_id present") {
+        let node = match rec.get("node_id").expect("") {
             Value::Text(s) => s.to_string(),
-            other => panic!("node_id should be Text, got {other:?}"),
+            other => panic!("{other:?}"),
         };
-        let island = match rec.get("island_id").expect("island_id present") {
+        let island = match rec.get("island_id").expect("") {
             Value::Integer(n) => *n,
-            other => panic!("island_id should be Integer, got {other:?}"),
+            other => panic!("{other:?}"),
         };
         map.insert(node, island);
     }
@@ -51,13 +47,13 @@ fn components_tvf_two_disconnected_subgraphs() {
     make_edge(&rt, "g", &n4, &n5);
 
     let map = run_components(&rt, "g");
-    assert_eq!(map.len(), 5, "all nodes assigned: {map:?}");
+    assert_eq!(map.len(), 5);
     let islands: BTreeSet<i64> = map.values().copied().collect();
-    assert_eq!(islands.len(), 2, "expected two islands, got {islands:?}");
+    assert_eq!(islands.len(), 2);
     assert_eq!(map[&n1], map[&n2]);
     assert_eq!(map[&n2], map[&n3]);
     assert_eq!(map[&n4], map[&n5]);
     assert_ne!(map[&n1], map[&n4]);
     let map2 = run_components(&rt, "g");
-    assert_eq!(map, map2, "components must be deterministic across runs");
+    assert_eq!(map, map2);
 }

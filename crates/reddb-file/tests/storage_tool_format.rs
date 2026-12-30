@@ -8,8 +8,8 @@ fn paged_with_embedded_looking_payload(copy: usize) -> Vec<u8> {
     let mut bytes = vec![0; PAGED_SUPERBLOCK_ZONE_SIZE];
     let start = copy * PAGED_SUPERBLOCK_SLOT_SIZE;
     let slot = &mut bytes[start..start + PAGED_SUPERBLOCK_SLOT_SIZE];
-    init_database_header_page(slot, 4).expect("paged header");
-    seal_paged_superblock_slot(slot, copy, 1).expect("sealed header");
+    init_database_header_page(slot, 4).expect("");
+    seal_paged_superblock_slot(slot, copy, 1).expect("");
     let mut snapshot = encode_native_store_header(reddb_file::STORE_VERSION_CURRENT);
     snapshot.extend_from_slice(&[0; 16]);
     append_native_store_crc32_footer(&mut snapshot);
@@ -20,40 +20,37 @@ fn paged_with_embedded_looking_payload(copy: usize) -> Vec<u8> {
 #[test]
 fn embedded_scrub_rejects_either_paged_authority_without_modifying_source() {
     for copy in 0..2 {
-        let dir = tempfile::tempdir().expect("temporary directory");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("paged.rdb");
         let bytes = paged_with_embedded_looking_payload(copy);
-        std::fs::write(&path, &bytes).expect("fixture");
+        std::fs::write(&path, &bytes).expect("");
         let error = scrub_embedded_store(&path, 0, usize::MAX)
             .expect_err("embedded SCRUB cannot verify paged storage");
-        assert!(error.to_string().contains("paged"), "{error}");
-        assert_eq!(std::fs::read(&path).expect("source"), bytes);
+        assert!(error.to_string().contains("paged"));
+        assert_eq!(std::fs::read(&path).expect(""), bytes);
     }
 }
 
 #[test]
 fn embedded_salvage_does_not_carve_embedded_looking_values_from_paged_storage() {
     for copy in 0..2 {
-        let dir = tempfile::tempdir().expect("temporary directory");
+        let dir = tempfile::tempdir().expect("");
         let source = dir.path().join("paged.rdb");
         let destination = dir.path().join("recovered.rdb");
         let bytes = paged_with_embedded_looking_payload(copy);
-        std::fs::write(&source, &bytes).expect("fixture");
+        std::fs::write(&source, &bytes).expect("");
         let error = salvage_embedded_store(&source, &destination)
             .expect_err("paged store must not be treated as an embedded snapshot");
-        assert!(error.to_string().contains("paged"), "{error}");
-        assert!(
-            !destination.exists(),
-            "unsupported recovery created a destination"
-        );
-        assert_eq!(std::fs::read(&source).expect("source"), bytes);
+        assert!(error.to_string().contains("paged"));
+        assert!(!destination.exists());
+        assert_eq!(std::fs::read(&source).expect(""), bytes);
     }
 }
 
 #[test]
 fn damaged_paged_superblocks_do_not_turn_catalog_values_into_embedded_salvage() {
     for magic in [b"RDM2", b"RDM3"] {
-        let dir = tempfile::tempdir().expect("temporary directory");
+        let dir = tempfile::tempdir().expect("");
         let source = dir.path().join("paged.rdb");
         let destination = dir.path().join("recovered.rdb");
         let mut bytes = vec![0; reddb_file::PAGED_PAGE_SIZE * 2];
@@ -65,33 +62,32 @@ fn damaged_paged_superblocks_do_not_turn_catalog_values_into_embedded_salvage() 
         snapshot.extend_from_slice(&[0; 16]);
         append_native_store_crc32_footer(&mut snapshot);
         bytes.extend_from_slice(&snapshot);
-        std::fs::write(&source, &bytes).expect("damaged source");
+        std::fs::write(&source, &bytes).expect("");
 
         let error = scrub_embedded_store(&source, 0, usize::MAX)
             .expect_err("paged catalog is not embedded storage");
-        assert!(error.to_string().contains("paged"), "{error}");
+        assert!(error.to_string().contains("paged"));
         let error = salvage_embedded_store(&source, &destination)
             .expect_err("paged catalog is not an embedded snapshot");
-        assert!(error.to_string().contains("paged"), "{error}");
+        assert!(error.to_string().contains("paged"));
         assert!(!destination.exists());
-        assert_eq!(std::fs::read(&source).expect("preserved source"), bytes);
+        assert_eq!(std::fs::read(&source).expect(""), bytes);
     }
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn large_paged_store_is_rejected_before_whole_file_carving() {
-    let dir = tempfile::tempdir().expect("temporary directory");
+    let dir = tempfile::tempdir().expect("");
     let source = dir.path().join("large.rdb");
     let destination = dir.path().join("recovered.rdb");
-    std::fs::write(&source, paged_with_embedded_looking_payload(1)).expect("paged fixture");
+    std::fs::write(&source, paged_with_embedded_looking_payload(1)).expect("");
     let file = std::fs::OpenOptions::new()
         .write(true)
         .open(&source)
-        .expect("sparse file");
-    file.set_len(32 * 1024 * 1024 * 1024)
-        .expect("sparse logical size");
+        .expect("");
+    file.set_len(32 * 1024 * 1024 * 1024).expect("");
     let error = salvage_embedded_store(&source, &destination).expect_err("unsupported format");
-    assert!(error.to_string().contains("paged"), "{error}");
+    assert!(error.to_string().contains("paged"));
     assert!(!destination.exists());
 }

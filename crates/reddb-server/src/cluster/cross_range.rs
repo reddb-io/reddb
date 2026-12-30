@@ -853,7 +853,7 @@ mod tests {
 
         let plan = catalog
             .plan_write_transaction(&[target(&orders, b"alice"), target(&orders, b"zeb")])
-            .expect("single-writer transaction is admitted");
+            .expect("");
         assert_eq!(plan.writer(), &ident("CN=node-a"));
         let ids: Vec<u64> = plan.ranges().iter().map(|r| r.range_id().value()).collect();
         assert_eq!(ids, vec![1, 2]);
@@ -865,7 +865,7 @@ mod tests {
         let (catalog, orders) = two_range_catalog();
         let plan = catalog
             .plan_write_transaction(&[target(&orders, b"alice"), target(&orders, b"bob")])
-            .expect("single-range transaction is admitted");
+            .expect("");
         assert_eq!(plan.writer(), &ident("CN=node-a"));
         assert_eq!(plan.ranges().len(), 1);
         assert_eq!(plan.ranges()[0].range_id(), RangeId::new(1));
@@ -885,7 +885,7 @@ mod tests {
                 assert_eq!(writers[0].ranges()[0].range_id(), RangeId::new(1));
                 assert_eq!(writers[1].ranges()[0].range_id(), RangeId::new(2));
             }
-            other => panic!("expected CrossRange, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -907,7 +907,7 @@ mod tests {
                 assert_eq!(collection, orders);
                 assert_eq!(key, b"x");
             }
-            other => panic!("expected Unroutable, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -923,7 +923,7 @@ mod tests {
                 ],
                 ReadFanoutPolicy::explicit(ReadFanoutBudget::default()).allowing_partial(),
             )
-            .expect("fanout planned");
+            .expect("");
         assert!(fanout.is_cross_range());
         assert_eq!(fanout.legs().len(), 2);
         assert_eq!(fanout.trace().target_count(), 3);
@@ -949,7 +949,7 @@ mod tests {
             Err(ReadFanoutReject::FanoutNotExplicit { owners }) => {
                 assert_eq!(owners, vec![ident("CN=node-a"), ident("CN=node-b")]);
             }
-            other => panic!("expected FanoutNotExplicit, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -964,7 +964,7 @@ mod tests {
                 assert_eq!(requested, 2);
                 assert_eq!(max, 1);
             }
-            other => panic!("expected OwnerBudgetExceeded, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -979,7 +979,7 @@ mod tests {
                 assert_eq!(requested, 2);
                 assert_eq!(max, 1);
             }
-            other => panic!("expected RangeBudgetExceeded, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -994,7 +994,7 @@ mod tests {
                 assert_eq!(requested, 2);
                 assert_eq!(max, 1);
             }
-            other => panic!("expected TargetBudgetExceeded, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -1006,7 +1006,7 @@ mod tests {
                 &[target(&orders, b"alice"), target(&orders, b"bob")],
                 ReadFanoutPolicy::single_owner_only(),
             )
-            .expect("fanout planned");
+            .expect("");
         assert!(!fanout.is_cross_range());
         assert_eq!(fanout.legs().len(), 1);
         assert_eq!(fanout.trace().owner_count(), 1);
@@ -1035,7 +1035,7 @@ mod tests {
                 &[target(&orders, b"alice"), target(&orders, b"zeb")],
                 ReadFanoutPolicy::single_owner_only(),
             )
-            .expect("same-owner multi-range read is admitted");
+            .expect("");
         assert!(fanout.is_cross_range());
         assert_eq!(fanout.trace().owner_count(), 1);
         assert_eq!(fanout.trace().range_count(), 2);
@@ -1052,7 +1052,7 @@ mod tests {
             Err(ReadFanoutReject::Unroutable { collection, .. }) => {
                 assert_eq!(collection, orders)
             }
-            other => panic!("expected Unroutable, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -1085,7 +1085,7 @@ mod tests {
                 assert_eq!(collection, orders);
                 assert_eq!(range_id, RangeId::new(2));
             }
-            other => panic!("expected WatermarkGap, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -1108,7 +1108,7 @@ mod tests {
                 &[target(&orders, b"alice"), target(&orders, b"zeb")],
                 Some(&snapshot),
             )
-            .expect("consistent read planned");
+            .expect("");
         assert_eq!(plan.legs().len(), 2);
         let a = &plan.legs()[0];
         assert_eq!(a.owner(), &ident("CN=node-a"));
@@ -1145,7 +1145,7 @@ mod tests {
 
         let plan = catalog
             .plan_exact_claim(&[target(&orders, b"alice"), target(&orders, b"bob")])
-            .expect("owner-local exact claim is admitted");
+            .expect("");
 
         assert_eq!(plan.writer(), &ident("CN=node-a"));
         assert_eq!(plan.ranges().len(), 1);
@@ -1166,7 +1166,7 @@ mod tests {
                 assert_eq!(writers[0].writer(), &ident("CN=node-a"));
                 assert_eq!(writers[1].writer(), &ident("CN=node-b"));
             }
-            other => panic!("expected CrossOwner, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         assert!(err.to_string().contains("cross-owner exact claim"));
         assert!(err.to_string().contains("first cluster contract"));

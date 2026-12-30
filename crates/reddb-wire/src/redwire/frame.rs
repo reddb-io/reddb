@@ -435,25 +435,16 @@ mod catalog_tests {
         ];
         for k in handshake {
             let f = k.allowed_flags();
-            assert!(
-                f.contains(Flags::MORE_FRAMES),
-                "{k:?} must allow MORE_FRAMES"
-            );
-            assert!(
-                !f.contains(Flags::COMPRESSED),
-                "{k:?} must NOT allow COMPRESSED today"
-            );
+            assert!(f.contains(Flags::MORE_FRAMES));
+            assert!(!f.contains(Flags::COMPRESSED));
         }
         for k in ALL_KINDS {
             if handshake.contains(k) {
                 continue;
             }
             let f = k.allowed_flags();
-            assert!(
-                f.contains(Flags::MORE_FRAMES),
-                "{k:?} must allow MORE_FRAMES"
-            );
-            assert!(f.contains(Flags::COMPRESSED), "{k:?} must allow COMPRESSED");
+            assert!(f.contains(Flags::MORE_FRAMES));
+            assert!(f.contains(Flags::COMPRESSED));
         }
     }
 
@@ -462,10 +453,7 @@ mod catalog_tests {
         let mut seen = std::collections::HashSet::new();
         for k in ALL_KINDS {
             let byte = *k as u8;
-            assert!(
-                seen.insert(byte),
-                "byte 0x{byte:02x} reused by {k:?}; catalog has a duplicate"
-            );
+            assert!(seen.insert(byte));
         }
     }
 
@@ -473,13 +461,8 @@ mod catalog_tests {
     fn from_u8_round_trips_for_every_kind() {
         for k in ALL_KINDS {
             let byte = *k as u8;
-            let decoded = MessageKind::from_u8(byte).unwrap_or_else(|| {
-                panic!("from_u8 returned None for catalog entry {k:?} (0x{byte:02x})")
-            });
-            assert_eq!(
-                decoded, *k,
-                "from_u8(0x{byte:02x}) must round-trip back to {k:?}"
-            );
+            let decoded = MessageKind::from_u8(byte).unwrap_or_else(|| panic!("{k:?} {byte:02x}"));
+            assert_eq!(decoded, *k);
         }
     }
 
@@ -530,11 +513,7 @@ mod catalog_tests {
             MessageKind::StreamCommitOffset,
             MessageKind::StreamSubscribe,
         ] {
-            assert_eq!(
-                k.direction(),
-                MessageDirection::ClientToServer,
-                "{k:?} should be client-originated"
-            );
+            assert_eq!(k.direction(), MessageDirection::ClientToServer);
         }
         for k in [
             MessageKind::HelloAck,
@@ -556,11 +535,7 @@ mod catalog_tests {
             MessageKind::QueueWaitTimeout,
             MessageKind::StreamEventPush,
         ] {
-            assert_eq!(
-                k.direction(),
-                MessageDirection::ServerToClient,
-                "{k:?} should be server-originated"
-            );
+            assert_eq!(k.direction(), MessageDirection::ServerToClient);
         }
         for k in [
             MessageKind::Bye,
@@ -568,11 +543,7 @@ mod catalog_tests {
             MessageKind::Pong,
             MessageKind::StreamChunk,
         ] {
-            assert_eq!(
-                k.direction(),
-                MessageDirection::Both,
-                "{k:?} should be symmetric"
-            );
+            assert_eq!(k.direction(), MessageDirection::Both);
         }
     }
 }

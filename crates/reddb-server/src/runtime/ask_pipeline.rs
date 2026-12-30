@@ -1150,7 +1150,7 @@ mod tests {
     }
 
     fn fresh_runtime() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("runtime boots")
+        RedDBRuntime::in_memory().expect("")
     }
 
     #[test]
@@ -1333,10 +1333,7 @@ mod tests {
         let hits = text_search_bm25_scoped(&rt, &scope, "passport renewal", &candidates, 10);
 
         assert_eq!(hits.len(), 2);
-        assert!(
-            hits[0].score > hits[1].score,
-            "BM25 text bucket should prefer the shorter exact match: {hits:?}"
-        );
+        assert!(hits[0].score > hits[1].score);
     }
 
     #[test]
@@ -1364,7 +1361,7 @@ mod tests {
 
         let hits = text_search_bm25_scoped(&rt, &scope, "shared launch", &candidates, 10);
 
-        assert_eq!(hits.len(), 1, "RLS should hide the globex hit: {hits:?}");
+        assert_eq!(hits.len(), 1);
         let entity = rt
             .inner
             .db
@@ -1374,7 +1371,7 @@ mod tests {
                 "docs",
                 crate::storage::unified::entity::EntityId::new(hits[0].entity_id),
             )
-            .expect("hit entity exists");
+            .expect("");
         assert_eq!(row_text(&entity, "tenant_id"), Some("acme"));
     }
 
@@ -1404,14 +1401,10 @@ mod tests {
             None,
             Some(1),
         )
-        .expect("pipeline executes");
+        .expect("");
 
         assert_eq!(ctx.text_hits.len(), 2);
-        assert!(
-            ctx.text_hits[0].score > ctx.text_hits[1].score,
-            "BM25 source order should prefer the shorter exact match: {:?}",
-            ctx.text_hits
-        );
+        assert!(ctx.text_hits[0].score > ctx.text_hits[1].score);
         assert!(matches!(
             fused_source_order(&ctx).first(),
             Some(FusedSourceRef::TextHit(0))
@@ -1435,14 +1428,8 @@ mod tests {
         let depth1 = graph_search_scoped(&rt, &scope, "alice", &candidates, 10, None, Some(1));
         let depth2 = graph_search_scoped(&rt, &scope, "alice", &candidates, 10, None, Some(2));
 
-        assert!(
-            depth1.iter().all(|hit| hit.depth <= 1),
-            "DEPTH 1 returned hits beyond one hop: {depth1:?}"
-        );
-        assert!(
-            depth2.iter().any(|hit| hit.depth == 2),
-            "DEPTH 2 should include the second-hop graph hit: {depth2:?}"
-        );
+        assert!(depth1.iter().all(|hit| hit.depth <= 1));
+        assert!(depth2.iter().any(|hit| hit.depth == 2));
     }
 
     #[test]
@@ -1450,7 +1437,7 @@ mod tests {
         let rt = fresh_runtime();
         for name in ["first_docs", "other_docs"] {
             rt.execute_query(&format!("CREATE TABLE {name} (id INT, body TEXT)"))
-                .expect("create docs");
+                .expect("");
             let rows = (0..600)
                 .map(|id| {
                     let text = if id == 301 || id == 599 {
@@ -1463,7 +1450,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(",");
             rt.execute_query(&format!("INSERT INTO {name} (id, body) VALUES {rows}"))
-                .expect("insert docs");
+                .expect("");
         }
         let candidates = CandidateCollections {
             collections: vec!["first_docs".into(), "other_docs".into()],
@@ -1517,7 +1504,7 @@ mod tests {
 
         let rows = filter_values(&rt, &scope, &candidates, &tokens, 10);
 
-        assert_eq!(rows.len(), 1, "RLS should hide the globex row: {rows:?}");
+        assert_eq!(rows.len(), 1);
         assert_eq!(row_text(&rows[0].entity, "tenant_id"), Some("acme"));
     }
 
@@ -1528,10 +1515,7 @@ mod tests {
         let err = AskPipeline::execute(&rt, &scope, "??? ...")
             .expect_err("empty token set must short-circuit");
         let msg = format!("{err}");
-        assert!(
-            msg.contains("yielded no usable tokens"),
-            "expected structured empty-token error, got: {msg}"
-        );
+        assert!(msg.contains("yielded no usable tokens"));
     }
 
     #[test]
@@ -1559,13 +1543,10 @@ mod tests {
             keywords: vec!["passport".to_string()],
             literals: Vec::new(),
         };
-        let candidates = match_schema(&rt, &scope, &tokens).expect("ok");
+        let candidates = match_schema(&rt, &scope, &tokens).expect("");
         assert_eq!(candidates.collections, vec!["travel".to_string()]);
         assert!(!candidates.collections.contains(&"secrets".to_string()));
-        let cols = candidates
-            .columns_by_collection
-            .get("travel")
-            .expect("hint columns");
+        let cols = candidates.columns_by_collection.get("travel").expect("");
         assert!(cols.contains(&"passport".to_string()));
     }
     use proptest::prelude::*;
@@ -1637,23 +1618,17 @@ mod tests {
             &scope,
             "quais as novidades sobre o passport FDD-12313?",
         )
-        .expect("pipeline runs");
+        .expect("");
         assert!(ctx.tokens.keywords.contains(&"passport".to_string()));
         assert!(ctx.tokens.literals.contains(&"FDD-12313".to_string()));
         assert_eq!(ctx.candidates.collections, vec!["travel".to_string()]);
         let _ = &ctx.vector_hits;
-        assert!(
-            ctx.filtered_rows
-                .iter()
-                .any(|r| r.collection == "travel" && r.matched_literal == "FDD-12313"),
-            "expected travel row with FDD-12313 match, got: {:?}",
-            ctx.filtered_rows
-        );
+        assert!(ctx
+            .filtered_rows
+            .iter()
+            .any(|r| r.collection == "travel" && r.matched_literal == "FDD-12313"));
         for row in &ctx.filtered_rows {
-            assert_ne!(
-                row.collection, "secrets",
-                "secrets row leaked into Stage 4 output"
-            );
+            assert_ne!(row.collection, "secrets");
         }
         let _ = ctx.timings.extract_us
             + ctx.timings.schema_us
@@ -1670,8 +1645,7 @@ mod tests {
     fn routed_default_backend_runs_heuristic() {
         let rt = fresh_runtime();
         let scope = make_scope(&rt, HashSet::new());
-        let tokens = extract_tokens_routed(&rt, &scope, "passport FDD-12313")
-            .expect("heuristic path is infallible");
+        let tokens = extract_tokens_routed(&rt, &scope, "passport FDD-12313").expect("");
         assert!(tokens.keywords.contains(&"passport".to_string()));
         assert!(tokens.literals.contains(&"FDD-12313".to_string()));
     }
@@ -1687,7 +1661,7 @@ mod tests {
         })
         .await
         .unwrap()
-        .expect("fallback policy keeps the call OK");
+        .expect("");
         assert!(tokens.keywords.contains(&"passport".to_string()));
         assert!(tokens.literals.contains(&"FDD-12313".to_string()));
     }
@@ -1703,8 +1677,8 @@ mod tests {
         })
         .await
         .unwrap()
-        .expect("empty_on_fail returns Ok with empty TokenSet");
-        assert!(tokens.is_empty(), "expected empty TokenSet, got {tokens:?}");
+        .expect("");
+        assert!(tokens.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1720,10 +1694,7 @@ mod tests {
         .unwrap()
         .expect_err("propagate must surface the error");
         let msg = format!("{err}");
-        assert!(
-            msg.contains("propagate") || msg.contains("ai.ner.backend"),
-            "expected propagate error message, got: {msg}"
-        );
+        assert!(msg.contains("propagate") || msg.contains("ai.ner.backend"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1742,15 +1713,13 @@ mod tests {
         })
         .await
         .unwrap()
-        .expect("pipeline runs");
+        .expect("");
         assert!(ctx.tokens.keywords.contains(&"passport".to_string()));
         assert!(ctx.tokens.literals.contains(&"FDD-12313".to_string()));
         assert_eq!(ctx.candidates.collections, vec!["travel".to_string()]);
-        assert!(
-            ctx.filtered_rows
-                .iter()
-                .any(|r| r.matched_literal == "FDD-12313"),
-            "Stage 4 still runs after Stage 1 fallback"
-        );
+        assert!(ctx
+            .filtered_rows
+            .iter()
+            .any(|r| r.matched_literal == "FDD-12313"));
     }
 }

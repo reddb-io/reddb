@@ -194,7 +194,7 @@ mod tests {
         ] {
             select_latest_version(&mut latest, version);
         }
-        let latest = latest.expect("latest");
+        let latest = latest.expect("");
 
         assert_eq!(latest.value, "last-equal");
     }
@@ -247,7 +247,7 @@ mod tests {
             ("created_at_ms".to_string(), Value::Integer(42)),
         ])));
 
-        let version = row_version(EntityId::new(99), &row, 0).expect("keyed row");
+        let version = row_version(EntityId::new(99), &row, 0).expect("");
 
         assert_eq!(version.id.raw(), 99);
         assert_eq!(version.key, "app.secret");
@@ -287,24 +287,19 @@ mod tests {
                     std::sync::Arc::new(fields.iter().map(|(key, _)| key.to_string()).collect())
                 }),
             };
-            let expected = row_version(EntityId::new(5), &row, 3).expect("borrowed version");
+            let expected = row_version(EntityId::new(5), &row, 3).expect("");
             let Some(Value::Secret(bytes)) = row.get_field("value") else {
-                panic!("sealed fixture")
+                panic!()
             };
             let original = bytes.as_ptr();
-            let (actual, allocations) = measure_allocations(|| {
-                row_version_owned(EntityId::new(5), row, 3).expect("owned version")
-            });
+            let (actual, allocations) =
+                measure_allocations(|| row_version_owned(EntityId::new(5), row, 3).expect(""));
             assert_eq!(actual.value, expected.value);
             let Value::Secret(bytes) = &actual.value else {
-                panic!("sealed result")
+                panic!()
             };
-            assert_eq!(
-                bytes.as_ptr(),
-                original,
-                "sealed bytes must move without copying"
-            );
-            assert!(allocations.allocated_bytes < 1024, "{allocations:?}");
+            assert_eq!(bytes.as_ptr(), original);
+            assert!(allocations.allocated_bytes < 1024);
             assert_eq!(
                 (actual.key, actual.version, actual.tombstone, actual.op),
                 (
@@ -316,7 +311,7 @@ mod tests {
             );
         }
         let missing = RowData::with_names(vec![Value::text("missing")], vec!["key".into()]);
-        let result = row_version_owned(EntityId::new(6), missing, 17).expect("missing value");
+        let result = row_version_owned(EntityId::new(6), missing, 17).expect("");
         assert_eq!(result.version, 17);
         assert_eq!(result.value, Value::Null);
     }

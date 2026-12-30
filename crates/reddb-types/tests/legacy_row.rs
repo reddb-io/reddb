@@ -83,15 +83,10 @@ fn pre_internalization_row_keeps_column_order_types_values_and_bytes() {
     for (column, (actual, original)) in decoded.iter().zip(expected.iter()).enumerate() {
         assert_eq!(
             std::mem::discriminant(actual),
-            std::mem::discriminant(original),
-            "column {column} changed type"
+            std::mem::discriminant(original)
         );
-        assert_eq!(actual, original, "column {column} changed value");
-        assert_eq!(
-            actual.to_bytes(),
-            original.to_bytes(),
-            "column {column} changed encoding"
-        );
+        assert_eq!(actual, original);
+        assert_eq!(actual.to_bytes(), original.to_bytes());
     }
     assert_eq!(decoded.to_bytes(), fixture);
     assert_eq!(expected.to_bytes(), fixture);

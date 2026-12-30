@@ -494,24 +494,21 @@ mod tests {
     #[test]
     fn legacy_sidecar_missing_context_index_defaults_true() {
         let value = minimal_contract_object(None);
-        let contract = collection_contract_from_json(&value).expect("decode");
-        assert!(
-            contract.context_index_enabled,
-            "missing key must default to true to preserve pre-PR behavior on upgrade"
-        );
+        let contract = collection_contract_from_json(&value).expect("");
+        assert!(contract.context_index_enabled);
     }
 
     #[test]
     fn explicit_context_index_false_is_respected() {
         let value = minimal_contract_object(Some(false));
-        let contract = collection_contract_from_json(&value).expect("decode");
+        let contract = collection_contract_from_json(&value).expect("");
         assert!(!contract.context_index_enabled);
     }
 
     #[test]
     fn explicit_context_index_true_is_respected() {
         let value = minimal_contract_object(Some(true));
-        let contract = collection_contract_from_json(&value).expect("decode");
+        let contract = collection_contract_from_json(&value).expect("");
         assert!(contract.context_index_enabled);
     }
 
@@ -528,8 +525,7 @@ mod tests {
             columnar_page: Some(crate::storage::engine::PageLocation::new(7, 0, 1234)),
             columnar_derived: true,
         };
-        let decoded =
-            hypertable_chunk_from_json(&hypertable_chunk_to_json(&chunk)).expect("decode");
+        let decoded = hypertable_chunk_from_json(&hypertable_chunk_to_json(&chunk)).expect("");
         assert_eq!(
             decoded.columnar_page,
             Some(crate::storage::engine::PageLocation::new(7, 0, 1234))
@@ -547,14 +543,14 @@ mod tests {
         obj.insert("row_count".to_string(), JsonValue::Number(0.0));
         obj.insert("min_ts_ns".to_string(), JsonValue::Number(0.0));
         obj.insert("max_ts_ns".to_string(), JsonValue::Number(0.0));
-        let decoded = hypertable_chunk_from_json(&JsonValue::Object(obj)).expect("decode");
+        let decoded = hypertable_chunk_from_json(&JsonValue::Object(obj)).expect("");
         assert_eq!(decoded.columnar_page, None);
         assert!(!decoded.columnar_derived);
     }
 
     #[test]
     fn analytical_storage_round_trips_and_defaults_none() {
-        let contract = collection_contract_from_json(&minimal_contract_object(None)).expect("dec");
+        let contract = collection_contract_from_json(&minimal_contract_object(None)).expect("");
         assert!(contract.analytical_storage.is_none());
         let JsonValue::Object(mut obj) = minimal_contract_object(None) else {
             unreachable!()
@@ -564,8 +560,8 @@ mod tests {
         cfg.insert("time_key".to_string(), JsonValue::String("ts".into()));
         cfg.insert("order_by_key".to_string(), JsonValue::String("host".into()));
         obj.insert("analytical_storage".to_string(), JsonValue::Object(cfg));
-        let contract = collection_contract_from_json(&JsonValue::Object(obj)).expect("dec");
-        let cfg = contract.analytical_storage.expect("present");
+        let contract = collection_contract_from_json(&JsonValue::Object(obj)).expect("");
+        let cfg = contract.analytical_storage.expect("");
         assert!(cfg.columnar);
         assert_eq!(cfg.time_key, "ts");
         assert_eq!(cfg.order_by_key.as_deref(), Some("host"));
@@ -573,10 +569,9 @@ mod tests {
 
     #[test]
     fn ai_policy_round_trips_and_defaults_none() {
-        let contract = collection_contract_from_json(&minimal_contract_object(None)).expect("dec");
+        let contract = collection_contract_from_json(&minimal_contract_object(None)).expect("");
         assert!(contract.ai_policy.is_none());
-        let mut contract =
-            collection_contract_from_json(&minimal_contract_object(None)).expect("dec");
+        let mut contract = collection_contract_from_json(&minimal_contract_object(None)).expect("");
         contract.ai_policy = Some(crate::catalog::AiPolicy {
             embed: Some(crate::catalog::EmbedPolicy {
                 fields: vec!["title".to_string(), "body".to_string()],
@@ -601,7 +596,7 @@ mod tests {
         });
 
         let encoded = collection_contract_to_json(&contract);
-        let decoded = collection_contract_from_json(&encoded).expect("decode round-trip");
+        let decoded = collection_contract_from_json(&encoded).expect("");
         assert_eq!(decoded.ai_policy, contract.ai_policy);
     }
 }

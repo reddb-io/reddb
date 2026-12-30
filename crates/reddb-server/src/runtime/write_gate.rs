@@ -796,16 +796,16 @@ mod tests {
 
     #[test]
     fn a_stopped_server_refuses_writes_and_keeps_what_it_accepted() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("stopped.rdb"));
-        let runtime = crate::RedDBRuntime::with_options(options.clone()).expect("open");
+        let runtime = crate::RedDBRuntime::with_options(options.clone()).expect("");
         for sql in [
             "CREATE TABLE kept (id INTEGER PRIMARY KEY, n INTEGER)",
             "INSERT INTO kept (id, n) VALUES (1, 1)",
         ] {
             runtime.execute_query(sql).expect(sql);
         }
-        runtime.graceful_shutdown(false).expect("stop");
+        runtime.graceful_shutdown(false).expect("");
         for sql in [
             "INSERT INTO kept (id, n) VALUES (2, 1)",
             "INSERT INTO kept (id, n) VALUES (3, 1), (4, 1)",
@@ -814,7 +814,7 @@ mod tests {
             "CREATE TABLE late (id INTEGER)",
         ] {
             match runtime.execute_query(sql) {
-                Err(RedDBError::ReadOnly(why)) => assert!(why.contains("stopping"), "{sql}: {why}"),
+                Err(RedDBError::ReadOnly(why)) => assert!(why.contains("stopping")),
                 other => panic!("{sql}: {other:?}"),
             }
         }
@@ -824,7 +824,7 @@ mod tests {
         };
         assert_eq!(rows(&runtime), 1);
         drop(runtime);
-        let reopened = crate::RedDBRuntime::with_options(options).expect("reopen");
+        let reopened = crate::RedDBRuntime::with_options(options).expect("");
         assert_eq!(rows(&reopened), 1);
         reopened.exec("INSERT INTO kept (id, n) VALUES (2, 1)");
     }
@@ -843,12 +843,12 @@ mod tests {
         assert!(g.check(WriteKind::Dml).is_err());
 
         g.assume_primary_replica_owner("CN=replica-a,O=reddb", 2)
-            .expect("assume owner");
+            .expect("");
         g.set_role(ReplicationRole::Primary);
         assert!(!g.is_replica());
         assert!(!g.is_read_only());
         assert!(g.check(WriteKind::Dml).is_ok());
-        let auth = g.primary_replica_range_authority().expect("authority");
+        let auth = g.primary_replica_range_authority().expect("");
         assert_eq!(auth.min_term, 2);
         assert!(auth.min_ownership_epoch >= 1);
 
@@ -856,7 +856,7 @@ mod tests {
             primary_addr: "127.0.0.1:5051".into(),
         });
         g.promote_primary_replica_owner("CN=replica-b,O=reddb", 3)
-            .expect("fence old primary");
+            .expect("");
         assert!(g.is_replica());
         assert!(g.is_read_only());
         assert!(g.check(WriteKind::Dml).is_err());
@@ -896,7 +896,7 @@ mod tests {
             let err = g.check(kind).unwrap_err();
             match err {
                 RedDBError::ReadOnly(msg) => assert!(msg.contains("replica")),
-                other => panic!("expected ReadOnly, got {other:?}"),
+                other => panic!("{other:?}"),
             }
         }
         assert!(g.is_read_only());
@@ -908,7 +908,7 @@ mod tests {
         let err = g.check(WriteKind::Dml).unwrap_err();
         match err {
             RedDBError::ReadOnly(msg) => assert!(msg.contains("read_only")),
-            other => panic!("expected ReadOnly, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -919,7 +919,7 @@ mod tests {
         let err = g.check(WriteKind::Dml).unwrap_err();
         match err {
             RedDBError::ReadOnly(msg) => assert!(msg.contains("lease")),
-            other => panic!("expected ReadOnly, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         assert!(g.is_read_only());
     }
@@ -944,10 +944,7 @@ mod tests {
             WriteKind::Backup,
             WriteKind::Serverless,
         ] {
-            assert!(
-                g.check_consent(kind).is_err(),
-                "expired lease admitted {kind:?}"
-            );
+            assert!(g.check_consent(kind).is_err());
         }
         assert_eq!(g.lease_state(), LeaseGateState::NotHeld);
         assert!(g.is_read_only());
@@ -974,7 +971,7 @@ mod tests {
         let err = g.check(WriteKind::Ddl).unwrap_err();
         match err {
             RedDBError::ReadOnly(msg) => assert!(msg.contains("lease")),
-            other => panic!("expected ReadOnly, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -997,8 +994,8 @@ mod tests {
         assert!(g.is_auto_paused());
         let err = g.check(WriteKind::Dml).unwrap_err();
         match err {
-            RedDBError::ReadOnly(msg) => assert!(msg.contains("WAL archive lag"), "{msg}"),
-            other => panic!("expected ReadOnly, got {other:?}"),
+            RedDBError::ReadOnly(msg) => assert!(msg.contains("WAL archive lag")),
+            other => panic!("{other:?}"),
         }
         assert!(g.is_read_only());
     }
@@ -1025,14 +1022,14 @@ mod tests {
         let err = g.check(WriteKind::Dml).unwrap_err();
         match err {
             RedDBError::ReadOnly(msg) => {
-                assert!(msg.contains("read_only"), "{msg}");
-                assert!(!msg.contains("WAL archive lag"), "{msg}");
+                assert!(msg.contains("read_only"));
+                assert!(!msg.contains("WAL archive lag"));
             }
-            other => panic!("expected ReadOnly, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         g.record_archive_success(1_000_000 + 130_000);
         assert!(!g.evaluate_archive_lag(1_000_000 + 130_000));
-        assert!(g.is_manual_read_only(), "manual must stay set");
+        assert!(g.is_manual_read_only());
         assert!(!g.is_auto_paused());
         assert!(g.check(WriteKind::Dml).is_err());
     }
@@ -1102,8 +1099,8 @@ mod tests {
         assert!(g.is_flow_throttled());
         let err = g.check(WriteKind::Dml).unwrap_err();
         match err {
-            RedDBError::ReadOnly(msg) => assert!(msg.contains("throttled"), "{msg}"),
-            other => panic!("expected ReadOnly throttle, got {other:?}"),
+            RedDBError::ReadOnly(msg) => assert!(msg.contains("throttled")),
+            other => panic!("{other:?}"),
         }
         assert!(!g.is_read_only());
         g.flow_control()
@@ -1146,7 +1143,7 @@ mod tests {
         let err = g.check(WriteKind::Dml).unwrap_err();
         match err {
             RedDBError::ReadOnly(msg) => assert!(msg.contains("replica")),
-            other => panic!("expected ReadOnly, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -1157,17 +1154,15 @@ mod tests {
         );
         let g = WriteGate::from_options(&options);
 
-        let authority = g
-            .primary_replica_range_authority()
-            .expect("replica apply authority");
+        let authority = g.primary_replica_range_authority().expect("");
         assert_eq!(authority.range_id, RESERVED_GLOBAL_SYSTEM_RANGE_ID);
         assert_eq!(authority.min_term, 8);
         assert_eq!(authority.min_ownership_epoch, 1);
 
         let err = g.check(WriteKind::Dml).unwrap_err();
         match err {
-            RedDBError::ReadOnly(msg) => assert!(msg.contains("replica"), "{msg}"),
-            other => panic!("expected replica read-only, got {other:?}"),
+            RedDBError::ReadOnly(msg) => assert!(msg.contains("replica")),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -1182,12 +1177,12 @@ mod tests {
         let err = g.check(WriteKind::Dml).unwrap_err();
         match err {
             RedDBError::ReadOnly(msg) => {
-                assert!(msg.contains("ownership_fenced"), "{msg}");
-                assert!(msg.contains("reason=stale_ownership"), "{msg}");
-                assert!(msg.contains("current_epoch=2"), "{msg}");
-                assert!(msg.contains("range=system.global/0"), "{msg}");
+                assert!(msg.contains("ownership_fenced"));
+                assert!(msg.contains("reason=stale_ownership"));
+                assert!(msg.contains("current_epoch=2"));
+                assert!(msg.contains("range=system.global/0"));
             }
-            other => panic!("expected ownership fencing ReadOnly, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -1197,9 +1192,7 @@ mod tests {
         g.install_primary_replica_ownership_gate_for_test("CN=node-a,O=reddb", 7);
         g.promote_primary_replica_owner_for_test("CN=node-b,O=reddb", 8);
 
-        let authority = g
-            .primary_replica_range_authority()
-            .expect("primary-replica authority");
+        let authority = g.primary_replica_range_authority().expect("");
         assert_eq!(authority.range_id, RESERVED_GLOBAL_SYSTEM_RANGE_ID);
         assert_eq!(authority.min_term, 8);
         assert_eq!(authority.min_ownership_epoch, 2);

@@ -34,9 +34,9 @@ fn count(runtime: &RedDBRuntime, table: &str) -> usize {
 }
 
 fn copy(runtime: &RedDBRuntime, table: &str, header: bool, csv: &str) -> Result<String, String> {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("rows.csv");
-    std::fs::write(&path, csv).expect("file");
+    std::fs::write(&path, csv).expect("");
     runtime
         .execute_query(&format!(
             "COPY {table} FROM '{}' WITH (FORMAT csv, HEADER {header})",
@@ -48,7 +48,7 @@ fn copy(runtime: &RedDBRuntime, table: &str, header: bool, csv: &str) -> Result<
 
 fn same_as_insert(name: &str, setup: &[&str], columns: &str, rows: &[&[&str]], selects: &[&str]) {
     let outcome = |with_copy: bool| {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         for sql in setup {
             run(&runtime, sql);
         }
@@ -90,8 +90,8 @@ fn same_as_insert(name: &str, setup: &[&str], columns: &str, rows: &[&[&str]], s
         (taken, changes, answers)
     };
     let inserted = outcome(false);
-    assert_ne!(inserted.0, inserted.2.iter().all(Vec::is_empty), "{name}");
-    assert_eq!(outcome(true), inserted, "{name}");
+    assert_ne!(inserted.0, inserted.2.iter().all(Vec::is_empty));
+    assert_eq!(outcome(true), inserted);
 }
 
 #[test]
@@ -236,9 +236,9 @@ fn missing_columns_events_tenants_versions_and_time_blocks_work() {
 
 #[test]
 fn without_a_header_the_values_go_to_the_columns_in_their_order() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     run(&runtime, "CREATE TABLE t (id INT, v TEXT)");
-    copy(&runtime, "t", false, "1,007\n2,b").expect("copy");
+    copy(&runtime, "t", false, "1,007\n2,b").expect("");
     assert_eq!(
         select(&runtime, "SELECT id, v FROM t ORDER BY id"),
         [
@@ -250,7 +250,7 @@ fn without_a_header_the_values_go_to_the_columns_in_their_order() {
 
 #[test]
 fn json_and_a_byte_order_mark_are_read() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     run(&runtime, "CREATE TABLE t (id INT, j JSON)");
     copy(
         &runtime,
@@ -258,13 +258,13 @@ fn json_and_a_byte_order_mark_are_read() {
         true,
         "\u{feff}id,j\n1,\"{\"\"a\"\": \"\"é\"\"}\"\n",
     )
-    .expect("copy");
+    .expect("");
     assert_eq!(
         select(&runtime, "SELECT id, j.a FROM t"),
         [[Some(Value::Integer(1)), Some(Value::text("é"))]]
     );
     let error = copy(&runtime, "t", true, "id,j\n2,{a\n").expect_err("broken JSON");
-    assert!(error.contains("invalid JSON"), "{error}");
+    assert!(error.contains("invalid JSON"));
 }
 
 fn numbered(rows: usize) -> String {
@@ -274,7 +274,7 @@ fn numbered(rows: usize) -> String {
 
 #[test]
 fn a_file_that_cannot_be_read_stores_nothing() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     run(&runtime, "CREATE TABLE t (id INT, n INT)");
     let good = numbered(BATCH + 10);
     for (end, reason) in [
@@ -283,30 +283,30 @@ fn a_file_that_cannot_be_read_stores_nothing() {
         ("7,8,9\n", "row 2011 has 3 values, expected 2"),
     ] {
         let error = copy(&runtime, "t", true, &format!("{good}{end}")).expect_err(reason);
-        assert!(error.contains(reason), "{error}");
+        assert!(error.contains(reason));
         assert_eq!(count(&runtime, "t"), 0);
     }
     let error = copy(&runtime, "missing", true, &good).expect_err("no table");
-    assert!(error.contains("missing"), "{error}");
+    assert!(error.contains("missing"));
 }
 
 #[test]
 fn a_refused_batch_keeps_the_ones_before_and_the_error_counts_them() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     run(&runtime, "CREATE TABLE t (id INT, n INT UNIQUE)");
     let twice = format!("{}9999,1\n", numbered(BATCH + 10));
     let error = copy(&runtime, "t", true, &twice).expect_err("duplicate");
-    assert!(error.contains("unique"), "{error}");
-    assert!(error.contains("first 2000 rows"), "{error}");
+    assert!(error.contains("unique"));
+    assert!(error.contains("first 2000 rows"));
     assert_eq!(count(&runtime, "t"), BATCH);
 }
 
 #[test]
 fn a_transaction_undoes_it() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     run(&runtime, "CREATE TABLE t (id INT, n INT UNIQUE)");
     run(&runtime, "BEGIN");
-    copy(&runtime, "t", true, &numbered(BATCH + 10)).expect("copy");
+    copy(&runtime, "t", true, &numbered(BATCH + 10)).expect("");
     assert_eq!(count(&runtime, "t"), BATCH + 10);
     run(&runtime, "ROLLBACK");
     assert_eq!(count(&runtime, "t"), 0);
@@ -318,7 +318,7 @@ fn a_transaction_undoes_it() {
     assert_eq!(count(&runtime, "t"), 0);
 
     run(&runtime, "BEGIN");
-    copy(&runtime, "t", true, &numbered(10)).expect("copy");
+    copy(&runtime, "t", true, &numbered(10)).expect("");
     run(&runtime, "COMMIT");
     assert_eq!(count(&runtime, "t"), 10);
 }
@@ -338,9 +338,9 @@ fn a_kill_leaves_whole_batches() {
         RedDBRuntime::with_options(
             RedDBOptions::persistent(path)
                 .with_storage_profile(StorageDeployPreset::Serverless.selection())
-                .expect("paged profile"),
+                .expect(""),
         )
-        .expect("open")
+        .expect("")
     };
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         let path = Path::new(&path);
@@ -352,32 +352,29 @@ fn a_kill_leaves_whole_batches() {
             while count(&watched, "t") < 2 * BATCH {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            std::fs::write(ready, "").expect("ready");
+            std::fs::write(ready, "").expect("");
         });
-        copy(&runtime, "t", true, &numbered(400_000)).expect("copy");
+        copy(&runtime, "t", true, &numbered(400_000)).expect("");
         std::thread::sleep(Duration::from_secs(600));
         return;
     }
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     let mut child = Killed(
-        Command::new(std::env::current_exe().expect("test executable"))
+        Command::new(std::env::current_exe().expect(""))
             .args(["--exact", "a_kill_leaves_whole_batches", "--nocapture"])
             .env(CHILD_PATH, &path)
             .spawn()
-            .expect("spawn"),
+            .expect(""),
     );
     let deadline = Instant::now() + Duration::from_secs(100);
     while !path.with_extension("ready").exists() {
-        assert!(
-            child.0.try_wait().expect("child status").is_none(),
-            "the child stopped early"
-        );
-        assert!(Instant::now() < deadline, "the child timed out");
+        assert!(child.0.try_wait().expect("").is_none());
+        assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(1));
     }
     drop(child);
     let stored = count(&open(&path), "t");
-    assert!(stored >= 2 * BATCH, "{stored} rows");
-    assert_eq!(stored % BATCH, 0, "{stored} rows");
+    assert!(stored >= 2 * BATCH);
+    assert_eq!(stored % BATCH, 0);
 }

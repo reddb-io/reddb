@@ -504,7 +504,7 @@ mod tests {
     use crate::RedDBRuntime;
 
     fn runtime() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("runtime")
+        RedDBRuntime::in_memory().expect("")
     }
 
     #[test]
@@ -516,8 +516,8 @@ mod tests {
             &rt,
             "SELECT * FROM information_schema.columns WHERE table_name = 'users'",
         )
-        .expect("translate")
-        .expect("catalog result");
+        .expect("")
+        .expect("");
 
         assert_eq!(
             result.columns,
@@ -547,8 +547,8 @@ mod tests {
         rt.exec("CREATE INDEX users_email_idx ON users (email) USING HASH");
 
         let result = translate_pg_catalog_query(&rt, "SELECT * FROM pg_catalog.pg_indexes")
-            .expect("translate")
-            .expect("catalog result");
+            .expect("")
+            .expect("");
 
         assert!(result.records.iter().any(|row| {
             text_value(row, "tablename") == "users"
@@ -564,8 +564,8 @@ mod tests {
         rt.exec("CREATE INDEX users_email_idx ON users (email)");
 
         let result = translate_pg_catalog_query(&rt, "SELECT * FROM pg_catalog.pg_class")
-            .expect("translate")
-            .expect("catalog result");
+            .expect("")
+            .expect("");
 
         assert!(result.records.iter().any(|row| {
             text_value(row, "relname") == "users" && text_value(row, "relkind") == "r"

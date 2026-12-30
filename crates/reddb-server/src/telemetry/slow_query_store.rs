@@ -184,7 +184,7 @@ mod tests {
         });
         assert_eq!(result.len(), 2);
         for e in &result {
-            assert!(e.ts_ms >= 2000, "ts_ms {} below since_ms", e.ts_ms);
+            assert!(e.ts_ms >= 2000);
         }
     }
 
@@ -201,7 +201,7 @@ mod tests {
         });
         assert_eq!(result.len(), 2);
         for e in &result {
-            assert!(e.duration_ms >= 200, "duration {} below min", e.duration_ms);
+            assert!(e.duration_ms >= 200);
         }
     }
 
@@ -254,9 +254,9 @@ mod tests {
         assert_eq!(store.len(), 3);
         let result = store.read(&SlowQueryFilter::default());
         let tss: Vec<u64> = result.iter().map(|e| e.ts_ms).collect();
-        assert!(!tss.contains(&0), "ts=0 should have been evicted");
-        assert!(!tss.contains(&1000), "ts=1000 should have been evicted");
-        assert!(tss.contains(&4000), "ts=4000 must be present");
+        assert!(!tss.contains(&0));
+        assert!(!tss.contains(&1000));
+        assert!(tss.contains(&4000));
     }
 
     #[test]

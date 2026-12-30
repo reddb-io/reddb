@@ -259,7 +259,7 @@ mod tests {
     fn builtins_register_csv() {
         let reg = ForeignTableRegistry::with_builtins();
         reg.create_server("s1", "csv", FdwOptions::new().with("base_path", "/tmp"))
-            .expect("csv server create");
+            .expect("");
         assert!(reg.server("s1").is_some());
     }
 
@@ -289,14 +289,14 @@ mod tests {
     fn drop_server_cascades_tables() {
         let reg = ForeignTableRegistry::with_builtins();
         reg.create_server("s1", "csv", FdwOptions::new().with("base_path", "/tmp"))
-            .expect("server create");
+            .expect("");
         reg.create_foreign_table(ForeignTable {
             name: "t1".to_string(),
             server_name: "s1".to_string(),
             columns: Vec::new(),
             options: FdwOptions::new().with("path", "t1.csv"),
         })
-        .expect("table create");
+        .expect("");
         assert!(reg.is_foreign_table("t1"));
         assert!(reg.drop_server("s1"));
         assert!(!reg.is_foreign_table("t1"));

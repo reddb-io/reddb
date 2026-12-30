@@ -376,19 +376,14 @@ mod tests {
         assert_eq!(state.writer_xid(11), Some(committed_xid));
         assert!(state.snapshot_manager().is_active(committed_xid));
 
-        let committed = state
-            .commit(11, |_| Ok::<_, ()>(()))
-            .expect("commit preparation should succeed")
-            .expect("connection should have an active transaction");
+        let committed = state.commit(11, |_| Ok::<_, ()>(())).expect("").expect("");
         assert_eq!(committed.xid, committed_xid);
         assert!(!state.in_transaction(11));
         assert!(!state.snapshot_manager().is_active(committed_xid));
         assert!(!state.snapshot_manager().is_aborted(committed_xid));
 
         let aborted_xid = state.begin(11, IsolationLevel::ReadCommitted);
-        let aborted = state
-            .rollback(11)
-            .expect("connection should have an active transaction");
+        let aborted = state.rollback(11).expect("");
         assert_eq!(aborted.xid, aborted_xid);
         assert!(!state.in_transaction(11));
         assert!(state.snapshot_manager().is_aborted(aborted_xid));
@@ -399,7 +394,7 @@ mod tests {
         for fail in [false, true] {
             let state = TransactionState::new();
             state.begin(21, IsolationLevel::SnapshotIsolation);
-            let xid = state.savepoint(21, "undo").expect("savepoint");
+            let xid = state.savepoint(21, "undo").expect("");
             let result = state.rollback_to_savepoint_with(21, "undo", |rollback| {
                 assert_eq!(rollback.aborted_xids, vec![xid]);
                 assert!(state.snapshot_manager().is_active(xid));
@@ -425,28 +420,17 @@ mod tests {
         let parent_xid = state.begin(21, IsolationLevel::SnapshotIsolation);
         let prior = state.savepoint(21, "prior").unwrap();
         state.release_savepoint(21, "prior").unwrap();
-        let outer_xid = state
-            .savepoint(21, "outer")
-            .expect("transaction should accept a savepoint");
-        let released_xid = state
-            .savepoint(21, "released")
-            .expect("transaction should accept a nested savepoint");
+        let outer_xid = state.savepoint(21, "outer").expect("");
+        let released_xid = state.savepoint(21, "released").expect("");
 
-        assert_eq!(
-            state
-                .release_savepoint(21, "released")
-                .expect("savepoint should exist"),
-            Some(1)
-        );
+        assert_eq!(state.release_savepoint(21, "released").expect(""), Some(1));
         assert_eq!(state.writer_xid(21), Some(outer_xid));
 
-        let nested_xid = state
-            .savepoint(21, "nested")
-            .expect("transaction should accept another nested savepoint");
+        let nested_xid = state.savepoint(21, "nested").expect("");
         let rolled_back = state
             .rollback_to_savepoint(21, "outer")
-            .expect("savepoint should exist")
-            .expect("connection should have an active transaction");
+            .expect("")
+            .expect("");
         assert_eq!(rolled_back.savepoint_xid, outer_xid);
         assert_eq!(
             rolled_back.aborted_xids,
@@ -456,10 +440,7 @@ mod tests {
         assert!(state.snapshot_manager().is_aborted(outer_xid));
         assert!(state.snapshot_manager().is_aborted(nested_xid));
 
-        state
-            .commit(21, |_| Ok::<_, ()>(()))
-            .expect("commit preparation should succeed")
-            .expect("connection should have an active transaction");
+        state.commit(21, |_| Ok::<_, ()>(())).expect("").expect("");
         assert!(!state.snapshot_manager().is_active(parent_xid));
         assert!(!state.snapshot_manager().is_active(released_xid));
         assert!(state.snapshot_manager().is_aborted(released_xid));
@@ -472,14 +453,12 @@ mod tests {
         let state = TransactionState::new();
         let first_xid = state.begin(31, IsolationLevel::SnapshotIsolation);
         let second_xid = state.begin(32, IsolationLevel::ReadCommitted);
-        let first_savepoint = state
-            .savepoint(31, "first_only")
-            .expect("first connection should have an active transaction");
+        let first_savepoint = state.savepoint(31, "first_only").expect("");
 
         assert_eq!(state.writer_xid(31), Some(first_savepoint));
         assert_eq!(state.writer_xid(32), Some(second_xid));
-        assert_eq!(state.context(31).expect("first context").xid, first_xid);
-        assert_eq!(state.context(32).expect("second context").xid, second_xid);
+        assert_eq!(state.context(31).expect("").xid, first_xid);
+        assert_eq!(state.context(32).expect("").xid, second_xid);
 
         state.set_local_tenant(31, Some("tenant-a".to_string()));
         state.set_local_tenant(32, Some("tenant-b".to_string()));
@@ -492,9 +471,7 @@ mod tests {
             Some("tenant-b")
         );
 
-        state
-            .rollback(31)
-            .expect("first transaction should roll back");
+        state.rollback(31).expect("");
         assert!(!state.in_transaction(31));
         assert!(state.in_transaction(32));
         assert_eq!(state.local_tenant(31), None);
@@ -503,10 +480,7 @@ mod tests {
             Some("tenant-b")
         );
 
-        state
-            .commit(32, |_| Ok::<_, ()>(()))
-            .expect("commit preparation should succeed")
-            .expect("connection should have an active transaction");
+        state.commit(32, |_| Ok::<_, ()>(())).expect("").expect("");
         assert_eq!(state.local_tenant(32), None);
     }
 }

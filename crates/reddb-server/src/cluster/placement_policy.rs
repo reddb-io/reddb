@@ -1782,8 +1782,7 @@ mod tests {
             is_active: true,
             is_draining: false,
             grpc_addr: format!("10.0.0.1:{port}"),
-            failure_domains: FailureDomainMap::parse_member_spec(spec)
-                .expect("invariant: valid test failure domain spec"),
+            failure_domains: FailureDomainMap::parse_member_spec(spec).expect(""),
         }
     }
 
@@ -1841,8 +1840,7 @@ mod tests {
         part.snapshot_regions = Some(regions(&["eu-west"]));
         part.fixed_home = Some("eu-west".to_owned());
 
-        let eff = resolve_effective_policy(&db, Some(&coll), Some(&part))
-            .expect("invariant: valid narrowing and strengthening succeeds");
+        let eff = resolve_effective_policy(&db, Some(&coll), Some(&part)).expect("");
         assert_eq!(eff.owner_regions, Some(regions(&["eu-west"])));
         assert_eq!(eff.replica_regions, Some(regions(&["us-east", "eu-west"])));
         assert_eq!(eff.snapshot_regions, Some(regions(&["eu-west"])));
@@ -2009,11 +2007,9 @@ mod tests {
         );
         strict_layer.preferred_home = Some("us-east".to_owned());
         strict_layer.spread_key = Some("zone".to_owned());
-        let strict = resolve_effective_policy(&strict_layer, None, None)
-            .expect("invariant: strict resolves");
+        let strict = resolve_effective_policy(&strict_layer, None, None).expect("");
 
-        let plan = validate_policy_against_topology(&strict, &members)
-            .expect("invariant: strict succeeds across us-east and eu-west");
+        let plan = validate_policy_against_topology(&strict, &members).expect("");
         assert_eq!(plan.owner_node_id, "aa-1");
         assert!(plan.mirror_node_ids.iter().any(|id| id == "zz-1"));
         assert!(!plan.mirror_node_ids.iter().any(|id| id == "zz-drain"));
@@ -2024,7 +2020,7 @@ mod tests {
         );
         let witness_owner =
             resolve_effective_policy(&layer(Some(&["ap-south"]), None, None, Some(1)), None, None)
-                .expect("invariant: policy resolves");
+                .expect("");
         assert!(matches!(
             validate_policy_against_topology(&witness_owner, &members),
             Err(PolicyViolation::ImpossibleAgainstTopology { .. })
@@ -2039,7 +2035,7 @@ mod tests {
             None,
             None,
         )
-        .expect("invariant: resolves statically");
+        .expect("");
         assert_eq!(
             validate_policy_against_topology(&witness_strict, &members),
             Err(PolicyViolation::GlobalStrictRequiresMultipleRegions {
@@ -2054,10 +2050,10 @@ mod tests {
         );
         pref.preferred_home = Some("ap-south".to_owned());
         let fallback = validate_policy_against_topology(
-            &resolve_effective_policy(&pref, None, None).expect("invariant: resolves"),
+            &resolve_effective_policy(&pref, None, None).expect(""),
             &members,
         )
-        .expect("invariant: falls back to eu-west");
+        .expect("");
         assert_eq!(fallback.owner_region.as_deref(), Some("eu-west"));
 
         let mut pinned = layer(
@@ -2069,7 +2065,7 @@ mod tests {
         pinned.fixed_home = Some("ap-south".to_owned());
         assert!(matches!(
             validate_policy_against_topology(
-                &resolve_effective_policy(&pinned, None, None).expect("invariant: resolves"),
+                &resolve_effective_policy(&pinned, None, None).expect(""),
                 &members,
             ),
             Err(PolicyViolation::ImpossibleAgainstTopology { .. })
@@ -2125,8 +2121,7 @@ mod tests {
         );
         strict_layer.preferred_home = Some("us-east".to_owned());
         strict_layer.spread_key = Some("zone".to_owned());
-        let global_strict = resolve_effective_policy(&strict_layer, None, None)
-            .expect("invariant: global_strict resolves");
+        let global_strict = resolve_effective_policy(&strict_layer, None, None).expect("");
 
         let mut eu_layer = layer(
             Some(&["eu-west"]),
@@ -2135,18 +2130,17 @@ mod tests {
             Some(2),
         );
         eu_layer.fixed_home = Some("eu-west".to_owned());
-        let eu_pinned =
-            resolve_effective_policy(&eu_layer, None, None).expect("invariant: eu_pinned resolves");
+        let eu_pinned = resolve_effective_policy(&eu_layer, None, None).expect("");
 
         assert_eq!(
             validate_policy_against_topology(&global_strict, &members)
-                .expect("invariant: valid before region kill")
+                .expect("")
                 .replica_regions_covered,
             regions(&["us-east", "eu-west"])
         );
         assert_eq!(
             validate_policy_against_topology(&eu_pinned, &members)
-                .expect("invariant: valid before region kill")
+                .expect("")
                 .owner_region
                 .as_deref(),
             Some("eu-west")
@@ -2184,7 +2178,7 @@ mod tests {
         };
         store
             .set_database_policy("prod", db_layer.clone())
-            .expect("invariant: valid database policy accepted");
+            .expect("");
         assert_eq!(store.database_policy("prod"), Some(&db_layer));
 
         let coll_layer = PlacementPolicyLayer {
@@ -2197,10 +2191,10 @@ mod tests {
         };
         store
             .set_collection_policy("prod", "accounts", coll_layer.clone())
-            .expect("invariant: accounts collection policy accepted");
+            .expect("");
         store
             .set_collection_policy("prod", "ai_credit_ledger", coll_layer.clone())
-            .expect("invariant: ledger collection policy accepted");
+            .expect("");
         assert_eq!(
             store.collection_policy("prod", "accounts"),
             Some(&coll_layer)
@@ -2213,7 +2207,7 @@ mod tests {
         };
         store
             .set_partition_policy("prod", "accounts", "eu:2026", part_layer.clone())
-            .expect("invariant: partition override accepted");
+            .expect("");
         assert_eq!(
             store.partition_policy("prod", "accounts", "eu:2026"),
             Some(&part_layer)
@@ -2221,7 +2215,7 @@ mod tests {
 
         let eff = store
             .resolve_effective_policy("prod", "accounts", Some("eu:2026"))
-            .expect("invariant: effective hierarchy resolves");
+            .expect("");
         assert_eq!(eff.owner_regions, Some(regions(&["eu-west"])));
         assert_eq!(eff.required_regions, Some(regions(&["us-east", "eu-west"])));
         assert_eq!(eff.min_regions, 2);
@@ -2234,7 +2228,7 @@ mod tests {
         let known = regions(&["accounts", "ai_credit_ledger", "settlements"]);
         store
             .set_colocate_with_validated("prod", "ai_credit_ledger", "accounts", &known)
-            .expect("invariant: compatible colocation accepted");
+            .expect("");
         assert_eq!(
             store.colocate_with("prod", "ai_credit_ledger"),
             Some("accounts")
@@ -2242,7 +2236,7 @@ mod tests {
         assert_eq!(
             store
                 .resolve_colocation_root("prod", "ai_credit_ledger")
-                .expect("invariant: resolves root"),
+                .expect(""),
             Some("accounts".to_owned())
         );
         assert!(matches!(
@@ -2251,20 +2245,20 @@ mod tests {
         ));
         store
             .set_collection_policy("prod", "settlements", coll_layer)
-            .expect("invariant: settlements policy accepted");
+            .expect("");
         store
             .set_colocate_with_validated("prod", "settlements", "ai_credit_ledger", &known)
-            .expect("invariant: transitive colocation accepted");
+            .expect("");
         assert_eq!(
             store
                 .resolve_colocation_root("prod", "settlements")
-                .expect("invariant: resolves transitive root"),
+                .expect(""),
             Some("accounts".to_owned())
         );
         assert_eq!(
             store
                 .colocation_group_members("prod", "accounts")
-                .expect("invariant: group members resolve"),
+                .expect(""),
             regions(&["accounts", "ai_credit_ledger", "settlements"])
         );
         assert!(matches!(
@@ -2298,7 +2292,7 @@ mod tests {
         };
         store
             .set_collection_policy("prod", "high_rf", diff_rf)
-            .expect("invariant: high_rf policy accepted");
+            .expect("");
         assert!(matches!(
             store.set_colocate_with("prod", "high_rf", "accounts"),
             Err(PolicyViolation::IncompatibleColocationPolicy { .. })
@@ -2314,7 +2308,7 @@ mod tests {
         };
         store
             .set_collection_policy("prod", "ap_ledger", diff_required)
-            .expect("invariant: ap_ledger policy accepted");
+            .expect("");
         assert!(matches!(
             store.set_colocate_with("prod", "ap_ledger", "accounts"),
             Err(PolicyViolation::IncompatibleColocationPolicy { .. })
@@ -2330,7 +2324,7 @@ mod tests {
         };
         store
             .set_collection_policy("prod", "tri_region", diff_min_regions)
-            .expect("invariant: tri_region policy accepted");
+            .expect("");
         assert!(matches!(
             store.set_colocate_with("prod", "tri_region", "accounts"),
             Err(PolicyViolation::IncompatibleColocationPolicy { .. })
@@ -2350,7 +2344,7 @@ mod tests {
         assert_eq!(
             store
                 .resolve_effective_policy("prod", "accounts", None)
-                .expect("invariant: rejected mutation left store intact")
+                .expect("")
                 .replication_factor(),
             3
         );
@@ -2376,34 +2370,27 @@ mod tests {
         let mut store_a = PlacementPolicyStore::new();
         store_a
             .set_database_policy("alpha", base_db.clone())
-            .expect("invariant: alpha db");
+            .expect("");
         store_a
             .set_database_policy("beta", base_db.clone())
-            .expect("invariant: beta db");
+            .expect("");
         store_a
             .set_colocate_with("alpha", "ai_credit_ledger", "accounts")
-            .expect("invariant: colocate");
+            .expect("");
         let mut store_b = PlacementPolicyStore::default();
         store_b
             .set_database_policy("beta", base_db.clone())
-            .expect("invariant: beta db");
-        store_b
-            .set_database_policy("alpha", base_db)
-            .expect("invariant: alpha db");
+            .expect("");
+        store_b.set_database_policy("alpha", base_db).expect("");
         store_b
             .set_colocate_with("alpha", "ai_credit_ledger", "accounts")
-            .expect("invariant: colocate");
+            .expect("");
 
-        let bytes_a = store_a
-            .encode_json_bytes()
-            .expect("invariant: encode store_a");
-        let bytes_b = store_b
-            .encode_json_bytes()
-            .expect("invariant: encode store_b");
-        assert_eq!(bytes_a, bytes_b, "JSON persistence must be deterministic");
+        let bytes_a = store_a.encode_json_bytes().expect("");
+        let bytes_b = store_b.encode_json_bytes().expect("");
+        assert_eq!(bytes_a, bytes_b);
 
-        let decoded = PlacementPolicyStore::decode_json_bytes(&bytes_a)
-            .expect("invariant: decode round-trips cleanly");
+        let decoded = PlacementPolicyStore::decode_json_bytes(&bytes_a).expect("");
         assert_eq!(decoded, store_a);
         let cyclic_json = br#"{
             "schema_version": 1,
@@ -2476,10 +2463,9 @@ mod tests {
             None,
             None,
         )
-        .expect("invariant: valid multi-region policy resolves");
+        .expect("");
 
-        let plan = validate_policy_against_topology(&policy, &members)
-            .expect("invariant: topology satisfies required_regions + min_regions");
+        let plan = validate_policy_against_topology(&policy, &members).expect("");
         assert_eq!(plan.owner_region.as_deref(), Some("us-east"));
         assert_eq!(
             plan.replica_regions_covered,

@@ -683,9 +683,7 @@ mod tests {
     fn key_row(k: Option<Value>, tag_var: &str, tag: &str) -> Binding {
         let row = Binding::one(Var::new(tag_var), Value::String(tag.to_string()));
         match k {
-            Some(value) => row
-                .merge(&Binding::one(Var::new("k"), value))
-                .expect("no conflicting binding"),
+            Some(value) => row.merge(&Binding::one(Var::new("k"), value)).expect(""),
             None => row,
         }
     }
@@ -728,8 +726,7 @@ mod tests {
         let state = RandomState::new();
         assert_eq!(
             key_hash(&state, &null_row, &keys),
-            key_hash(&state, &absent_row, &keys),
-            "NULL and an absent column are expected to share a hash bucket"
+            key_hash(&state, &absent_row, &keys)
         );
         assert!(key_matches(
             &extract_key(&null_row, &keys),
@@ -780,10 +777,7 @@ mod tests {
                 .collect();
             actual.sort();
 
-            assert_eq!(
-                actual, expected,
-                "hash join diverged from the owned-key reference"
-            );
+            assert_eq!(actual, expected);
         }
     }
 }

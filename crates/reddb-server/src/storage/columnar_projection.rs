@@ -885,7 +885,7 @@ mod tests {
     fn filled(n: i64) -> AppendOnlyCollection {
         let mut c = AppendOnlyCollection::new(schema());
         for i in 1..=n {
-            c.append(i as u64, row(i)).expect("append");
+            c.append(i as u64, row(i)).expect("");
         }
         c
     }
@@ -905,19 +905,14 @@ mod tests {
         let mut projection = ColumnarProjection::new(schema(), KEY);
         projection
             .emit_at_checkpoint(&collection, 300, TranscodeBudget::default())
-            .expect("emit");
+            .expect("");
 
         let pinned = collection.latest_lsn();
-        let via_projection = projection
-            .analytical_scan(&collection, pinned)
-            .expect("scan");
+        let via_projection = projection.analytical_scan(&collection, pinned).expect("");
         let via_row = collection.row_scan(pinned);
 
         assert_eq!(via_projection.len(), 500);
-        assert_eq!(
-            via_projection, via_row,
-            "projection scan must equal row scan"
-        );
+        assert_eq!(via_projection, via_row);
     }
 
     #[test]
@@ -926,10 +921,10 @@ mod tests {
         let mut projection = ColumnarProjection::new(schema(), KEY);
         let outcome = projection
             .emit_at_checkpoint(&collection, 300, TranscodeBudget::default())
-            .expect("emit");
+            .expect("");
         assert!(outcome.segments_emitted >= 1);
         assert_eq!(projection.manifest().last_materialized_lsn(), 300);
-        let scan = projection.analytical_scan(&collection, 300).expect("scan");
+        let scan = projection.analytical_scan(&collection, 300).expect("");
         assert_eq!(scan, collection.row_scan(300));
     }
 
@@ -938,22 +933,19 @@ mod tests {
         let (schema, first) = full_type_schema_and_row(1);
         let (_, second) = full_type_schema_and_row(2);
         let mut collection = AppendOnlyCollection::new(schema.clone());
-        collection.append(1, first).expect("append first");
-        collection.append(2, second).expect("append second");
+        collection.append(1, first).expect("");
+        collection.append(2, second).expect("");
 
         let mut projection = ColumnarProjection::new(schema, KEY);
         let outcome = projection
             .emit_at_checkpoint(&collection, 2, TranscodeBudget::default())
-            .expect("emit");
+            .expect("");
         assert_eq!(outcome.rows_materialized, 2);
         assert_eq!(outcome.rows_deferred, 0);
 
-        let via_projection = projection.analytical_scan(&collection, 2).expect("scan");
+        let via_projection = projection.analytical_scan(&collection, 2).expect("");
         let via_row = collection.row_scan(2);
-        assert_eq!(
-            via_projection, via_row,
-            "every storable value type must round-trip without coercion or loss"
-        );
+        assert_eq!(via_projection, via_row);
     }
 
     #[test]
@@ -962,12 +954,12 @@ mod tests {
         let mut projection = ColumnarProjection::new(schema(), KEY);
         projection
             .emit_at_checkpoint(&collection, 100, TranscodeBudget::default())
-            .expect("emit");
+            .expect("");
         assert_eq!(projection.manifest().last_materialized_lsn(), 100);
-        collection.append(101, row(101)).expect("append fresh");
+        collection.append(101, row(101)).expect("");
 
-        let scan = projection.analytical_scan(&collection, 101).expect("scan");
-        assert_eq!(scan.len(), 101, "fresh row must be visible immediately");
+        let scan = projection.analytical_scan(&collection, 101).expect("");
+        assert_eq!(scan.len(), 101);
         assert_eq!(scan.last().cloned().unwrap(), row(101));
         assert_eq!(projection.manifest().last_materialized_lsn(), 100);
     }
@@ -978,15 +970,11 @@ mod tests {
         let mut projection = ColumnarProjection::new(schema(), KEY);
         projection
             .emit_at_checkpoint(&collection, 200, TranscodeBudget::default())
-            .expect("emit");
+            .expect("");
 
         for pin in [1u64, 57, 150, 200] {
-            let via_projection = projection.analytical_scan(&collection, pin).expect("scan");
-            assert_eq!(
-                via_projection,
-                collection.row_scan(pin),
-                "AS OF {pin} must match row scan"
-            );
+            let via_projection = projection.analytical_scan(&collection, pin).expect("");
+            assert_eq!(via_projection, collection.row_scan(pin));
             assert_eq!(via_projection.len(), pin as usize);
         }
     }
@@ -1005,21 +993,16 @@ mod tests {
                     size_floor_rows: 1,
                 },
             )
-            .expect("emit segmented projection");
+            .expect("");
 
         projection.segments.remove(0);
         projection.manifest.segments.remove(0);
 
         let pinned = 250;
-        let via_projection = projection
-            .analytical_scan(&collection, pinned)
-            .expect("historical scan");
+        let via_projection = projection.analytical_scan(&collection, pinned).expect("");
         let via_row = collection.row_scan(pinned);
 
-        assert_eq!(
-            via_projection, via_row,
-            "historical AS OF must not drop rows older than projection coverage"
-        );
+        assert_eq!(via_projection, via_row);
     }
 
     #[test]
@@ -1028,15 +1011,11 @@ mod tests {
         let mut projection = ColumnarProjection::new(schema(), KEY);
         projection
             .emit_at_checkpoint(&collection, 50, TranscodeBudget::default())
-            .expect("emit");
+            .expect("");
 
         let manifest = projection.manifest();
         assert!(manifest.all_derived());
-        assert_eq!(
-            manifest.durable_entries().count(),
-            0,
-            "derived → backup skips"
-        );
+        assert_eq!(manifest.durable_entries().count(), 0);
         for entry in manifest.segments() {
             assert!(entry.derived);
             assert_ne!(entry.sealed_crc32, 0);
@@ -1055,7 +1034,7 @@ mod tests {
         let mut projection = ColumnarProjection::new(schema(), KEY);
         projection
             .emit_at_checkpoint(&collection, 20, TranscodeBudget::default())
-            .expect("emit");
+            .expect("");
         let mut tampered = projection.segments[0].clone();
         tampered.sealed[0] ^= 0xFF;
         let err = projection
@@ -1079,22 +1058,22 @@ mod tests {
         };
         let first = projection
             .emit_at_checkpoint(&collection, 1000, budget)
-            .expect("first checkpoint");
+            .expect("");
         assert!(first.budget_exhausted);
         assert_eq!(first.rows_materialized, 400);
         assert_eq!(first.rows_deferred, 600);
         assert_eq!(projection.manifest().last_materialized_lsn(), 400);
-        let mid = projection.analytical_scan(&collection, 1000).expect("scan");
+        let mid = projection.analytical_scan(&collection, 1000).expect("");
         assert_eq!(mid, collection.row_scan(1000));
         assert_eq!(mid.len(), 1000);
         let mut rounds = 1;
         loop {
             let out = projection
                 .emit_at_checkpoint(&collection, 1000, budget)
-                .expect("checkpoint");
+                .expect("");
             rounds += 1;
             assert_eq!(
-                projection.analytical_scan(&collection, 1000).expect("scan"),
+                projection.analytical_scan(&collection, 1000).expect(""),
                 collection.row_scan(1000)
             );
             if !out.budget_exhausted {
@@ -1105,7 +1084,7 @@ mod tests {
         assert_eq!(rounds, 3);
         assert_eq!(projection.manifest().last_materialized_lsn(), 1000);
 
-        let full = projection.analytical_scan(&collection, 1000).expect("scan");
+        let full = projection.analytical_scan(&collection, 1000).expect("");
         assert_eq!(full, collection.row_scan(1000));
     }
 
@@ -1120,12 +1099,12 @@ mod tests {
         };
         let outcome = projection
             .emit_at_checkpoint(&collection, 3, budget)
-            .expect("emit");
+            .expect("");
         assert!(outcome.floor_skipped);
         assert_eq!(outcome.segments_emitted, 0);
         assert_eq!(projection.manifest().last_materialized_lsn(), 0);
         assert_eq!(
-            projection.analytical_scan(&collection, 3).expect("scan"),
+            projection.analytical_scan(&collection, 3).expect(""),
             collection.row_scan(3)
         );
     }
@@ -1136,19 +1115,19 @@ mod tests {
         let mut projection = ColumnarProjection::new(schema(), KEY);
         projection
             .emit_at_checkpoint(&collection, 300, TranscodeBudget::default())
-            .expect("emit");
-        let before = projection.analytical_scan(&collection, 300).expect("scan");
+            .expect("");
+        let before = projection.analytical_scan(&collection, 300).expect("");
 
         projection.drop_projection();
         assert_eq!(projection.manifest().segments().len(), 0);
         assert_eq!(
-            projection.analytical_scan(&collection, 300).expect("scan"),
+            projection.analytical_scan(&collection, 300).expect(""),
             collection.row_scan(300)
         );
         projection
             .emit_at_checkpoint(&collection, 300, TranscodeBudget::default())
-            .expect("rebuild");
-        let after = projection.analytical_scan(&collection, 300).expect("scan");
+            .expect("");
+        let after = projection.analytical_scan(&collection, 300).expect("");
         assert_eq!(before, after);
     }
 
@@ -1158,13 +1137,13 @@ mod tests {
         let mut projection = ColumnarProjection::new(schema(), KEY);
         projection
             .emit_at_checkpoint(&collection, 300, TranscodeBudget::default())
-            .expect("emit");
+            .expect("");
         assert!(!projection.segments.is_empty());
         projection.segments.clear();
 
         let scan = projection
             .repairing_analytical_scan(&collection, 300, TranscodeBudget::default())
-            .expect("repairing scan");
+            .expect("");
 
         assert_eq!(scan, collection.row_scan(300));
         assert!(!projection.manifest().segments().is_empty());
@@ -1177,27 +1156,26 @@ mod tests {
         let mut projection = ColumnarProjection::new(schema(), KEY);
         projection
             .emit_at_checkpoint(&collection, 20, TranscodeBudget::default())
-            .expect("emit");
+            .expect("");
         let original_segment_id = projection.manifest().segments()[0].segment_id;
 
         projection.segments[0].sealed[0] ^= 0xFF;
 
         let scan = projection
             .repairing_analytical_scan(&collection, 20, TranscodeBudget::default())
-            .expect("repairing scan");
+            .expect("");
 
         assert_eq!(scan, collection.row_scan(20));
         assert_ne!(
             projection.manifest().segments()[0].segment_id,
-            original_segment_id,
-            "corrupt projection bytes must be replaced by a rebuilt segment"
+            original_segment_id
         );
     }
 
     #[test]
     fn append_rejects_non_monotonic_lsn_and_bad_arity() {
         let mut c = AppendOnlyCollection::new(schema());
-        c.append(5, row(1)).expect("first");
+        c.append(5, row(1)).expect("");
         assert!(matches!(
             c.append(5, row(2)),
             Err(ProjectionError::NonMonotonicLsn { .. })
@@ -1225,7 +1203,7 @@ mod tests {
                     size_floor_rows: 1,
                 },
             )
-            .expect("emit segments");
+            .expect("");
         assert_eq!(projection.manifest().segments().len(), 9);
 
         let oracle = collection.row_scan(total);
@@ -1235,7 +1213,7 @@ mod tests {
                 total,
                 MorselExecutionPlan::new(4, 2_048, 8_192),
             )
-            .expect("morsel analytical scan");
+            .expect("");
         assert_eq!(par, oracle);
         let as_of = 4_500u64;
         let par_hist = projection
@@ -1244,7 +1222,7 @@ mod tests {
                 as_of,
                 MorselExecutionPlan::new(4, 2_048, 4_000),
             )
-            .expect("historical morsel analytical scan");
+            .expect("");
         assert_eq!(par_hist, collection.row_scan(as_of));
     }
 

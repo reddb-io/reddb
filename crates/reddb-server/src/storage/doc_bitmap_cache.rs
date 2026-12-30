@@ -3151,7 +3151,7 @@ mod tests {
             let (&page_id, page) = guard
                 .iter_mut()
                 .find(|(_, p)| p.page_type().ok() == Some(PageType::BTreeLeaf))
-                .expect("at least one leaf page");
+                .expect("");
             let content = page.content_mut();
             content[16] ^= 0xFF;
             page_id
@@ -3197,7 +3197,7 @@ mod tests {
     fn encode_rdoc_record(id: u64, pairs: &[(&str, Value)]) -> Vec<u8> {
         let mut body = Vec::new();
         let refs: Vec<(&str, &Value)> = pairs.iter().map(|(k, v)| (*k, v)).collect();
-        reddb_types::document_body_codec::encode(&refs, &mut body).expect("encode RDOC");
+        reddb_types::document_body_codec::encode(&refs, &mut body).expect("");
         let mut named = HashMap::new();
         named.insert("body".to_string(), Value::Json(body));
         let mut row = RowData::new(Vec::new());
@@ -3217,17 +3217,13 @@ mod tests {
         docs: &[(u64, Vec<(&str, Value)>)],
     ) -> (Arc<MemPageStore>, Arc<dyn CollectionRead + Send + Sync>) {
         let store = Arc::new(MemPageStore::new());
-        let tree = BTree::new_verified(Arc::clone(&store)).expect("verified btree");
+        let tree = BTree::new_verified(Arc::clone(&store)).expect("");
         for (id, fields) in docs {
             let bytes = encode_rdoc_record(*id, fields);
-            tree.insert(&id.to_be_bytes(), &bytes).expect("insert");
+            tree.insert(&id.to_be_bytes(), &bytes).expect("");
         }
-        let (root_id, proof) = tree
-            .seal_page_proofs()
-            .expect("seal proofs")
-            .expect("non-empty proof root");
-        let verified =
-            BTree::with_verified_root(Arc::clone(&store), root_id, proof).expect("verified btree");
+        let (root_id, proof) = tree.seal_page_proofs().expect("").expect("");
+        let verified = BTree::with_verified_root(Arc::clone(&store), root_id, proof).expect("");
         let source: Arc<dyn CollectionRead + Send + Sync> =
             Arc::new(PagedCollection::new(Arc::new(verified)));
         (store, source)
@@ -3237,7 +3233,7 @@ mod tests {
         crate::runtime::query_exec::evaluate_entity_filter_result_with_db(
             None, entity, filter, "docs", "docs",
         )
-        .expect("oracle filter eval")
+        .expect("")
     }
 
     fn scan_oracle_ids(
@@ -3246,12 +3242,10 @@ mod tests {
         filter: &Filter,
     ) -> Vec<u64> {
         let merged = MergedCollection::new(source.as_ref(), Arc::clone(overlay));
-        let mut cursor = merged.cursor().expect("merged cursor");
+        let mut cursor = merged.cursor().expect("");
         let mut ids = Vec::new();
-        while let Some(rec) = cursor.next_record(TEST_LIMIT).expect("next") {
-            let (entity, _) = rec
-                .decode_with_budget(TEST_VERSION, TEST_LIMIT)
-                .expect("decode");
+        while let Some(rec) = cursor.next_record(TEST_LIMIT).expect("") {
+            let (entity, _) = rec.decode_with_budget(TEST_VERSION, TEST_LIMIT).expect("");
             if eval_filter_oracle(&entity, filter) {
                 ids.push(entity.id.raw());
             }
@@ -3317,7 +3311,7 @@ mod tests {
             op: CompareOp::Lt,
             value: Value::Integer(bound),
         };
-        let seed = DocBitmapQuery::compile(&less(10), "docs", "docs").expect("query");
+        let seed = DocBitmapQuery::compile(&less(10), "docs", "docs").expect("");
         let index = learn_from_frozen_source(
             &source,
             &overlay,
@@ -3327,7 +3321,7 @@ mod tests {
             &seed,
             64 * 1024,
         )
-        .expect("learn numeric planes");
+        .expect("");
         assert_eq!(index.level(), 3);
         for bound in [i64::MIN, -1, 0, 10, 128, 255, 256, 257, i64::MAX] {
             let ge = Filter::Compare {
@@ -3345,7 +3339,7 @@ mod tests {
                     Box::new(Filter::IsNull(col("score"))),
                 ),
             ] {
-                let query = DocBitmapQuery::compile(&filter, "docs", "docs").expect("compile");
+                let query = DocBitmapQuery::compile(&filter, "docs", "docs").expect("");
                 let mut actual = Vec::new();
                 probe_frozen_source(
                     &source,
@@ -3361,12 +3355,8 @@ mod tests {
                         }
                     },
                 )
-                .expect("probe");
-                assert_eq!(
-                    actual,
-                    scan_oracle_ids(&source, &overlay, &filter),
-                    "{filter:?}"
-                );
+                .expect("");
+                assert_eq!(actual, scan_oracle_ids(&source, &overlay, &filter));
             }
         }
     }
@@ -3433,11 +3423,7 @@ mod tests {
                                 acc
                             }
                         });
-                        assert_eq!(
-                            (m.yes, m.no),
-                            (truth, live ^ truth),
-                            "mismatch op={op:?} start={start} bound={bound} live={live_slots}"
-                        );
+                        assert_eq!((m.yes, m.no), (truth, live ^ truth));
                     }
                 }
             }
@@ -3485,7 +3471,7 @@ mod tests {
             &q_coupon,
             64 * 1024,
         )
-        .expect("learn coupon");
+        .expect("");
         assert_eq!(idx_coupon.level(), 2);
 
         store.reset_reads();
@@ -3504,14 +3490,10 @@ mod tests {
                 }
             },
         )
-        .expect("probe coupon mask");
+        .expect("");
         assert_eq!(lvl, 2);
         assert_eq!(decoded_mask, 0);
-        assert_eq!(
-            store.read_count(),
-            0,
-            "exact mask must read 0 pages on bloom collision"
-        );
+        assert_eq!(store.read_count(), 0);
         assert!(mask_hits.is_empty());
         let f_disjoint = Filter::And(
             Box::new(Filter::IsNotNull(col("left_only"))),
@@ -3527,7 +3509,7 @@ mod tests {
             &q_disjoint,
             64 * 1024,
         )
-        .expect("learn disjoint");
+        .expect("");
         store.reset_reads();
         let (decoded_disjoint, _, _) = probe_frozen_source(
             &source,
@@ -3537,9 +3519,9 @@ mod tests {
             TEST_LIMIT,
             &q_disjoint,
             None,
-            |_| panic!("disjoint mask must yield zero candidates"),
+            |_| panic!(),
         )
-        .expect("probe disjoint");
+        .expect("");
         assert_eq!(decoded_disjoint, 0);
         assert_eq!(store.read_count(), 0);
         let f_score_seed = Filter::Compare {
@@ -3558,8 +3540,8 @@ mod tests {
                 &q_score_seed,
                 cap,
             )
-            .expect("learn score with budget");
-            assert!(idx.payload_bytes() <= cap, "payload exceeded budget {cap}");
+            .expect("");
+            assert!(idx.payload_bytes() <= cap);
             if idx.level() == 0 {
                 continue;
             }
@@ -3609,11 +3591,8 @@ mod tests {
                         }
                     },
                 )
-                .expect("probe score");
-                assert_eq!(
-                    actual, expected,
-                    "parity failure cap={cap} filter={test_filter:?}"
-                );
+                .expect("");
+                assert_eq!(actual, expected);
             }
         }
         let mut overlay = FrozenOverlay::new();
@@ -3648,7 +3627,7 @@ mod tests {
                 }
             },
         )
-        .expect("probe coupon with overlay");
+        .expect("");
         assert_eq!(coupon_with_ov, vec![500]);
         assert_eq!(
             coupon_with_ov,
@@ -3679,7 +3658,7 @@ mod tests {
                 }
             },
         )
-        .expect("probe score with overlay");
+        .expect("");
         assert_eq!(
             score_with_ov,
             scan_oracle_ids(&source, &overlay, &f_score_seed)
@@ -3695,10 +3674,7 @@ mod tests {
             None,
             |_| {},
         );
-        assert!(
-            probe_res.is_err(),
-            "corrupted touched leaf must fail probe integrity verification"
-        );
+        assert!(probe_res.is_err());
         let learn_res = learn_from_frozen_source(
             &source,
             &empty_overlay,
@@ -3708,16 +3684,13 @@ mod tests {
             &q_score_seed,
             65_536,
         );
-        assert!(
-            learn_res.is_err(),
-            "corrupted leaf must fail learn integrity verification"
-        );
+        assert!(learn_res.is_err());
     }
 
     #[test]
     fn live_sql_document_bitmap_admission_overlay_invalidation_pressure_and_rollback() {
         let _lock = doc_bitmap_override_lock();
-        let dir = tempfile::tempdir().expect("doc bitmap dir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("doc-bitmap.rdb");
         let opts = RedDBOptions::persistent(&path)
             .with_memory_budget(64 * 1024 * 1024)
@@ -3727,7 +3700,7 @@ mod tests {
         const TOTAL_DOCS: i64 = 240;
 
         {
-            let rt = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
+            let rt = RedDBRuntime::with_options(opts.clone()).expect("");
             rt.exec("CREATE DOCUMENT orders");
             for i in 0..TOTAL_DOCS {
                 let score = match i {
@@ -3746,17 +3719,17 @@ mod tests {
                 };
                 rt.exec(&format!("INSERT INTO orders DOCUMENT VALUES ({body})"));
             }
-            rt.checkpoint().expect("checkpoint paged document base");
+            rt.checkpoint().expect("");
         }
 
-        let rt = RedDBRuntime::with_options(opts).expect("reopen runtime");
+        let rt = RedDBRuntime::with_options(opts).expect("");
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
 
         let count_query = |sql: &str| -> i64 {
             let res = rt.exec(sql);
             match res.result.records[0].get("n") {
                 Some(Value::Integer(n)) => *n,
-                other => panic!("unexpected count result for `{sql}`: {other:?}"),
+                other => panic!("{sql} {other:?}"),
             }
         };
         let before = doc_bitmap_cache_stats_snapshot();
@@ -3767,26 +3740,19 @@ mod tests {
         );
         assert_eq!(
             doc_bitmap_cache_stats_snapshot().learns_total,
-            before.learns_total,
-            "first one-off query must not pay learn cost"
+            before.learns_total
         );
         assert_eq!(
             count_query("SELECT COUNT(*) AS n FROM orders WHERE score < 8"),
             17
         );
         let after_learn = doc_bitmap_cache_stats_snapshot();
-        assert!(
-            after_learn.learns_total > before.learns_total,
-            "repeated query must learn document bitmap index"
-        );
+        assert!(after_learn.learns_total > before.learns_total);
         assert_eq!(rt.db().doc_bitmap_cache().cached_level("orders"), Some(3));
         let cached_bytes = rt.db().doc_bitmap_cache_bytes_in_use();
         assert!(cached_bytes > 0);
         rt.refresh_memory_accounting();
-        assert!(
-            rt.memory_accounting().used_bytes(MemoryPool::IndexMemory) >= cached_bytes,
-            "document bitmap payload must be charged into MemoryPool::IndexMemory"
-        );
+        assert!(rt.memory_accounting().used_bytes(MemoryPool::IndexMemory) >= cached_bytes);
         let pre_hit = doc_bitmap_cache_stats_snapshot();
         assert_eq!(
             count_query("SELECT COUNT(*) AS n FROM orders WHERE score < 5"),
@@ -3869,15 +3835,12 @@ mod tests {
         assert_eq!(rt.db().doc_bitmap_cache().cached_level("orders"), Some(3));
 
         let pre_ckpt_evict = doc_bitmap_cache_stats_snapshot().evictions_total;
-        rt.checkpoint().expect("checkpoint publishes new base root");
+        rt.checkpoint().expect("");
         assert_eq!(
             count_query("SELECT COUNT(*) AS n FROM orders WHERE score < 5"),
             12
         );
-        assert!(
-            doc_bitmap_cache_stats_snapshot().evictions_total > pre_ckpt_evict,
-            "checkpoint publishing a new root/revision must invalidate stale bitmap index"
-        );
+        assert!(doc_bitmap_cache_stats_snapshot().evictions_total > pre_ckpt_evict);
         {
             let _disabled = ScopedDocBitmapCacheOverride::force(false);
             let snap_pre = doc_bitmap_cache_stats_snapshot();
@@ -3906,7 +3869,7 @@ mod tests {
 
         let _doc_lock = doc_bitmap_override_lock();
         let _geo_lock = geo_envelope_override_lock();
-        let dir = tempfile::tempdir().expect("geo envelope e2e tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("geo-envelope-e2e.rdb");
         let opts = RedDBOptions::persistent(&db_path)
             .with_memory_budget(64 * 1024 * 1024)
@@ -3922,7 +3885,7 @@ mod tests {
         let pad = "p".repeat(320);
 
         {
-            let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
+            let seed = RedDBRuntime::with_options(opts.clone()).expect("");
             seed.exec("CREATE DOCUMENT places");
             for i in 0..360usize {
                 let ((lat, lon), h3_cell) = if i < 170 {
@@ -3937,17 +3900,17 @@ mod tests {
                 );
                 seed.exec(&format!("INSERT INTO places DOCUMENT VALUES ({body})"));
             }
-            seed.checkpoint().expect("checkpoint places");
+            seed.checkpoint().expect("");
         }
 
-        let rt = RedDBRuntime::with_options(opts).expect("reopen places");
+        let rt = RedDBRuntime::with_options(opts).expect("");
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
 
         let count_query = |sql: &str| -> i64 {
             let res = rt.execute_query(sql).expect(sql);
             match res.result.records.first().and_then(|r| r.get("n")) {
                 Some(Value::Integer(n)) => *n,
-                other => panic!("unexpected count for `{sql}`: {other:?}"),
+                other => panic!("{sql} {other:?}"),
             }
         };
 
@@ -3957,22 +3920,10 @@ mod tests {
             assert_eq!(count_query(poly_ne_sql), 20);
         }
         let after_poly = geo_envelope_stats_snapshot();
-        assert!(
-            after_poly.envelopes_built_total > before.envelopes_built_total,
-            "expected lazy 8-sided envelopes built"
-        );
-        assert!(
-            after_poly.probes_total > before.probes_total,
-            "expected spatial probe count to increment"
-        );
-        assert!(
-            after_poly.pages_pruned_total > before.pages_pruned_total,
-            "expected off-region leaves pruned by 8-sided convex envelope"
-        );
-        assert!(
-            after_poly.rows_pruned_total > before.rows_pruned_total,
-            "expected off-region rows skipped by 8-sided convex envelope"
-        );
+        assert!(after_poly.envelopes_built_total > before.envelopes_built_total);
+        assert!(after_poly.probes_total > before.probes_total);
+        assert!(after_poly.pages_pruned_total > before.pages_pruned_total);
+        assert!(after_poly.rows_pruned_total > before.rows_pruned_total);
         let learns_before_move = doc_bitmap_cache_stats_snapshot().learns_total;
         let pruned_before_move = after_poly.pages_pruned_total;
         assert_eq!(
@@ -3983,13 +3934,9 @@ mod tests {
         );
         assert_eq!(
             doc_bitmap_cache_stats_snapshot().learns_total,
-            learns_before_move,
-            "moving spatial window must reuse cached 8-sided envelope without rebuilding"
+            learns_before_move
         );
-        assert!(
-            geo_envelope_stats_snapshot().pages_pruned_total > pruned_before_move,
-            "radius query must also prune non-intersecting leaves"
-        );
+        assert!(geo_envelope_stats_snapshot().pages_pruned_total > pruned_before_move);
         let pruned_before_search = geo_envelope_stats_snapshot().pages_pruned_total;
         let bbox_res = rt.exec(
             "SEARCH SPATIAL BBOX -23.44 -46.49 -23.41 -46.46 COLLECTION places COLUMN loc LIMIT 50",
@@ -4005,31 +3952,19 @@ mod tests {
         let before_hollow = geo_envelope_stats_snapshot().hollow_fallbacks_total;
         let all_box_sql = "SELECT COUNT(*) AS n FROM places WHERE GEO_WITHIN(loc, POLYGON((-24.0 -47.0), (-23.0 -47.0), (-23.0 -46.0), (-24.0 -46.0)))";
         assert_eq!(count_query(all_box_sql), 361);
-        assert!(
-            geo_envelope_stats_snapshot().hollow_fallbacks_total > before_hollow,
-            "non-selective spatial scan must increment hollow_fallbacks_total"
-        );
+        assert!(geo_envelope_stats_snapshot().hollow_fallbacks_total > before_hollow);
         let before_h3 = geo_envelope_stats_snapshot();
         let h3_sql = format!("SELECT COUNT(*) AS n FROM places WHERE h3_r7 = {cell_ne}");
         for _ in 0..3 {
             assert_eq!(count_query(&h3_sql), 21);
         }
         let after_h3 = geo_envelope_stats_snapshot();
-        assert!(
-            after_h3.h3_reuses_total > before_h3.h3_reuses_total,
-            "expected stored H3 cell column Bloom reuse"
-        );
-        assert!(
-            after_h3.h3_pages_pruned_total > before_h3.h3_pages_pruned_total,
-            "expected non-matching leaves skipped via stored H3 cell Bloom"
-        );
+        assert!(after_h3.h3_reuses_total > before_h3.h3_reuses_total);
+        assert!(after_h3.h3_pages_pruned_total > before_h3.h3_pages_pruned_total);
         rt.exec("CREATE INDEX idx_places_h3 ON places (loc) USING H3 (7)");
         let before_idx_h3 = geo_envelope_stats_snapshot().h3_reuses_total;
         assert_eq!(count_query(poly_ne_sql), 21);
-        assert!(
-            geo_envelope_stats_snapshot().h3_reuses_total > before_idx_h3,
-            "Document aggregate with existing H3 index must reuse IndexStore H3 cover"
-        );
+        assert!(geo_envelope_stats_snapshot().h3_reuses_total > before_idx_h3);
         {
             let _off = ScopedGeoEnvelopeOverride::force(false);
             let pre_off = geo_envelope_stats_snapshot();

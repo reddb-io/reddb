@@ -803,17 +803,11 @@ mod tests {
         for name in ["CURRENT_SNAPSHOT", "HAS_SNAPSHOT"] {
             assert!(
                 !src.contains(&format!("pub static {name}"))
-                    && !src.contains(&format!("pub(crate) static {name}")),
-                "{name} must stay private to execution_context; expose an explicit \
-                 Option<SnapshotContext> via capture_current_snapshot instead"
+                    && !src.contains(&format!("pub(crate) static {name}"))
             );
         }
 
-        assert!(
-            src.contains("the only sanctioned ambient read"),
-            "capture_current_snapshot must keep documenting that it is the single \
-             sanctioned ambient read of the snapshot thread-local"
-        );
+        assert!(src.contains("the only sanctioned ambient read"));
     }
 
     #[test]
@@ -874,16 +868,13 @@ mod tests {
         };
         let empty = observe(0);
         let large = observe(64 * 1024);
-        assert!(
-            large.allocated_bytes <= empty.allocated_bytes + 2 * 64 * 1024,
-            "superseded config payload copies: {empty:?} -> {large:?}"
-        );
+        assert!(large.allocated_bytes <= empty.allocated_bytes + 2 * 64 * 1024);
     }
 
     #[test]
     fn config_snapshot_keeps_bare_and_namespaced_aliases_for_canonical_keys() {
         use crate::storage::{EntityData, EntityId, RowData, UnifiedEntity};
-        let runtime = super::super::RedDBRuntime::in_memory().expect("runtime");
+        let runtime = super::super::RedDBRuntime::in_memory().expect("");
         let store = runtime.db().store();
         let manager = store.get_or_create_collection("red.config");
         for (id, key, value, tombstone) in [
@@ -901,9 +892,9 @@ mod tests {
                 ]))),
                 ..Default::default()
             });
-            manager.insert(entity).expect("config row");
+            manager.insert(entity).expect("");
         }
-        let values = latest_config_snapshot(runtime.db().as_ref()).expect("snapshot");
+        let values = latest_config_snapshot(runtime.db().as_ref()).expect("");
         assert_eq!(values.get("theme"), Some(&Value::text("light")));
         assert_eq!(values.get("red.config/theme"), Some(&Value::text("light")));
         assert!(!values.contains_key("red.config.theme"));

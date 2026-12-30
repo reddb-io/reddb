@@ -132,14 +132,9 @@ mod tests {
             .repeat(64)
             .into_bytes();
         let (flag, bytes) = encode(&input);
-        assert_eq!(flag, ValueFlag::Lz4, "highly repetitive text must compress");
-        assert!(
-            bytes.len() < input.len(),
-            "stored size {} must be less than input {}",
-            bytes.len(),
-            input.len()
-        );
-        let decoded = decode(flag, &bytes).expect("decode");
+        assert_eq!(flag, ValueFlag::Lz4);
+        assert!(bytes.len() < input.len());
+        let decoded = decode(flag, &bytes).expect("");
         assert_eq!(decoded, input);
     }
 
@@ -155,13 +150,9 @@ mod tests {
             })
             .collect();
         let (flag, bytes) = encode(&input);
-        assert_eq!(
-            flag,
-            ValueFlag::Raw,
-            "incompressible input must fall back to raw"
-        );
-        assert_eq!(bytes, input, "raw bytes must be byte-identical");
-        let decoded = decode(flag, &bytes).expect("decode");
+        assert_eq!(flag, ValueFlag::Raw);
+        assert_eq!(bytes, input);
+        let decoded = decode(flag, &bytes).expect("");
         assert_eq!(decoded, input);
     }
 
@@ -170,7 +161,7 @@ mod tests {
         let (flag, bytes) = encode(&[]);
         assert_eq!(flag, ValueFlag::Raw);
         assert!(bytes.is_empty());
-        let decoded = decode(flag, &bytes).expect("decode empty");
+        let decoded = decode(flag, &bytes).expect("");
         assert!(decoded.is_empty());
     }
 

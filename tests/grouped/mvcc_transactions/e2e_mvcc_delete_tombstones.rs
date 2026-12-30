@@ -9,7 +9,7 @@ fn rid(rt: &RedDBRuntime, table: &str) -> u64 {
     match result.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(id)) => *id,
         Some(Value::Integer(id)) => *id as u64,
-        other => panic!("expected rid, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -21,7 +21,7 @@ fn label_for(rt: &RedDBRuntime, table: &str, rid: u64) -> Option<String> {
         .first()
         .map(|record| match record.get("label") {
             Some(Value::Text(value)) => value.to_string(),
-            other => panic!("expected label or empty result, got {other:?}"),
+            other => panic!("{other:?}"),
         })
 }
 
@@ -33,7 +33,7 @@ fn scanned_ids(rt: &RedDBRuntime, table: &str) -> Vec<i64> {
         .map(|record| match record.get("id") {
             Some(Value::Integer(id)) => *id,
             Some(Value::UnsignedInteger(id)) => *id as i64,
-            other => panic!("expected id, got {other:?}"),
+            other => panic!("{other:?}"),
         })
         .collect()
 }

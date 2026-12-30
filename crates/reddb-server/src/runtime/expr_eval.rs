@@ -2155,8 +2155,7 @@ mod tests {
         let expression = call("config", vec![missing(), quantity.clone()]);
         assert_eq!(
             super::evaluate_runtime_expr(&expression, &record, Some("orders"), Some("o")),
-            Some(Value::text("o.quantity")),
-            "a bare special default remains path text"
+            Some(Value::text("o.quantity"))
         );
         let expression = call(
             "kv",
@@ -2181,8 +2180,7 @@ mod tests {
         }
         assert_eq!(
             super::evaluate_runtime_expr(&expression, &record, Some("orders"), Some("o")),
-            Some(Value::Null),
-            "special defaults must not reset the visited depth"
+            Some(Value::Null)
         );
     }
 
@@ -2357,7 +2355,7 @@ mod tests {
             let text = String::from_utf8(bytes).unwrap();
             assert_eq!(text, r#"[1,"x",true]"#);
         } else {
-            panic!("expected Json value");
+            panic!();
         }
         let obj = dispatch_builtin_function(
             "JSON_OBJECT",
@@ -2373,7 +2371,7 @@ mod tests {
             let text = String::from_utf8(bytes).unwrap();
             assert_eq!(text, r#"{"k1":1,"k2":"v"}"#);
         } else {
-            panic!("expected Json value");
+            panic!();
         }
     }
 
@@ -2398,7 +2396,7 @@ mod tests {
             .unwrap();
             assert_eq!(extracted, Value::text("new".to_string()));
         } else {
-            panic!("expected Json");
+            panic!();
         }
         let out = dispatch_builtin_function(
             "JSON_SET",
@@ -2414,13 +2412,13 @@ mod tests {
             .unwrap();
             assert_eq!(extracted, Value::text("42".to_string()));
         } else {
-            panic!("expected Json");
+            panic!();
         }
     }
 
     fn single_scalar(rt: &crate::RedDBRuntime, sql: &str) -> Value {
         let res = rt.execute_query(sql).expect(sql).result;
-        assert_eq!(res.records.len(), 1, "expected 1 row for `{sql}`");
+        assert_eq!(res.records.len(), 1);
         let col = &res.columns[0];
         res.records[0].get(col).cloned().unwrap_or(Value::Null)
     }
@@ -2430,8 +2428,7 @@ mod tests {
         use crate::runtime::execution_context::SessionTenantGuard;
         use crate::runtime::statement_frame::{StatementExecutionFrame, StatementIdentity};
 
-        let rt =
-            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime");
+        let rt = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         for sql in [
             "CREATE TABLE readings (ts BIGINT, val FLOAT)",
             "INSERT INTO readings (ts, val) VALUES (1000000000, 1.0)",
@@ -2447,14 +2444,14 @@ mod tests {
         );
         let refresh = "SELECT CA_REFRESH('total', 60000000000, '1m')";
         let stale =
-            StatementExecutionFrame::build(&rt, StatementIdentity::Text(refresh)).expect("frame");
+            StatementExecutionFrame::build(&rt, StatementIdentity::Text(refresh)).expect("");
         rt.exec("INSERT INTO readings (ts, val) VALUES (2000000000, 2.0)");
         assert_eq!(single_scalar(&rt, refresh), Value::Integer(2));
         let state = single_scalar(&rt, "SELECT CA_STATE('total')");
         {
             let _guards = stale.install(&rt);
-            let expr = reddb_rql::parser::parse(refresh).expect("refresh").query;
-            let result = rt.execute_query_expr(expr).expect("nested refresh").result;
+            let expr = reddb_rql::parser::parse(refresh).expect("").query;
+            let result = rt.execute_query_expr(expr).expect("").result;
             assert_eq!(result.records.len(), 1);
             assert_eq!(
                 result.records[0]
@@ -2480,7 +2477,7 @@ mod tests {
         use std::sync::{Arc, Barrier};
 
         let rt = Arc::new(
-            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime"),
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect(""),
         );
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec(
@@ -2505,7 +2502,7 @@ mod tests {
                         b.wait();
                         match single_scalar(&r, "SELECT CA_REFRESH('ca_sum', 120000000000)") {
                             Value::Integer(n) => n,
-                            other => panic!("expected Integer absorbed, got {other:?}"),
+                            other => panic!("{other:?}"),
                         }
                     })
                 })
@@ -2513,10 +2510,7 @@ mod tests {
             handles.into_iter().map(|h| h.join().unwrap()).sum()
         });
 
-        assert_eq!(
-            absorbed_total, 1,
-            "concurrent SQL CA_REFRESH must absorb the point exactly once"
-        );
+        assert_eq!(absorbed_total, 1);
         assert_eq!(
             single_scalar(&rt, "SELECT CA_QUERY('ca_sum', 0, 'v')"),
             Value::Float(10.0)
@@ -2596,20 +2590,20 @@ mod tests {
             |_| Some(TS_2026_12_19_2359 + 5_000_000_000),
             &source,
         );
-        assert_eq!(absorbed, 1, "cold start must absorb on refresh #1");
+        assert_eq!(absorbed, 1);
         assert_eq!(
             engine.query_bucket("evt_ca", TS_2026_12_19_2359, "v"),
             Some(10.0)
         );
         assert_eq!(engine.summary("evt_ca"), Some((TS_2026_12_20_0000, 1)));
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(dir.path().join("b77_unix2026.rdb"))
             .with_memory_budget(128 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
-        let seed = crate::RedDBRuntime::with_options(options.clone()).expect("seed");
+            .expect("");
+        let seed = crate::RedDBRuntime::with_options(options.clone()).expect("");
         seed.exec(
             "CREATE TABLE ts_2026 (id INTEGER PRIMARY KEY, ts BIGINT NOT NULL, val DOUBLE PRECISION NOT NULL)",
         );
@@ -2618,12 +2612,12 @@ mod tests {
             TS_2026_12_19_2359 + 5_000_000_000,
             TS_2026_12_20_0000 + 5_000_000_000
         ));
-        seed.checkpoint().expect("checkpoint");
+        seed.checkpoint().expect("");
         drop(seed);
         let reopened = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             crate::RedDBRuntime::with_options(options.clone())
         })
-        .expect("reopen");
+        .expect("");
         assert_eq!(
             single_scalar(
                 &reopened,
@@ -2686,10 +2680,10 @@ mod tests {
         const B1: u64 = B0 + MINUTE_NS;
         const B2: u64 = B1 + MINUTE_NS;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(dir.path().join("b77b_native_ts.rdb"))
             .with_bounded_disk_residency(true);
-        let rt = crate::RedDBRuntime::with_options(options.clone()).expect("open paged runtime");
+        let rt = crate::RedDBRuntime::with_options(options.clone()).expect("");
         rt.exec("CREATE TIMESERIES ticks");
         for (idx, (ts, val, units)) in [
             (B0 + 1_000_000_000, 10.0, 2i64),
@@ -2725,9 +2719,7 @@ mod tests {
                         "SELECT CA_REGISTER('{name}', 'ticks', '1m', '{alias}', '{agg}', '{field}', '0s', '365d')"
                     )
                 ),
-                Value::Boolean(true),
-                "register {name}"
-            );
+                Value::Boolean(true));
         }
         for name in [
             "ca_val_cnt",
@@ -2743,8 +2735,7 @@ mod tests {
         ] {
             assert_eq!(
                 single_scalar(&rt, &format!("SELECT CA_REFRESH('{name}', {B2})")),
-                Value::Integer(6),
-                "bootstrap 2-arg CA_REFRESH for {name} must absorb all 6 native TS points"
+                Value::Integer(6)
             );
         }
 
@@ -2766,16 +2757,14 @@ mod tests {
                         runtime,
                         &format!("SELECT CA_QUERY('{name}', {B0}, '{alias}')")
                     ),
-                    Value::Float(expected_b0),
-                    "{label}: B0 mismatch for {name}"
+                    Value::Float(expected_b0)
                 );
                 assert_eq!(
                     single_scalar(
                         runtime,
                         &format!("SELECT CA_QUERY('{name}', {B1}, '{alias}')")
                     ),
-                    Value::Float(expected_b1),
-                    "{label}: B1 mismatch for {name}"
+                    Value::Float(expected_b1)
                 );
             }
         };
@@ -2786,8 +2775,7 @@ mod tests {
         ));
         assert_eq!(
             single_scalar(&rt, &format!("SELECT CA_REFRESH('ca_val_sum', {B0}, {B1})")),
-            Value::Integer(5),
-            "explicit 3-arg window CA_REFRESH must absorb 5 points in B0"
+            Value::Integer(5)
         );
         assert_eq!(
             single_scalar(&rt, &format!("SELECT CA_QUERY('ca_val_sum', {B0}, 's')")),
@@ -2804,10 +2792,10 @@ mod tests {
             single_scalar(&rt, &format!("SELECT CA_QUERY('ca_units_sum', {B0}, 'us')")),
             Value::Float(30.0)
         );
-        rt.checkpoint().expect("checkpoint");
+        rt.checkpoint().expect("");
         drop(rt);
 
-        let reopened = crate::RedDBRuntime::with_options(options).expect("cold reopen");
+        let reopened = crate::RedDBRuntime::with_options(options).expect("");
         assert_eq!(
             single_scalar(
                 &reopened,
@@ -2872,7 +2860,7 @@ mod tests {
         const B0: u64 = 1_797_724_740_000_000_000;
         const B1: u64 = B0 + MINUTE_NS;
 
-        let rt = crate::RedDBRuntime::in_memory().expect("in-memory runtime");
+        let rt = crate::RedDBRuntime::in_memory().expect("");
         rt.exec(
             "CREATE TABLE sensor_events (id INTEGER PRIMARY KEY, timestamp BIGINT NOT NULL, reading DOUBLE PRECISION NOT NULL)",
         );
@@ -2891,8 +2879,7 @@ mod tests {
         );
         assert_eq!(
             single_scalar(&rt, &format!("SELECT CA_REFRESH('ca_sensor_sum', {B1})")),
-            Value::Integer(2),
-            "table with `timestamp` column must absorb all rows"
+            Value::Integer(2)
         );
         assert_eq!(
             single_scalar(

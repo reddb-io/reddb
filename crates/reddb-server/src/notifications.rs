@@ -203,8 +203,8 @@ mod tests {
             "v1.2.3",
             now(),
         );
-        assert_eq!(delivered, 1, "one connected listener should receive");
-        let event = rx.try_recv().expect("event delivered");
+        assert_eq!(delivered, 1);
+        let event = rx.try_recv().expect("");
         assert_eq!(event.channel, "deploys");
         assert_eq!(event.payload, "v1.2.3");
         assert_eq!(event.scope, NotificationScope::Tenant("acme".into()));
@@ -223,10 +223,7 @@ mod tests {
         );
 
         assert_eq!(rx_acme.try_recv().unwrap().payload, "acme-only");
-        assert!(
-            rx_globex.try_recv().is_err(),
-            "globex must not see acme's notification"
-        );
+        assert!(rx_globex.try_recv().is_err());
     }
 
     #[test]
@@ -253,12 +250,9 @@ mod tests {
             "v1.0.0",
             now(),
         );
-        assert_eq!(delivered, 0, "publish with no listeners delivers 0");
+        assert_eq!(delivered, 0);
         let mut rx = reg.subscribe(NotificationScope::Tenant("acme".into()), "deploys");
-        assert!(
-            rx.try_recv().is_err(),
-            "reconnected listener must not receive pre-reconnect notifications",
-        );
+        assert!(rx.try_recv().is_err());
         reg.publish(
             NotificationScope::Tenant("acme".into()),
             "deploys",
@@ -297,7 +291,7 @@ mod tests {
                 "deploys",
                 false,
             )
-            .expect("same-tenant subscribe must succeed without cross-tenant cap");
+            .expect("");
 
         let delivered = reg
             .publish_authorized(
@@ -308,7 +302,7 @@ mod tests {
                 false,
                 now(),
             )
-            .expect("same-tenant publish must succeed without cross-tenant cap");
+            .expect("");
         assert_eq!(delivered, 1);
         assert_eq!(rx.try_recv().unwrap().payload, "v1");
     }
@@ -366,7 +360,7 @@ mod tests {
                 true,
                 now(),
             )
-            .expect("publish with cross-tenant cap must succeed");
+            .expect("");
         assert_eq!(delivered, 1);
         assert_eq!(rx.try_recv().unwrap().payload, "allowed");
     }
@@ -394,7 +388,7 @@ mod tests {
                 false,
                 now(),
             )
-            .expect("platform principal targeting global is same-scope");
+            .expect("");
     }
 
     #[test]

@@ -1,5 +1,4 @@
-use crate::runtime_ext::rt;
-use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{rt, RuntimeTestExt};
 use reddb::application::ExecuteQueryInput;
 use reddb_types::Value;
 
@@ -18,13 +17,13 @@ fn show_chunks_lists_every_allocated_chunk() {
                 h + 1
             ),
         })
-        .expect("insert");
+        .expect("");
     }
     let r = q.exec("SELECT HYPERTABLE_SHOW_CHUNKS('metrics') AS chunks");
-    let chunks = r.result.records[0].get("chunks").expect("chunks");
+    let chunks = r.result.records[0].get("chunks").expect("");
     match chunks {
         Value::Array(v) => assert_eq!(v.len(), 3),
-        other => panic!("expected Array, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -40,20 +39,17 @@ fn drop_chunks_before_cutoff_removes_stale() {
                 h * HOUR_NS
             ),
         })
-        .expect("ins");
+        .expect("");
     }
     let r = q.exec(&format!(
         "SELECT HYPERTABLE_DROP_CHUNKS_BEFORE('metrics', {HOUR_NS}) AS n"
     ));
-    let n = r.result.records[0].get("n").expect("n");
-    assert!(
-        matches!(n, Value::Integer(n) if *n >= 1),
-        "expected at least 1 dropped, got {n:?}"
-    );
+    let n = r.result.records[0].get("n").expect("");
+    assert!(matches!(n, Value::Integer(n) if *n >= 1));
 
     let db = rt.db();
     let remaining = db.hypertables().show_chunks("metrics").len();
-    assert!(remaining <= 2, "got {remaining} remaining after drop");
+    assert!(remaining <= 2);
 }
 
 #[test]
@@ -67,11 +63,8 @@ fn sweep_expired_respects_ttl() {
     let r = q.exec(&format!(
         "SELECT HYPERTABLE_SWEEP_EXPIRED('metrics', {now_ns}) AS n"
     ));
-    let n = r.result.records[0].get("n").expect("n");
-    assert!(
-        matches!(n, Value::Integer(1)),
-        "expected 1 sweep, got {n:?}"
-    );
+    let n = r.result.records[0].get("n").expect("");
+    assert!(matches!(n, Value::Integer(1)));
 }
 
 #[test]
@@ -86,11 +79,8 @@ fn sweep_all_expired_crosses_every_hypertable() {
     let r = q.exec(&format!(
         "SELECT HYPERTABLE_SWEEP_ALL_EXPIRED({now_ns}) AS n"
     ));
-    let n = r.result.records[0].get("n").expect("n");
-    assert!(
-        matches!(n, Value::Integer(n) if *n == 2),
-        "expected 2 chunks swept across both tables, got {n:?}"
-    );
+    let n = r.result.records[0].get("n").expect("");
+    assert!(matches!(n, Value::Integer(n) if *n == 2));
 }
 
 #[test]
@@ -101,11 +91,11 @@ fn set_and_get_ttl_roundtrip() {
     q.exec("SELECT HYPERTABLE_SET_TTL('metrics', '7d') AS ok");
 
     let db = rt.db();
-    let spec = db.hypertables().get("metrics").expect("spec");
+    let spec = db.hypertables().get("metrics").expect("");
     assert_eq!(spec.default_ttl_ns, Some(7 * 86_400_000_000_000));
     q.exec("SELECT HYPERTABLE_SET_TTL('metrics', null) AS ok");
     let db = rt.db();
-    let spec = db.hypertables().get("metrics").expect("spec");
+    let spec = db.hypertables().get("metrics").expect("");
     assert_eq!(spec.default_ttl_ns, None);
 }
 
@@ -123,11 +113,11 @@ fn chunks_expiring_within_horizon_previews_without_drop() {
                 "SELECT HYPERTABLE_CHUNKS_EXPIRING_WITHIN('metrics', {now_ns}, {horizon}) AS c"
             ),
         })
-        .expect("ok");
-    let c = r.result.records[0].get("c").expect("c");
+        .expect("");
+    let c = r.result.records[0].get("c").expect("");
     match c {
-        Value::Array(v) => assert_eq!(v.len(), 1, "one expiring chunk, got {v:?}"),
-        other => panic!("expected Array, got {other:?}"),
+        Value::Array(v) => assert_eq!(v.len(), 1),
+        other => panic!("{other:?}"),
     }
     let db = rt.db();
     assert_eq!(db.hypertables().show_chunks("metrics").len(), 1);
@@ -146,7 +136,7 @@ fn sweep_without_ttl_is_noop() {
                 100 * HOUR_NS
             ),
         })
-        .expect("sweep ok");
-    let n = r.result.records[0].get("n").expect("n");
-    assert!(matches!(n, Value::Integer(0)), "expected 0, got {n:?}");
+        .expect("");
+    let n = r.result.records[0].get("n").expect("");
+    assert!(matches!(n, Value::Integer(0)));
 }

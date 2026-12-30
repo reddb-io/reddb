@@ -865,7 +865,7 @@ mod tests {
                 Value::DecimalText("9007199254740993.0100".into()),
             ),
         ] {
-            assert_eq!(coerce(input, target, None), Ok(expected), "{target}");
+            assert_eq!(coerce(input, target, None), Ok(expected));
         }
     }
 
@@ -878,8 +878,7 @@ mod tests {
         ] {
             assert_eq!(
                 coerce(input, DataType::Vector, None),
-                Ok(Value::Vector(expected)),
-                "{input}"
+                Ok(Value::Vector(expected))
             );
         }
         let list = Value::Array(vec![
@@ -896,7 +895,7 @@ mod tests {
             "", "1,2", "[1,2", "[1,,2]", "[1,]", "[NULL]", "['1']", "[[1]]", "[NaN]", "[inf]",
             "[1e39]",
         ] {
-            assert!(coerce(input, DataType::Vector, None).is_err(), "{input}");
+            assert!(coerce(input, DataType::Vector, None).is_err());
         }
     }
 
@@ -940,7 +939,7 @@ mod tests {
             (DataType::DecimalText, "01"),
             (DataType::DecimalText, "1.23x"),
         ] {
-            assert!(coerce(input, target, None).is_err(), "{target}");
+            assert!(coerce(input, target, None).is_err());
         }
     }
 
@@ -956,7 +955,7 @@ mod tests {
         );
         for target in [DataType::Integer, DataType::BigInt] {
             for input in ["\t ", " 4 2 ", "- 42", "\u{a0}42", " +9223372036854775808 "] {
-                assert!(coerce(input, target, None).is_err(), "{input:?}");
+                assert!(coerce(input, target, None).is_err());
             }
         }
     }
@@ -1155,9 +1154,9 @@ mod tests {
     fn test_coerce_date_valid() {
         let val = coerce("2024-06-15", DataType::Date, None).unwrap();
         if let Value::Date(days) = val {
-            assert!(days > 19000 && days < 20000, "days={}", days);
+            assert!(days > 19000 && days < 20000);
         } else {
-            panic!("expected Date");
+            panic!();
         }
     }
 
@@ -1286,7 +1285,7 @@ mod tests {
     fn test_coerce_boolean_true_variants() {
         for input in &["true", "1", "yes", "on", "TRUE", "Yes", "ON"] {
             let val = coerce(input, DataType::Boolean, None).unwrap();
-            assert_eq!(val, Value::Boolean(true), "failed for input: {}", input);
+            assert_eq!(val, Value::Boolean(true));
         }
     }
 
@@ -1294,7 +1293,7 @@ mod tests {
     fn test_coerce_boolean_false_variants() {
         for input in &["false", "0", "no", "off", "FALSE", "No", "OFF"] {
             let val = coerce(input, DataType::Boolean, None).unwrap();
-            assert_eq!(val, Value::Boolean(false), "failed for input: {}", input);
+            assert_eq!(val, Value::Boolean(false));
         }
     }
 
@@ -1413,9 +1412,9 @@ mod tests {
     fn test_coerce_timestamp_ms_iso() {
         let val = coerce("2024-03-15T14:30:00.123Z", DataType::TimestampMs, None).unwrap();
         if let Value::TimestampMs(ms) = val {
-            assert!(ms > 0, "expected positive timestamp, got {}", ms);
+            assert!(ms > 0);
         } else {
-            panic!("expected TimestampMs");
+            panic!();
         }
     }
 
@@ -1461,7 +1460,7 @@ mod tests {
             assert_eq!(bytes[0], 0x20);
             assert_eq!(bytes[1], 0x01);
         } else {
-            panic!("expected Ipv6");
+            panic!();
         }
     }
 

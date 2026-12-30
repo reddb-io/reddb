@@ -495,19 +495,13 @@ mod tests {
 
     #[test]
     fn catalog_stats_provider_reads_persisted_analyze_index_stats() {
-        let runtime = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-            .expect("invariant: in-memory runtime initializes");
-        runtime
-            .execute_query(
-                "CREATE TABLE events (id INTEGER PRIMARY KEY, aggregate_kind TEXT, stream_id INTEGER)",
-            )
-            .expect("create table");
-        runtime
-            .execute_query("CREATE INDEX idx_events_kind ON events (aggregate_kind) USING BTREE")
-            .expect("create kind index");
-        runtime
-            .execute_query("CREATE INDEX idx_events_stream ON events (stream_id) USING HASH")
-            .expect("create stream index");
+        let runtime =
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
+        runtime.exec(
+            "CREATE TABLE events (id INTEGER PRIMARY KEY, aggregate_kind TEXT, stream_id INTEGER)",
+        );
+        runtime.exec("CREATE INDEX idx_events_kind ON events (aggregate_kind) USING BTREE");
+        runtime.exec("CREATE INDEX idx_events_stream ON events (stream_id) USING HASH");
         let rows = (0..200i64)
             .map(|id| {
                 let kind = if id % 2 == 0 { "thread" } else { "run" };
@@ -515,37 +509,27 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO events (id, aggregate_kind, stream_id) VALUES {rows}"
-            ))
-            .expect("insert rows");
+        runtime.exec(&format!(
+            "INSERT INTO events (id, aggregate_kind, stream_id) VALUES {rows}"
+        ));
 
-        runtime
-            .execute_query("ANALYZE events")
-            .expect("analyze events");
+        runtime.exec("ANALYZE events");
 
         let db = runtime.db();
         let provider = CatalogStatsProvider::from_db(db.as_ref());
-        let kind_stats = provider
-            .index_stats("events", "aggregate_kind")
-            .expect("aggregate_kind stats after ANALYZE");
+        let kind_stats = provider.index_stats("events", "aggregate_kind").expect("");
         assert_eq!(kind_stats.entries, 200);
         assert_eq!(kind_stats.distinct_keys, 2);
         assert_eq!(kind_stats.kind, IndexKind::BTree);
         assert!((kind_stats.point_selectivity() - 0.5).abs() < 1e-6);
 
-        let stream_stats = provider
-            .index_stats("events", "stream_id")
-            .expect("stream_id stats after ANALYZE");
+        let stream_stats = provider.index_stats("events", "stream_id").expect("");
         assert_eq!(stream_stats.entries, 200);
         assert_eq!(stream_stats.distinct_keys, 50);
         assert_eq!(stream_stats.kind, IndexKind::Hash);
         assert!(stream_stats.point_selectivity() < kind_stats.point_selectivity());
 
-        let pk_stats = provider
-            .index_stats("events", "id")
-            .expect("pk stats after ANALYZE");
+        let pk_stats = provider.index_stats("events", "id").expect("");
         assert_eq!(pk_stats.distinct_keys, 200);
         assert_eq!(pk_stats.kind, IndexKind::Hash);
     }

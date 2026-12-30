@@ -137,10 +137,10 @@ fn register_managed_policy(registry: &ConfigRegistry, store: &AuthStore, policy_
             "registry",
             policy_id,
         ))
-        .expect("registry allow policy");
+        .expect("");
     store
         .attach_policy(PrincipalRef::User(seeder.clone()), "p-registry-register")
-        .expect("attach registry allow policy");
+        .expect("");
     let mut ctx = EvalContext::default();
     ctx.principal_is_admin_role = true;
     ctx.principal_is_platform_scoped = true;
@@ -162,7 +162,7 @@ fn register_managed_policy(registry: &ConfigRegistry, store: &AuthStore, policy_
             },
             1_000,
         )
-        .expect("managed policy registry entry");
+        .expect("");
 }
 
 fn ordinary_eval_ctx() -> EvalContext {
@@ -204,7 +204,7 @@ fn create_policy_allowed_emits_control_event() {
             policy,
             &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
         )
-        .expect("policy create succeeds");
+        .expect("");
 
     assert!(store.get_policy("p-read").is_some());
     let events = ledger.events.lock().unwrap();
@@ -300,7 +300,7 @@ fn update_policy_allowed_emits_control_event() {
             allow_policy("p-read", "insert", "table", "orders"),
             &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
         )
-        .expect("policy update succeeds");
+        .expect("");
 
     let event = last_event(&ledger);
     assert_event(
@@ -388,7 +388,7 @@ fn delete_policy_allowed_emits_control_event() {
             "p-read",
             &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
         )
-        .expect("policy delete succeeds");
+        .expect("");
 
     assert!(store.get_policy("p-read").is_none());
     let event = last_event(&ledger);
@@ -477,7 +477,7 @@ fn attach_policy_allowed_emits_control_event() {
             "p-read",
             &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
         )
-        .expect("policy attach succeeds");
+        .expect("");
 
     assert_eq!(store.effective_policies(&target).len(), 1);
     let event = last_event(&ledger);
@@ -570,7 +570,7 @@ fn detach_policy_allowed_emits_control_event() {
             "p-read",
             &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
         )
-        .expect("policy detach succeeds");
+        .expect("");
 
     assert!(store.effective_policies(&target).is_empty());
     let event = last_event(&ledger);

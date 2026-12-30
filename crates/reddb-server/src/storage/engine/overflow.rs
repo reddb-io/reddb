@@ -87,11 +87,7 @@ mod tests {
             let bytes = chain.read(head, total).unwrap();
             assert!(bytes.is_empty());
 
-            assert_eq!(
-                pager.page_count().unwrap(),
-                pages_before + 1,
-                "empty value allocates exactly one terminating head page"
-            );
+            assert_eq!(pager.page_count().unwrap(), pages_before + 1);
 
             chain.free(head).unwrap();
         }
@@ -138,10 +134,7 @@ mod tests {
             let after_free = pager.page_count().unwrap();
             let (head2, _) = chain.store(&data).unwrap();
             let after_realloc = pager.page_count().unwrap();
-            assert_eq!(
-                after_realloc, after_free,
-                "second store should reuse freed pages"
-            );
+            assert_eq!(after_realloc, after_free);
 
             chain.free(head2).unwrap();
         }

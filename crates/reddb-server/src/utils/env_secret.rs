@@ -316,18 +316,18 @@ pub(crate) mod tests {
                     Ok(value.filter(|_| asked == *name).map(str::to_string))
                 })
             };
-            assert_eq!(check(None), Ok(()), "{name}");
+            assert_eq!(check(None), Ok(()));
             for value in on.iter().chain(*off) {
-                assert_eq!(check(Some(*value)), Ok(()), "{name}={value}");
+                assert_eq!(check(Some(*value)), Ok(()));
                 let shouted = format!(" {} ", value.to_ascii_uppercase());
-                assert_eq!(check(Some(&shouted)), Ok(()), "{name}={shouted}");
+                assert_eq!(check(Some(&shouted)), Ok(()));
             }
             for value in ["ture", "enabled", "2", "\"true\""] {
                 let error = check(Some(value)).expect_err(name);
-                assert!(error.starts_with(name), "{error}");
-                assert!(error.contains(&on.join(", ")), "{error}");
-                assert!(error.contains(&off.join(", ")), "{error}");
-                assert!(!error.contains(value) || value == "2", "{error}");
+                assert!(error.starts_with(name));
+                assert!(error.contains(&on.join(", ")));
+                assert!(error.contains(&off.join(", ")));
+                assert!(!error.contains(value) || value == "2");
             }
         }
         let limit = |value: &str| {
@@ -336,11 +336,11 @@ pub(crate) mod tests {
             })
         };
         for value in ["0", "100", " 0.5 "] {
-            assert_eq!(limit(value), Ok(()), "{value}");
+            assert_eq!(limit(value), Ok(()));
         }
         for value in ["100/s", "-1", "inf", "NaN"] {
             let error = limit(value).expect_err(value);
-            assert!(error.starts_with("RED_MAX_QPS_PER_CALLER has"), "{error}");
+            assert!(error.starts_with("RED_MAX_QPS_PER_CALLER has"));
         }
         let unreadable = |_: &str| Err("can't be read".to_string());
         check_protecting_switches_of(unreadable).expect_err("unreadable");
@@ -348,7 +348,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_secret_file_must_be_readable_at_the_start() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let write = |name: &str, text: &str| {
             let path = directory.path().join(name);
             std::fs::write(&path, text).expect(name);
@@ -381,17 +381,17 @@ pub(crate) mod tests {
             "RED_S3_SECRET_KEY_FILE",
             "REDDB_HTTP_TLS_KEY_FILE",
         ] {
-            assert_eq!(check(name, &good, false), Ok(()), "{name}");
+            assert_eq!(check(name, &good, false), Ok(()));
             for bad in [&empty, &blank, &missing, &folder] {
                 let error = check(name, bad, false).expect_err(name);
-                assert!(error.contains(name), "{error}");
-                assert!(!error.contains("secret"), "{error}");
+                assert!(error.contains(name));
+                assert!(!error.contains("secret"));
             }
-            assert_eq!(check(name, &missing, true), Ok(()), "{name}");
+            assert_eq!(check(name, &missing, true), Ok(()));
         }
         for name in ["REDDB_PASSWORD_FILE", "REDDB_BOOTSTRAP_TOKEN_FILE"] {
-            assert_eq!(check(name, &missing, false), Ok(()), "{name}");
-            assert_eq!(check(name, &good, true), Ok(()), "{name}");
+            assert_eq!(check(name, &missing, false), Ok(()));
+            assert_eq!(check(name, &good, true), Ok(()));
             check(name, &missing, true).expect_err(name);
             check(name, &empty, true).expect_err(name);
         }
@@ -401,8 +401,8 @@ pub(crate) mod tests {
         assert_eq!(check("REDDB_CONFIG_FILE", &missing, false), Ok(()));
         for name in ["RED_ADMIN_TOKEN", "RED_ADMIN_TOKEN_FILE", "REDDB_ANY"] {
             let error = check(name, &not_text(), false).expect_err(name);
-            assert!(error.starts_with(&format!("{name} is set, but")), "{error}");
-            assert!(!error.contains("hidden"), "{error}");
+            assert!(error.starts_with(&format!("{name} is set, but")));
+            assert!(!error.contains("hidden"));
         }
         check("REDDB_PASSWORD", &not_text(), true).expect_err("first start");
         assert_eq!(check("REDDB_PASSWORD", &not_text(), false), Ok(()));

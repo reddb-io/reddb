@@ -403,7 +403,7 @@ mod query_envelope_tests {
                 text("[1,-9007199254740993,[18446744073709551615]]"),
             ),
         ] {
-            assert_eq!(json_to_value_out(&json), expected, "{json}");
+            assert_eq!(json_to_value_out(&json), expected);
         }
         let nan = json_to_value_out(&json!({"$float": "NaN"}));
         assert!(matches!(nan, ValueOut::Float(number) if number.is_nan()));

@@ -547,14 +547,11 @@ mod tests {
                 expected += lut.bytes[g * 32 + 16 + lo] as u32;
             }
             let expected_f = lut.scale.mul_add(expected as f32, lut.bias);
-            assert_eq!(
-                out[lane], expected_f,
-                "lane {lane} matches per-vector LUT scoring",
-            );
+            assert_eq!(out[lane], expected_f);
         }
 
         for lane in 2..BLOCK_LANES {
-            assert_eq!(out[lane], 0.0, "unused lane {lane} stays 0");
+            assert_eq!(out[lane], 0.0);
         }
     }
 
@@ -635,11 +632,7 @@ mod tests {
                         &mut avx2_out,
                     );
                     for lane in 0..BLOCK_LANES {
-                        assert_eq!(
-                            avx2_out[lane].to_bits(),
-                            scalar_out[lane].to_bits(),
-                            "AVX2 diverges from scalar at N={n}, block {b}, lane {lane}",
-                        );
+                        assert_eq!(avx2_out[lane].to_bits(), scalar_out[lane].to_bits());
                     }
                 }
             }
@@ -699,11 +692,7 @@ mod tests {
                         &mut avx512_out,
                     );
                     for lane in 0..BLOCK_LANES {
-                        assert_eq!(
-                            avx512_out[lane].to_bits(),
-                            scalar_out[lane].to_bits(),
-                            "AVX-512BW diverges from scalar at N={n}, block {b}, lane {lane}",
-                        );
+                        assert_eq!(avx512_out[lane].to_bits(), scalar_out[lane].to_bits());
                     }
                 }
             }
@@ -757,11 +746,7 @@ mod tests {
                         &mut neon_out,
                     );
                     for lane in 0..BLOCK_LANES {
-                        assert_eq!(
-                            neon_out[lane].to_bits(),
-                            scalar_out[lane].to_bits(),
-                            "NEON diverges from scalar at N={n}, block {b}, lane {lane}",
-                        );
+                        assert_eq!(neon_out[lane].to_bits(), scalar_out[lane].to_bits());
                     }
                 }
             }

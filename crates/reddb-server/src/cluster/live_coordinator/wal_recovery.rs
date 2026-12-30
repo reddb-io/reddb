@@ -3340,7 +3340,7 @@ mod tests {
                 let key = value_to_shard_key_bytes(&Value::Integer(id as i64));
                 hash_shard_key_to_slot(&key).value() < 8192
             })
-            .expect("key in lower range");
+            .expect("");
         let mut row = mirror_row(lower_id, 1);
         row.lsn = 1;
 
@@ -3643,14 +3643,14 @@ mod tests {
         let updated_entity = owner_store
             .try_get_table_row_by_logical_id("items", EntityId::new(row1_id))
             .unwrap()
-            .expect("live updated row");
+            .expect("");
         assert_eq!(updated_entity.logical_id().raw(), row1_id);
         assert_ne!(updated_entity.id.raw(), row1_id);
         let after_rows = owner_coord.snapshot_rows(&owner_store, &wire, 1).unwrap();
         let row3 = after_rows
             .iter()
             .find(|r| r.entity_id != updated_entity.id.raw())
-            .expect("inserted row 3")
+            .expect("")
             .clone();
 
         let version = owner_store.format_version();
@@ -3761,12 +3761,7 @@ mod tests {
         assert_eq!(peer_same.local_range_applied_lsn("items", 0), 5);
 
         let rows = mirror_rt_same.exec(r#"SELECT id, val FROM "items" ORDER BY id"#);
-        assert_eq!(
-            rows.result.records.len(),
-            2,
-            "unexpected rows: {:?}",
-            rows.result.records
-        );
+        assert_eq!(rows.result.records.len(), 2);
         assert_eq!(rows.result.records[0].get("id"), Some(&Value::Integer(1)));
         assert_eq!(
             rows.result.records[0].get("val"),
@@ -3796,7 +3791,7 @@ mod tests {
         let doc2 = doc_after
             .iter()
             .find(|r| r.entity_id != doc_initial[0].entity_id)
-            .expect("second document")
+            .expect("")
             .clone();
         let doc_suffix = vec![
             ChangeRecord { lsn: 2, ..doc2 },
@@ -3975,21 +3970,17 @@ mod tests {
             }
             wal.retain(&records, Arc::new(vec![0u8; 256]), false);
         }
-        let full = wal
-            .delta_after("logs", 3, epoch, term, 0, 6_000)
-            .expect("6,000-record burst must remain retained during snapshot + checkpoint");
+        let full = wal.delta_after("logs", 3, epoch, term, 0, 6_000).expect("");
         let full_count: u64 = full.iter().map(|(count, _)| u64::from(*count)).sum();
         assert_eq!(full_count, 6_000);
         assert_eq!(full.len(), 60);
-        let round1 = wal
-            .delta_after("logs", 3, epoch, term, 0, 4_000)
-            .expect("round 1 pre-cutover delta");
+        let round1 = wal.delta_after("logs", 3, epoch, term, 0, 4_000).expect("");
         let round2 = wal
             .delta_after("logs", 3, epoch, term, 4_000, 5_900)
-            .expect("round 2 pre-cutover delta");
+            .expect("");
         let cutover = wal
             .delta_after("logs", 3, epoch, term, 5_900, 6_000)
-            .expect("final cutover delta");
+            .expect("");
         let total_replayed: u64 = round1
             .iter()
             .chain(round2.iter())
@@ -4003,7 +3994,7 @@ mod tests {
     fn sibling_tail_fetch_b42_to_c41_converges_before_promotion_without_loss() {
         use crate::replication::logical::range_position_hash;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let epoch = 3u64;
         let term = 7u64;
         let records: Vec<ChangeRecord> = (1u64..=42u64)
@@ -4020,14 +4011,12 @@ mod tests {
                 .join(format!("sibling-c-converge-{coalesced_tail}.rdb"));
             let candidate_rt =
                 RedDBRuntime::with_options(crate::RedDBOptions::persistent(&candidate_path))
-                    .expect("candidate runtime");
-            candidate_rt
-                .execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-                .expect("create kv");
+                    .expect("");
+            candidate_rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
             let candidate_applier = LogicalChangeApplier::new(0);
             candidate_applier
                 .apply_range_batch(&candidate_rt.db(), &records[..41], &authority)
-                .expect("apply prefix 1..=41 to C");
+                .expect("");
             assert_eq!(candidate_applier.last_applied_lsn(), 41);
             assert!(candidate_rt
                 .db()
@@ -4070,8 +4059,7 @@ mod tests {
                 },
             ];
 
-            let plan = plan_sibling_tail_fetch("kv", 0, "node-c", &reachable)
-                .expect("plan B=42 -> C=41 tail fetch");
+            let plan = plan_sibling_tail_fetch("kv", 0, "node-c", &reachable).expect("");
             assert_eq!(
                 plan,
                 SiblingTailFetchPlan::FetchRequired {
@@ -4094,7 +4082,7 @@ mod tests {
                 &candidate_rt.db(),
                 &candidate_applier,
             )
-            .expect("apply LSN 42 from B to C before promotion");
+            .expect("");
             assert_eq!(
                 outcome,
                 SiblingTailFetchOutcome {
@@ -4118,16 +4106,14 @@ mod tests {
                 .db()
                 .store()
                 .range_cursor("kv", 0)
-                .expect("read cursor")
-                .expect("cursor persisted");
+                .expect("")
+                .expect("");
             assert_eq!(cursor.epoch, epoch);
             assert_eq!(cursor.term, term);
             assert_eq!(cursor.lsn, 42);
             assert_eq!(cursor.tail, Some(hash_42));
 
-            let query = candidate_rt
-                .execute_query(r#"SELECT id FROM "kv" WHERE id = 42"#)
-                .expect("query row 42");
+            let query = candidate_rt.exec(r#"SELECT id FROM "kv" WHERE id = 42"#);
             assert_eq!(query.result.records.len(), 1);
             assert_eq!(query.result.records[0].get("id"), Some(&Value::Integer(42)));
         }
@@ -4137,9 +4123,8 @@ mod tests {
     fn sibling_tail_fetch_already_equal_is_zero_op_fast_path() {
         use crate::replication::logical::range_position_hash;
 
-        let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
-        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-            .expect("create kv");
+        let rt = RedDBRuntime::in_memory().expect("");
+        rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         let rec42 = mirror_row(42, 2).with_term(5);
         let hash_42 = range_position_hash(&rec42);
 
@@ -4162,8 +4147,7 @@ mod tests {
             },
         ];
 
-        let plan = plan_sibling_tail_fetch("kv", 0, "node-c", &reachable)
-            .expect("equal replicas produce UpToDate plan");
+        let plan = plan_sibling_tail_fetch("kv", 0, "node-c", &reachable).expect("");
         assert_eq!(
             plan,
             SiblingTailFetchPlan::UpToDate {
@@ -4178,8 +4162,8 @@ mod tests {
 
         let empty_donor_wal = RecoveryWal::default();
         let applier = LogicalChangeApplier::new(42);
-        let outcome = fetch_and_apply_sibling_tail(&plan, &empty_donor_wal, &rt.db(), &applier)
-            .expect("zero-op fast path succeeds without WAL read");
+        let outcome =
+            fetch_and_apply_sibling_tail(&plan, &empty_donor_wal, &rt.db(), &applier).expect("");
         assert_eq!(
             outcome,
             SiblingTailFetchOutcome {
@@ -4196,9 +4180,8 @@ mod tests {
 
     #[test]
     fn sibling_tail_fetch_donor_gap_or_truncated_wal_fails_closed_without_corrupting_candidate() {
-        let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
-        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-            .expect("create kv");
+        let rt = RedDBRuntime::in_memory().expect("");
+        rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         let epoch = 1u64;
         let term = 1u64;
         let records: Vec<ChangeRecord> = (1u64..=42u64)
@@ -4212,7 +4195,7 @@ mod tests {
         let applier = LogicalChangeApplier::new(0);
         applier
             .apply_range_batch(&rt.db(), &records[..40], &authority)
-            .expect("apply 1..=40");
+            .expect("");
         let gapped_replicas = vec![
             SiblingReplicaState {
                 node_id: "node-b".to_owned(),
@@ -4256,8 +4239,7 @@ mod tests {
                 tail_hash_blake3: None,
             },
         ];
-        let plan =
-            plan_sibling_tail_fetch("kv", 0, "node-c", &healthy_replicas).expect("plan 40 -> 42");
+        let plan = plan_sibling_tail_fetch("kv", 0, "node-c", &healthy_replicas).expect("");
         let mut truncated_wal = RecoveryWal::default();
         let only_42 = std::slice::from_ref(&records[41]);
         truncated_wal.retain(
@@ -4278,14 +4260,7 @@ mod tests {
             }
         );
         assert_eq!(applier.last_applied_lsn(), 40);
-        assert_eq!(
-            rt.db()
-                .store()
-                .get_collection("kv")
-                .expect("kv collection")
-                .count(),
-            40
-        );
+        assert_eq!(rt.db().store().get_collection("kv").expect("").count(), 40);
         assert!(rt.db().store().get("kv", EntityId::new(42)).is_none());
     }
 
@@ -4293,9 +4268,8 @@ mod tests {
     fn sibling_tail_fetch_term_regression_and_checksum_corruption_fail_closed() {
         use crate::replication::logical::range_position_hash;
 
-        let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
-        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-            .expect("create kv");
+        let rt = RedDBRuntime::in_memory().expect("");
+        rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         let epoch = 2u64;
         let rec41 = mirror_row(41, epoch).with_term(3);
         let rec42_term3 = mirror_row(42, epoch).with_term(3);
@@ -4309,7 +4283,7 @@ mod tests {
         let applier = LogicalChangeApplier::new(40);
         applier
             .apply_range_batch(&rt.db(), std::slice::from_ref(&rec41), &authority)
-            .expect("apply LSN 41");
+            .expect("");
         assert_eq!(applier.last_applied_lsn(), 41);
         let diverged_replicas = vec![
             SiblingReplicaState {
@@ -4356,7 +4330,7 @@ mod tests {
                 },
             ],
         )
-        .expect("plan 41 (term 3) -> 42 (term 4)");
+        .expect("");
         let mut stale_term_wal = RecoveryWal::default();
         stale_term_wal.retain(
             std::slice::from_ref(&rec42_term3),
@@ -4380,8 +4354,8 @@ mod tests {
         );
         let valid_delta = good_wal
             .frame_sibling_tail_delta(&plan_term4)
-            .expect("frame valid delta")
-            .expect("delta present");
+            .expect("")
+            .expect("");
 
         let mut corrupt_payload = valid_delta.clone();
         corrupt_payload.framed_wal[0] ^= 0xff;

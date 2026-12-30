@@ -168,11 +168,11 @@ mod tests {
     use crate::storage::fdw::FdwOptions;
 
     fn served(contents: &str) -> (tempfile::TempDir, Option<std::sync::Arc<dyn WrapperState>>) {
-        let dir = tempfile::tempdir().expect("directory");
-        std::fs::write(dir.path().join("data.csv"), contents).expect("write csv");
+        let dir = tempfile::tempdir().expect("");
+        std::fs::write(dir.path().join("data.csv"), contents).expect("");
         let state = CsvForeignWrapper
             .build_server_state(&base_path(dir.path()))
-            .expect("server");
+            .expect("");
         (dir, state)
     }
 
@@ -213,17 +213,17 @@ mod tests {
 
     #[test]
     fn b204_a_table_reads_only_files_below_the_base_path() {
-        let root = tempfile::tempdir().expect("directory");
+        let root = tempfile::tempdir().expect("");
         let base = root.path().join("allowed");
-        std::fs::create_dir_all(base.join("sub")).expect("base");
-        std::fs::create_dir(root.path().join("allowed-not")).expect("sibling");
+        std::fs::create_dir_all(base.join("sub")).expect("");
+        std::fs::create_dir(root.path().join("allowed-not")).expect("");
         for (file, value) in [
             ("allowed/inside.csv", "INSIDE"),
             ("allowed/sub/deep.csv", "INSIDE"),
             ("outside.csv", "OUTSIDE"),
             ("allowed-not/outside.csv", "OUTSIDE"),
         ] {
-            std::fs::write(root.path().join(file), format!("note\n{value}\n")).expect("csv");
+            std::fs::write(root.path().join(file), format!("note\n{value}\n")).expect("");
         }
         let wrapper = CsvForeignWrapper;
         let state = wrapper.build_server_state(&base_path(&base)).unwrap();
@@ -234,7 +234,7 @@ mod tests {
                 .validate_table(state.as_ref(), &options(path))
                 .expect(path);
             let rows = wrapper.scan(state.as_ref(), &options(path)).expect(path);
-            assert_eq!(rows[0].get("note"), Some(&Value::text("INSIDE")), "{path}");
+            assert_eq!(rows[0].get("note"), Some(&Value::text("INSIDE")));
             assert!(wrapper
                 .estimated_row_count(state.as_ref(), &options(path))
                 .is_some());
@@ -255,19 +255,19 @@ mod tests {
                 wrapper.scan(state.as_ref(), &options).err(),
             ] {
                 let error = error.expect(&path).to_string();
-                assert!(error.contains("outside the server's base_path"), "{error}");
+                assert!(error.contains("outside the server's base_path"));
             }
             assert_eq!(wrapper.estimated_row_count(state.as_ref(), &options), None);
         }
         assert!(wrapper.scan(state.as_ref(), &options("sub")).is_err());
         wrapper
             .validate_table(state.as_ref(), &options("later.csv"))
-            .expect("declared before the file arrives");
+            .expect("");
         let error = wrapper
             .scan(state.as_ref(), &options("later.csv"))
             .unwrap_err()
             .to_string();
-        assert!(!error.contains("allowed"), "{error}");
+        assert!(!error.contains("allowed"));
     }
 
     #[cfg(unix)]
@@ -275,17 +275,17 @@ mod tests {
     fn b204_a_link_never_leads_out_of_the_base_path() {
         use std::os::unix::fs::symlink;
 
-        let root = tempfile::tempdir().expect("directory");
+        let root = tempfile::tempdir().expect("");
         let base = root.path().join("allowed");
-        std::fs::create_dir(&base).expect("base");
-        std::fs::write(base.join("inside.csv"), "note\nINSIDE\n").expect("csv");
-        std::fs::write(root.path().join("outside.csv"), "note\nOUTSIDE\n").expect("csv");
+        std::fs::create_dir(&base).expect("");
+        std::fs::write(base.join("inside.csv"), "note\nINSIDE\n").expect("");
+        std::fs::write(root.path().join("outside.csv"), "note\nOUTSIDE\n").expect("");
         let wrapper = CsvForeignWrapper;
         let state = wrapper.build_server_state(&base_path(&base)).unwrap();
         let options = |path: &str| FdwOptions::new().with("path", path);
 
-        symlink(root.path().join("outside.csv"), base.join("file.csv")).expect("link");
-        symlink(root.path(), base.join("dir")).expect("link");
+        symlink(root.path().join("outside.csv"), base.join("file.csv")).expect("");
+        symlink(root.path(), base.join("dir")).expect("");
         for path in ["file.csv", "dir/outside.csv"] {
             assert!(wrapper
                 .validate_table(state.as_ref(), &options(path))
@@ -294,15 +294,15 @@ mod tests {
         }
         wrapper
             .validate_table(state.as_ref(), &options("inside.csv"))
-            .expect("inside");
-        std::fs::remove_file(base.join("inside.csv")).expect("remove");
-        symlink(root.path().join("outside.csv"), base.join("inside.csv")).expect("link");
+            .expect("");
+        std::fs::remove_file(base.join("inside.csv")).expect("");
+        symlink(root.path().join("outside.csv"), base.join("inside.csv")).expect("");
         assert!(wrapper
             .scan(state.as_ref(), &options("inside.csv"))
             .is_err());
-        std::fs::write(base.join("real.csv"), "note\nINSIDE\n").expect("csv");
-        symlink("real.csv", base.join("alias.csv")).expect("link");
-        symlink(&base, root.path().join("linked")).expect("link");
+        std::fs::write(base.join("real.csv"), "note\nINSIDE\n").expect("");
+        symlink("real.csv", base.join("alias.csv")).expect("");
+        symlink(&base, root.path().join("linked")).expect("");
         let linked = wrapper
             .build_server_state(&base_path(&root.path().join("linked")))
             .unwrap();
@@ -310,7 +310,7 @@ mod tests {
             assert_eq!(
                 wrapper
                     .scan(state.as_ref(), &options("alias.csv"))
-                    .expect("inside")
+                    .expect("")
                     .len(),
                 1
             );

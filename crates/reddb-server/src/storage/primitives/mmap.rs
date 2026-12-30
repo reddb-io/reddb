@@ -1,6 +1,5 @@
 use std::fs::File;
-use std::io;
-use std::ptr;
+use std::{io, ptr};
 
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;

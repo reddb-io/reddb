@@ -7,7 +7,7 @@ use reddb::application::{
 use reddb::RedDBRuntime;
 
 fn rt() -> Arc<RedDBRuntime> {
-    Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"))
+    Arc::new(RedDBRuntime::in_memory().expect(""))
 }
 
 fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
@@ -43,8 +43,8 @@ fn cherry_pick_creates_new_commit_on_head() {
 
     let outcome = vcs(&rt)
         .cherry_pick(1, &feature_commit, author())
-        .expect("cherry-pick");
-    let pick = outcome.merge_commit.expect("picked commit present");
+        .expect("");
+    let pick = outcome.merge_commit.expect("");
     assert_eq!(pick.parents, vec![c1.clone()]);
     assert!(pick.message.starts_with("cherry-pick: "));
     assert!(outcome.merge_state_id.is_none());
@@ -110,7 +110,7 @@ fn revert_creates_new_commit_with_prefixed_message() {
     let target = commit(&rt, 1, "feature: thing");
     commit(&rt, 1, "unrelated");
 
-    let r = vcs(&rt).revert(1, &target, author()).expect("revert");
+    let r = vcs(&rt).revert(1, &target, author()).expect("");
     assert!(r.message.starts_with("Revert \""));
     assert_eq!(r.parents.len(), 1);
 }
@@ -160,7 +160,7 @@ fn non_ff_merge_records_conflicts_count() {
             opts: MergeOpts::default(),
             author: author(),
         })
-        .expect("non-ff merge");
+        .expect("");
     assert!(!outcome.fast_forward);
     assert_eq!(outcome.conflicts.len(), 0);
     assert!(outcome.merge_state_id.is_none());
@@ -172,18 +172,14 @@ fn log_includes_merge_and_cherry_pick_commits() {
     commit(&rt, 1, "c1");
     commit(&rt, 1, "c2");
     let c3 = commit(&rt, 1, "c3");
-    vcs(&rt).cherry_pick(1, &c3, author()).expect("cherry-pick");
+    vcs(&rt).cherry_pick(1, &c3, author()).expect("");
 
     let log = vcs(&rt)
         .log(reddb::application::LogInput {
             connection_id: 1,
             range: reddb::application::LogRange::default(),
         })
-        .expect("log");
+        .expect("");
     let messages: Vec<String> = log.iter().map(|c| c.message.clone()).collect();
-    assert!(
-        messages.iter().any(|m| m.starts_with("cherry-pick: ")),
-        "log shows cherry-pick commit; got {:?}",
-        messages
-    );
+    assert!(messages.iter().any(|m| m.starts_with("cherry-pick: ")));
 }

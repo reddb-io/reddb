@@ -92,10 +92,7 @@ mod tests {
                 ..
             }
         ));
-        assert!(
-            stored.len() <= 1 + OVERFLOW_THRESHOLD,
-            "compressed cell must fit inline budget"
-        );
+        assert!(stored.len() <= 1 + OVERFLOW_THRESHOLD);
         let decoded = decode(&pager, &stored).unwrap();
         assert_eq!(decoded, value);
         cleanup(&path);
@@ -136,7 +133,7 @@ mod tests {
         let err = encode(&pager, &value).unwrap_err();
         assert!(matches!(err, ValueLayoutError::ValueTooLarge(_)));
         let after = pager.page_count().unwrap();
-        assert_eq!(before, after, "rejected value must not allocate pages");
+        assert_eq!(before, after);
         cleanup(&path);
     }
 

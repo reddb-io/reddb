@@ -18,18 +18,18 @@ fn scalar_readiness(runtime: &RedDBRuntime) -> RuntimeReadiness {
 
 #[test]
 fn catalog_health_and_readiness_preserve_scalar_decisions_across_profiles() {
-    let directory = tempfile::tempdir().expect("temporary stores");
+    let directory = tempfile::tempdir().expect("");
     let options = [
         RedDBOptions::in_memory(),
         RedDBOptions::persistent(directory.path().join("embedded.rdb"))
             .with_storage_profile(StorageDeployPreset::Embedded.selection())
-            .expect("embedded profile"),
+            .expect(""),
         RedDBOptions::persistent(directory.path().join("serverless.rdb"))
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
-            .expect("serverless profile"),
+            .expect(""),
     ];
     for options in options {
-        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         runtime.exec("CREATE TABLE readiness_probe (value INT)");
         let expected = scalar_readiness(&runtime);
         let native = NativeUseCases::new(&runtime);
@@ -52,11 +52,8 @@ fn catalog_health_and_readiness_preserve_scalar_decisions_across_profiles() {
 
 #[test]
 fn supplied_unhealthy_report_is_not_replaced_by_another_health_check() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
-    assert!(
-        runtime.readiness_for_write(),
-        "healthy baseline permits writes"
-    );
+    let runtime = RedDBRuntime::in_memory().expect("");
+    assert!(runtime.readiness_for_write());
     let native = NativeUseCases::new(&runtime);
     let readiness = native.readiness_from_health(&HealthReport::unhealthy("injected fault"));
     assert_eq!(
@@ -68,8 +65,7 @@ fn supplied_unhealthy_report_is_not_replaced_by_another_health_check() {
             write_serverless: false,
             repair: false,
             repair_serverless: false,
-        },
-        "readiness must use the supplied health state rather than recomputing it"
+        }
     );
 }
 
@@ -98,14 +94,14 @@ fn internal_metadata_keeps_large_registries_queryable() {
 
 #[cfg(not(windows))]
 fn copy_folder(from: &std::path::Path, to: &std::path::Path) {
-    std::fs::create_dir_all(to).expect("create folder");
-    for entry in std::fs::read_dir(from).expect("read folder") {
-        let entry = entry.expect("entry");
+    std::fs::create_dir_all(to).expect("");
+    for entry in std::fs::read_dir(from).expect("") {
+        let entry = entry.expect("");
         let target = to.join(entry.file_name());
-        if entry.file_type().expect("file type").is_dir() {
+        if entry.file_type().expect("").is_dir() {
             copy_folder(&entry.path(), &target);
         } else {
-            std::fs::copy(entry.path(), target).expect("copy file");
+            std::fs::copy(entry.path(), target).expect("");
         }
     }
 }
@@ -118,26 +114,22 @@ fn an_export_leaves_the_server_healthy() {
         StorageDeployPreset::Serverless,
         StorageDeployPreset::PrimaryReplicaDev,
     ] {
-        let root = tempfile::tempdir().expect("temporary folder");
+        let root = tempfile::tempdir().expect("");
         let folder = root.path().join("data");
-        std::fs::create_dir_all(&folder).expect("data folder");
+        std::fs::create_dir_all(&folder).expect("");
         let options = |path: std::path::PathBuf| {
             RedDBOptions::persistent(path)
                 .with_storage_profile(preset.selection())
-                .expect("storage profile")
+                .expect("")
                 .with_export_retention(2)
         };
         let check = |runtime: &RedDBRuntime, rows: usize, when: &str| {
             let health = NativeUseCases::new(runtime).health();
-            assert!(
-                health.is_healthy() && health.issues.is_empty(),
-                "{preset:?}, {when}: {:?}",
-                health.issues
-            );
+            assert!(health.is_healthy() && health.issues.is_empty());
             let found = runtime.exec("SELECT id FROM items");
-            assert_eq!(found.result.records.len(), rows, "{preset:?}, {when}");
+            assert_eq!(found.result.records.len(), rows);
         };
-        let runtime = RedDBRuntime::with_options(options(folder.join("data.rdb"))).expect("start");
+        let runtime = RedDBRuntime::with_options(options(folder.join("data.rdb"))).expect("");
         for sql in [
             "CREATE TABLE items (id INT, name TEXT)",
             "CREATE INDEX items_name ON items (name)",
@@ -147,9 +139,7 @@ fn an_export_leaves_the_server_healthy() {
             runtime.execute_query(sql).expect(sql);
         }
         for number in 1..=3 {
-            let export = runtime
-                .create_export(format!("copy{number}"))
-                .expect("export");
+            let export = runtime.create_export(format!("copy{number}")).expect("");
             assert!(std::path::Path::new(&export.data_path).exists());
             check(&runtime, 2, &format!("after export {number}"));
         }
@@ -158,8 +148,7 @@ fn an_export_leaves_the_server_healthy() {
 
         let killed = root.path().join("killed");
         copy_folder(&folder, &killed);
-        let restarted =
-            RedDBRuntime::with_options(options(killed.join("data.rdb"))).expect("start again");
+        let restarted = RedDBRuntime::with_options(options(killed.join("data.rdb"))).expect("");
         check(&restarted, 3, "after a kill");
     }
 }

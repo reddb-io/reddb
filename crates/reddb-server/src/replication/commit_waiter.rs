@@ -83,7 +83,7 @@ impl CommitWaiter {
     #[cfg(test)]
     pub(crate) fn next_park(&self) -> std::sync::mpsc::Receiver<()> {
         let (tx, rx) = std::sync::mpsc::channel();
-        self.state.lock().expect("commit waiter mutex").parked = Some(tx);
+        self.state.lock().expect("").parked = Some(tx);
         rx
     }
     #[inline]
@@ -401,9 +401,7 @@ mod tests {
         assert!(waiter.wait_for_commit_watermark(5, 1, None));
         let (done, outcome) = std::sync::mpsc::channel();
         std::thread::spawn(move || done.send(waiter.wait_for_commit_watermark(6, 1, None)));
-        let reached = outcome
-            .recv_timeout(Duration::from_secs(10))
-            .expect("a cancelled wait must end");
+        let reached = outcome.recv_timeout(Duration::from_secs(10)).expect("");
         assert!(!reached);
     }
 
@@ -417,7 +415,7 @@ mod tests {
                 assert_eq!(observed, 0);
                 assert_eq!(required, 1);
             }
-            other => panic!("expected TimedOut, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -428,7 +426,7 @@ mod tests {
         let handle = thread::spawn(move || waiter.await_acks(1000, 1, Duration::from_secs(2)));
         thread::sleep(Duration::from_millis(50));
         w.record_replica_ack("late", 1000);
-        let outcome = handle.join().expect("waiter thread");
+        let outcome = handle.join().expect("");
         assert_eq!(outcome, AwaitOutcome::Reached(1));
     }
 
@@ -484,10 +482,10 @@ mod tests {
         w.await_acks(100, 1, Duration::from_millis(5));
 
         let (reached, timed_out, not_required, last_micros) = w.metrics_snapshot();
-        assert_eq!(reached, 1, "one Reached call");
-        assert_eq!(timed_out, 1, "one TimedOut call");
-        assert_eq!(not_required, 1, "one NotRequired call");
-        assert!(last_micros > 0, "last_wait_micros must be set");
+        assert_eq!(reached, 1);
+        assert_eq!(timed_out, 1);
+        assert_eq!(not_required, 1);
+        assert!(last_micros > 0);
     }
 
     #[test]
@@ -507,19 +505,13 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(w.active_waiters(), 4);
-        assert!(
-            w.sync_coalesce_target(1) >= 4,
-            "concurrent ack_n waiters must lift primary wave coalesce target"
-        );
+        assert!(w.sync_coalesce_target(1) >= 4);
         w.record_replica_ack("r1", 10);
         for h in handles {
-            assert_eq!(h.join().expect("waiter"), AwaitOutcome::Reached(1));
+            assert_eq!(h.join().expect(""), AwaitOutcome::Reached(1));
         }
         assert_eq!(w.active_waiters(), 0);
-        assert!(
-            w.sync_coalesce_target(1) >= 4,
-            "burst hold window must bridge ACK wakeup -> next wave arrival"
-        );
+        assert!(w.sync_coalesce_target(1) >= 4);
         w.note_primary_wave_outcome(1);
         w.note_primary_wave_outcome(1);
         assert_eq!(w.sync_coalesce_target(1), 1);

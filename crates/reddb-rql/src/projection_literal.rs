@@ -197,7 +197,7 @@ mod tests {
             (Value::Integer(2), "LIT:2"),
         ] {
             let projection = projection_from_literal(&value).unwrap();
-            assert_eq!(projection, Projection::Column(column.into()), "{value:?}");
+            assert_eq!(projection, Projection::Column(column.into()));
             assert_eq!(decode_projection_literal(column).as_ref(), Some(&value));
             let (expr, _) = projection_to_expr(&projection).unwrap();
             assert_eq!(expr, Expr::lit(value));

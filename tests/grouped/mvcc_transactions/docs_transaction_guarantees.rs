@@ -5,17 +5,11 @@ const RPC_STDIO: &str = include_str!("../../../crates/reddb-server/src/rpc_stdio
 const LIMITATIONS_DOC: &str = include_str!("../../../docs/legacy/reference/limitations.md");
 
 fn assert_contains(haystack: &str, needle: &str) {
-    assert!(
-        haystack.contains(needle),
-        "expected documentation to contain: {needle}"
-    );
+    assert!(haystack.contains(needle));
 }
 
 fn assert_not_contains(haystack: &str, needle: &str) {
-    assert!(
-        !haystack.contains(needle),
-        "documentation must not overclaim with: {needle}"
-    );
+    assert!(!haystack.contains(needle));
 }
 
 #[test]

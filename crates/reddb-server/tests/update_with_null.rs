@@ -35,7 +35,7 @@ const TEXT: &[&str] = &[
 ];
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
+    RedDBRuntime::in_memory().expect("")
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) -> Vec<(Value, Value)> {
@@ -91,19 +91,19 @@ fn an_update_stores_what_a_select_shows() {
             fill(&runtime, kind);
             let shown = run(&runtime, &format!("SELECT id, {expr} AS v FROM t"));
             let case = format!("{kind}, {expr}");
-            assert_eq!(shown.len(), 3, "{case}");
+            assert_eq!(shown.len(), 3);
             let null = expr.contains("NULL");
-            assert_eq!(shown[0].1.is_null(), null, "{case}: {shown:?}");
+            assert_eq!(shown[0].1.is_null(), null);
             let returned = run(
                 &runtime,
                 &format!("UPDATE t SET v = {expr} RETURNING id, v"),
             );
             let stored = run(&runtime, "SELECT id, v FROM t");
-            assert_eq!(text(&stored), text(&shown), "{case}");
-            assert_eq!(text(&returned), text(&shown), "{case}");
+            assert_eq!(text(&stored), text(&shown));
+            assert_eq!(text(&returned), text(&shown));
             for (id, value) in &stored[1..] {
                 let null = !expr.contains("COALESCE") && !expr.contains("CONCAT(");
-                assert_eq!(value.is_null(), null, "{case}, row {id}: {value:?}");
+                assert_eq!(value.is_null(), null);
             }
         }
     }
@@ -133,7 +133,7 @@ fn a_cast_of_null_is_null_and_not_the_text() {
             format!("2 {missing}"),
             format!("3 {missing}"),
         ];
-        assert_eq!(text(&run(&runtime, &sql)), expected, "{sql}");
+        assert_eq!(text(&run(&runtime, &sql)), expected);
     }
 }
 
@@ -183,21 +183,18 @@ fn other_errors_and_not_null_still_refuse_the_update() {
     ] {
         let sql = format!("UPDATE t SET {set}");
         let error = match runtime.execute_query(&sql) {
-            Ok(_) => panic!(
-                "{sql} was accepted: {:?}",
-                run(&runtime, "SELECT id, a AS v FROM t")
-            ),
+            Ok(_) => panic!("{sql} {:?}", run(&runtime, "SELECT id, a AS v FROM t")),
             Err(error) => error.to_string(),
         };
-        assert!(error.contains(expected), "{sql}: {error}");
+        assert!(error.contains(expected));
         let rows = text(&run(&runtime, "SELECT id, a AS v FROM t"));
-        assert_eq!(rows, ["1 7", "2 NULL"], "{sql}");
+        assert_eq!(rows, ["1 7", "2 NULL"]);
     }
 }
 
 #[test]
 fn a_short_assignment_says_what_to_write_for_null() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE t (id INTEGER, a INTEGER)",
         "INSERT INTO t (id, a) VALUES (1, 7), (2, NULL)",
@@ -205,7 +202,7 @@ fn a_short_assignment_says_what_to_write_for_null() {
         run(&runtime, sql);
     }
     let error = runtime.exec_err("UPDATE t SET a -= 1").to_string();
-    assert!(error.contains("a = COALESCE(a, 0) - ..."), "{error}");
+    assert!(error.contains("a = COALESCE(a, 0) - ..."));
     run(&runtime, "UPDATE t SET a = COALESCE(a, 0) - 1");
     let rows = text(&run(&runtime, "SELECT id, a AS v FROM t"));
     assert_eq!(rows, ["1 6", "2 -1"]);

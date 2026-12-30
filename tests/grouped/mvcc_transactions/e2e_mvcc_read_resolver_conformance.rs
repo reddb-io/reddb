@@ -23,30 +23,30 @@ fn ids(rt: &RedDBRuntime, sql: &str) -> Vec<i64> {
 
 fn single_i64(rt: &RedDBRuntime, sql: &str, column: &str) -> i64 {
     let result = rt.exec(sql);
-    assert_eq!(result.result.records.len(), 1, "{sql}");
+    assert_eq!(result.result.records.len(), 1);
     match result.result.records[0].get(column) {
         Some(Value::Integer(value)) => *value,
         Some(Value::UnsignedInteger(value)) => *value as i64,
-        other => panic!("expected integer {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
 fn single_u64(rt: &RedDBRuntime, sql: &str, column: &str) -> u64 {
     let result = rt.exec(sql);
-    assert_eq!(result.result.records.len(), 1, "{sql}");
+    assert_eq!(result.result.records.len(), 1);
     match result.result.records[0].get(column) {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) => *value as u64,
-        other => panic!("expected integer {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
 fn single_text(rt: &RedDBRuntime, sql: &str, column: &str) -> String {
     let result = rt.exec(sql);
-    assert_eq!(result.result.records.len(), 1, "{sql}");
+    assert_eq!(result.result.records.len(), 1);
     match result.result.records[0].get(column) {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -66,7 +66,7 @@ fn commit(rt: &RedDBRuntime, conn: u64, message: &str) -> String {
             allow_empty: true,
             ..Default::default()
         })
-        .expect("commit")
+        .expect("")
         .hash
 }
 
@@ -138,14 +138,14 @@ fn snapshot_table_scan_indexed_read_and_logical_lookup_agree() {
 }
 
 fn prepared_text(rt: &RedDBRuntime, sql: &str, column: &str) -> String {
-    let expr = reddb_rql::modes::parse_multi(sql).expect("prepare statement");
+    let expr = reddb_rql::modes::parse_multi(sql).expect("");
     let result = rt
         .execute_prepared_query(sql, expr)
-        .unwrap_or_else(|err| panic!("prepared {sql}: {err:?}"));
-    assert_eq!(result.result.records.len(), 1, "prepared {sql}");
+        .unwrap_or_else(|err| panic!("{sql} {err:?}"));
+    assert_eq!(result.result.records.len(), 1);
     match result.result.records[0].get(column) {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected prepared text {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -267,15 +267,13 @@ fn expression_only_entry_refuses_as_of_instead_of_answering_live() {
         "SELECT status FROM mvcc_expr_asof AS OF COMMIT '{before_update}' \
          WHERE marker = 'stable'"
     );
-    let expr = reddb_rql::modes::parse_multi(&as_of_sql).expect("parse AS OF");
+    let expr = reddb_rql::modes::parse_multi(&as_of_sql).expect("");
     let err = rt
         .execute_query_expr(expr)
         .expect_err("AS OF without statement text must be refused, not answered live");
-    assert!(
-        err.to_string()
-            .contains("AS OF cannot be resolved from a pre-parsed expression"),
-        "expected a loud AS OF refusal, got: {err}"
-    );
+    assert!(err
+        .to_string()
+        .contains("AS OF cannot be resolved from a pre-parsed expression"));
 }
 
 #[test]

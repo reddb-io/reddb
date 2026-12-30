@@ -1117,16 +1117,16 @@ mod tests {
     fn u64_field(record: &crate::storage::query::unified::UnifiedRecord, field: &str) -> u64 {
         match record.get(field) {
             Some(Value::UnsignedInteger(v)) => *v,
-            Some(Value::Integer(v)) => u64::try_from(*v).expect("non-negative i64"),
-            other => panic!("expected u64 {field}, got {other:?} in {record:?}"),
+            Some(Value::Integer(v)) => u64::try_from(*v).expect(""),
+            other => panic!("{field} {other:?} {record:?}"),
         }
     }
 
     fn i64_field(record: &crate::storage::query::unified::UnifiedRecord, field: &str) -> i64 {
         match record.get(field) {
             Some(Value::Integer(v)) => *v,
-            Some(Value::UnsignedInteger(v)) => i64::try_from(*v).expect("fits i64"),
-            other => panic!("expected i64 {field}, got {other:?} in {record:?}"),
+            Some(Value::UnsignedInteger(v)) => i64::try_from(*v).expect(""),
+            other => panic!("{field} {other:?} {record:?}"),
         }
     }
 
@@ -1250,7 +1250,7 @@ mod tests {
         exec(&rt, "INSERT INTO pk_probe (id,v) VALUES (1,10),(3,30)");
         let sql = "DELETE FROM pk_probe WHERE id = 1";
         let reddb_rql::ast::QueryExpr::Delete(query) = reddb_rql::parse(sql).unwrap().query else {
-            panic!("DELETE")
+            panic!()
         };
         let filter = reddb_rql::sql_lowering::effective_delete_filter(&query).unwrap();
         let targets = || {
@@ -1365,22 +1365,17 @@ mod tests {
                 }
                 match phase {
                     MutationTestPhase::BeforeUpdateTableLock => {
-                        let ctx = crate::runtime::impl_core::capture_current_snapshot()
-                            .expect("snapshot");
+                        let ctx = crate::runtime::impl_core::capture_current_snapshot().expect("");
                         start.send(()).unwrap();
                         committed
                             .lock()
                             .unwrap()
                             .recv_timeout(Duration::from_secs(15))
-                            .expect("peer committed");
-                        assert!(
-                            ctx.manager.real_writer_of_began_after(&ctx.snapshot, table),
-                            "peer must advance the collection past the waiting statement"
-                        );
+                            .expect("");
+                        assert!(ctx.manager.real_writer_of_began_after(&ctx.snapshot, table));
                     }
                     MutationTestPhase::DmlTargetSelectionStarted if explicit => {
-                        let ctx = crate::runtime::impl_core::capture_current_snapshot()
-                            .expect("explicit transaction snapshot");
+                        let ctx = crate::runtime::impl_core::capture_current_snapshot().expect("");
                         assert!(ctx.manager.real_writer_of_began_after(&ctx.snapshot, table));
                     }
                     MutationTestPhase::DmlIndexLookupStarted => {
@@ -1395,8 +1390,7 @@ mod tests {
         let affected = std::thread::scope(|scope| {
             scope.spawn(move || {
                 set_current_connection_id(787_001);
-                go.recv_timeout(Duration::from_secs(15))
-                    .expect("waiting UPDATE");
+                go.recv_timeout(Duration::from_secs(15)).expect("");
                 for sql in changes {
                     assert_eq!(exec(rt, sql).affected_rows, 1);
                 }
@@ -1424,11 +1418,7 @@ mod tests {
             [(1, 700, 11), (2, 700, 21), (3, 800, 30), (4, 900, 50)]
         );
         eprintln!("waiting document UPDATE probes={probes} scan_visits={visits}");
-        assert_eq!(
-            (probes, visits),
-            (1, 0),
-            "waiting document UPDATE scanned the collection"
-        );
+        assert_eq!((probes, visits), (1, 0));
     }
 
     #[test]
@@ -1502,12 +1492,11 @@ mod tests {
 
     #[test]
     fn b87_document_update_where_numeric_and_text_id_standalone_indexed_and_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b87_doc_update_id.rdb");
 
         {
-            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
-                .expect("open persistent runtime");
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
             exec(&rt, "CREATE DOCUMENT docs_plain");
             exec(
                 &rt,
@@ -1522,23 +1511,17 @@ mod tests {
                 r#"INSERT INTO docs_plain DOCUMENT VALUES ({"id": 307, "doc_id": 103, "score": 30})"#,
             );
             let upd_num = exec(&rt, "UPDATE docs_plain SET score = 99 WHERE id = 106");
-            assert_eq!(upd_num.affected_rows, 1, "numeric id = 106 must update");
+            assert_eq!(upd_num.affected_rows, 1);
             let sel_num = exec(&rt, "SELECT score FROM docs_plain WHERE doc_id = 101");
             assert_eq!(sel_num.result.records.len(), 1);
             assert_eq!(i64_field(&sel_num.result.records[0], "score"), 99);
 
             let upd_num_as_txt = exec(&rt, "UPDATE docs_plain SET score = 109 WHERE id = '106'");
-            assert_eq!(
-                upd_num_as_txt.affected_rows, 1,
-                "numeric-text predicate id = '106' must update numeric JSON id 106"
-            );
+            assert_eq!(upd_num_as_txt.affected_rows, 1);
             let sel_num2 = exec(&rt, "SELECT score FROM docs_plain WHERE doc_id = 101");
             assert_eq!(i64_field(&sel_num2.result.records[0], "score"), 109);
             let upd_txt = exec(&rt, "UPDATE docs_plain SET score = 88 WHERE id = '208'");
-            assert_eq!(
-                upd_txt.affected_rows, 1,
-                "numeric-text id = '208' must update"
-            );
+            assert_eq!(upd_txt.affected_rows, 1);
             let sel_txt = exec(&rt, "SELECT score FROM docs_plain WHERE doc_id = 102");
             assert_eq!(sel_txt.result.records.len(), 1);
             assert_eq!(i64_field(&sel_txt.result.records[0], "score"), 88);
@@ -1557,30 +1540,17 @@ mod tests {
             );
 
             let upd_idx_num = exec(&rt, "UPDATE docs_hash SET score = 199 WHERE id = 106");
-            assert_eq!(
-                upd_idx_num.affected_rows, 1,
-                "HASH-indexed numeric id = 106 must update"
-            );
+            assert_eq!(upd_idx_num.affected_rows, 1);
             let upd_idx_num_txt = exec(&rt, "UPDATE docs_hash SET score = 209 WHERE id = '106'");
-            assert_eq!(
-                upd_idx_num_txt.affected_rows, 1,
-                "HASH-indexed numeric-text id = '106' must update numeric JSON id 106"
-            );
+            assert_eq!(upd_idx_num_txt.affected_rows, 1);
             let upd_idx_txt = exec(&rt, "UPDATE docs_hash SET score = 188 WHERE id = '208'");
-            assert_eq!(
-                upd_idx_txt.affected_rows, 1,
-                "HASH-indexed numeric-text id = '208' must update"
-            );
+            assert_eq!(upd_idx_txt.affected_rows, 1);
             let upd_idx_txt_num = exec(&rt, "UPDATE docs_hash SET score = 198 WHERE id = 208");
-            assert_eq!(
-                upd_idx_txt_num.affected_rows, 1,
-                "HASH-indexed numeric id = 208 must update numeric-text JSON id '208'"
-            );
+            assert_eq!(upd_idx_txt_num.affected_rows, 1);
 
-            rt.checkpoint().expect("checkpoint before reopen");
+            rt.checkpoint().expect("");
         }
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
-            .expect("reopen persistent runtime");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         let p1 = exec(&rt, "SELECT score FROM docs_plain WHERE id = 106");
         assert_eq!(p1.result.records.len(), 1);
         assert_eq!(i64_field(&p1.result.records[0], "score"), 109);
@@ -1589,9 +1559,9 @@ mod tests {
         assert_eq!(i64_field(&p2.result.records[0], "score"), 88);
 
         let h1 = exec(&rt, "UPDATE docs_hash SET score = 299 WHERE id = 106");
-        assert_eq!(h1.affected_rows, 1, "post-reopen HASH numeric id update");
+        assert_eq!(h1.affected_rows, 1);
         let h2 = exec(&rt, "UPDATE docs_hash SET score = 288 WHERE id = '208'");
-        assert_eq!(h2.affected_rows, 1, "post-reopen HASH text id update");
+        assert_eq!(h2.affected_rows, 1);
 
         let verify_h1 = exec(&rt, "SELECT score FROM docs_hash WHERE doc_id = 201");
         assert_eq!(i64_field(&verify_h1.result.records[0], "score"), 299);
@@ -1601,7 +1571,7 @@ mod tests {
 
     #[test]
     fn b87_document_update_duplicate_user_id_updates_all_matches() {
-        let rt = RedDBRuntime::in_memory().expect("in-memory");
+        let rt = RedDBRuntime::in_memory().expect("");
 
         for (coll, indexed) in [("dup_plain", false), ("dup_indexed", true)] {
             exec(&rt, &format!("CREATE DOCUMENT {coll}"));
@@ -1640,10 +1610,7 @@ mod tests {
                 &rt,
                 &format!("UPDATE {coll} SET score = 777 WHERE id = 106"),
             );
-            assert_eq!(
-                updated.affected_rows, 3,
-                "{coll}: all 3 docs sharing user id=106 must update"
-            );
+            assert_eq!(updated.affected_rows, 3);
 
             let matched = exec(&rt, &format!("SELECT score FROM {coll} WHERE id = 106"));
             assert_eq!(matched.result.records.len(), 3);
@@ -1658,7 +1625,7 @@ mod tests {
 
     #[test]
     fn b87_document_update_rid_collision_never_confuses_user_id_with_physical_rid() {
-        let rt = RedDBRuntime::in_memory().expect("in-memory");
+        let rt = RedDBRuntime::in_memory().expect("");
 
         for (coll, indexed) in [("col_plain", false), ("col_indexed", true)] {
             exec(&rt, &format!("CREATE DOCUMENT {coll}"));
@@ -1690,19 +1657,12 @@ mod tests {
                 ),
             );
             let sel = exec(&rt, &format!("SELECT name FROM {coll} WHERE id = {r1}"));
-            assert_eq!(
-                sel.result.records.len(),
-                2,
-                "{coll}: SELECT must match Docs 2 & 3"
-            );
+            assert_eq!(sel.result.records.len(), 2);
             let upd_by_user_id = exec(
                 &rt,
                 &format!("UPDATE {coll} SET score = 77 WHERE id = {r1}"),
             );
-            assert_eq!(
-                upd_by_user_id.affected_rows, 2,
-                "{coll}: UPDATE WHERE id = {r1} must update both colliding Docs 2 & 3"
-            );
+            assert_eq!(upd_by_user_id.affected_rows, 2);
 
             let d1 = exec(
                 &rt,
@@ -1716,21 +1676,14 @@ mod tests {
                 &rt,
                 &format!("SELECT score FROM {coll} WHERE name = 'doc3'"),
             );
-            assert_eq!(
-                i64_field(&d1.result.records[0], "score"),
-                50,
-                "{coll}: Doc 1 (rid={r1}, user id=50) must stay untouched"
-            );
+            assert_eq!(i64_field(&d1.result.records[0], "score"), 50);
             assert_eq!(i64_field(&d2.result.records[0], "score"), 77);
             assert_eq!(i64_field(&d3.result.records[0], "score"), 77);
             let upd_by_rid = exec(
                 &rt,
                 &format!("UPDATE {coll} SET score = 555 WHERE rid = {r1}"),
             );
-            assert_eq!(
-                upd_by_rid.affected_rows, 1,
-                "{coll}: UPDATE WHERE rid = {r1} must update ONLY Doc 1"
-            );
+            assert_eq!(upd_by_rid.affected_rows, 1);
             let d1_after = exec(
                 &rt,
                 &format!("SELECT score FROM {coll} WHERE name = 'doc1'"),
@@ -1761,7 +1714,7 @@ mod tests {
 
     #[test]
     fn b87_system_identity_controls_for_idless_documents_delete_and_vectors() {
-        let rt = RedDBRuntime::in_memory().expect("in-memory");
+        let rt = RedDBRuntime::in_memory().expect("");
         exec(&rt, "CREATE DOCUMENT idless_docs");
         exec(
             &rt,

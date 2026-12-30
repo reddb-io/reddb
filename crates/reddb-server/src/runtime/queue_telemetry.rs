@@ -304,15 +304,12 @@ mod tests {
         let h = &hist[&("".to_string(), "q".to_string())];
         assert_eq!(h.count, 2);
         assert_eq!(h.sum_ms, 792);
-        assert_eq!(
-            h.bucket_counts[0], 0,
-            "0ms <=10 should be 0 (42 and 750 both above)"
-        );
-        assert_eq!(h.bucket_counts[1], 1, "<=50 catches the 42 sample");
-        assert_eq!(h.bucket_counts[2], 1, "<=100 still only the 42 sample");
-        assert_eq!(h.bucket_counts[3], 1, "<=500 still only 42");
-        assert_eq!(h.bucket_counts[4], 2, "<=1000 catches both");
-        assert_eq!(h.bucket_counts[7], 2, "<=60000 catches both");
+        assert_eq!(h.bucket_counts[0], 0);
+        assert_eq!(h.bucket_counts[1], 1);
+        assert_eq!(h.bucket_counts[2], 1);
+        assert_eq!(h.bucket_counts[3], 1);
+        assert_eq!(h.bucket_counts[4], 2);
+        assert_eq!(h.bucket_counts[7], 2);
     }
 
     #[test]

@@ -884,8 +884,8 @@ mod tests {
 
     #[test]
     fn parses_linux_psi_loadavg_and_cgroup_cpu_stat() {
-        let psi_cpu = parse_psi_file("some avg10=12.34 avg60=5.67 avg300=1.23 total=987654\n")
-            .expect("cpu psi");
+        let psi_cpu =
+            parse_psi_file("some avg10=12.34 avg60=5.67 avg300=1.23 total=987654\n").expect("");
         assert!((psi_cpu.some_avg10 - 12.34).abs() < 1e-6);
         assert_eq!(psi_cpu.some_total_us, 987_654);
         assert_eq!(psi_cpu.full_avg10, 0.0);
@@ -894,12 +894,12 @@ mod tests {
             "some avg10=8.50 avg60=3.10 avg300=1.00 total=50000\n\
              full avg10=2.25 avg60=0.90 avg300=0.20 total=12000\n",
         )
-        .expect("mem psi");
+        .expect("");
         assert!((psi_mem.some_avg10 - 8.50).abs() < 1e-6);
         assert!((psi_mem.full_avg10 - 2.25).abs() < 1e-6);
         assert_eq!(psi_mem.full_total_us, 12_000);
 
-        let load = parse_proc_loadavg("1.42 0.98 0.77 5/412 19843\n").expect("loadavg");
+        let load = parse_proc_loadavg("1.42 0.98 0.77 5/412 19843\n").expect("");
         assert!((load.load_1m - 1.42).abs() < 1e-6);
         assert_eq!(load.runnable_tasks, 5);
         assert_eq!(load.total_tasks, 412);
@@ -908,7 +908,7 @@ mod tests {
             "usage_usec 4500000\nuser_usec 3800000\nsystem_usec 700000\n\
              nr_periods 100\nnr_throttled 4\nthrottled_usec 250000\n",
         )
-        .expect("cpu.stat");
+        .expect("");
         assert_eq!(tick.usage_usec, 4_500_000);
         assert_eq!(tick.throttled_usec, 250_000);
         assert_eq!(tick.nr_throttled, 4);
@@ -1006,14 +1006,8 @@ mod tests {
         let p = gov.evaluate_sample(throttled, 0.30, 2.0);
         assert_eq!(p.mode, HardwareGreedMode::Yielding);
         assert_eq!(gov.snapshot().bottleneck_hint, BottleneckHint::CpuThrottled);
-        assert!(
-            !p.pressure_trim_requested,
-            "CPU throttling alone should not evict caches"
-        );
-        assert!(
-            !p.pause_elastic_borrowing,
-            "CPU throttling alone with abundant RAM must not pause elastic accelerators"
-        );
+        assert!(!p.pressure_trim_requested);
+        assert!(!p.pause_elastic_borrowing);
     }
 
     #[test]
@@ -1021,10 +1015,7 @@ mod tests {
         let gov = test_governor(2.0, 4, DeployProfile::Serverless);
         for i in 1..=3 {
             let p = gov.evaluate_sample(calm_sample(i * 1_000_000, 0), 0.20, 2.0);
-            assert!(
-                p.pause_elastic_borrowing,
-                "Serverless must never enable elastic borrowing"
-            );
+            assert!(p.pause_elastic_borrowing);
         }
         assert_eq!(gov.mode(), HardwareGreedMode::Greedy);
     }

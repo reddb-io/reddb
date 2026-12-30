@@ -330,12 +330,8 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v))
                 .collect();
             let got_legacy = f.evaluate(&|c| row.get(c).cloned());
-            assert_eq!(
-                got_compiled, got_legacy,
-                "compiled and legacy disagree on row {:?}",
-                slot_vals
-            );
-            assert_eq!(got_compiled, expected, "wrong answer for {:?}", slot_vals);
+            assert_eq!(got_compiled, got_legacy);
+            assert_eq!(got_compiled, expected);
         }
     }
 
@@ -371,11 +367,7 @@ mod tests {
 
             let got_compiled = compiled.evaluate(&row_vals);
             let got_legacy = filter.evaluate(&|c| row.get(c).cloned());
-            assert_eq!(
-                got_compiled, got_legacy,
-                "fuzz disagreement: filter={:?} row={:?}",
-                filter, row_vals
-            );
+            assert_eq!(got_compiled, got_legacy);
         }
     }
 

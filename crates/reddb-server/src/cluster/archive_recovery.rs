@@ -397,7 +397,7 @@ mod tests {
     fn valid_restored_archive_moves_ownership_and_reports_zero_rpo() {
         let (mut catalog, orders) = catalog_with("CN=node-a");
         let archive = compressed_archive(&orders, b"range seed", CommitWatermark::new(7, 200));
-        let restored = archive.restore().expect("restore validates checksum");
+        let restored = archive.restore().expect("");
         let req = request(
             &orders,
             CommitWatermark::new(7, 200),
@@ -405,8 +405,7 @@ mod tests {
         )
         .with_restored_archive(restored);
 
-        let outcome = recover_archive_replica(&mut catalog, &req, 1_000)
-            .expect("validated archive recovery should move ownership");
+        let outcome = recover_archive_replica(&mut catalog, &req, 1_000).expect("");
 
         assert_eq!(
             catalog.range(&orders, RangeId::new(1)).unwrap().owner(),
@@ -474,7 +473,7 @@ mod tests {
                 assert_eq!(expected, crc32fast::hash(b"different seed"));
                 assert_eq!(computed, crc32fast::hash(payload));
             }
-            other => panic!("expected checksum mismatch, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -518,8 +517,7 @@ mod tests {
         )
         .with_restored_archive(restored);
 
-        let outcome = recover_archive_replica(&mut catalog, &req, 2_000)
-            .expect("forced recovery should move ownership with evidence");
+        let outcome = recover_archive_replica(&mut catalog, &req, 2_000).expect("");
 
         assert_eq!(
             catalog.range(&orders, RangeId::new(1)).unwrap().owner(),

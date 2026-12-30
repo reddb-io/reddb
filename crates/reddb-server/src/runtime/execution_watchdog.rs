@@ -648,14 +648,13 @@ mod tests {
             ticket.mark_timed_out_if_overdue(Duration::ZERO),
             DeadlineCheck::Parked
         );
-        assert!(!ticket.mark_timed_out(), "parked worker is not wedged");
+        assert!(!ticket.mark_timed_out());
         assert!(watchdog.is_ready());
         drop(parked);
 
         assert_eq!(
             ticket.mark_timed_out_if_overdue(Duration::ZERO),
-            DeadlineCheck::TimedOut,
-            "a resumed worker is watched again"
+            DeadlineCheck::TimedOut
         );
         assert!(!watchdog.is_ready());
     }
@@ -683,11 +682,8 @@ mod tests {
 
         match ticket.mark_timed_out_if_overdue(deadline) {
             DeadlineCheck::Pending(remaining) if !timed => assert_eq!(remaining, deadline),
-            DeadlineCheck::Pending(remaining) => assert!(
-                remaining > deadline / 2,
-                "parked time must not count toward the deadline: {remaining:?}"
-            ),
-            other => panic!("resumed span must start fresh, got {other:?}"),
+            DeadlineCheck::Pending(remaining) => assert!(remaining > deadline / 2),
+            other => panic!("{other:?}"),
         }
         assert!(watchdog.is_ready());
     }
@@ -701,7 +697,7 @@ mod tests {
         assert!(ticket.mark_timed_out());
 
         drop(park_current_execution());
-        assert!(!watchdog.is_ready(), "only completion recovers readiness");
+        assert!(!watchdog.is_ready());
         drop(completion);
         assert!(watchdog.is_ready());
     }
@@ -738,15 +734,15 @@ mod tests {
         let marker = tokio::spawn(enforce_deadline(Arc::clone(&ticket), deadline));
 
         tokio::time::sleep(deadline * 4).await;
-        assert!(watchdog.is_ready(), "a parked long-poll is not wedged");
+        assert!(watchdog.is_ready());
         assert!(!marker.is_finished());
 
         ticket.resume();
         tokio::time::timeout(deadline * 20, marker)
             .await
-            .expect("marker trips a stuck resumed span")
-            .expect("marker task");
-        assert!(!watchdog.is_ready(), "a stuck resumed worker still trips");
+            .expect("")
+            .expect("");
+        assert!(!watchdog.is_ready());
     }
 
     #[test]
@@ -759,17 +755,14 @@ mod tests {
         let guard = slot.arm(Duration::from_millis(5));
         std::thread::sleep(Duration::from_millis(20));
 
-        assert!(
-            !watchdog.is_ready(),
-            "overdue fast slot must degrade readiness"
-        );
+        assert!(!watchdog.is_ready());
         let (total, listed) = watchdog.overdue_executions();
         assert_eq!(total, 1);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].origin.as_deref(), Some("RedWire"));
 
         drop(guard);
-        assert!(watchdog.is_ready(), "dropping guard must restore readiness");
+        assert!(watchdog.is_ready());
         assert_eq!(watchdog.overdue_executions().0, 0);
         assert_eq!(std::mem::align_of::<FastWatchdogSlot>(), 128);
     }

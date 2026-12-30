@@ -44,9 +44,9 @@ fn json(text: &str) -> Value {
 }
 fn json_output(value: Option<Value>) -> reddb_engine::json::Value {
     let Some(Value::Json(bytes)) = value else {
-        panic!("expected a JSON result")
+        panic!()
     };
-    reddb_engine::json::from_slice(&bytes).expect("valid JSON output")
+    reddb_engine::json::from_slice(&bytes).expect("")
 }
 
 fn text_and_missing() {
@@ -120,12 +120,9 @@ fn text_and_missing() {
         ("ABS", vec![Value::Integer(-3)], Some(Value::Integer(3))),
         ("ROUND", vec![Value::Float(1.6)], Some(Value::Float(2.0))),
     ] {
-        assert_eq!(call(&host, name, &args), expected, "{name}");
+        assert_eq!(call(&host, name, &args), expected);
     }
-    assert!(
-        host.fallbacks.borrow().is_empty(),
-        "known failures must not fall through to native effects"
-    );
+    assert!(host.fallbacks.borrow().is_empty());
     assert_eq!(host.clock_reads.get(), 0);
 }
 
@@ -161,7 +158,7 @@ fn clock_money_and_geo() {
         "MONEY",
         &[Value::AssetCode("BTC".into()), Value::text("0.125")],
     )
-    .expect("money");
+    .expect("");
     assert_eq!(money, Value::money("BTC", 125, 3));
     assert_eq!(
         call(&host, "MONEY_MINOR", std::slice::from_ref(&money)),
@@ -185,7 +182,7 @@ fn clock_money_and_geo() {
             Value::Integer(0),
         ],
     )
-    .expect("polygon");
+    .expect("");
     assert_eq!(
         call(
             &host,
@@ -205,7 +202,7 @@ fn json_and_binary_documents() {
         &[("score", &score), ("name", &Value::text("red"))],
         &mut bytes,
     )
-    .expect("canonical binary document");
+    .expect("");
     let document = Value::Json(bytes);
     assert_eq!(
         call(
@@ -269,11 +266,11 @@ fn json_mutation() {
             Value::text("red"),
         ],
     ));
-    assert_eq!(output["a"].as_array().expect("array").len(), 3);
-    let slots = output["a"].as_array().expect("array slots");
+    assert_eq!(output["a"].as_array().expect("").len(), 3);
+    let slots = output["a"].as_array().expect("");
     assert!(matches!(slots[0], reddb_engine::json::Value::Null));
     assert_eq!(slots[2]["name"].as_str(), Some("red"));
-    assert_eq!(input, json("{}"), "JSON_SET mutates only its owned result");
+    assert_eq!(input, json("{}"));
     assert_eq!(
         json_output(call(
             &host,
@@ -288,7 +285,7 @@ fn json_mutation() {
         "JSON_ARRAY",
         &[Value::Integer(1), Value::text("two"), Value::Boolean(true)],
     ));
-    let items = array.as_array().expect("array constructor output");
+    let items = array.as_array().expect("");
     assert_eq!(items[0].as_i64(), Some(1));
     assert_eq!(items[1].as_str(), Some("two"));
     let object = json_output(call(
@@ -317,13 +314,11 @@ fn depth_and_wide_indices() {
         let path = Value::text(format!("$[{index}]"));
         assert_eq!(
             call(&host, "JSON_EXTRACT", &[json("[]"), path.clone()]),
-            Some(Value::Null),
-            "wide valid read is a missing path on every target"
+            Some(Value::Null)
         );
         assert_eq!(
             call(&host, "JSON_SET", &[json("[]"), path, Value::Integer(1)]),
-            Some(Value::Null),
-            "wide growth is rejected before allocation on every target"
+            Some(Value::Null)
         );
     }
     let path = format!(

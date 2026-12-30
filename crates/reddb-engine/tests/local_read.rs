@@ -17,23 +17,23 @@ use std::collections::HashSet;
 
 fn database() -> LocalReadDatabase<pager::MemoryFile> {
     let mut file = pager::MemoryFile::default();
-    fixture::create(pager::BorrowedMemoryFile(&mut file)).expect("native snapshot and WAL");
+    fixture::create(pager::BorrowedMemoryFile(&mut file)).expect("");
     LocalReadDatabase::open(
         pager::MemoryFile::from_bytes(file.durable.into_inner()),
         "fixture.rdb",
     )
-    .expect("recovered local database")
+    .expect("")
 }
 
 #[test]
 fn selects_committed_snapshot_and_wal_without_writes() {
     let mut file = pager::MemoryFile::default();
-    fixture::create(pager::BorrowedMemoryFile(&mut file)).expect("native artifact");
+    fixture::create(pager::BorrowedMemoryFile(&mut file)).expect("");
     let file = pager::MemoryFile::from_bytes(file.durable.into_inner());
     let operations = file.operations.clone();
-    let database = LocalReadDatabase::open(file, "fixture.rdb").expect("open");
+    let database = LocalReadDatabase::open(file, "fixture.rdb").expect("");
     for _ in 0..2 {
-        let result = database.query("SELECT p.rid AS id, UPPER(name) AS label, total * 2 AS doubled FROM people AS p WHERE total >= 10 ORDER BY total DESC LIMIT 2").expect("stored SELECT");
+        let result = database.query("SELECT p.rid AS id, UPPER(name) AS label, total * 2 AS doubled FROM people AS p WHERE total >= 10 ORDER BY total DESC LIMIT 2").expect("");
         assert_eq!(result.columns, ["id", "label", "doubled"]);
         assert_eq!(
             result.rows,
@@ -55,16 +55,13 @@ fn selects_committed_snapshot_and_wal_without_writes() {
             .to_string_compact()
             .contains("9007199254740993"));
     }
-    assert!(
-        operations.borrow().is_empty(),
-        "read-only open/query must not write or flush"
-    );
+    assert!(operations.borrow().is_empty());
 }
 
 #[test]
 fn nullable_json_secret_and_wide_page_semantics() {
     let database = database();
-    let result = database.query("SELECT name, nickname, payload.score AS score FROM people WHERE nickname IS NULL ORDER BY total DESC LIMIT 4294967296").expect("nullable and JSON");
+    let result = database.query("SELECT name, nickname, payload.score AS score FROM people WHERE nickname IS NULL ORDER BY total DESC LIMIT 4294967296").expect("");
     assert_eq!(
         result.rows,
         [
@@ -74,29 +71,25 @@ fn nullable_json_secret_and_wide_page_semantics() {
     );
     assert!(database
         .query("SELECT name FROM people OFFSET 4294967296")
-        .expect("wide offset")
+        .expect("")
         .rows
         .is_empty());
-    let empty = database
-        .query("SELECT name, total FROM empty")
-        .expect("empty table schema");
+    let empty = database.query("SELECT name, total FROM empty").expect("");
     assert_eq!(empty.columns, ["name", "total"]);
     assert!(empty.rows.is_empty());
-    let star = database
-        .query("SELECT * FROM people")
-        .expect("wildcard redacts secrets");
+    let star = database.query("SELECT * FROM people").expect("");
     let token = star
         .columns
         .iter()
         .position(|column| column == "token")
-        .expect("secret output");
+        .expect("");
     assert!(star
         .rows
         .iter()
         .all(|row| row[token].to_json().as_str() == Some("***")));
     let not_null = database
         .query("SELECT name FROM people WHERE NOT (nickname = 'yes')")
-        .expect("SQL three-valued logic");
+        .expect("");
     assert!(not_null.rows.is_empty());
 }
 
@@ -112,7 +105,7 @@ fn unsigned_identity_predicates_preserve_adjacent_large_integers() {
         let result = database
             .query(&format!("SELECT name FROM people WHERE {predicate}"))
             .expect(predicate);
-        assert_eq!(result.rows, [vec![Value::text("Ana")]], "{predicate}");
+        assert_eq!(result.rows, [vec![Value::text("Ana")]]);
     }
     for predicate in [
         "rid = 9007199254740992",
@@ -120,14 +113,11 @@ fn unsigned_identity_predicates_preserve_adjacent_large_integers() {
         "rid BETWEEN 9007199254740992 AND 9007199254740992",
         "rid < -1",
     ] {
-        assert!(
-            database
-                .query(&format!("SELECT name FROM people WHERE {predicate}"))
-                .expect(predicate)
-                .rows
-                .is_empty(),
-            "{predicate}"
-        );
+        assert!(database
+            .query(&format!("SELECT name FROM people WHERE {predicate}"))
+            .expect(predicate)
+            .rows
+            .is_empty());
     }
 }
 
@@ -152,8 +142,7 @@ fn admission_rejects_unsupported_shapes_even_on_empty_tables() {
     ] {
         assert_eq!(
             database.query(sql).expect_err(sql).code(),
-            "QUERY_UNSUPPORTED",
-            "{sql}"
+            "QUERY_UNSUPPORTED"
         );
     }
     for sql in [
@@ -163,8 +152,7 @@ fn admission_rejects_unsupported_shapes_even_on_empty_tables() {
     ] {
         assert_eq!(
             database.query(sql).expect_err(sql).code(),
-            "QUERY_EVALUATION_ERROR",
-            "{sql}"
+            "QUERY_EVALUATION_ERROR"
         );
     }
     assert_eq!(
@@ -177,8 +165,7 @@ fn admission_rejects_unsupported_shapes_even_on_empty_tables() {
     for sql in ["SELECT FROM WHERE", "SELECT UPPER() FROM empty"] {
         assert_eq!(
             database.query(sql).expect_err(sql).code(),
-            "QUERY_PARSE_ERROR",
-            "{sql}"
+            "QUERY_PARSE_ERROR"
         );
     }
 }
@@ -220,22 +207,19 @@ fn missing_or_corrupt_catalog_is_never_inferred_from_rows() {
             &snapshot,
             123,
         )
-        .expect("artifact");
+        .expect("");
         let opened = LocalReadDatabase::open(file, "catalog.rdb");
         if metadata.is_empty() {
             assert_eq!(
                 opened
-                    .expect("legacy file opens without inferred tables")
+                    .expect("")
                     .query("SELECT * FROM people")
                     .expect_err("no contract")
                     .code(),
                 "CATALOG_ERROR"
             );
         } else {
-            assert!(
-                opened.is_err(),
-                "corrupt or duplicate authoritative catalog"
-            );
+            assert!(opened.is_err());
         }
     }
 }
@@ -249,8 +233,8 @@ fn open_resident(resident: &ResidentStore) -> LocalReadDatabase<pager::MemoryFil
         &snapshot,
         123,
     )
-    .expect("canonical artifact");
-    LocalReadDatabase::open(file, "local.rdb").expect("committed read view")
+    .expect("");
+    LocalReadDatabase::open(file, "local.rdb").expect("")
 }
 
 #[test]
@@ -265,7 +249,7 @@ fn ttl_retention_and_other_models_are_not_silently_treated_as_plain_tables() {
     for kind in ["ttl", "retention", "metadata", "model"] {
         let resident = ResidentStore::new();
         let manager = resident.get_or_create_collection("people", &ManagerConfig::default());
-        manager.insert(fixture::row(1, "x", 1)).expect("row");
+        manager.insert(fixture::row(1, "x", 1)).expect("");
         let mut contract = fixture::contract("people");
         match kind {
             "ttl" => contract.default_ttl_ms = Some(1),
@@ -280,7 +264,7 @@ fn ttl_retention_and_other_models_are_not_silently_treated_as_plain_tables() {
                             MetadataValue::Timestamp(1),
                         )])),
                     )
-                    .expect("row expiry metadata");
+                    .expect("");
             }
             _ => unreachable!(),
         }
@@ -304,7 +288,7 @@ fn materialization_cap_cannot_be_bypassed_by_limit_or_where() {
     };
     let resident = ResidentStore::new();
     let manager = resident.get_or_create_collection("people", &ManagerConfig::default());
-    for id in 1..=u64::try_from(LOCAL_READ_ROWS_MAX + 1).expect("test count fits u64") {
+    for id in 1..=u64::try_from(LOCAL_READ_ROWS_MAX + 1).expect("") {
         manager
             .insert(UnifiedEntity::table_row(
                 EntityId::new(id),
@@ -312,7 +296,7 @@ fn materialization_cap_cannot_be_bypassed_by_limit_or_where() {
                 id,
                 vec![Value::text("row")],
             ))
-            .expect("bounded source row");
+            .expect("");
     }
     resident.set_aux_metadata(serialize_collection_contracts(&[fixture::contract(
         "people",

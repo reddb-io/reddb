@@ -10,17 +10,17 @@ fn open(path: &Path, initial: bool) -> RedDBRuntime {
     RedDBRuntime::with_options(if initial {
         options
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
-            .expect("paged fixture")
+            .expect("")
     } else {
         options
     })
-    .expect("runtime opens")
+    .expect("")
 }
 
 fn seed(path: &Path) {
     {
         let runtime = open(path, true);
-        runtime.checkpoint().expect("initialize paged file");
+        runtime.checkpoint().expect("");
     }
     let runtime = open(path, false);
     for query in [
@@ -33,7 +33,7 @@ fn seed(path: &Path) {
     ] {
         runtime.exec(query);
     }
-    runtime.checkpoint().expect("checkpoint reinserted rows");
+    runtime.checkpoint().expect("");
 }
 
 fn verify(runtime: &RedDBRuntime, revision: i64) {
@@ -48,18 +48,15 @@ fn verify(runtime: &RedDBRuntime, revision: i64) {
                 row.get("id")
                     .is_some_and(|value| value.to_string() == id.to_string())
             })
-            .expect("untouched row ID must remain present");
-        assert_eq!(row.get("n").expect("n").to_string(), revision.to_string());
-        assert_eq!(
-            row.get("payload").expect("payload").as_text(),
-            Some(payload)
-        );
+            .expect("");
+        assert_eq!(row.get("n").expect("").to_string(), revision.to_string());
+        assert_eq!(row.get("payload").expect("").as_text(), Some(payload));
         let indexed = runtime.exec(&format!("SELECT payload FROM updated_rows WHERE id = {id}"));
         assert_eq!(indexed.result.records.len(), 1);
         assert_eq!(
             indexed.result.records[0]
                 .get("payload")
-                .expect("indexed payload")
+                .expect("")
                 .as_text(),
             Some(payload)
         );
@@ -67,7 +64,7 @@ fn verify(runtime: &RedDBRuntime, revision: i64) {
 }
 
 fn exercise(update: &str) {
-    let directory = tempfile::tempdir().expect("fixture directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     seed(&path);
     {
@@ -75,18 +72,18 @@ fn exercise(update: &str) {
         verify(&runtime, 1);
         runtime.exec(update);
         verify(&runtime, 2);
-        runtime.checkpoint().expect("checkpoint updated rows");
+        runtime.checkpoint().expect("");
     }
     verify(&open(&path, false), 2);
 }
 
 fn assert_platform_row_is_indexed(runtime: &RedDBRuntime, expected_status: &str) {
     let full_scan = runtime.exec("SELECT id,status FROM databases");
-    assert_eq!(full_scan.result.records.len(), 1, "table scan lost row");
+    assert_eq!(full_scan.result.records.len(), 1);
     assert_eq!(
         full_scan.result.records[0]
             .get("status")
-            .expect("status")
+            .expect("")
             .as_text(),
         Some(expected_status)
     );
@@ -96,18 +93,10 @@ fn assert_platform_row_is_indexed(runtime: &RedDBRuntime, expected_status: &str)
         "SELECT id,status FROM databases WHERE org_id = '699e23ba-bf9a-4974-9979-10147e782c48'",
     ] {
         let indexed = runtime.exec(query);
+        assert_eq!(indexed.result.records.len(), 1);
         assert_eq!(
-            indexed.result.records.len(),
-            1,
-            "indexed lookup lost table-scan-visible row: {query}"
-        );
-        assert_eq!(
-            indexed.result.records[0]
-                .get("status")
-                .expect("status")
-                .as_text(),
-            Some(expected_status),
-            "indexed lookup returned the wrong row version: {query}"
+            indexed.result.records[0].get("status").expect("").as_text(),
+            Some(expected_status)
         );
     }
 }
@@ -117,7 +106,7 @@ const LONG_ENGINE_ROLLOUT_ID: &str =
 
 fn assert_long_engine_rollout_lookups(runtime: &RedDBRuntime, expected_status: &str) {
     let scan = runtime.exec("SELECT id,status FROM database_engine_rollouts ORDER BY id");
-    assert_eq!(scan.result.records.len(), 10, "table scan lost a rollout");
+    assert_eq!(scan.result.records.len(), 10);
     assert!(scan.result.records.iter().any(|row| {
         row.get("id").and_then(|value| value.as_text()) == Some(LONG_ENGINE_ROLLOUT_ID)
             && row.get("status").and_then(|value| value.as_text()) == Some(expected_status)
@@ -127,11 +116,7 @@ fn assert_long_engine_rollout_lookups(runtime: &RedDBRuntime, expected_status: &
         "SELECT id,status FROM database_engine_rollouts WHERE id = $1",
         &[reddb_types::Value::text(LONG_ENGINE_ROLLOUT_ID)],
     );
-    assert_eq!(
-        equality.result.records.len(),
-        1,
-        "unique-index lookup lost the table-scan-visible 67-byte ID"
-    );
+    assert_eq!(equality.result.records.len(), 1);
     assert_eq!(
         equality.result.records[0]
             .get("status")
@@ -142,11 +127,7 @@ fn assert_long_engine_rollout_lookups(runtime: &RedDBRuntime, expected_status: &
     let literal = runtime.exec(&format!(
         "SELECT id,status FROM database_engine_rollouts WHERE id = '{LONG_ENGINE_ROLLOUT_ID}'"
     ));
-    assert_eq!(
-        literal.result.records.len(),
-        1,
-        "literal unique-index lookup lost the table-scan-visible 67-byte ID"
-    );
+    assert_eq!(literal.result.records.len(), 1);
     assert_eq!(
         literal.result.records[0]
             .get("status")
@@ -158,11 +139,7 @@ fn assert_long_engine_rollout_lookups(runtime: &RedDBRuntime, expected_status: &
         "SELECT id,status FROM database_engine_rollouts \
              WHERE id >= 'er_' AND id < 'es_' ORDER BY id",
     );
-    assert_eq!(
-        range.result.records.len(),
-        10,
-        "BTREE range lost the table-scan-visible 67-byte ID"
-    );
+    assert_eq!(range.result.records.len(), 10);
     assert!(range.result.records.iter().any(|row| {
         row.get("id").and_then(|value| value.as_text()) == Some(LONG_ENGINE_ROLLOUT_ID)
     }));
@@ -170,12 +147,12 @@ fn assert_long_engine_rollout_lookups(runtime: &RedDBRuntime, expected_status: &
 
 #[test]
 fn cold_long_unique_text_key_remains_queryable_by_equality_and_range() {
-    let directory = tempfile::tempdir().expect("engine rollout fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("platform.rdb");
 
     {
         let runtime = open(&path, true);
-        runtime.checkpoint().expect("initialize paged file");
+        runtime.checkpoint().expect("");
     }
     {
         let runtime = open(&path, false);
@@ -197,7 +174,7 @@ fn cold_long_unique_text_key_remains_queryable_by_equality_and_range() {
             &[reddb_types::Value::text(LONG_ENGINE_ROLLOUT_ID)],
         );
         assert_long_engine_rollout_lookups(&runtime, "running");
-        runtime.checkpoint().expect("checkpoint rollout rows");
+        runtime.checkpoint().expect("");
     }
     {
         let runtime = open(&path, false);
@@ -207,7 +184,7 @@ fn cold_long_unique_text_key_remains_queryable_by_equality_and_range() {
             &[reddb_types::Value::text(LONG_ENGINE_ROLLOUT_ID)],
         );
         assert_long_engine_rollout_lookups(&runtime, "failed");
-        runtime.checkpoint().expect("checkpoint updated rollout");
+        runtime.checkpoint().expect("");
     }
     let reopened = open(&path, false);
     assert_long_engine_rollout_lookups(&reopened, "failed");
@@ -215,12 +192,12 @@ fn cold_long_unique_text_key_remains_queryable_by_equality_and_range() {
 
 #[test]
 fn cold_non_indexed_update_preserves_platform_btree_lookups() {
-    let directory = tempfile::tempdir().expect("fixture directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("platform.rdb");
 
     {
         let runtime = open(&path, true);
-        runtime.checkpoint().expect("initialize paged file");
+        runtime.checkpoint().expect("");
     }
     {
         let runtime = open(&path, false);
@@ -232,14 +209,14 @@ fn cold_non_indexed_update_preserves_platform_btree_lookups() {
             .exec(
                 "INSERT INTO databases (id,org_id,status) VALUES ('566bf064-849b-4233-8ea5-78f13734e28b','699e23ba-bf9a-4974-9979-10147e782c48','ready')",
             );
-        runtime.checkpoint().expect("checkpoint pre-index row");
+        runtime.checkpoint().expect("");
     }
     {
         let runtime = open(&path, false);
         runtime.exec("CREATE UNIQUE INDEX idx_databases_id ON databases (id)");
         runtime.exec("CREATE INDEX idx_databases_org_id ON databases (org_id)");
         assert_platform_row_is_indexed(&runtime, "ready");
-        runtime.checkpoint().expect("checkpoint indexes");
+        runtime.checkpoint().expect("");
     }
     {
         let runtime = open(&path, false);
@@ -249,7 +226,7 @@ fn cold_non_indexed_update_preserves_platform_btree_lookups() {
                 "UPDATE databases SET status = 'thawing' WHERE id = '566bf064-849b-4233-8ea5-78f13734e28b'",
             );
         assert_platform_row_is_indexed(&runtime, "thawing");
-        runtime.checkpoint().expect("checkpoint updated row");
+        runtime.checkpoint().expect("");
     }
     assert_platform_row_is_indexed(&open(&path, false), "thawing");
 }
@@ -266,7 +243,7 @@ fn expression_update_preserves_reopened_positional_fields_and_indexes() {
 
 #[test]
 fn ordered_update_uses_reopened_positional_keys_and_preserves_other_fields() {
-    let directory = tempfile::tempdir().expect("ordered fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("ordered.rdb");
     seed(&path);
     let check = |runtime: &RedDBRuntime| {
@@ -278,12 +255,9 @@ fn ordered_update_uses_reopened_positional_keys_and_preserves_other_fields() {
                 .iter()
                 .zip([(0, 2, "zero"), (1, 1, "one"), (2, 1, "two")])
         {
-            assert_eq!(row.get("id").expect("id").to_string(), id.to_string());
-            assert_eq!(row.get("n").expect("n").to_string(), n.to_string());
-            assert_eq!(
-                row.get("payload").expect("payload").as_text(),
-                Some(payload)
-            );
+            assert_eq!(row.get("id").expect("").to_string(), id.to_string());
+            assert_eq!(row.get("n").expect("").to_string(), n.to_string());
+            assert_eq!(row.get("payload").expect("").as_text(), Some(payload));
         }
     };
     {
@@ -293,7 +267,7 @@ fn ordered_update_uses_reopened_positional_keys_and_preserves_other_fields() {
             .db()
             .store()
             .get_collection("updated_rows")
-            .expect("rows");
+            .expect("");
         let mut positional = 0;
         manager.for_each_entity(|entity| {
             if entity.data.as_row().is_some_and(|row| row.named.is_none()) {
@@ -301,26 +275,23 @@ fn ordered_update_uses_reopened_positional_keys_and_preserves_other_fields() {
             }
             true
         });
-        assert!(positional > 0, "fixture must exercise positional rows");
+        assert!(positional > 0);
         let updated = runtime
             .exec("UPDATE updated_rows SET n = 2 ORDER BY id ASC LIMIT 1 RETURNING id,payload");
         assert_eq!(updated.affected_rows, 1);
         assert_eq!(
-            updated.result.records[0]
-                .get("id")
-                .expect("selected id")
-                .to_string(),
+            updated.result.records[0].get("id").expect("").to_string(),
             "0"
         );
         assert_eq!(
             updated.result.records[0]
                 .get("payload")
-                .expect("selected payload")
+                .expect("")
                 .as_text(),
             Some("zero")
         );
         check(&runtime);
-        runtime.checkpoint().expect("publish ordered update");
+        runtime.checkpoint().expect("");
     }
     check(&open(&path, false));
 }

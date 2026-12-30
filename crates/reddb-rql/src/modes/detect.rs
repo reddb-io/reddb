@@ -337,7 +337,7 @@ mod tests {
             ("selectÁ x", QueryMode::Unknown),
             ("approximate_long_identifier rank of x", QueryMode::Unknown),
         ] {
-            assert_eq!(detect_mode(input), expected, "{input}");
+            assert_eq!(detect_mode(input), expected);
         }
     }
 

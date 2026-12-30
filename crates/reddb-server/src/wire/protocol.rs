@@ -31,10 +31,7 @@ mod allocation_tests {
             let (_, allocations) = crate::storage::no_malloc_hot_paths::measure_allocations(|| {
                 encode_value(&mut buffer, &value);
             });
-            assert_eq!(
-                allocations.allocated_bytes, 0,
-                "borrowed value encoder: {allocations:?}"
-            );
+            assert_eq!(allocations.allocated_bytes, 0);
             assert_eq!(buffer.len(), buffer.capacity());
         }
     }

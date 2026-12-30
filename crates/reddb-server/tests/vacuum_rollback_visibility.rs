@@ -26,19 +26,12 @@ fn fixture_with_options(options: RedDBOptions) -> RedDBRuntime {
 
 fn assert_visible(runtime: &RedDBRuntime) {
     let target = runtime.exec("SELECT id, n FROM target_rows");
-    assert_eq!(
-        target.result.records.len(),
-        1,
-        "aborted target row became visible"
-    );
-    assert!(
-        runtime
-            .exec("SELECT id, n FROM other_rows")
-            .result
-            .records
-            .is_empty(),
-        "vacuum exposed an aborted row in another collection"
-    );
+    assert_eq!(target.result.records.len(), 1);
+    assert!(runtime
+        .exec("SELECT id, n FROM other_rows")
+        .result
+        .records
+        .is_empty());
 }
 
 #[test]

@@ -277,7 +277,7 @@ mod tests {
 
     #[test]
     fn body_split_preserves_strings_and_rejects_control_and_nesting() {
-        let statements = parse_function_body("SELECT 'a;b'; SELECT 2").expect("two statements");
+        let statements = parse_function_body("SELECT 'a;b'; SELECT 2").expect("");
         assert_eq!(statements.len(), 2);
         assert_eq!(statements[0].0, "SELECT 'a;b'");
         for source in [
@@ -287,7 +287,7 @@ mod tests {
             "CREATE FUNCTION nested()",
             "SELECT 1 SELECT 2",
         ] {
-            assert!(parse_function_body(source).is_err(), "{source}");
+            assert!(parse_function_body(source).is_err());
         }
         assert!(parse_function_body(&"SELECT 1;".repeat(33)).is_err());
     }

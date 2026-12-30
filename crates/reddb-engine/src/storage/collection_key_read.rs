@@ -205,22 +205,22 @@ pub(crate) mod tests {
         let collection = PagedCollection::with_key_index(records, index);
         for (key, ids) in &expected {
             pages.copies.store(0, Ordering::Relaxed);
-            let mut cursor = collection.key_cursor(key).unwrap().expect("key index");
+            let mut cursor = collection.key_cursor(key).unwrap().expect("");
             for (position, id) in ids.iter().enumerate() {
-                assert_eq!(cursor.peek_id().unwrap(), Some(EntityId::new(*id)), "{key}");
+                assert_eq!(cursor.peek_id().unwrap(), Some(EntityId::new(*id)));
                 if position % 2 == 1 {
-                    assert!(cursor.skip_record().unwrap(), "{key}");
+                    assert!(cursor.skip_record().unwrap());
                     continue;
                 }
-                assert!(cursor.next_record(1).is_err(), "{key}");
-                let record = cursor.next_record(1024).unwrap().expect("record");
+                assert!(cursor.next_record(1).is_err());
+                let record = cursor.next_record(1024).unwrap().expect("");
                 assert_eq!((record.id.raw(), record.bytes), (*id, key.clone().into()));
             }
-            assert_eq!(cursor.peek_id().unwrap(), None, "{key}");
-            assert!(cursor.next_record(1024).unwrap().is_none(), "{key}");
-            assert!(!cursor.skip_record().unwrap(), "{key}");
+            assert_eq!(cursor.peek_id().unwrap(), None);
+            assert!(cursor.next_record(1024).unwrap().is_none());
+            assert!(!cursor.skip_record().unwrap());
             if ids.len() <= 40 {
-                assert_eq!(pages.copies.load(Ordering::Relaxed), 0, "{key}");
+                assert_eq!(pages.copies.load(Ordering::Relaxed), 0);
             }
         }
     }

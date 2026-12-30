@@ -645,7 +645,7 @@ mod tests {
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
         let req = request(TransitionKind::Promote, &orders, "CN=node-a", "CN=node-b");
 
-        let outcome = run_transition(&mut catalog, &req).expect("promote should succeed");
+        let outcome = run_transition(&mut catalog, &req).expect("");
 
         assert_eq!(outcome.kind, TransitionKind::Promote);
         assert_eq!(outcome.previous_owner, ident("CN=node-a"));
@@ -669,7 +669,7 @@ mod tests {
         let req = request(TransitionKind::Handoff, &orders, "CN=node-a", "CN=node-b")
             .with_replicas([ident("CN=node-a")]);
 
-        let outcome = run_transition(&mut catalog, &req).expect("handoff should succeed");
+        let outcome = run_transition(&mut catalog, &req).expect("");
         assert_eq!(outcome.kind, TransitionKind::Handoff);
 
         let range = catalog.range(&orders, RangeId::new(1)).unwrap();
@@ -716,7 +716,7 @@ mod tests {
     fn prepare_does_not_mutate_catalog() {
         let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
         let req = request(TransitionKind::Promote, &orders, "CN=node-a", "CN=node-b");
-        let _prepared = prepare(&catalog, &req).expect("prepare ok");
+        let _prepared = prepare(&catalog, &req).expect("");
         let range = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(range.owner(), &ident("CN=node-a"));
         assert_eq!(range.epoch(), OwnershipEpoch::initial());
@@ -747,7 +747,7 @@ mod tests {
                 assert_eq!(expected, CatalogVersion::initial());
                 assert_eq!(current.value(), 2);
             }
-            other => panic!("expected StaleCatalogVersion, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -763,7 +763,7 @@ mod tests {
                 assert_eq!(expected, ident("CN=node-x"));
                 assert_eq!(current, ident("CN=node-a"));
             }
-            other => panic!("expected OwnerMismatch, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -796,7 +796,7 @@ mod tests {
             TransitionRejection::InvalidCandidate { reason, .. } => {
                 assert_eq!(reason, InvalidCandidateReason::NotAReplica);
             }
-            other => panic!("expected InvalidCandidate(NotAReplica), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -825,7 +825,7 @@ mod tests {
                     InvalidCandidateReason::ArchiveReplicaRequiresRestoreValidation
                 );
             }
-            other => panic!("expected archive replica rejection, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -897,7 +897,7 @@ mod tests {
             CommitWatermark::new(1, 10),
         )
         .with_evidence(CatchUpEvidence::new(ident("CN=node-b"), 1, 10));
-        run_transition(&mut catalog, &hot_mirror).expect("hot mirror promotion succeeds");
+        run_transition(&mut catalog, &hot_mirror).expect("");
 
         let (catalog, orders) =
             catalog_with_archive("CN=node-a", &["CN=node-b"], &["CN=archive-a"]);
@@ -908,7 +908,7 @@ mod tests {
             &ident("CN=archive-a"),
             ArchiveRecoveryEvidence::new(true, true, true),
         )
-        .expect("archive recovery accepts only after restore integrity validation");
+        .expect("");
     }
 
     #[test]
@@ -921,7 +921,7 @@ mod tests {
             TransitionRejection::InvalidCandidate { reason, .. } => {
                 assert_eq!(reason, InvalidCandidateReason::AlreadyOwner);
             }
-            other => panic!("expected InvalidCandidate(AlreadyOwner), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -981,7 +981,7 @@ mod tests {
                 assert_eq!(applied_lsn, 49);
                 assert_eq!(watermark, CommitWatermark::new(2, 50));
             }
-            other => panic!("expected SafetyCheckFailed, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 

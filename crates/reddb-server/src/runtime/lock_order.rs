@@ -348,10 +348,7 @@ mod tests {
         let outer = topology.write();
         drop(topology.write());
         drop(topology.read());
-        assert!(
-            topology.try_write().is_none(),
-            "the outer guard still counts"
-        );
+        assert!(topology.try_write().is_none());
         let shared = outer.downgrade();
         let other = topology.clone();
         let (started, waits) = mpsc::channel();

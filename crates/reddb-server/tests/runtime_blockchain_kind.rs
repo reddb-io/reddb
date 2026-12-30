@@ -5,7 +5,7 @@ use reddb_types::Value;
 use runtime_ext::RuntimeTestExt;
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime boots")
+    RedDBRuntime::in_memory().expect("")
 }
 
 fn select_all(rt: &RedDBRuntime, name: &str) -> RuntimeQueryResult {
@@ -16,14 +16,14 @@ fn height_at(res: &RuntimeQueryResult, row: usize) -> u64 {
     match res.result.records[row].get("block_height") {
         Some(Value::UnsignedInteger(v)) => *v,
         Some(Value::Integer(v)) => *v as u64,
-        other => panic!("block_height missing/wrong at row {row}: {other:?}"),
+        other => panic!("{row} {other:?}"),
     }
 }
 
 fn blob_at(res: &RuntimeQueryResult, row: usize, column: &str) -> Vec<u8> {
     match res.result.records[row].get(column) {
         Some(Value::Blob(b)) => b.clone(),
-        other => panic!("{column} blob missing at row {row}: {other:?}"),
+        other => panic!("{column} {row} {other:?}"),
     }
 }
 
@@ -43,8 +43,8 @@ fn create_collection_kind_blockchain_persists_kind_and_inserts_genesis() {
     rt.exec("CREATE COLLECTION audit_log KIND blockchain");
 
     let res = select_all(&rt, "audit_log");
-    assert_eq!(res.result.records.len(), 1, "genesis row auto-inserted");
-    assert_eq!(height_at(&res, 0), 0, "genesis at height 0");
+    assert_eq!(res.result.records.len(), 1);
+    assert_eq!(height_at(&res, 0), 0);
     assert_eq!(blob_at(&res, 0, "prev_hash"), vec![0u8; 32]);
     assert_eq!(blob_at(&res, 0, "hash").len(), 32);
 }
@@ -58,7 +58,7 @@ fn insert_into_blockchain_appends_and_chains_hashes() {
 
     let mut res = select_all(&rt, "audit_log");
     sort_by_height(&mut res);
-    assert_eq!(res.result.records.len(), 3, "genesis + 2 inserts");
+    assert_eq!(res.result.records.len(), 3);
 
     assert_eq!(blob_at(&res, 0, "prev_hash"), vec![0u8; 32]);
     assert_eq!(blob_at(&res, 1, "prev_hash"), blob_at(&res, 0, "hash"));
@@ -79,12 +79,9 @@ fn update_on_blockchain_returns_immutable_error() {
     let err = rt.exec_err("UPDATE audit_log SET actor = 'mallory' WHERE actor = 'alice'");
     match err {
         RedDBError::InvalidOperation(msg) => {
-            assert!(
-                msg.contains("BlockchainCollectionImmutable"),
-                "expected BlockchainCollectionImmutable in {msg}"
-            );
+            assert!(msg.contains("BlockchainCollectionImmutable"));
         }
-        other => panic!("expected InvalidOperation, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -97,12 +94,9 @@ fn delete_on_blockchain_returns_immutable_error() {
     let err = rt.exec_err("DELETE FROM audit_log WHERE actor = 'alice'");
     match err {
         RedDBError::InvalidOperation(msg) => {
-            assert!(
-                msg.contains("BlockchainCollectionImmutable"),
-                "expected BlockchainCollectionImmutable in {msg}"
-            );
+            assert!(msg.contains("BlockchainCollectionImmutable"));
         }
-        other => panic!("expected InvalidOperation, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -113,12 +107,9 @@ fn user_supplied_reserved_columns_without_full_set_rejected_with_conflict() {
     let err = rt.exec_err("INSERT INTO audit_log (actor, block_height) VALUES ('alice', 9999)");
     match err {
         RedDBError::InvalidOperation(msg) => {
-            assert!(
-                msg.starts_with("BlockchainConflict:"),
-                "expected BlockchainConflict marker, got {msg}"
-            );
+            assert!(msg.starts_with("BlockchainConflict:"));
         }
-        other => panic!("expected InvalidOperation, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 

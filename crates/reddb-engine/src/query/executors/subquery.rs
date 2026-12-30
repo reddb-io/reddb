@@ -360,7 +360,7 @@ mod tests {
         });
         assert!(result);
         let result2 = executor.eval_exists(&def, &outer, |_| {
-            panic!("Should use cache!");
+            panic!();
         });
         assert!(result2);
     }
@@ -392,7 +392,7 @@ mod tests {
         assert!(in_set);
         let check2 = Value::Integer(5);
         let not_in = executor.eval_in(&def, &Binding::empty(), &check2, &result_var, |_| {
-            panic!("Should use cache!");
+            panic!();
         });
         assert!(!not_in);
     }

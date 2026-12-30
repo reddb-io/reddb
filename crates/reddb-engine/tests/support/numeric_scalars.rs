@@ -21,7 +21,7 @@ fn operand_coercion() {
         (Value::text("7"), 7.0, false),
         (Value::text("1.5"), 1.5, true),
     ] {
-        let operand = value_as_number(&value).expect("native numeric operand");
+        let operand = value_as_number(&value).expect("");
         assert_eq!(operand.as_f64(), expected);
         assert_eq!(operand.is_float, floating);
     }
@@ -35,7 +35,7 @@ fn operand_coercion() {
         assert!(value_as_number(&value).is_none());
     }
     assert!(value_as_number(&Value::text("NaN"))
-        .expect("native float spelling")
+        .expect("")
         .as_f64()
         .is_nan());
 }
@@ -91,7 +91,7 @@ fn arithmetic_types() {
             Value::Float(2.5),
         ),
     ] {
-        assert_eq!(arith_binop(op, left, right), expected, "native {op}");
+        assert_eq!(arith_binop(op, left, right), expected);
     }
 }
 
@@ -170,8 +170,7 @@ fn timestamp_ms() {
 }
 
 fn legacy_precision() {
-    let operand =
-        value_as_number(&Value::UnsignedInteger(u64::MAX)).expect("native unsigned coercion");
+    let operand = value_as_number(&Value::UnsignedInteger(u64::MAX)).expect("");
     assert_eq!(operand.int_val, -1);
     assert_eq!(operand.as_f64(), -1.0);
     assert_eq!(

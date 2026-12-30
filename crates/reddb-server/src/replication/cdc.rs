@@ -779,7 +779,7 @@ mod tests {
             ..Default::default()
         };
 
-        let decoded = ChangeRecord::decode(&record.encode()).expect("decode");
+        let decoded = ChangeRecord::decode(&record.encode()).expect("");
         assert_eq!(decoded.term, record.term);
         assert_eq!(decoded.lsn, record.lsn);
         assert_eq!(decoded.collection, record.collection);
@@ -793,7 +793,7 @@ mod tests {
         let record =
             ChangeRecord::for_refresh(11, 99, "mv_orders_summary", records.clone()).with_term(4);
 
-        let decoded = ChangeRecord::decode(&record.encode()).expect("decode");
+        let decoded = ChangeRecord::decode(&record.encode()).expect("");
         assert_eq!(decoded.term, 4);
         assert_eq!(decoded.operation, ChangeOperation::Refresh);
         assert_eq!(decoded.collection, "mv_orders_summary");
@@ -803,7 +803,7 @@ mod tests {
     #[test]
     fn test_change_record_legacy_payload_defaults_term() {
         let legacy = br#"{"lsn":9,"timestamp":1,"operation":"delete","collection":"users","rid":5,"kind":"row"}"#;
-        let decoded = ChangeRecord::decode(legacy).expect("decode legacy record");
+        let decoded = ChangeRecord::decode(legacy).expect("");
         assert_eq!(decoded.term, crate::replication::DEFAULT_REPLICATION_TERM);
         assert_eq!(decoded.lsn, 9);
     }
@@ -824,7 +824,7 @@ mod tests {
             tail.iter().map(|e| e.lsn).collect::<Vec<_>>(),
             vec![24_996, 24_997, 24_998, 24_999, 25_000]
         );
-        let oldest = buf.oldest_lsn().expect("oldest");
+        let oldest = buf.oldest_lsn().expect("");
         assert_eq!(oldest, 25_000 - 4096 + 1);
         let head = buf.poll(oldest - 1, 10);
         assert_eq!(head.len(), 10);
@@ -841,16 +841,12 @@ mod tests {
             }));
         }
         for h in handles {
-            h.join().expect("join emitter");
+            h.join().expect("");
         }
         let all = conc.poll(0, 10_000);
         assert_eq!(all.len(), 1600);
         for win in all.windows(2) {
-            assert_eq!(
-                win[0].lsn + 1,
-                win[1].lsn,
-                "ring buffer must stay strictly LSN-ordered under concurrent emitters"
-            );
+            assert_eq!(win[0].lsn + 1, win[1].lsn);
         }
     }
 
@@ -862,7 +858,7 @@ mod tests {
             buf.note_deleted_tenants(collection, vec![(id, tenant.cloned())]);
         };
         let last_tenant = || {
-            let event = buf.poll(0, 10).pop().expect("event");
+            let event = buf.poll(0, 10).pop().expect("");
             event.tenant.as_deref().map(str::to_string)
         };
 
@@ -913,15 +909,12 @@ mod tests {
             );
             assert!(
                 buf.kv_payload_bytes() <= cap_bytes,
-                "retained KV payload bytes {} must not exceed budget {cap_bytes}",
+                "{} {cap_bytes}",
                 buf.kv_payload_bytes()
             );
         }
         let retained = buf.poll(0, 10_000);
-        assert!(
-            retained.len() <= 8,
-            "only events within byte budget stay retained"
-        );
+        assert!(retained.len() <= 8);
         assert_eq!(
             retained
                 .last()
@@ -942,8 +935,8 @@ mod tests {
             false,
         );
         assert!(buf.kv_payload_bytes() <= 8 * 1024);
-        let last = buf.poll(0, 100).pop().expect("oversized event metadata");
-        let kv = last.kv.expect("kv metadata");
+        let last = buf.poll(0, 100).pop().expect("");
+        let kv = last.kv.expect("");
         assert_eq!(kv.key, "oversized_idle");
         assert!(kv.after.is_none());
 
@@ -956,7 +949,7 @@ mod tests {
             Some(JsonValue::String(huge)),
             true,
         );
-        let watched = buf.poll(0, 100).pop().expect("watched oversized event");
-        assert!(watched.kv.expect("kv").after.is_some());
+        let watched = buf.poll(0, 100).pop().expect("");
+        assert!(watched.kv.expect("").after.is_some());
     }
 }

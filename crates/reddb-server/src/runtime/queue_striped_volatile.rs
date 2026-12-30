@@ -1318,7 +1318,7 @@ mod tests {
         assert!(reg.resolve_delivery("q", &d11_v2, 603).is_some());
         reg.commit_ack_by_keys("q", &[11]);
         reg.validate_ack_by_keys("q", "workers", &[10], 605)
-            .expect("valid ack");
+            .expect("");
         reg.commit_ack_by_keys("q", &[10]);
         assert!(!reg.is_leased("q", 10, 606));
         assert!(reg.pending_entries("q", Some("workers"), 606).is_empty());
@@ -1351,8 +1351,7 @@ mod tests {
                     break;
                 }
                 let ids: Vec<u64> = batch.claims.iter().map(|c| c.message_id).collect();
-                r.validate_ack_by_keys("qconc", "g", &ids, 1_001)
-                    .expect("valid ack");
+                r.validate_ack_by_keys("qconc", "g", &ids, 1_001).expect("");
                 r.commit_ack_by_keys("qconc", &ids);
                 let mut g = s.lock();
                 for id in ids {
@@ -1363,7 +1362,7 @@ mod tests {
             }));
         }
         for h in handles {
-            h.join().expect("worker joined");
+            h.join().expect("");
         }
         assert!(dups.lock().is_empty());
         assert_eq!(seen.lock().len(), total as usize);

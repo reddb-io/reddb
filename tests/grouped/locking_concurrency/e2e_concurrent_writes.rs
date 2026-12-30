@@ -10,11 +10,7 @@ fn insert_acquires_intent_exclusive_locks() {
     let before = rt.lock_manager().stats();
     exec(&rt, "INSERT INTO t (id, v) VALUES (1, 10)");
     let after = rt.lock_manager().stats();
-    assert!(
-        after.requests >= before.requests + 2,
-        "INSERT should acquire ≥ 2 locks: delta = {}",
-        after.requests - before.requests,
-    );
+    assert!(after.requests >= before.requests + 2);
     assert!(after.granted >= before.granted + 2);
 }
 
@@ -62,10 +58,10 @@ fn twenty_threads_five_collections_do_not_deadlock() {
         }));
     }
     for h in handles {
-        h.join().expect("writer thread panicked");
+        h.join().expect("");
     }
     for c in 0..5 {
         let r = rt.execute_query(&format!("SELECT * FROM c{c}")).unwrap();
-        assert!(!r.result.records.is_empty(), "c{c} empty");
+        assert!(!r.result.records.is_empty());
     }
 }

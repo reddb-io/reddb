@@ -518,7 +518,7 @@ mod tests {
                 let expected = format!(
                     "http_handler_rejected_total{{transport=\"{transport}\",reason=\"{reason}\"}} 0"
                 );
-                assert!(body.contains(&expected), "missing line: {expected}");
+                assert!(body.contains(&expected));
             }
         }
     }

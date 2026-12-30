@@ -147,9 +147,9 @@ mod tests {
         };
 
         let decoded = decode_serverless_snapshot_head_json(
-            &encode_serverless_snapshot_head_json(&head).expect("encode head"),
+            &encode_serverless_snapshot_head_json(&head).expect(""),
         )
-        .expect("decode head");
+        .expect("");
 
         assert_eq!(decoded, head);
         assert_eq!(decoded.fencing_token(), (3, 7));
@@ -180,11 +180,11 @@ mod tests {
             }),
             claim_id: None,
         };
-        let bytes = encode_serverless_snapshot_head_json(&head).expect("encode head");
-        let text = String::from_utf8(bytes.clone()).expect("utf8");
-        assert!(text.contains("\"format_version\":2"), "{text}");
+        let bytes = encode_serverless_snapshot_head_json(&head).expect("");
+        let text = String::from_utf8(bytes.clone()).expect("");
+        assert!(text.contains("\"format_version\":2"));
         assert_eq!(
-            decode_serverless_snapshot_head_json(&bytes).expect("decode head"),
+            decode_serverless_snapshot_head_json(&bytes).expect(""),
             head
         );
     }

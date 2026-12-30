@@ -12,20 +12,17 @@ impl Drop for IdentityGuard {
 }
 
 fn fixture(turbo: bool) -> (tempfile::TempDir, RedDBRuntime) {
-    let directory = tempfile::tempdir().expect("fixture directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime =
         RedDBRuntime::with_options(RedDBOptions::persistent(directory.path().join("db.rdb")))
-            .expect("fixture runtime");
+            .expect("");
     runtime.exec("CREATE VECTOR embeddings DIM 2 METRIC cosine");
     if !turbo {
         let db = runtime.db();
-        let mut contract = db.collection_contract("embeddings").expect("contract");
+        let mut contract = db.collection_contract("embeddings").expect("");
         contract.name = "legacy".into();
-        db.store()
-            .create_collection("legacy")
-            .expect("legacy collection");
-        db.save_collection_contract(contract)
-            .expect("legacy contract");
+        db.store().create_collection("legacy").expect("");
+        db.save_collection_contract(contract).expect("");
     }
     let collection = if turbo { "embeddings" } else { "legacy" };
     for index in 0..64 {
@@ -52,7 +49,7 @@ fn contents(runtime: &RedDBRuntime, sql: &str, field: &str) -> Vec<String> {
         .iter()
         .map(|row| match row.get(field) {
             Some(Value::Text(value)) => value.to_string(),
-            other => panic!("expected {field}, got {other:?}"),
+            other => panic!("{field} {other:?}"),
         })
         .collect()
 }
@@ -68,20 +65,12 @@ fn vector_rls_precedes_topk_on_turbo_and_legacy() {
             set_current_auth_identity("alice".into(), Role::Read);
             let sql =
                 format!("VECTOR SEARCH {collection} SIMILAR TO [1.0,0.0] MODE {mode} LIMIT 1");
-            assert_eq!(
-                contents(&runtime, &sql, "content"),
-                ["alice"],
-                "turbo={turbo}"
-            );
-            assert_eq!(contents(&runtime, &sql, "content"), ["alice"], "repeat");
+            assert_eq!(contents(&runtime, &sql, "content"), ["alice"]);
+            assert_eq!(contents(&runtime, &sql, "content"), ["alice"]);
             set_current_auth_identity("nobody".into(), Role::Read);
             assert!(contents(&runtime, &sql, "content").is_empty());
             set_current_auth_identity("alice".into(), Role::Read);
-            assert_eq!(
-                contents(&runtime, &sql, "content"),
-                ["alice"],
-                "identity switch"
-            );
+            assert_eq!(contents(&runtime, &sql, "content"), ["alice"]);
         }
     }
 }
@@ -106,17 +95,14 @@ fn vector_rls_applies_to_typed_execution_and_existing_filter() {
         .with_filter(MetadataFilter::eq("eligible", true));
     let result = runtime
         .execute_query_expr(QueryExpr::Vector(query))
-        .expect("typed search");
+        .expect("");
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(
         result.result.records[0].get("content"),
         Some(&Value::text("alice"))
     );
     let sql = "VECTOR SEARCH embeddings SIMILAR TO [1.0,0.0] WHERE eligible=false LIMIT 1";
-    assert!(
-        contents(&runtime, sql, "content").is_empty(),
-        "RLS must AND the caller filter"
-    );
+    assert!(contents(&runtime, sql, "content").is_empty());
 }
 
 #[test]
@@ -130,10 +116,7 @@ fn vector_rls_revocation_invalidates_warm_results() {
     clear_current_auth_identity();
     runtime.exec("DROP POLICY own_vectors ON embeddings");
     set_current_auth_identity("alice".into(), Role::Read);
-    assert!(
-        contents(&runtime, sql, "content").is_empty(),
-        "RLS with no policy denies all"
-    );
+    assert!(contents(&runtime, sql, "content").is_empty());
 }
 
 #[test]
@@ -146,7 +129,7 @@ fn vector_rls_analysis_preserves_active_transaction_and_excludes_private_scoring
     set_current_auth_identity("alice".into(), Role::Read);
     let result =
         runtime.exec("EXPLAIN ANALYZE VECTOR SEARCH embeddings SIMILAR TO [1.0,0.0] LIMIT 1");
-    let stats = result.result.stats.vector.expect("vector counters");
+    let stats = result.result.stats.vector.expect("");
     assert_eq!(stats.rows_returned, 1);
     assert_eq!(stats.rls_rejected, 0);
     assert_eq!(stats.exact_distance_evaluations, 0);
@@ -179,7 +162,7 @@ fn vector_rls_is_enforced_in_hybrid_and_vector_source_subqueries() {
     };
     let result = runtime
         .execute_query_expr(QueryExpr::Hybrid(hybrid))
-        .expect("hybrid");
+        .expect("");
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(
         result.result.records[0].get("content"),
@@ -192,19 +175,16 @@ fn vector_rls_is_enforced_in_hybrid_and_vector_source_subqueries() {
     .limit(1);
     let result = runtime
         .execute_query_expr(QueryExpr::Vector(nested.clone()))
-        .expect("vector subquery");
+        .expect("");
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(
         result.result.records[0].get("content"),
         Some(&Value::text("alice"))
     );
     set_current_auth_identity("nobody".into(), Role::Read);
-    assert!(
-        runtime
-            .execute_query_expr(QueryExpr::Vector(nested))
-            .is_err(),
-        "unauthorized source must not supply an embedding"
-    );
+    assert!(runtime
+        .execute_query_expr(QueryExpr::Vector(nested))
+        .is_err());
 }
 
 #[test]
@@ -216,7 +196,7 @@ fn vector_rls_prevents_private_reference_as_query_source() {
     let result = runtime.exec("VECTOR SEARCH embeddings SIMILAR TO [1.0,0.0] LIMIT 1");
     let vector_id = match result.result.records[0].get("entity_id") {
         Some(Value::UnsignedInteger(id)) => *id,
-        other => panic!("expected vector identity, got {other:?}"),
+        other => panic!("{other:?}"),
     };
     let query = QueryExpr::Vector(VectorQuery::new(
         "embeddings",
@@ -224,10 +204,7 @@ fn vector_rls_prevents_private_reference_as_query_source() {
     ));
     assert!(runtime.execute_query_expr(query.clone()).is_ok());
     set_current_auth_identity("alice".into(), Role::Read);
-    assert!(
-        runtime.execute_query_expr(query).is_err(),
-        "private source must not influence Alice's search"
-    );
+    assert!(runtime.execute_query_expr(query).is_err());
 }
 
 #[test]
@@ -238,18 +215,18 @@ fn vector_rls_applies_to_similar_and_ivf_runtime_entries() {
     set_current_auth_identity("alice".into(), Role::Read);
     let matches = runtime
         .search_similar("embeddings", &[1.0, 0.0], 1, 0.0)
-        .expect("similar");
+        .expect("");
     assert_eq!(matches.len(), 1);
     assert!(
         matches!(&matches[0].entity.data, EntityData::Vector(data) if data.content.as_deref() == Some("alice"))
     );
     let matches = runtime
         .search_ivf("embeddings", &[1.0, 0.0], 1, 1, Some(1))
-        .expect("ivf")
+        .expect("")
         .matches;
     assert_eq!(matches.len(), 1);
     assert!(
-        matches!(&matches[0].entity.as_ref().expect("entity").data, EntityData::Vector(data) if data.content.as_deref() == Some("alice"))
+        matches!(&matches[0].entity.as_ref().expect("").data, EntityData::Vector(data) if data.content.as_deref() == Some("alice"))
     );
 }
 

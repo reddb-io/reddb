@@ -21,13 +21,10 @@ fn cold_materialized_views_survive_replacement_and_drop_without_catalog_growth()
             }
             for cycle in 0..4 {
                 let runtime = RedDBRuntime::with_options(options.clone()).unwrap();
-                assert!(
-                    runtime
-                        .materialized_view_metadata()
-                        .iter()
-                        .any(|v| v.name == "paid_orders"),
-                    "view missing after cold open {cycle}"
-                );
+                assert!(runtime
+                    .materialized_view_metadata()
+                    .iter()
+                    .any(|v| v.name == "paid_orders"));
                 runtime.exec(
                     "CREATE OR REPLACE MATERIALIZED VIEW paid_orders AS SELECT * FROM orders",
                 );
@@ -43,10 +40,7 @@ fn cold_materialized_views_survive_replacement_and_drop_without_catalog_growth()
                         true
                     })
                     .unwrap();
-                assert_eq!(
-                    count, 1,
-                    "replacement accumulated catalog rows on cycle {cycle}"
-                );
+                assert_eq!(count, 1);
                 runtime.exec("REFRESH MATERIALIZED VIEW paid_orders");
                 assert_eq!(
                     runtime
@@ -80,7 +74,7 @@ fn cold_materialized_views_survive_replacement_and_drop_without_catalog_growth()
                     true
                 })
                 .unwrap();
-            assert_eq!(count, 0, "drop must remove cold catalog records");
+            assert_eq!(count, 0);
         })
         .unwrap()
         .join()

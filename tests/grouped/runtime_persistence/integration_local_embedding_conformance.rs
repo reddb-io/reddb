@@ -1,5 +1,4 @@
-use crate::runtime_ext::rt;
-use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{rt, RuntimeTestExt};
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -67,7 +66,7 @@ fn register_installed_local_model(rt: &RedDBRuntime, name: &str, dimensions: u32
     rt.db()
         .store()
         .try_set_config_tree(&key, &reddb::json::Value::String(payload))
-        .expect("register model entry");
+        .expect("");
 }
 
 struct FixedBackend {
@@ -84,8 +83,8 @@ impl LocalEmbeddingBackend for FixedBackend {
 
 fn spawn_http_server(rt: RedDBRuntime) -> String {
     let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("local addr");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("");
     server.serve_in_background_on(listener);
     addr.to_string()
 }
@@ -102,19 +101,19 @@ fn post_json(addr: &str, path: &str, body: &str) -> (u16, String) {
         body.len(),
         body
     );
-    let mut stream = TcpStream::connect(addr).expect("connect");
+    let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("read timeout");
-    stream.write_all(request.as_bytes()).expect("write");
-    stream.flush().expect("flush");
+        .expect("");
+    stream.write_all(request.as_bytes()).expect("");
+    stream.flush().expect("");
     let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read");
+    stream.read_to_string(&mut response).expect("");
     let status = response
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or_else(|| panic!("missing status line: {response}"));
+        .unwrap_or_else(|| panic!("{response}"));
     let body = response
         .split_once("\r\n\r\n")
         .map(|(_, body)| body.to_string())
@@ -144,19 +143,10 @@ fn local_provider_conformance_all_surfaces_offline() {
         "/ai/embeddings",
         r#"{"provider":"local","model":"mini-en","inputs":["hello","world"]}"#,
     );
-    assert_eq!(status, 200, "HTTP /ai/embeddings: {body}");
-    assert!(
-        body.contains("\"provider\":\"local\""),
-        "HTTP response must tag provider=local: {body}"
-    );
-    assert!(
-        body.contains("\"model\":\"mini-en\""),
-        "HTTP response must echo registered model name: {body}"
-    );
-    assert!(
-        body.contains("\"dimensions\":2"),
-        "HTTP response must pin registered dimensions: {body}"
-    );
+    assert_eq!(status, 200);
+    assert!(body.contains("\"provider\":\"local\""));
+    assert!(body.contains("\"model\":\"mini-en\""));
+    assert!(body.contains("\"dimensions\":2"));
     let grpc_rt = rt();
     register_installed_local_model(&grpc_rt, "mini-en", 2);
     let mut payload = Map::new();
@@ -169,9 +159,8 @@ fn local_provider_conformance_all_surfaces_offline() {
             JsonValue::String("world".into()),
         ]),
     );
-    let grpc_resp =
-        grpc_embeddings(&grpc_rt, &JsonValue::Object(payload)).expect("grpc embeddings");
-    let grpc_obj = grpc_resp.as_object().expect("grpc returns object");
+    let grpc_resp = grpc_embeddings(&grpc_rt, &JsonValue::Object(payload)).expect("");
+    let grpc_obj = grpc_resp.as_object().expect("");
     assert_eq!(
         grpc_obj.get("provider").and_then(JsonValue::as_str),
         Some("local")
@@ -187,8 +176,8 @@ fn local_provider_conformance_all_surfaces_offline() {
     let grpc_vecs = grpc_obj
         .get("embeddings")
         .and_then(JsonValue::as_array)
-        .expect("grpc embeddings array");
-    assert_eq!(grpc_vecs.len(), 2, "one row per input");
+        .expect("");
+    assert_eq!(grpc_vecs.len(), 2);
     let search_rt = rt();
     register_installed_local_model(&search_rt, "mini-en", 2);
     let q = &search_rt;
@@ -197,12 +186,9 @@ fn local_provider_conformance_all_surfaces_offline() {
                 ([1.0, 0.0], 'seeded by conformance test')"
             .to_string(),
     })
-    .expect("seed vector insert");
+    .expect("");
     let search = q.exec("VECTOR SEARCH embeddings SIMILAR TO 'anything' LIMIT 5");
-    assert!(
-        !search.result.records.is_empty(),
-        "VECTOR SEARCH SIMILAR TO '<text>' with provider=local must resolve seeded vector"
-    );
+    assert!(!search.result.records.is_empty());
     let ae_rt = rt();
     register_installed_local_model(&ae_rt, "mini-en", 2);
     let ae_q = &ae_rt;
@@ -211,18 +197,11 @@ fn local_provider_conformance_all_surfaces_offline() {
                 WITH AUTO EMBED (body) USING local MODEL 'mini-en'"
             .to_string(),
     })
-    .expect("auto-embed insert");
+    .expect("");
     let auto = ae_q.exec("VECTOR SEARCH autodocs SIMILAR TO [1.0, 0.0] LIMIT 5");
-    assert_eq!(
-        auto.result.records.len(),
-        1,
-        "auto-embedded vector must be searchable"
-    );
+    assert_eq!(auto.result.records.len(), 1);
     let total_calls = *calls.lock().unwrap();
-    assert!(
-        total_calls >= 4,
-        "expected ≥4 backend calls across the four surfaces, got {total_calls}"
-    );
+    assert!(total_calls >= 4);
 
     clear_local_embedding_backend_for_tests();
 }
@@ -242,12 +221,9 @@ fn local_provider_http_requires_explicit_model_name() {
         "/ai/embeddings",
         r#"{"provider":"local","inputs":["hello"]}"#,
     );
-    assert_eq!(status, 400, "missing 'model' must be rejected: {body}");
+    assert_eq!(status, 400);
     let lower = body.to_ascii_lowercase();
-    assert!(
-        lower.contains("model") && lower.contains("required"),
-        "error must call out the missing 'model' field: {body}"
-    );
+    assert!(lower.contains("model") && lower.contains("required"));
 
     clear_local_embedding_backend_for_tests();
 }

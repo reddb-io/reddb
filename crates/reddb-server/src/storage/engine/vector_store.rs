@@ -605,7 +605,7 @@ mod tests {
             metadata.insert("rank", MetadataValue::Integer(id));
             segment
                 .insert(id as u64, vec![id as f32, 0.0], metadata)
-                .expect("insert");
+                .expect("");
         }
         let filter = MetadataFilter::eq("even", true);
         let query = &[1.0, 0.0];
@@ -616,7 +616,7 @@ mod tests {
             assert_eq!(hit.id, id);
             assert_eq!(hit.distance, 0.0);
             assert_eq!(hit.vector.as_deref(), Some([id as f32, 0.0].as_slice()));
-            let metadata = hit.metadata.as_ref().expect("metadata");
+            let metadata = hit.metadata.as_ref().expect("");
             assert_eq!(
                 metadata.get("rank"),
                 Some(MetadataValue::Integer(id as i64))
@@ -770,7 +770,7 @@ mod tests {
             let meta = result.metadata.as_ref().unwrap();
             let score = match meta.get("score") {
                 Some(MetadataValue::Integer(s)) => s,
-                _ => panic!("Expected integer score"),
+                _ => panic!(),
             };
             assert!(score > 15);
         }

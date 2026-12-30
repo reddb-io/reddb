@@ -28,9 +28,9 @@ fn open(path: &Path, bounded: bool) -> RedDBRuntime {
             .with_storage_profile(
                 crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("paged profile")
+            .expect("")
     };
-    let mut store = RedDBRuntime::with_options(options).expect("open store");
+    let mut store = RedDBRuntime::with_options(options).expect("");
     store.stop_background_tasks_for_test();
     store
 }
@@ -50,7 +50,7 @@ fn integer(value: Option<&Value>) -> i64 {
     match value {
         Some(Value::Integer(value)) => *value,
         Some(Value::UnsignedInteger(value)) => *value as i64,
-        other => panic!("not an integer: {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -74,17 +74,10 @@ fn check(store: &RedDBRuntime, rows: &Rows, context: &str) {
         .take(10)
         .map(|id| (id, rows.get(id), found.get(id)))
         .collect();
-    assert!(
-        differing.is_empty(),
-        "{context}: (id, expected, found): {differing:?}"
-    );
-    assert_eq!(records.len(), rows.len(), "{context}: a row is there twice");
+    assert!(differing.is_empty());
+    assert_eq!(records.len(), rows.len());
     let count = select("SELECT COUNT(*) AS n FROM scores");
-    assert_eq!(
-        integer(count[0].get("n")),
-        rows.len() as i64,
-        "{context}: count"
-    );
+    assert_eq!(integer(count[0].get("n")), rows.len() as i64);
     for score in [3, 103, 7_003, 7_103] {
         let mut found: Vec<i64> = select(&format!("SELECT id FROM scores WHERE score = {score}"))
             .iter()
@@ -96,7 +89,7 @@ fn check(store: &RedDBRuntime, rows: &Rows, context: &str) {
             .filter(|(_, &value)| value == score)
             .map(|(id, _)| *id)
             .collect();
-        assert_eq!(found, expected, "{context}: rows with score {score}");
+        assert_eq!(found, expected);
     }
     for id in [0, 52, 62, 67, 82, 86, 89, 305, 5_005, 20_015, 20_049] {
         let found: Vec<i64> = select(&format!("SELECT score FROM scores WHERE id = {id}"))
@@ -104,7 +97,7 @@ fn check(store: &RedDBRuntime, rows: &Rows, context: &str) {
             .map(|row| integer(row.get("score")))
             .collect();
         let expected: Vec<i64> = rows.get(&id).copied().into_iter().collect();
-        assert_eq!(found, expected, "{context}: row {id}");
+        assert_eq!(found, expected);
     }
 }
 
@@ -128,7 +121,7 @@ fn rows_since_the_last_checkpoint(store: &RedDBRuntime) -> Rows {
         rows.extend(ids.map(|id| (id, id % 7)));
     };
     insert(0..20_000);
-    store.checkpoint().expect("first checkpoint");
+    store.checkpoint().expect("");
     insert(20_000..20_050);
     run(
         store,
@@ -171,7 +164,7 @@ fn after_its_commit(rows: &Rows) -> Rows {
 
 fn unfinished(store: &RedDBRuntime) -> HashSet<u64> {
     let store = store.db().store();
-    let snapshots = store.snapshot_manager.get().expect("transactions");
+    let snapshots = store.snapshot_manager.get().expect("");
     snapshots.checkpoint_excluded_state().1
 }
 
@@ -181,7 +174,7 @@ fn nothing_unfinished_is_published(
     context: &str,
 ) -> usize {
     let store: Arc<UnifiedStore> = store.db().store();
-    let manager = store.get_collection("scores").expect("table");
+    let manager = store.get_collection("scores").expect("");
     let mut hidden: Vec<EntityId> = Vec::new();
     let mut marked: Vec<EntityId> = Vec::new();
     manager
@@ -193,24 +186,17 @@ fn nothing_unfinished_is_published(
             }
             true
         })
-        .expect("read the rows");
+        .expect("");
     let trees = store.btree_indices.read();
-    let published = |id: &EntityId| {
-        trees["scores"]
-            .get(&id.raw().to_be_bytes())
-            .expect("read the published tree")
-    };
+    let published = |id: &EntityId| trees["scores"].get(&id.raw().to_be_bytes()).expect("");
     for id in &hidden {
-        assert!(
-            published(id).is_none(),
-            "{context}: {id:?} is not committed"
-        );
+        assert!(published(id).is_none());
     }
     for id in &marked {
-        let bytes = published(id).unwrap_or_else(|| panic!("{context}: {id:?} is missing"));
-        let (entity, _) = UnifiedStore::deserialize_entity_record(&bytes, store.format_version())
-            .expect("decode a published row");
-        assert_eq!(entity.xmax, 0, "{context}: {id:?} is deleted in the file");
+        let bytes = published(id).unwrap_or_else(|| panic!("{context} {id:?}"));
+        let (entity, _) =
+            UnifiedStore::deserialize_entity_record(&bytes, store.format_version()).expect("");
+        assert_eq!(entity.xmax, 0);
     }
     marked.len()
 }
@@ -223,14 +209,14 @@ fn copies_of_the_table() -> Vec<String> {
 }
 
 fn as_a_kill_leaves_it(from: &Path, to: &Path) {
-    std::fs::create_dir(to).expect("directory of a kill");
-    for entry in std::fs::read_dir(from).expect("files") {
-        let entry = entry.expect("file");
+    std::fs::create_dir(to).expect("");
+    for entry in std::fs::read_dir(from).expect("") {
+        let entry = entry.expect("");
         let target = to.join(entry.file_name());
-        if entry.file_type().expect("type").is_dir() {
+        if entry.file_type().expect("").is_dir() {
             as_a_kill_leaves_it(&entry.path(), &target);
         } else {
-            std::fs::copy(entry.path(), target).expect("copy a file");
+            std::fs::copy(entry.path(), target).expect("");
         }
     }
 }
@@ -239,26 +225,26 @@ fn starts_with(directory: &Path, bounded: bool, rows: &Rows, context: &str) {
     let path = directory.join("data.rdb");
     let store = open(&path, bounded);
     check(&store, rows, &format!("{context}, first start"));
-    store.checkpoint().expect("checkpoint after a start");
+    store.checkpoint().expect("");
     check(&store, rows, &format!("{context}, checkpoint after it"));
-    store.graceful_shutdown(false).expect("stop");
+    store.graceful_shutdown(false).expect("");
     drop(store);
-    let report = crate::storage::compact::scrub_paged(&path).expect("scrub");
+    let report = crate::storage::compact::scrub_paged(&path).expect("");
     let findings = report.trees.findings;
-    assert!(findings.is_empty(), "{context}: {findings:?}");
-    assert_eq!(report.unclassified_pages, 0, "{context}: unclassified");
+    assert!(findings.is_empty());
+    assert_eq!(report.unclassified_pages, 0);
     let store = open(&path, bounded);
     check(&store, rows, &format!("{context}, second start"));
-    store.graceful_shutdown(false).expect("last stop");
+    store.graceful_shutdown(false).expect("");
 }
 
 const POINTS: [&str; 4] = ["compared:scores", "collections", "published", "cut"];
 
 fn a_checkpoint_beside_it(bounded: bool, end: &'static str, during: bool) {
     let context = format!("bounded {bounded}, {end}, during the checkpoint: {during}");
-    let base = tempfile::tempdir().expect("temporary directory");
+    let base = tempfile::tempdir().expect("");
     let live = base.path().join("live");
-    std::fs::create_dir(&live).expect("directory");
+    std::fs::create_dir(&live).expect("");
     let path = live.join("data.rdb");
     let store = open(&path, bounded);
     let before = rows_since_the_last_checkpoint(&store);
@@ -290,42 +276,39 @@ fn a_checkpoint_beside_it(bounded: bool, end: &'static str, during: bool) {
                 }));
                 std::thread::sleep(Duration::from_millis(300));
             }
-            assert!(
-                end != "COMMIT" || !answered.load(Ordering::Acquire),
-                "a commit was answered inside the checkpoint, at {point}"
-            );
+            assert!(end != "COMMIT" || !answered.load(Ordering::Acquire));
             as_a_kill_leaves_it(&live, &base.join(format!("kill-{number}")));
             seen.borrow_mut().push(number);
         }
     })));
-    store.checkpoint().expect("checkpoint beside it");
+    store.checkpoint().expect("");
     at_checkpoint_points(None);
-    assert_eq!(copies_of_the_table(), Vec::<String>::new(), "{context}");
-    assert_eq!(*seen.borrow(), [0, 1, 2, 3], "{context}: points");
+    assert_eq!(copies_of_the_table(), Vec::<String>::new());
+    assert_eq!(*seen.borrow(), [0, 1, 2, 3]);
     if !during {
         let marked = nothing_unfinished_is_published(&store, &unfinished, &context);
-        assert_eq!(marked, 43, "{context}: rows it changed");
+        assert_eq!(marked, 43);
         check(&store, &before, &format!("{context}, checkpoint"));
         run(
             &store,
             1,
             "UPDATE scores SET score = score + 0 WHERE id >= 400 AND id < 410",
         );
-        store.checkpoint().expect("second checkpoint beside it");
-        assert_eq!(copies_of_the_table(), Vec::<String>::new(), "{context}");
+        store.checkpoint().expect("");
+        assert_eq!(copies_of_the_table(), Vec::<String>::new());
         nothing_unfinished_is_published(&store, &unfinished, &context);
     }
     match ending.borrow_mut().take() {
-        Some(ending) => ending.join().expect("the end of the transaction"),
+        Some(ending) => ending.join().expect(""),
         None => run(&store, WRITER, end),
     }
     check(&store, &after, &format!("{context}, after its end"));
     as_a_kill_leaves_it(&live, &base.path().join("kill-4"));
-    store.checkpoint().expect("checkpoint after its end");
-    assert_eq!(copies_of_the_table(), Vec::<String>::new(), "{context}");
+    store.checkpoint().expect("");
+    assert_eq!(copies_of_the_table(), Vec::<String>::new());
     check(&store, &after, &format!("{context}, checkpoint after it"));
     as_a_kill_leaves_it(&live, &base.path().join("kill-5"));
-    store.graceful_shutdown(false).expect("stop");
+    store.graceful_shutdown(false).expect("");
     drop(store);
     starts_with(&live, bounded, &after, &context);
     for kill in 0..6 {
@@ -372,9 +355,9 @@ fn a_rollback_after_the_checkpoint_of_a_resident_table() {
 
 fn two_transactions_want_a_row(late: bool, first_end: &str) {
     let context = format!("late {late}, first one: {first_end}");
-    let base = tempfile::tempdir().expect("temporary directory");
+    let base = tempfile::tempdir().expect("");
     let live = base.path().join("live");
-    std::fs::create_dir(&live).expect("directory");
+    std::fs::create_dir(&live).expect("");
     let store = open(&live.join("data.rdb"), true);
     let mut rows = rows_since_the_last_checkpoint(&store);
     let kill = |number: usize| {
@@ -402,7 +385,7 @@ fn two_transactions_want_a_row(late: bool, first_end: &str) {
     check(&store, &rows, &format!("{context}, both"));
     let unfinished = unfinished(&store);
     copies_of_the_table();
-    store.checkpoint().expect("checkpoint beside it");
+    store.checkpoint().expect("");
     eprintln!("{context}: copies {:?}", copies_of_the_table());
     check(&store, &rows, &format!("{context}, checkpoint"));
     let mut left = vec![rows.clone()];
@@ -416,7 +399,7 @@ fn two_transactions_want_a_row(late: bool, first_end: &str) {
         check(&store, &rows, &format!("{context}, end of the first"));
         left.push(rows.clone());
         kill(1);
-        store.checkpoint().expect("checkpoint after the first");
+        store.checkpoint().expect("");
         left.push(rows.clone());
         kill(2);
     }
@@ -425,12 +408,9 @@ fn two_transactions_want_a_row(late: bool, first_end: &str) {
     let _ = try_run(&store, OTHER, "ROLLBACK");
     let changed = said.iter().any(|answer| matches!(answer, Ok(1..)));
     if first_end == "COMMIT" {
-        assert!(
-            ended.is_err() || !changed,
-            "{context}: both have changed the rows"
-        );
+        assert!(ended.is_err() || !changed);
     } else if ended.is_ok() && said.iter().all(|answer| answer.is_ok()) {
-        assert_eq!(said, [Ok(2), Ok(2)], "{context}");
+        assert_eq!(said, [Ok(2), Ok(2)]);
         rows.range_mut(50..52)
             .for_each(|(_, score)| *score += 7_000);
         rows.retain(|id, _| !(82..84).contains(id));
@@ -438,9 +418,9 @@ fn two_transactions_want_a_row(late: bool, first_end: &str) {
     check(&store, &rows, &format!("{context}, end of both"));
     left.push(rows.clone());
     kill(left.len() - 1);
-    store.checkpoint().expect("last checkpoint");
+    store.checkpoint().expect("");
     check(&store, &rows, &format!("{context}, last checkpoint"));
-    store.graceful_shutdown(false).expect("stop");
+    store.graceful_shutdown(false).expect("");
     drop(store);
     starts_with(&live, true, &rows, &context);
     for (number, rows) in left.iter().enumerate() {
@@ -472,13 +452,13 @@ fn a_process_killed_inside_the_checkpoint_leaves_what_was_committed() {
         let store = open(&Path::new(&directory).join("data.rdb"), true);
         rows_since_the_last_checkpoint(&store);
         transaction(&store);
-        let wanted = std::env::var(POINT).expect("point");
+        let wanted = std::env::var(POINT).expect("");
         arm_checkpoint_kill(POINTS.into_iter().find(|point| *point == wanted));
-        store.checkpoint().expect("checkpoint");
-        panic!("the kill at {wanted} was not reached");
+        store.checkpoint().expect("");
+        panic!("{wanted}");
     }
     let model = {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = tempfile::tempdir().expect("");
         let store = open(&directory.path().join("data.rdb"), true);
         rows_since_the_last_checkpoint(&store)
     };
@@ -486,20 +466,18 @@ fn a_process_killed_inside_the_checkpoint_leaves_what_was_committed() {
         module_path!(),
         "::a_process_killed_inside_the_checkpoint_leaves_what_was_committed"
     );
-    let (_, test) = test.split_once("::").expect("name of the crate");
+    let (_, test) = test.split_once("::").expect("");
     for point in POINTS {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let output = std::process::Command::new(std::env::current_exe().expect("test program"))
+        let directory = tempfile::tempdir().expect("");
+        let output = std::process::Command::new(std::env::current_exe().expect(""))
             .args(["--exact", test, "--nocapture"])
             .env(CHILD, directory.path())
             .env(POINT, point)
             .output()
-            .expect("child");
+            .expect("");
         let said = String::from_utf8_lossy(&output.stderr);
         assert!(
-            !output.status.success() && said.contains(&format!("checkpoint killed at {point}")),
-            "{point}: {:?}\n{said}",
-            output.status
+            !output.status.success() && said.contains(&format!("checkpoint killed at {point}"))
         );
         starts_with(
             directory.path(),

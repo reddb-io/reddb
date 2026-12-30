@@ -2243,7 +2243,7 @@ mod tests {
         struct NoReadProvider;
         impl PagedHashIndex for NoReadProvider {
             fn lookup(&self, _: &[u8]) -> Result<HashCandidates, HashIndexError> {
-                panic!("a backing probe must not read the provider");
+                panic!();
             }
             fn memory_bytes(&self) -> usize {
                 0
@@ -2257,9 +2257,7 @@ mod tests {
             columns: vec!["id".into()],
             unique: false,
         };
-        manager
-            .create_index(&config)
-            .expect("create resident index");
+        manager.create_index(&config).expect("");
         manager.install_paged("paged", "shared_name", Arc::new(NoReadProvider));
         let (_, allocations) = crate::storage::no_malloc_hot_paths::measure_allocations(|| {
             assert!(!manager.is_paged("resident", "shared_name"));
@@ -2309,7 +2307,7 @@ mod tests {
             let mut index = HashIndex::new(unique);
             assert_memory_accounting(&index);
             for id in 0..128 {
-                let key = vec![b'x'; usize::try_from(id % 13).expect("small key")];
+                let key = vec![b'x'; usize::try_from(id % 13).expect("")];
                 let _ = index.insert(key.clone(), EntityId::new(id));
                 assert_memory_accounting(&index);
                 let _ = index.insert(key, EntityId::new(id));
@@ -2319,15 +2317,13 @@ mod tests {
                 if id % 2 == 0 {
                     index.remove_entity(EntityId::new(id));
                 } else {
-                    let key = vec![b'x'; usize::try_from(id % 13).expect("small key")];
+                    let key = vec![b'x'; usize::try_from(id % 13).expect("")];
                     index.remove(&key, EntityId::new(id));
                 }
                 assert_memory_accounting(&index);
             }
             assert!(index.is_empty());
-            index
-                .insert(b"again".to_vec(), EntityId::new(1))
-                .expect("empty index");
+            index.insert(b"again".to_vec(), EntityId::new(1)).expect("");
             index.clear();
             assert_memory_accounting(&index);
         }
@@ -2441,7 +2437,7 @@ mod tests {
 
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = mgr.indices.write();
-            panic!("poison hash index manager");
+            panic!();
         }));
 
         mgr.insert(
@@ -2481,7 +2477,7 @@ mod tests {
         for i in 1..=64i64 {
             unique_idx
                 .insert_slice(&i.to_le_bytes(), EntityId::new(i as u64))
-                .expect("insert 8-byte key");
+                .expect("");
         }
         assert!(matches!(
             unique_idx.entries,
@@ -2495,7 +2491,7 @@ mod tests {
         );
         unique_idx
             .insert_slice(b"short", EntityId::new(1000))
-            .expect("promote to generic");
+            .expect("");
         assert!(matches!(unique_idx.entries, HashIndexEntries::Generic(_)));
         assert_eq!(unique_idx.len(), 65);
         assert_eq!(unique_idx.get(b"short"), &[EntityId::new(1000)]);
@@ -2505,14 +2501,14 @@ mod tests {
         let mut non_unique = HashIndex::new(false);
         non_unique
             .insert_slice(&7i64.to_le_bytes(), EntityId::new(1))
-            .expect("first posting");
+            .expect("");
         assert!(matches!(
             non_unique.entries,
             HashIndexEntries::Fixed8Unique(_)
         ));
         non_unique
             .insert_slice(&7i64.to_le_bytes(), EntityId::new(2))
-            .expect("second posting promotes");
+            .expect("");
         assert!(matches!(non_unique.entries, HashIndexEntries::Generic(_)));
         assert_eq!(
             non_unique.get(&7i64.to_le_bytes()),
@@ -2547,7 +2543,7 @@ mod tests {
             vec![EntityId::new(99)]
         );
         mgr.with_index("accounts", "idx_pk", |opt| {
-            let idx = opt.expect("index exists");
+            let idx = opt.expect("");
             let shard = idx.shard_for(&k42).read();
             assert!(matches!(shard.entries, HashIndexEntries::Fixed8Unique(_)));
         });
@@ -2657,14 +2653,8 @@ mod tests {
                 .unwrap();
         }
         let after = hash_index_many_posting_skew_snapshot();
-        assert!(
-            after.many_inserts_total - before.many_inserts_total >= 302,
-            "expected >=302 Many inserts sampled: before={before:?} after={after:?}"
-        );
-        assert!(
-            after.many_duplicates_total - before.many_duplicates_total >= 4,
-            "expected >=4 duplicate probes sampled"
-        );
+        assert!(after.many_inserts_total - before.many_inserts_total >= 302);
+        assert!(after.many_duplicates_total - before.many_duplicates_total >= 4);
         assert!(after.len_2_to_7 - before.len_2_to_7 >= 6);
         assert!(after.len_8_to_31 - before.len_8_to_31 >= 24);
         assert!(after.len_32_to_255 - before.len_32_to_255 >= 224);
@@ -2763,7 +2753,7 @@ mod tests {
         }
         for i in 0..300usize {
             let old = t.as_slice()[i * 5];
-            let moved = *t.as_slice().last().expect("non-empty");
+            let moved = *t.as_slice().last().expect("");
             assert!(t.remove_first(old));
             assert!(t.contains(&moved));
             let replacement = EntityId::new(30_000_000 + i as u64);

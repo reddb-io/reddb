@@ -2845,13 +2845,10 @@ mod receipt_tests {
                 .is_some();
             let waiting = writers.iter().all(|writer| !writer.is_finished());
             drop(sending);
-            assert_eq!(all, first + 3, "every writer logs its row and its record");
-            assert_eq!(still, sent, "nothing was sent meanwhile");
-            assert!(
-                free,
-                "a waiting writer must not hold the lock of the others"
-            );
-            assert!(waiting, "no writer answers before its record was sent");
+            assert_eq!(all, first + 3);
+            assert_eq!(still, sent);
+            assert!(free);
+            assert!(waiting);
         });
         assert_eq!(primary.current_logical_lsn(), first + 3);
         let positions: Vec<u64> = primary
@@ -2980,10 +2977,10 @@ mod receipt_tests {
             });
             let (written, wait_for) = finished
                 .recv_timeout(std::time::Duration::from_secs(20))
-                .expect("the fence holder waits for the earlier record");
+                .expect("");
             written.unwrap();
-            assert_eq!(primary.current_logical_lsn(), base, "published too early");
-            assert_eq!(wait_for, base + 2, "a replica must have the own record");
+            assert_eq!(primary.current_logical_lsn(), base);
+            assert_eq!(wait_for, base + 2);
             let crashed = directory.path().join("crashed");
             b406_copy(&files, &crashed);
             let restarted = b406_open_primary(&crashed.join("fence.rdb"));
@@ -3022,7 +3019,7 @@ mod receipt_tests {
         let records = rt.execute_query(&sql).expect(&sql).result.records;
         records
             .iter()
-            .map(|row| row.get("n").expect("n").clone())
+            .map(|row| row.get("n").expect("").clone())
             .collect()
     }
 
@@ -3056,12 +3053,12 @@ mod receipt_tests {
                 "UPDATE counted SET n = $1 WHERE id = $2",
                 &[Value::Integer(5), Value::Integer(1)],
             )
-            .expect("the short way")
+            .expect("")
             .unwrap();
         assert_eq!(by_parameter.affected_rows, 1);
         let by_literal = rt.exec("UPDATE counted SET n = n + 1 WHERE id = 1");
         assert_eq!(by_literal.engine, "runtime-dml-fast");
-        assert!(store.wal_fsync_count() - fsyncs <= 2, "one write each");
+        assert!(store.wal_fsync_count() - fsyncs <= 2);
         let long_way = rt.exec("UPDATE counted SET n = 6 WHERE grp = 20");
         assert_eq!(long_way.engine, "runtime-dml");
 
@@ -3088,13 +3085,9 @@ mod receipt_tests {
         b91_apply_spool_to_replica(&rt, &replica, applied);
         let check = |rt: &RedDBRuntime, server: &str| {
             for condition in ["id = 1", "id = 2", "grp = 10", "grp = 20"] {
-                assert_eq!(
-                    counted(rt, condition),
-                    [Value::Integer(6)],
-                    "{server}, {condition}"
-                );
+                assert_eq!(counted(rt, condition), [Value::Integer(6)]);
             }
-            assert_eq!(counted(rt, "id > 0").len(), 2, "{server}");
+            assert_eq!(counted(rt, "id > 0").len(), 2);
         };
         check(&rt, "primary");
         check(&replica, "replica");
@@ -3120,7 +3113,7 @@ mod receipt_tests {
         let (from, to) = (files.clone(), crashed.clone());
         crate::runtime::FAST_UPDATE_LOGGED.set(Some(Box::new(move || b406_copy(&from, &to))));
         rt.exec("UPDATE counted SET n = n + 1 WHERE id = 1");
-        assert!(crashed.exists(), "the short way");
+        assert!(crashed.exists());
 
         let restarted = b406_open_primary(&crashed.join("killed.rdb"));
         assert_eq!(counted(&restarted, "id = 1"), [Value::Integer(1)]);
@@ -3146,16 +3139,12 @@ mod receipt_tests {
             update().expect_err("injected");
             assert_eq!(rt.primary_logical_head_lsn(), base);
             for condition in ["id = 1", "grp = 10"] {
-                assert_eq!(
-                    counted(&rt, condition),
-                    [Value::Integer(0)],
-                    "phase {phase}"
-                );
+                assert_eq!(counted(&rt, condition), [Value::Integer(0)]);
             }
             assert_eq!(update().unwrap().engine, "runtime-dml-fast");
             assert_eq!(counted(&rt, "id = 1"), [Value::Integer(1)]);
             let records = records_since(&rt, base);
-            assert_eq!(records.len(), 1, "phase {phase}");
+            assert_eq!(records.len(), 1);
             assert_eq!(records[0].lsn, base + 1);
         }
     }
@@ -3181,7 +3170,7 @@ mod receipt_tests {
                 sent.send(kept.is_ok()).unwrap();
             });
             let early = confirmed.recv_timeout(std::time::Duration::from_millis(100));
-            assert!(early.is_err(), "confirmed without the replica");
+            assert!(early.is_err());
             waiter.record_replica_ack("replica", lsn);
             assert!(confirmed.recv().unwrap());
         });
@@ -3208,11 +3197,11 @@ mod receipt_tests {
                 None => bytes /= 2,
             }
         }
-        assert!(update().is_none(), "the short way without memory");
+        assert!(update().is_none());
         assert_eq!(rt.primary_logical_head_lsn(), base);
 
         drop(full);
-        update().expect("the short way").unwrap();
+        update().expect("").unwrap();
         assert_eq!(counted(&rt, "id = 1"), [Value::Integer(5)]);
         assert_eq!(rt.primary_logical_head_lsn(), base + 1);
     }
@@ -3230,7 +3219,7 @@ mod receipt_tests {
                 "UPDATE counted SET n = $1 WHERE id = $2",
                 &[Value::Integer(5), Value::Integer(1)],
             )
-            .expect("the short way")
+            .expect("")
         };
         rt.write_gate().set_lease_state(LeaseGateState::NotHeld);
         update().expect_err("no lease");
@@ -3274,7 +3263,7 @@ mod receipt_tests {
             outbox,
         } = stage()
         else {
-            panic!("the first write is already finished");
+            panic!();
         };
         let later = stage();
         store
@@ -3299,7 +3288,7 @@ mod receipt_tests {
         assert_eq!(rt.inner.outbox_tracker.lock().ready_to_publish.len(), 1);
         rt.publish_ready_outboxes_fast().unwrap();
         primary.sync_durable_projections().unwrap();
-        assert_eq!(primary.projection_stats().3 - written, 1, "sent twice");
+        assert_eq!(primary.projection_stats().3 - written, 1);
 
         rt.complete_staged_primary_outbox_with_rollback(later, || {})
             .unwrap();
@@ -3338,7 +3327,7 @@ mod receipt_tests {
         {
             let mut tracker = rt.inner.outbox_tracker.lock();
             let marks = tracker.unretired.iter().filter(|row| **row == mark).count();
-            assert_eq!(marks, 1, "a statement read all records");
+            assert_eq!(marks, 1);
             tracker.unretired.retain(|row| *row != mark);
         }
         assert_eq!(primary.current_logical_lsn(), base + 40);
@@ -3353,7 +3342,7 @@ mod receipt_tests {
                 rt.exec(sql);
             }
         }
-        assert!(waiting() <= 10, "{} records still wait", waiting());
+        assert!(waiting() <= 10, "{}", waiting());
         assert_eq!(primary.current_logical_lsn(), base + 50);
         let listed = waiting();
         rt.inner.outbox_tracker.lock().invalidate();
@@ -3441,7 +3430,7 @@ mod receipt_tests {
 
         let head = primary.current_logical_lsn();
         let given_out = rt.inner.logical_allocated_lsn.load(Ordering::Acquire);
-        assert_eq!(given_out, head + 1, "the failed write used no number");
+        assert_eq!(given_out, head + 1);
         primary.register_replica("replica".into());
         primary.ack_replica_lsn("replica", head, head);
         let limit = std::time::Duration::from_millis(200);
@@ -3512,7 +3501,7 @@ mod receipt_tests {
             taken.extend(
                 finished
                     .recv_timeout(std::time::Duration::from_secs(120))
-                    .expect("queue commands stopped answering"),
+                    .expect(""),
             );
         }
         for queue in ["jobs", "history"] {
@@ -3520,7 +3509,7 @@ mod receipt_tests {
             for row in &left.result.records {
                 match row.get("payload") {
                     Some(reddb_types::Value::Text(text)) => taken.push(text.to_string()),
-                    other => panic!("payload: {other:?}"),
+                    other => panic!("{other:?}"),
                 }
             }
         }
@@ -3533,15 +3522,14 @@ mod receipt_tests {
         assert!(!rt.has_inflight_primary_outboxes());
         assert_eq!(
             rt.primary_replication().unwrap().current_logical_lsn(),
-            rt.inner.logical_allocated_lsn.load(Ordering::Acquire),
-            "every record is published"
+            rt.inner.logical_allocated_lsn.load(Ordering::Acquire)
         );
     }
 
     #[test]
     fn retained_outbox_keeps_the_original_wire_encoding() {
         let payload = r#"{ "lsn": 1, "operation":"delete", "collection":"keys", "rid":12, "kind":"kv", "timestamp":7, "term":1 }"#;
-        let record = DurableLogicalRecord::decode(payload.to_string()).expect("valid outbox");
+        let record = DurableLogicalRecord::decode(payload.to_string()).expect("");
         assert_eq!(record.lsn, 1);
         assert_eq!(record.bytes, payload.as_bytes());
         assert!(record.catalog_transaction.is_none());
@@ -3553,18 +3541,14 @@ mod receipt_tests {
             RedDBOptions::in_memory()
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
-        .expect("valid commit receipt test setup");
+        .expect("");
         runtime.exec("CREATE TABLE receipts (id INT)");
         let outer = CommitReceiptScope::begin(&runtime);
         let first = runtime.exec("INSERT INTO receipts (id) VALUES (1)");
-        let first_lsn = crate::replication::CausalBookmark::decode(
-            first
-                .bookmark
-                .as_deref()
-                .expect("valid commit receipt test setup"),
-        )
-        .expect("valid commit receipt test setup")
-        .commit_lsn();
+        let first_lsn =
+            crate::replication::CausalBookmark::decode(first.bookmark.as_deref().expect(""))
+                .expect("")
+                .commit_lsn();
         assert_eq!(outer.lsn(), Some(first_lsn));
         std::thread::scope(|scope| {
             scope
@@ -3572,7 +3556,7 @@ mod receipt_tests {
                     runtime.exec("INSERT INTO receipts (id) VALUES (2)");
                 })
                 .join()
-                .expect("valid commit receipt test setup");
+                .expect("");
         });
         assert!(runtime.primary_logical_head_lsn() > first_lsn);
         assert_eq!(outer.lsn(), Some(first_lsn));
@@ -3580,7 +3564,7 @@ mod receipt_tests {
             RedDBOptions::in_memory()
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
-        .expect("valid commit receipt test setup");
+        .expect("");
         other.exec("CREATE TABLE unrelated (id INT)");
         other.exec("INSERT INTO unrelated (id) VALUES (1), (2), (3)");
         assert_eq!(outer.lsn(), Some(first_lsn));
@@ -3600,48 +3584,43 @@ mod receipt_tests {
             ..Default::default()
         };
         let original = DurableLogicalRecord::from_record(&rec);
-        assert!(
-            original
-                .bytes
-                .starts_with(&reddb_wire::replication::change_record::CHANGE_RECORD_BINARY_MAGIC),
-            "M-07 Part 6A must emit RCB1 compact binary payloads in Primary outbox"
-        );
+        assert!(original
+            .bytes
+            .starts_with(&reddb_wire::replication::change_record::CHANGE_RECORD_BINARY_MAGIC));
         let encoded = encode_outbox_payload_binary(std::slice::from_ref(&original));
-        let decoded = decode_outbox_payload_value(Some(&reddb_types::Value::Blob(encoded)))
-            .expect("decode RBO1 binary outbox");
+        let decoded =
+            decode_outbox_payload_value(Some(&reddb_types::Value::Blob(encoded))).expect("");
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].lsn, 42);
         assert_eq!(decoded[0].bytes, original.bytes);
-        let decoded_rec = ChangeRecord::decode(&decoded[0].bytes).expect("decode RCB1 record");
+        let decoded_rec = ChangeRecord::decode(&decoded[0].bytes).expect("");
         assert_eq!(decoded_rec.lsn, 42);
         assert_eq!(decoded_rec.entity_bytes, rec.entity_bytes);
         let legacy_json_bytes = rec.encode();
         let legacy_json =
             crate::serde_json::to_string(&vec![
-                String::from_utf8(legacy_json_bytes.clone()).expect("legacy json utf-8")
+                String::from_utf8(legacy_json_bytes.clone()).expect("")
             ])
-            .expect("serialize legacy json");
+            .expect("");
         let legacy_decoded =
-            decode_outbox_payload_value(Some(&reddb_types::Value::text(legacy_json)))
-                .expect("decode legacy text outbox");
+            decode_outbox_payload_value(Some(&reddb_types::Value::text(legacy_json))).expect("");
         assert_eq!(legacy_decoded.len(), 1);
         assert_eq!(legacy_decoded[0].lsn, 42);
         assert_eq!(legacy_decoded[0].bytes, legacy_json_bytes);
-        let legacy_rec =
-            ChangeRecord::decode(&legacy_decoded[0].bytes).expect("decode legacy JSON record");
+        let legacy_rec = ChangeRecord::decode(&legacy_decoded[0].bytes).expect("");
         assert_eq!(legacy_rec.entity_bytes, rec.entity_bytes);
     }
 
     #[test]
     fn primary_outbox_tracker_hydrates_on_restart_and_retires_precrash_rows_without_leaks() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("outbox_restart.rdb");
         let open = || {
             RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path)
                     .with_replication(crate::replication::ReplicationConfig::primary()),
             )
-            .expect("open primary")
+            .expect("")
         };
 
         let outbox_count = |rt: &RedDBRuntime| -> usize {
@@ -3670,30 +3649,24 @@ mod receipt_tests {
         }
         {
             let rt = open();
-            assert!(
-                rt.inner.outbox_tracker.lock().seeded,
-                "boot recovery must hydrate PrimaryOutboxTracker"
-            );
+            assert!(rt.inner.outbox_tracker.lock().seeded);
             for i in 11..=50 {
                 rt.exec(&format!("INSERT INTO t (id, v) VALUES ({i}, {i})"));
             }
             let remaining = outbox_count(&rt);
-            assert!(
-                remaining <= 40,
-                "pre-crash & older outbox rows must retire cleanly (remaining={remaining})"
-            );
+            assert!(remaining <= 40);
             assert!(rt.primary_logical_head_lsn() >= 51);
         }
     }
 
     #[test]
     fn primary_autocommit_single_row_insert_uses_single_wal_fsync() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("primary_single_fsync.rdb");
         let opts = RedDBOptions::persistent(&path)
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
             .with_replication(crate::replication::ReplicationConfig::primary());
-        let rt = RedDBRuntime::with_options(opts).expect("open paged primary");
+        let rt = RedDBRuntime::with_options(opts).expect("");
         rt.exec("CREATE TABLE items (id INT PRIMARY KEY, body TEXT)");
         rt.exec("INSERT INTO items (id, body) VALUES (1, 'warmup')");
 
@@ -3707,10 +3680,7 @@ mod receipt_tests {
         }
         let fsyncs_after = store.wal_fsync_count();
         let delta = fsyncs_after.saturating_sub(fsyncs_before);
-        assert!(
-            delta <= rows as u64,
-            "expected <= 1 .rdb WAL fsync per Primary single-row INSERT (got {delta} fsyncs for {rows} inserts)"
-        );
+        assert!(delta <= rows as u64);
         assert!(rt.primary_logical_head_lsn() >= 1 + rows as u64);
         drop(store);
         drop(rt);
@@ -3719,19 +3689,19 @@ mod receipt_tests {
                 .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
-        .expect("reopen paged primary");
+        .expect("");
         let res = reopened.exec("SELECT id FROM items");
         assert_eq!(res.result.records.len(), 1 + rows);
     }
 
     #[test]
     fn primary_autocommit_multi_row_batch_insert_uses_single_wal_fsync_and_replicates_all_rows() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("primary_fused_batch.rdb");
         let opts = RedDBOptions::persistent(&path)
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
             .with_replication(crate::replication::ReplicationConfig::primary());
-        let rt = RedDBRuntime::with_options(opts).expect("open paged primary");
+        let rt = RedDBRuntime::with_options(opts).expect("");
         rt.exec(
             "CREATE TABLE accounts (id INT PRIMARY KEY, tenant TEXT, balance INT, payload TEXT)",
         );
@@ -3740,7 +3710,7 @@ mod receipt_tests {
             "INSERT INTO accounts (id, tenant, balance, payload) VALUES (1, 't-01', 100, 'warm')",
         );
 
-        let primary = rt.primary_replication().expect("primary replication");
+        let primary = rt.primary_replication().expect("");
         let base_lsn = primary.current_logical_lsn();
         let store = rt.db().store();
         let fsyncs_before = store.wal_fsync_count();
@@ -3757,30 +3727,17 @@ mod receipt_tests {
 
         let fsyncs_after = store.wal_fsync_count();
         let delta = fsyncs_after.saturating_sub(fsyncs_before);
-        assert!(
-            delta <= 1,
-            "M-07 Part 6B expected <= 1 .rdb WAL fsync for 100-row Primary batch INSERT (got {delta})"
-        );
-        assert_eq!(
-            primary.current_logical_lsn(),
-            base_lsn + batch_size as u64,
-            "all 100 rows must publish contiguous logical LSNs"
-        );
-        primary
-            .sync_durable_projections()
-            .expect("sync durable projections");
-        let spool = primary.logical_wal_spool.as_ref().expect("spool");
-        let records = spool.read_since(base_lsn, 200).expect("read spool");
+        assert!(delta <= 1);
+        assert_eq!(primary.current_logical_lsn(), base_lsn + batch_size as u64);
+        primary.sync_durable_projections().expect("");
+        let spool = primary.logical_wal_spool.as_ref().expect("");
+        let records = spool.read_since(base_lsn, 200).expect("");
         assert_eq!(records.len(), batch_size);
         for (idx, (lsn, raw)) in records.iter().enumerate() {
             assert_eq!(*lsn, base_lsn + 1 + idx as u64);
-            assert!(
-                raw.starts_with(
-                    &reddb_wire::replication::change_record::CHANGE_RECORD_BINARY_MAGIC
-                ),
-                "batch records must use RCB1 compact binary encoding"
-            );
-            let decoded = ChangeRecord::decode(raw).expect("decode batch record");
+            assert!(raw
+                .starts_with(&reddb_wire::replication::change_record::CHANGE_RECORD_BINARY_MAGIC));
+            let decoded = ChangeRecord::decode(raw).expect("");
             assert_eq!(decoded.lsn, *lsn);
             assert_eq!(decoded.collection, "accounts");
         }
@@ -3788,7 +3745,7 @@ mod receipt_tests {
         let dup_err = rt.execute_query(
             "INSERT INTO accounts (id, tenant, balance, payload) VALUES (200, 't-00', 1, 'ok'), (2, 't-02', 2, 'dup')",
         );
-        assert!(dup_err.is_err(), "duplicate PK batch must fail");
+        assert!(dup_err.is_err());
         assert_eq!(primary.current_logical_lsn(), lsn_before_dup);
         drop(store);
         drop(rt);
@@ -3797,7 +3754,7 @@ mod receipt_tests {
                 .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
-        .expect("reopen paged primary");
+        .expect("");
         let all = reopened.exec("SELECT id FROM accounts");
         assert_eq!(all.result.records.len(), 1 + batch_size);
         let by_tenant = reopened.exec("SELECT id FROM accounts WHERE tenant = 't-02'");
@@ -3806,17 +3763,17 @@ mod receipt_tests {
 
     #[test]
     fn b39_eight_concurrent_sync_primary_writers_coalesce_fsyncs_and_publish_contiguously() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b39_primary_coalesce.rdb");
         let opts = RedDBOptions::persistent(&path)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaProductionHa
                     .selection(),
             )
-            .expect("primary-replica-production-ha")
+            .expect("")
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
             .with_replication(crate::replication::ReplicationConfig::primary());
-        let rt = RedDBRuntime::with_options(opts).expect("open paged primary");
+        let rt = RedDBRuntime::with_options(opts).expect("");
         rt.exec(
             "CREATE TABLE accounts (id INT PRIMARY KEY, tenant TEXT, balance INT, payload TEXT)",
         );
@@ -3825,21 +3782,13 @@ mod receipt_tests {
             "INSERT INTO accounts (id, tenant, balance, payload) VALUES (1, 't-01', 100, 'warm')",
         );
 
-        let primary = rt.primary_replication().expect("primary replication");
+        let primary = rt.primary_replication().expect("");
         let _stream_guard = primary.register_active_wal_stream();
         {
-            let prune1 = primary
-                .try_begin_background_prune()
-                .expect("first prune gate claim");
-            assert!(
-                primary.try_begin_background_prune().is_none(),
-                "background prune gate must be strictly single-flight"
-            );
+            let prune1 = primary.try_begin_background_prune().expect("");
+            assert!(primary.try_begin_background_prune().is_none());
             drop(prune1);
-            assert!(
-                primary.try_begin_background_prune().is_some(),
-                "prune gate must release on drop"
-            );
+            assert!(primary.try_begin_background_prune().is_some());
         }
         let stop_ack = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_ack_bg = std::sync::Arc::clone(&stop_ack);
@@ -3892,35 +3841,28 @@ mod receipt_tests {
                         .as_deref()
                         .map(|bm| {
                             crate::replication::CausalBookmark::decode(bm)
-                                .expect("bookmark")
+                                .expect("")
                                 .commit_lsn()
                         })
-                        .expect("commit bookmark");
+                        .expect("");
                     rt_w.enforce_commit_policy_for_policy(
                         lsn,
                         crate::replication::CommitPolicy::AckN(1),
                     )
-                    .expect("ack_n=1 reached");
+                    .expect("");
                 }
             }));
         }
         for h in handles {
-            h.join().expect("worker join");
+            h.join().expect("");
         }
         stop_ack.store(true, std::sync::atomic::Ordering::Release);
-        ack_thread.join().expect("ack thread join");
+        ack_thread.join().expect("");
 
         let fsyncs_after = store.wal_fsync_count();
         let fsync_delta = fsyncs_after.saturating_sub(fsyncs_before);
-        assert!(
-            fsync_delta <= (total_rows as u64) / 2,
-            "B-39 expected >=2x .rdb WAL fsync coalescing across 8 concurrent ack_n=1 writers ({fsync_delta} fsyncs for {total_rows} rows)"
-        );
-        assert_eq!(
-            primary.current_logical_lsn(),
-            base_lsn + total_rows as u64,
-            "all {total_rows} concurrent commits must publish contiguous logical LSNs without gaps"
-        );
+        assert!(fsync_delta <= (total_rows as u64) / 2);
+        assert_eq!(primary.current_logical_lsn(), base_lsn + total_rows as u64);
 
         let all = rt.exec("SELECT COUNT(*) AS cnt FROM accounts");
         assert_eq!(
@@ -3957,20 +3899,20 @@ mod receipt_tests {
         replica_rt: &RedDBRuntime,
         since_lsn: u64,
     ) -> (u64, Vec<ChangeRecord>) {
-        let primary = primary_rt.primary_replication().expect("primary");
-        primary.sync_durable_projections().expect("sync spool");
-        let spool = primary.logical_wal_spool.as_ref().expect("spool");
-        let entries = spool.read_since(since_lsn, 1000).expect("read spool");
+        let primary = primary_rt.primary_replication().expect("");
+        primary.sync_durable_projections().expect("");
+        let spool = primary.logical_wal_spool.as_ref().expect("");
+        let entries = spool.read_since(since_lsn, 1000).expect("");
         let mut applied_lsn = since_lsn;
         let mut decoded = Vec::with_capacity(entries.len());
         for (lsn, bytes) in entries {
-            let record = ChangeRecord::decode(&bytes).expect("decode change record");
+            let record = ChangeRecord::decode(&bytes).expect("");
             crate::replication::logical::LogicalChangeApplier::apply_record(
                 &replica_rt.db(),
                 &record,
                 crate::replication::logical::ApplyMode::Replica,
             )
-            .expect("apply record to replica");
+            .expect("");
             applied_lsn = lsn;
             decoded.push(record);
         }
@@ -3993,7 +3935,7 @@ mod receipt_tests {
             let verify = |rt: &RedDBRuntime| {
                 assert!(rt.exec("QUEUE PEEK jobs COUNT 2").result.records.is_empty());
                 let dead = rt.exec("QUEUE PEEK dead COUNT 2");
-                assert_eq!(dead.result.records.len(), 1, "{durability}");
+                assert_eq!(dead.result.records.len(), 1);
                 assert_eq!(
                     dead.result.records[0].get("payload"),
                     Some(&Value::text("poison"))
@@ -4010,7 +3952,7 @@ mod receipt_tests {
                 primary.exec("QUEUE PUSH jobs 'poison'");
                 let read = primary.exec("QUEUE READ jobs GROUP workers CONSUMER c COUNT 1");
                 let Some(Value::Text(id)) = read.result.records[0].get("delivery_id") else {
-                    panic!("missing delivery")
+                    panic!()
                 };
                 if expire {
                     if durability == "VOLATILE" {
@@ -4037,7 +3979,7 @@ mod receipt_tests {
                     primary.exec(&format!("QUEUE NACK jobs WITH delivery_id = '{id}'"));
                 }
                 let (end, records) = b91_apply_spool_to_replica(&primary, &replica, cursor);
-                assert_eq!(end, cursor + 1, "{durability}");
+                assert_eq!(end, cursor + 1);
                 assert_eq!(records.len(), 1);
                 assert_eq!(records[0].operation, ChangeOperation::Transaction);
                 let mutations = records[0]
@@ -4077,7 +4019,7 @@ mod receipt_tests {
         let number = |value: Option<&reddb_types::Value>| match value {
             Some(reddb_types::Value::Integer(n)) => *n,
             Some(reddb_types::Value::UnsignedInteger(n)) => *n as i64,
-            other => panic!("unexpected document field {other:?}"),
+            other => panic!("{other:?}"),
         };
         let actual: Vec<_> = result
             .result
@@ -4110,8 +4052,8 @@ mod receipt_tests {
         let [record] = records else {
             panic!("{records:?}");
         };
-        let members = record.refresh_records.as_ref().expect("members");
-        let member = ChangeRecord::decode(&members[0]).expect("member");
+        let members = record.refresh_records.as_ref().expect("");
+        let member = ChangeRecord::decode(&members[0]).expect("");
         assert_eq!(members.len(), 1);
         assert_eq!(member.operation, ChangeOperation::AccessRules);
         assert_eq!(member.collection, "red.vault");
@@ -4127,7 +4069,7 @@ mod receipt_tests {
             let replica = b91_open_replica(&replica_path);
             cursor = seed_documents(&primary, &replica, unique);
             let err = primary.exec_err(&document_values(last));
-            assert!(err.to_string().contains(expected_error), "{err}");
+            assert!(err.to_string().contains(expected_error));
             assert!(primary.current_xid().is_none());
             let (end, records) = b91_apply_spool_to_replica(&primary, &replica, cursor);
             assert_eq!(end, cursor);
@@ -4246,11 +4188,7 @@ mod receipt_tests {
                 .first()
                 .and_then(|r| r.get("value"))
                 .cloned();
-            assert_eq!(
-                actual.as_ref(),
-                Some(v),
-                "{label}: KV GET {collection}.{k} mismatch"
-            );
+            assert_eq!(actual.as_ref(), Some(v));
         }
         for k in absent {
             let got = rt.exec(&format!("KV GET {collection}.{k}"));
@@ -4260,10 +4198,7 @@ mod receipt_tests {
                 .first()
                 .and_then(|r| r.get("value"))
                 .cloned();
-            assert!(
-                matches!(actual, None | Some(reddb_types::Value::Null)),
-                "{label}: expected absent KV GET {collection}.{k}, got {actual:?}"
-            );
+            assert!(matches!(actual, None | Some(reddb_types::Value::Null)));
         }
 
         let list = rt.exec(&format!("KV LIST {collection}"));
@@ -4282,7 +4217,7 @@ mod receipt_tests {
             })
             .collect();
         list_pairs.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!(list_pairs, expected_pairs, "{label}: KV LIST mismatch");
+        assert_eq!(list_pairs, expected_pairs);
 
         let sql = rt.exec(&format!("SELECT key, value FROM {collection} ORDER BY key"));
         let sql_pairs: Vec<(String, reddb_types::Value)> = sql
@@ -4299,7 +4234,7 @@ mod receipt_tests {
                 (k, v)
             })
             .collect();
-        assert_eq!(sql_pairs, expected_pairs, "{label}: SQL SELECT mismatch");
+        assert_eq!(sql_pairs, expected_pairs);
     }
 
     #[test]
@@ -4327,20 +4262,16 @@ mod receipt_tests {
             primary.exec("COMMIT");
             let (next_cursor, records) = b91_apply_spool_to_replica(&primary, &replica, cursor);
             cursor = next_cursor;
-            assert_eq!(records.len(), 1, "single tx must emit 1 logical envelope");
+            assert_eq!(records.len(), 1);
             assert_eq!(records[0].operation, ChangeOperation::Transaction);
             let nested: Vec<ChangeRecord> = records[0]
                 .refresh_records
                 .as_ref()
-                .expect("tx members")
+                .expect("")
                 .iter()
                 .map(|raw| ChangeRecord::decode(raw).unwrap())
                 .collect();
-            assert_eq!(
-                nested.len(),
-                2,
-                "single transactional KV overwrite must emit [Delete(old), Insert(new)]"
-            );
+            assert_eq!(nested.len(), 2);
             assert_eq!(nested[0].operation, ChangeOperation::Delete);
             assert_eq!(nested[1].operation, ChangeOperation::Insert);
             assert_ne!(nested[0].entity_id, nested[1].entity_id);
@@ -4367,7 +4298,7 @@ mod receipt_tests {
             let double_nested: Vec<ChangeRecord> = double_records[0]
                 .refresh_records
                 .as_ref()
-                .expect("tx members")
+                .expect("")
                 .iter()
                 .map(|raw| ChangeRecord::decode(raw).unwrap())
                 .collect();
@@ -4381,8 +4312,7 @@ mod receipt_tests {
                     ChangeOperation::Insert,
                     ChangeOperation::Delete,
                     ChangeOperation::Insert,
-                ],
-                "double INCR must preserve exact [Delete, Insert, Delete, Insert] order"
+                ]
             );
             assert_eq!(double_nested[1].entity_id, double_nested[2].entity_id);
 
@@ -4570,8 +4500,7 @@ mod receipt_tests {
             primary.exec("ROLLBACK");
             assert_eq!(
                 primary.primary_replication().unwrap().current_logical_lsn(),
-                head_before_rb,
-                "ROLLBACK must not advance replication head"
+                head_before_rb
             );
             b91_assert_kv_state_parity(
                 &primary,
@@ -4603,22 +4532,18 @@ mod receipt_tests {
             let versioned_nested: Vec<ChangeRecord> = versioned_records[0]
                 .refresh_records
                 .as_ref()
-                .expect("versioned tx members")
+                .expect("")
                 .iter()
                 .map(|raw| ChangeRecord::decode(raw).unwrap())
                 .collect();
-            assert!(
-                versioned_nested
-                    .iter()
-                    .all(|r| r.operation != ChangeOperation::Delete),
-                "VERSIONED = true KV overwrite must NOT emit predecessor Delete records"
-            );
+            assert!(versioned_nested
+                .iter()
+                .all(|r| r.operation != ChangeOperation::Delete));
             let head_before_vdel = primary.primary_replication().unwrap().current_logical_lsn();
             primary.exec("KV DELETE vkv.vk");
             assert_eq!(
                 primary.primary_replication().unwrap().current_logical_lsn(),
-                head_before_vdel + 1,
-                "autocommit VERSIONED KV DELETE must advance replication head"
+                head_before_vdel + 1
             );
             let _ = b91_apply_spool_to_replica(&primary, &replica, cursor);
             let vdel_get = primary.exec("KV GET vkv.vk");
@@ -4673,20 +4598,16 @@ mod receipt_tests {
             let head_before = primary.primary_replication().unwrap().current_logical_lsn();
             let del_res = primary.exec("KV DELETE sample.oldkey");
             let head_after = primary.primary_replication().unwrap().current_logical_lsn();
-            assert_eq!(
-                head_after,
-                head_before + 1,
-                "autocommit KV DELETE must advance primary replication head before ACK"
-            );
+            assert_eq!(head_after, head_before + 1);
             let bookmark_lsn = del_res
                 .bookmark
                 .as_deref()
                 .map(|bm| {
                     crate::replication::CausalBookmark::decode(bm)
-                        .expect("bookmark")
+                        .expect("")
                         .commit_lsn()
                 })
-                .expect("KV DELETE must return causal commit bookmark");
+                .expect("");
             assert_eq!(bookmark_lsn, head_after);
             primary.exec("KV PUT sample.w1 = 'one'");
             primary.exec("KV PUT sample.w2 = 'two'");
@@ -4770,11 +4691,10 @@ mod receipt_tests {
                 .test_fail_deferred_wal_append
                 .store(true, Ordering::Release);
             let err = primary.execute_query("KV DELETE sample.t3");
-            assert!(err.is_err(), "injected WAL error must fail KV DELETE");
+            assert!(err.is_err());
             assert_eq!(
                 primary.primary_replication().unwrap().current_logical_lsn(),
-                head_before,
-                "failed KV DELETE must not advance replication head"
+                head_before
             );
             b91_assert_kv_state_parity(
                 &primary,
@@ -4793,14 +4713,10 @@ mod receipt_tests {
                 .test_fail_deferred_wal_append
                 .store(true, Ordering::Release);
             let err_tags = primary.execute_query("INVALIDATE TAGS [grp] FROM sample");
-            assert!(
-                err_tags.is_err(),
-                "injected WAL error must fail INVALIDATE TAGS"
-            );
+            assert!(err_tags.is_err());
             assert_eq!(
                 primary.primary_replication().unwrap().current_logical_lsn(),
-                head_before,
-                "failed INVALIDATE TAGS must not advance replication head"
+                head_before
             );
             b91_assert_kv_state_parity(
                 &primary,
@@ -4816,8 +4732,7 @@ mod receipt_tests {
             primary.exec("INVALIDATE TAGS [grp] FROM sample");
             assert_eq!(
                 primary.primary_replication().unwrap().current_logical_lsn(),
-                head_before + 1,
-                "KV INVALIDATE TAGS must replicate atomically under one LSN"
+                head_before + 1
             );
             let (_, applied) = b91_apply_spool_to_replica(&primary, &replica, cursor);
             assert_eq!(applied.len(), 1);
@@ -4825,7 +4740,7 @@ mod receipt_tests {
             let members: Vec<ChangeRecord> = applied[0]
                 .refresh_records
                 .as_ref()
-                .expect("invalidate tags tx members")
+                .expect("")
                 .iter()
                 .map(|raw| ChangeRecord::decode(raw).unwrap())
                 .collect();

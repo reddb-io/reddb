@@ -166,9 +166,7 @@ mod tests {
         .into_iter()
         .collect();
         let lookup_map = |key: &str| map.get(key).map(|v| v.to_string());
-        let config = from_env(lookup_map)
-            .expect("valid file mode")
-            .expect("backup configured");
+        let config = from_env(lookup_map).expect("").expect("");
         assert_eq!(
             config.credentials_file.as_deref(),
             Some(TEST_CREDENTIALS_PATH)
@@ -219,7 +217,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let cfg = from_env(lookup(&map)).unwrap().expect("Some");
+        let cfg = from_env(lookup(&map)).unwrap().expect("");
         assert_eq!(cfg.endpoint, "https://s3.example.com");
         assert_eq!(cfg.bucket, "buck");
         assert_eq!(cfg.prefix, "clusters/dev/");
@@ -243,7 +241,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let cfg = from_env(lookup(&map)).unwrap().expect("Some");
+        let cfg = from_env(lookup(&map)).unwrap().expect("");
         assert_eq!(cfg.pause_on_lag_secs, 300);
     }
 
@@ -259,7 +257,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let cfg = from_env(lookup(&map)).unwrap().expect("Some");
+        let cfg = from_env(lookup(&map)).unwrap().expect("");
         assert_eq!(cfg.pause_on_lag_secs, 0);
     }
 
@@ -276,7 +274,7 @@ mod tests {
         .into_iter()
         .collect();
         let err = from_env(lookup(&map)).unwrap_err();
-        assert!(err.contains("REDDB_BACKUP_PAUSE_ON_LAG_SECS"), "{err}");
+        assert!(err.contains("REDDB_BACKUP_PAUSE_ON_LAG_SECS"));
     }
 
     #[test]
@@ -292,8 +290,8 @@ mod tests {
         .into_iter()
         .collect();
         let err = from_env(lookup(&map)).unwrap_err();
-        assert!(err.contains("REDDB_BACKUP_PAUSE_ON_LAG_SECS"), "{err}");
-        assert!(err.contains("non-negative"), "{err}");
+        assert!(err.contains("REDDB_BACKUP_PAUSE_ON_LAG_SECS"));
+        assert!(err.contains("non-negative"));
     }
 
     #[test]
@@ -310,7 +308,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let cfg = from_env(lookup(&map)).unwrap().expect("Some");
+        let cfg = from_env(lookup(&map)).unwrap().expect("");
         assert_eq!(cfg.region, "us-east-1");
         assert_eq!(cfg.checkpoint_interval_secs, 60);
         assert_eq!(cfg.wal_flush_interval_secs, 5);
@@ -325,9 +323,9 @@ mod tests {
         .into_iter()
         .collect();
         let err = from_env(lookup(&map)).unwrap_err();
-        assert!(err.contains("REDDB_BACKUP_S3_PREFIX"), "{err}");
-        assert!(err.contains("REDDB_BACKUP_S3_ACCESS_KEY_ID"), "{err}");
-        assert!(err.contains("REDDB_BACKUP_S3_SECRET_ACCESS_KEY"), "{err}");
+        assert!(err.contains("REDDB_BACKUP_S3_PREFIX"));
+        assert!(err.contains("REDDB_BACKUP_S3_ACCESS_KEY_ID"));
+        assert!(err.contains("REDDB_BACKUP_S3_SECRET_ACCESS_KEY"));
     }
 
     #[test]
@@ -342,7 +340,7 @@ mod tests {
         .into_iter()
         .collect();
         let err = from_env(lookup(&map)).unwrap_err();
-        assert!(err.contains("REDDB_BACKUP_S3_ENDPOINT"), "{err}");
+        assert!(err.contains("REDDB_BACKUP_S3_ENDPOINT"));
     }
 
     #[test]
@@ -358,11 +356,8 @@ mod tests {
         .into_iter()
         .collect();
         let err = from_env(lookup(&map)).unwrap_err();
-        assert!(
-            err.contains("REDDB_BACKUP_CHECKPOINT_INTERVAL_SECS"),
-            "{err}"
-        );
-        assert!(err.contains("positive integer"), "{err}");
+        assert!(err.contains("REDDB_BACKUP_CHECKPOINT_INTERVAL_SECS"));
+        assert!(err.contains("positive integer"));
     }
 
     #[test]
@@ -378,11 +373,8 @@ mod tests {
         .into_iter()
         .collect();
         let err = from_env(lookup(&map)).unwrap_err();
-        assert!(
-            err.contains("REDDB_BACKUP_WAL_FLUSH_INTERVAL_SECS"),
-            "{err}"
-        );
-        assert!(err.contains("> 0"), "{err}");
+        assert!(err.contains("REDDB_BACKUP_WAL_FLUSH_INTERVAL_SECS"));
+        assert!(err.contains("> 0"));
     }
 
     #[test]
@@ -398,9 +390,6 @@ mod tests {
         .into_iter()
         .collect();
         let err = from_env(lookup(&map)).unwrap_err();
-        assert!(
-            err.contains("REDDB_BACKUP_CHECKPOINT_INTERVAL_SECS"),
-            "{err}"
-        );
+        assert!(err.contains("REDDB_BACKUP_CHECKPOINT_INTERVAL_SECS"));
     }
 }

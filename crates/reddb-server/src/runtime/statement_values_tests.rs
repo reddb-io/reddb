@@ -15,14 +15,14 @@ const POLICY: [&str; 2] = [
 ];
 
 fn runtime(options: RedDBOptions) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(options).expect("runtime");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     if let Some(pager) = runtime.db().store().pager() {
         let auth = AuthStore::with_vault_certificate(
             AuthConfig::default(),
             Arc::clone(pager),
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
         )
-        .expect("vault");
+        .expect("");
         auth.ensure_vault_secret_key();
         runtime.set_auth_store(Arc::new(auth));
         runtime.exec("SET SECRET my.attack = 'a'");
@@ -42,7 +42,7 @@ fn runtime(options: RedDBOptions) -> RedDBRuntime {
 }
 
 fn runtime_with_vault() -> (tempfile::TempDir, RedDBRuntime) {
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = runtime(RedDBOptions::persistent(directory.path().join("a.rdb")));
     (directory, runtime)
 }
@@ -56,13 +56,13 @@ fn as_clerk(runtime: &RedDBRuntime, sql: &str) -> RedDBResult<RuntimeQueryResult
 
 fn ids(result: RedDBResult<RuntimeQueryResult>) -> Vec<i64> {
     let mut ids: Vec<_> = result
-        .expect("rows")
+        .expect("")
         .result
         .records
         .iter()
         .map(|row| match row.get("id") {
             Some(Value::Integer(id) | Value::BigInt(id)) => *id,
-            other => panic!("expected an id, found {other:?}"),
+            other => panic!("{other:?}"),
         })
         .collect();
     ids.sort_unstable();
@@ -79,7 +79,7 @@ fn uses_of_the_secret(runtime: &RedDBRuntime) -> usize {
 
 #[test]
 fn a_statement_with_a_secret_lets_a_write_in_progress_finish() {
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = tempfile::tempdir().expect("");
     let options = |server: &str, at: usize| {
         let file = directory.path().join(format!("{server}{at}.rdb"));
         match server {
@@ -167,7 +167,7 @@ fn a_statement_with_a_secret_lets_a_write_in_progress_finish() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(wrong.is_empty());
 }
 
 #[test]
@@ -192,8 +192,7 @@ fn statements_with_a_secret_and_writes_do_not_block_each_other() {
         });
     }
     for _ in 0..4 {
-        wait.recv_timeout(Duration::from_secs(120))
-            .expect("a client is blocked");
+        wait.recv_timeout(Duration::from_secs(120)).expect("");
     }
 }
 
@@ -201,8 +200,8 @@ fn statements_with_a_secret_and_writes_do_not_block_each_other() {
 fn a_statement_looks_a_secret_up_once() {
     let check = |runtime: &RedDBRuntime, sql: &str, expected: &[i64]| {
         let before = uses_of_the_secret(runtime);
-        assert_eq!(ids(runtime.execute_query(sql)), expected, "{sql}");
-        assert_eq!(uses_of_the_secret(runtime) - before, 1, "{sql}");
+        assert_eq!(ids(runtime.execute_query(sql)), expected);
+        assert_eq!(uses_of_the_secret(runtime) - before, 1);
     };
     let (_directory, database) = runtime_with_vault();
     for (sql, expected) in [
@@ -247,11 +246,11 @@ fn a_statement_looks_a_secret_up_once() {
         "SELECT id FROM t WHERE id IN (SELECT id FROM t)",
     ] {
         let before = uses_of_the_secret(&database);
-        assert_eq!(ids(as_clerk(&database, sql)), own, "{sql}");
-        assert_eq!(uses_of_the_secret(&database) - before, 1, "{sql}");
+        assert_eq!(ids(as_clerk(&database, sql)), own);
+        assert_eq!(uses_of_the_secret(&database) - before, 1);
     }
     let before = uses_of_the_secret(&database);
-    let deleted = as_clerk(&database, "DELETE FROM t").expect("delete");
+    let deleted = as_clerk(&database, "DELETE FROM t").expect("");
     assert_eq!(deleted.affected_rows as usize, own.len());
     assert_eq!(uses_of_the_secret(&database) - before, 1);
 }
@@ -280,7 +279,7 @@ fn a_failed_lookup_stops_the_statement_before_it_reads_a_row() {
         "DELETE FROM t WHERE id = 1 OR token = $secrets.platform.x",
     ] {
         let error = runtime.execute_query(sql).expect_err(sql).to_string();
-        assert!(error.contains("platform.<vault>.<path>"), "{sql}: {error}");
+        assert!(error.contains("platform.<vault>.<path>"));
     }
     assert_eq!(ids(runtime.execute_query("SELECT id FROM t")), [1, 2, 3]);
 }

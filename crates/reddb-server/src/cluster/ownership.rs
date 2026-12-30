@@ -1698,9 +1698,7 @@ mod tests {
             ))
             .unwrap();
 
-        let routed = catalog
-            .route_shard_key(&orders, key)
-            .expect("hash slot range covers the logical shard key");
+        let routed = catalog.route_shard_key(&orders, key).expect("");
         assert_eq!(routed.owner(), &ident("CN=node-a"));
     }
 
@@ -2460,7 +2458,7 @@ mod tests {
                 b"k",
                 OwnershipEpoch::initial(),
             )
-            .expect("owner at current epoch may write");
+            .expect("");
         assert_eq!(admitted.owner(), &ident("CN=node-a"));
         assert_eq!(admitted.range_id(), RangeId::new(1));
     }
@@ -2481,7 +2479,7 @@ mod tests {
 
         let admitted = catalog
             .admit_public_write(&ident("CN=node-a"), &orders, key, OwnershipEpoch::initial())
-            .expect("hash owner admits write routed by shard-key slot");
+            .expect("");
         assert_eq!(admitted.range_id(), RangeId::new(1));
     }
 
@@ -2513,7 +2511,7 @@ mod tests {
                 assert_eq!(role, RangeRole::Replica);
                 assert_eq!(owner, &ident("CN=node-a"));
             }
-            other => panic!("expected NotOwner(Replica), got {other:?}"),
+            other => panic!("{other:?}"),
         }
         assert!(err.to_string().contains("route the write to"));
     }
@@ -2541,7 +2539,7 @@ mod tests {
             .unwrap_err();
         match err {
             RangeWriteReject::NotOwner { role, .. } => assert_eq!(role, RangeRole::NoCopy),
-            other => panic!("expected NotOwner(NoCopy), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -2568,7 +2566,7 @@ mod tests {
                 assert_eq!(expected, original_epoch);
                 assert_eq!(current, v3.epoch());
             }
-            other => panic!("expected StaleEpoch, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         assert!(catalog
             .admit_public_write(&ident("CN=node-a"), &orders, b"k", v3.epoch())
@@ -2635,10 +2633,7 @@ mod tests {
             min_term: 1,
             min_ownership_epoch: OwnershipEpoch::initial().value(),
         };
-        assert!(
-            fence.admit(&record).is_ok(),
-            "replica internal apply must remain privileged for the owner's changes"
-        );
+        assert!(fence.admit(&record).is_ok());
     }
 
     #[test]
@@ -2708,11 +2703,11 @@ mod tests {
             PRODUCTION_HASH_SLOT_COUNT - 1,
         ] {
             let key = HashSlot::new(slot_val).unwrap().range_key();
-            let binary = catalog.route(&orders, &key).expect("slot must route");
+            let binary = catalog.route(&orders, &key).expect("");
             let linear = catalog
                 .ranges_for(&orders)
                 .find(|r| r.bounds().contains(&key))
-                .expect("linear scan must route");
+                .expect("");
             assert_eq!(binary.range_id(), linear.range_id());
             assert_eq!(binary.owner(), linear.owner());
         }
@@ -2722,11 +2717,11 @@ mod tests {
             let range_key = hash_shard_key_to_range_key(shard_key.as_bytes());
             let binary = catalog
                 .route_shard_key(&orders, shard_key.as_bytes())
-                .expect("shard key must route");
+                .expect("");
             let linear = catalog
                 .ranges_for(&orders)
                 .find(|r| r.bounds().contains(&range_key))
-                .expect("linear must route");
+                .expect("");
             assert_eq!(binary.range_id(), linear.range_id());
         }
         let target_id = RangeId::new(513);
@@ -2852,22 +2847,14 @@ mod tests {
         let r_us = hash_range(&metrics, 2, bounds(&[0x20, 0x00], &[0x40, 0x00]), "CN=us-1")
             .with_range_bounds(bounds(b"us:0000", b"us:9999"))
             .with_logical_partition_id("us:h0");
-        catalog
-            .apply_update(r_eu)
-            .expect("invariant: eu range inserts");
-        catalog
-            .apply_update(r_us)
-            .expect("invariant: us range inserts");
+        catalog.apply_update(r_eu).expect("");
+        catalog.apply_update(r_us).expect("");
 
-        let eu_hit = catalog
-            .route_ordered_key(&metrics, b"eu:1234")
-            .expect("invariant: eu key matches explicit bounds");
+        let eu_hit = catalog.route_ordered_key(&metrics, b"eu:1234").expect("");
         assert_eq!(eu_hit.range_id(), RangeId::new(1));
         assert_eq!(eu_hit.logical_partition_id(), Some("eu:h0"));
 
-        let us_hit = catalog
-            .route_ordered_key(&metrics, b"us:0000")
-            .expect("invariant: us lower bound is inclusive");
+        let us_hit = catalog.route_ordered_key(&metrics, b"us:0000").expect("");
         assert_eq!(us_hit.range_id(), RangeId::new(2));
         assert!(catalog.route_ordered_key(&metrics, b"eu:9999").is_none());
         assert!(catalog.route_ordered_key(&metrics, b"ap:0001").is_none());
@@ -2880,10 +2867,8 @@ mod tests {
                 single_hash_slot_bounds(shard_key),
                 "CN=node-h",
             ))
-            .expect("invariant: legacy hash range inserts");
-        let legacy_hit = catalog
-            .route_ordered_key(&legacy, shard_key)
-            .expect("invariant: legacy hash collection routes via hash slot fallback");
+            .expect("");
+        let legacy_hit = catalog.route_ordered_key(&legacy, shard_key).expect("");
         assert_eq!(legacy_hit.range_id(), RangeId::new(7));
         assert_eq!(legacy_hit.owner(), &ident("CN=node-h"));
         assert!(catalog
@@ -2905,9 +2890,7 @@ mod tests {
             .with_range_bounds(bounds(b"g", b"m"))
             .with_logical_partition_id("p_gm");
         for entry in [r_late, r_early, r_mid] {
-            catalog
-                .apply_update(entry)
-                .expect("invariant: disjoint explicit ranges insert");
+            catalog.apply_update(entry).expect("");
         }
         let only_mid = catalog.ranges_overlapping_bounds(&events, &bounds(b"g", b"m"));
         let only_mid_ids: Vec<u64> = only_mid.iter().map(|r| r.range_id().value()).collect();
@@ -2926,20 +2909,18 @@ mod tests {
             .apply_update(hash_range(
                 &hash_only,
                 2,
-                RangeBounds::new(RangeBound::key([0x20, 0x00]), RangeBound::Max)
-                    .expect("invariant: valid bounds"),
+                RangeBounds::new(RangeBound::key([0x20, 0x00]), RangeBound::Max).expect(""),
                 "CN=hb",
             ))
-            .expect("invariant: hash range 2 inserts");
+            .expect("");
         catalog
             .apply_update(hash_range(
                 &hash_only,
                 1,
-                RangeBounds::new(RangeBound::Min, RangeBound::key([0x20, 0x00]))
-                    .expect("invariant: valid bounds"),
+                RangeBounds::new(RangeBound::Min, RangeBound::key([0x20, 0x00])).expect(""),
                 "CN=ha",
             ))
-            .expect("invariant: hash range 1 inserts");
+            .expect("");
         let scattered = catalog.ranges_overlapping_bounds(&hash_only, &bounds(b"a", b"b"));
         let scattered_ids: Vec<u64> = scattered.iter().map(|r| r.range_id().value()).collect();
         assert_eq!(scattered_ids, vec![1, 2]);
@@ -2954,7 +2935,7 @@ mod tests {
                 [],
                 PlacementMetadata::with_replication_factor(1),
             ))
-            .expect("invariant: ordered range 50 inserts");
+            .expect("");
         catalog
             .apply_update(RangeOwnership::establish(
                 ordered.clone(),
@@ -2965,7 +2946,7 @@ mod tests {
                 [],
                 PlacementMetadata::with_replication_factor(1),
             ))
-            .expect("invariant: ordered range 51 inserts");
+            .expect("");
         let ordered_hit = catalog.ranges_overlapping_bounds(&ordered, &bounds(b"b", b"c"));
         let ordered_ids: Vec<u64> = ordered_hit.iter().map(|r| r.range_id().value()).collect();
         assert_eq!(ordered_ids, vec![50]);
@@ -2977,9 +2958,7 @@ mod tests {
         let metrics = collection("metrics");
         let r1 = hash_range(&metrics, 1, bounds(&[0x00, 0x00], &[0x20, 0x00]), "CN=a")
             .with_range_bounds(bounds(b"a", b"m"));
-        catalog
-            .apply_update(r1.clone())
-            .expect("invariant: first explicit range inserts");
+        catalog.apply_update(r1.clone()).expect("");
         let r2_bad = hash_range(&metrics, 2, bounds(&[0x20, 0x00], &[0x40, 0x00]), "CN=b")
             .with_range_bounds(bounds(b"k", b"z"));
         assert_eq!(
@@ -2992,9 +2971,7 @@ mod tests {
         );
         let r2_ok = hash_range(&metrics, 2, bounds(&[0x20, 0x00], &[0x40, 0x00]), "CN=b")
             .with_range_bounds(bounds(b"m", b"z"));
-        catalog
-            .apply_update(r2_ok)
-            .expect("invariant: disjoint explicit range 2 inserts");
+        catalog.apply_update(r2_ok).expect("");
         let r1_widened = r1
             .update_replicas([ident("CN=replica-2")])
             .with_range_bounds(bounds(b"a", b"n"));
@@ -3009,14 +2986,12 @@ mod tests {
         let r1_shrunk = r1
             .update_replicas([ident("CN=replica-2")])
             .with_range_bounds(bounds(b"a", b"f"));
-        catalog
-            .apply_update(r1_shrunk)
-            .expect("invariant: disjoint shrink updates index");
+        catalog.apply_update(r1_shrunk).expect("");
         assert!(catalog.route_ordered_key(&metrics, b"g").is_none());
         assert_eq!(
             catalog
                 .route_ordered_key(&metrics, b"b")
-                .expect("invariant: key in [a, f) routes")
+                .expect("")
                 .range_id(),
             RangeId::new(1)
         );

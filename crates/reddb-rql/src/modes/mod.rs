@@ -164,15 +164,15 @@ mod tests {
             "SELECT id -- ?s WHERE {\nFROM users",
             "SELECT '/* not a comment */' AS label FROM users",
         ] {
-            assert_eq!(detect_mode(sql), QueryMode::Sql, "{sql}");
-            assert!(matches!(parse_multi(sql), Ok(QueryExpr::Table(_))), "{sql}");
+            assert_eq!(detect_mode(sql), QueryMode::Sql);
+            assert!(matches!(parse_multi(sql), Ok(QueryExpr::Table(_))));
         }
         for empty in [
             "-- report",
             "/* ?s WHERE { */",
             "/* incomplete SELECT id FROM users",
         ] {
-            assert_eq!(detect_mode(empty), QueryMode::Unknown, "{empty}");
+            assert_eq!(detect_mode(empty), QueryMode::Unknown);
         }
     }
 
@@ -180,10 +180,7 @@ mod tests {
     fn sql_keyword_separators_follow_the_lexer() {
         for sep in ["\t", "\n", "\r\n", "/* note */", " -- note\n"] {
             let sql = format!("INSERT{sep}INTO users (id) VALUES (1)");
-            assert!(
-                matches!(parse_multi(&sql), Ok(QueryExpr::Insert(_))),
-                "{sql}"
-            );
+            assert!(matches!(parse_multi(&sql), Ok(QueryExpr::Insert(_))));
             assert_eq!(detect_mode(&format!("SHOW{sep}TABLES")), QueryMode::Sql);
             assert_eq!(
                 detect_mode(&format!("UPDATE{sep}users SET id = 1")),
@@ -196,7 +193,7 @@ mod tests {
             "DELETE FROM t WHERE a = ?x",
             "VECTOR SEARCH v SIMILAR TO [1] WHERE a = '?x :y'",
         ] {
-            assert_eq!(detect_mode(write), QueryMode::Sql, "{write}");
+            assert_eq!(detect_mode(write), QueryMode::Sql);
         }
         assert_eq!(detect_mode("INSERTION INTO t"), QueryMode::Unknown);
         assert_eq!(
@@ -219,10 +216,7 @@ mod tests {
         ] {
             let commented = format!("/* ?s */ -- report\n{sql}");
             assert_eq!(detect_mode(&commented), expected);
-            assert!(
-                matches!(parse_multi(&commented), Ok(QueryExpr::Graph(_))),
-                "{sql}"
-            );
+            assert!(matches!(parse_multi(&commented), Ok(QueryExpr::Graph(_))));
         }
         assert_eq!(detect_mode("PATH\tFROM a TO b"), QueryMode::Path);
         assert!(!detect::has_with_prefix("/* tag */ WITHIN 1s SELECT 1"));
@@ -234,19 +228,19 @@ mod tests {
     #[test]
     fn parse_multi_routes_supported_modes_to_query_exprs() {
         assert!(matches!(
-            parse_multi("SELECT * FROM hosts").expect("sql"),
+            parse_multi("SELECT * FROM hosts").expect(""),
             QueryExpr::Table(_)
         ));
         assert!(matches!(
-            parse_multi("g.V().hasLabel('Host').limit(2)").expect("gremlin"),
+            parse_multi("g.V().hasLabel('Host').limit(2)").expect(""),
             QueryExpr::Graph(_)
         ));
         assert!(matches!(
-            parse_multi("SELECT ?s WHERE { ?s :name 'alice' }").expect("sparql"),
+            parse_multi("SELECT ?s WHERE { ?s :name 'alice' }").expect(""),
             QueryExpr::Graph(_)
         ));
         assert!(matches!(
-            parse_multi("find all hosts with ssh").expect("natural"),
+            parse_multi("find all hosts with ssh").expect(""),
             QueryExpr::Graph(_)
         ));
     }

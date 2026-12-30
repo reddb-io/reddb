@@ -714,7 +714,7 @@ mod tests {
                 assert_eq!(now_ms, 1_500);
                 assert_eq!(expires_at_ms, 1_000);
             }
-            other => panic!("expected Expired fence, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -732,7 +732,7 @@ mod tests {
                 assert_eq!(lease_epoch, OwnershipEpoch::initial());
                 assert_eq!(reported, current_epoch);
             }
-            other => panic!("expected EpochSuperseded fence, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -750,7 +750,7 @@ mod tests {
                 assert_eq!(lease_term, SupervisorTerm::genesis());
                 assert_eq!(reported, current_term);
             }
-            other => panic!("expected TermSuperseded fence, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -899,7 +899,7 @@ mod tests {
             SupervisorTerm::genesis(),
             500,
         )
-        .expect("leased owner at current term/epoch may write");
+        .expect("");
         assert_eq!(range.owner(), &ident("CN=node-a"));
         assert_eq!(range.range_id(), RangeId::new(1));
     }
@@ -920,7 +920,7 @@ mod tests {
         .unwrap_err();
         match err {
             DurableWriteReject::Fenced { reason, .. } => assert_eq!(reason, FenceReason::Unleased),
-            other => panic!("expected Fenced(Unleased), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -943,7 +943,7 @@ mod tests {
                 assert_eq!(role, RangeRole::Replica);
                 assert_eq!(owner, ident("CN=node-a"));
             }
-            other => panic!("expected NotOwner, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -995,7 +995,7 @@ mod tests {
                 reason: FenceReason::EpochSuperseded { lease_epoch, .. },
                 ..
             } => assert_eq!(lease_epoch, OwnershipEpoch::initial()),
-            other => panic!("expected Fenced(EpochSuperseded), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -1044,7 +1044,7 @@ mod tests {
                 assert_eq!(attempted_epoch, OwnershipEpoch::initial());
                 assert_eq!(current_epoch, current.epoch());
             }
-            other => panic!("expected StaleOwnership, got {other:?}"),
+            other => panic!("{other:?}"),
         }
 
         let admitted = admit_durable_write(
@@ -1056,7 +1056,7 @@ mod tests {
             SupervisorTerm::genesis(),
             500,
         )
-        .expect("new owner at the current epoch may write");
+        .expect("");
         assert_eq!(admitted.owner(), &ident("CN=node-b"));
         assert_eq!(admitted.epoch(), current.epoch());
     }
@@ -1086,7 +1086,7 @@ mod tests {
         .unwrap_err();
         match err {
             DurableWriteReject::Fenced { reason, .. } => assert_eq!(reason, FenceReason::Unleased),
-            other => panic!("expected Fenced(Unleased), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 

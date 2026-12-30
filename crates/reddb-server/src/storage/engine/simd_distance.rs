@@ -965,11 +965,7 @@ mod tests {
                 assert_eq!(batched.len(), targets.len());
                 for (idx, got) in batched {
                     let want = distance_simd(&query, &targets[idx], metric);
-                    assert_eq!(
-                        got.to_bits(),
-                        want.to_bits(),
-                        "tile4 bit mismatch metric={metric:?} dim={dim} idx={idx}: got={got} want={want}"
-                    );
+                    assert_eq!(got.to_bits(), want.to_bits());
                 }
             }
         }
@@ -997,12 +993,7 @@ mod tests {
         let simd_result = l2_squared_simd(&a, &b);
         let scalar_result = l2_squared_scalar(&a, &b);
 
-        assert!(
-            (simd_result - scalar_result).abs() < 1e-3,
-            "SIMD: {}, Scalar: {}",
-            simd_result,
-            scalar_result
-        );
+        assert!((simd_result - scalar_result).abs() < 1e-3);
     }
 
     #[test]
@@ -1021,12 +1012,7 @@ mod tests {
         let simd_result = dot_product_simd(&a, &b);
         let scalar_result = dot_product_scalar(&a, &b);
 
-        assert!(
-            (simd_result - scalar_result).abs() < 1.0,
-            "SIMD: {}, Scalar: {}",
-            simd_result,
-            scalar_result
-        );
+        assert!((simd_result - scalar_result).abs() < 1.0);
     }
 
     #[test]
@@ -1125,11 +1111,6 @@ mod tests {
         let simd_result = l2_squared_simd(&a, &b);
         let scalar_result = l2_squared_scalar(&a, &b);
 
-        assert!(
-            (simd_result - scalar_result).abs() / scalar_result.abs() < 1e-5,
-            "Relative error too large: SIMD={}, Scalar={}",
-            simd_result,
-            scalar_result
-        );
+        assert!((simd_result - scalar_result).abs() / scalar_result.abs() < 1e-5);
     }
 }

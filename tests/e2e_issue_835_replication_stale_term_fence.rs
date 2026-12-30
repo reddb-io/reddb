@@ -52,7 +52,7 @@ fn induce_failover_to_new_term(current_term: u64, frontier: u64) -> u64 {
             catch_up_deadline: Duration::from_secs(1),
         },
     };
-    let outcome = FailoverCoordinator::run(&req, &mut cluster).expect("clean handover");
+    let outcome = FailoverCoordinator::run(&req, &mut cluster).expect("");
     assert_eq!(cluster.committed_term, Some(current_term + 1));
     outcome.new_term
 }
@@ -93,7 +93,7 @@ fn open_replica_db(tag: &str) -> (RedDB, std::path::PathBuf) {
         reddb::utils::now_unix_nanos(),
     ));
     let _ = std::fs::remove_file(&path);
-    let db = RedDB::open(&path).expect("open replica db");
+    let db = RedDB::open(&path).expect("");
     (db, path)
 }
 
@@ -123,26 +123,19 @@ fn stale_term_record_is_fenced_at_the_apply_boundary() {
     let err = applier
         .apply(&db, &stale, ApplyMode::Replica)
         .expect_err("stale-term record must be fenced");
-    assert!(
-        matches!(
-            err,
-            LogicalApplyError::StaleTermFenced {
-                current_term: 6,
-                record_term: 5,
-                lsn: 3,
-            }
-        ),
-        "got {err:?}"
-    );
-    assert_eq!(
-        applier.last_applied_lsn(),
-        watermark_before,
-        "a fenced stale-term record must not advance the watermark"
-    );
-    assert_eq!(applier.last_applied_term(), 6, "term must not regress");
+    assert!(matches!(
+        err,
+        LogicalApplyError::StaleTermFenced {
+            current_term: 6,
+            record_term: 5,
+            lsn: 3,
+        }
+    ));
+    assert_eq!(applier.last_applied_lsn(), watermark_before);
+    assert_eq!(applier.last_applied_term(), 6);
     applier
         .apply(&db, &change_record(3, new_term, b"c"), ApplyMode::Replica)
-        .expect("a record under the adopted term applies");
+        .expect("");
     assert_eq!(applier.last_applied_lsn(), 3);
 
     let _ = std::fs::remove_file(path);
@@ -153,24 +146,18 @@ fn stale_term_handshake_is_refused_at_the_handshake_boundary() {
     let new_term = induce_failover_to_new_term(5, 42);
     let fence = term_fence(new_term);
     let stale = StreamHandshake::new("old-primary", 5);
-    let rejection = match fence
-        .admit_stream_handshake(&stale)
-        .expect("handshake classification should read the term store")
-    {
+    let rejection = match fence.admit_stream_handshake(&stale).expect("") {
         FenceVerdict::Fenced(rejection) => rejection,
-        other => panic!("expected stale handshake to be fenced, got {other:?}"),
+        other => panic!("{other:?}"),
     };
     assert_eq!(rejection.boundary, FenceBoundary::Handshake);
     assert_eq!(rejection.incoming_term, 5);
     assert_eq!(rejection.current_term, 6);
     let current = StreamHandshake::new("new-primary", new_term);
-    assert!(
-        fence
-            .admit_stream_handshake(&current)
-            .expect("handshake classification should read the term store")
-            .is_admitted(),
-        "a current-term handshake must be admitted",
-    );
+    assert!(fence
+        .admit_stream_handshake(&current)
+        .expect("")
+        .is_admitted());
 }
 
 fn lease_store(tag: &str) -> LeaseStore {
@@ -188,22 +175,19 @@ fn stale_term_lease_holder_fails_closed() {
     let store = lease_store("lease");
     let promoted = store
         .try_acquire_for_term("main", "new-primary", 1, new_term)
-        .expect("new primary acquires the lease");
+        .expect("");
     assert_eq!(promoted.term, new_term);
     std::thread::sleep(Duration::from_millis(10));
     let err = store
         .try_acquire_for_term("main", "old-primary", 60_000, 5)
         .expect_err("stale-term contender must fail closed");
-    assert!(
-        matches!(
-            err,
-            LeaseError::Fenced {
-                current_term: 6,
-                ..
-            }
-        ),
-        "got {err:?}"
-    );
+    assert!(matches!(
+        err,
+        LeaseError::Fenced {
+            current_term: 6,
+            ..
+        }
+    ));
     let stale_lease = WriterLease {
         database_key: "main".to_string(),
         holder_id: "old-primary".to_string(),
@@ -212,13 +196,10 @@ fn stale_term_lease_holder_fails_closed() {
         acquired_at_ms: 0,
         expires_at_ms: u64::MAX,
     };
-    assert!(
-        stale_lease.fenced_by_term(new_term),
-        "a lease on the old term must fail closed at mutate time"
-    );
+    assert!(stale_lease.fenced_by_term(new_term));
     let resynced = store
         .try_acquire_for_term("main", "old-primary", 1, new_term)
-        .expect("re-syncing under the new term may re-take an expired lease");
+        .expect("");
     assert_eq!(resynced.term, new_term);
 }
 
@@ -242,25 +223,19 @@ fn returning_ex_primary_is_fenced_everywhere_then_admitted_after_resync() {
             .unwrap()
         {
             FenceVerdict::Fenced(rejection) => rejection.boundary,
-            other => panic!("expected stale handshake to be fenced, got {other:?}"),
+            other => panic!("{other:?}"),
         },
         FenceBoundary::Handshake
     );
-    assert!(
-        applier
-            .apply(&db, &change_record(2, stale_term, b"y"), ApplyMode::Replica)
-            .is_err(),
-        "stale record fenced at apply boundary"
-    );
-    assert!(
-        store
-            .try_acquire_for_term("main", "old", 60_000, stale_term)
-            .is_err(),
-        "stale contender fenced at lease boundary"
-    );
+    assert!(applier
+        .apply(&db, &change_record(2, stale_term, b"y"), ApplyMode::Replica)
+        .is_err());
+    assert!(store
+        .try_acquire_for_term("main", "old", 60_000, stale_term)
+        .is_err());
     assert_eq!(applier.last_applied_lsn(), 1);
     let adopting = term_fence(stale_term);
-    adopting.adopt(new_term).expect("adopts the newer term");
+    adopting.adopt(new_term).expect("");
     assert_eq!(adopting.current_term().unwrap(), new_term);
     assert!(fence
         .admit_stream_handshake(&StreamHandshake::new("old", new_term))
@@ -268,8 +243,8 @@ fn returning_ex_primary_is_fenced_everywhere_then_admitted_after_resync() {
         .is_admitted());
     applier
         .apply(&db, &change_record(2, new_term, b"y"), ApplyMode::Replica)
-        .expect("record under the adopted term applies");
-    assert_eq!(applier.last_applied_lsn(), 2, "watermark advances again");
+        .expect("");
+    assert_eq!(applier.last_applied_lsn(), 2);
 
     let _ = std::fs::remove_file(path);
 }

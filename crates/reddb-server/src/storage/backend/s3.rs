@@ -1014,7 +1014,7 @@ mod tests {
         serde_json::json!({"schema_version": 1, "bucket": "synthetic-bucket", "prefix": "org/db/",
             "access_key_id": "temporary-access", "secret_access_key": "temporary-secret",
             "session_token": "temporary-session", "expires_at_unix_seconds":
-                SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_secs() + 3600})
+                SystemTime::now().duration_since(UNIX_EPOCH).expect("").as_secs() + 3600})
     }
 
     #[test]
@@ -1029,7 +1029,7 @@ mod tests {
                 Ok("answer")
             }
         });
-        assert_eq!((answer.expect("third call"), calls), ("answer", 3));
+        assert_eq!((answer.expect(""), calls), ("answer", 3));
 
         let mut calls = 0;
         let refused = S3Backend::call_read(|| {
@@ -1037,7 +1037,7 @@ mod tests {
             Err::<(), _>(ureq::Error::Io(std::io::ErrorKind::ConnectionReset.into()))
         });
         assert!(refused.is_err());
-        assert_eq!(calls, 1, "only an interrupted read is sent again");
+        assert_eq!(calls, 1);
 
         let mut calls = 0;
         let endless = S3Backend::call_read(|| {
@@ -1050,20 +1050,20 @@ mod tests {
 
     #[test]
     fn a_request_with_a_limit_does_not_wait_for_a_silent_store() {
-        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
-        let endpoint = format!("http://{}", silent.local_addr().expect("address"));
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let endpoint = format!("http://{}", silent.local_addr().expect(""));
         let backend = S3Backend::new(S3Config::generic(&endpoint, "b", "key", "secret"))
             .with_request_limit(Duration::from_millis(300))
-            .expect("S3 can limit a request");
+            .expect("");
         let started = std::time::Instant::now();
         let error = backend.object_version("leases/db").expect_err("no answer");
-        assert!(matches!(error, BackendError::Transport(_)), "{error}");
+        assert!(matches!(error, BackendError::Transport(_)));
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
     fn temporary_file_rotates_all_signing_material_without_restart() {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("credentials.json");
         let config = S3Config::generic(
             "https://synthetic.invalid",
@@ -1074,11 +1074,10 @@ mod tests {
         .with_prefix("org/db/");
         let backend = S3Backend::new(config).with_credentials_file(&path);
         let mut credentials = scoped_credentials();
-        fs::write(&path, serde_json::to_vec(&credentials).expect("JSON"))
-            .expect("credentials file");
+        fs::write(&path, serde_json::to_vec(&credentials).expect("")).expect("");
         let first = backend
             .build_signed_request("PUT", "org/db/example", b"data")
-            .expect("signed request");
+            .expect("");
         assert_eq!(first["x-amz-security-token"], "temporary-session");
         assert!(first["Authorization"].contains("Credential=temporary-access/"));
         assert!(first["Authorization"].contains("x-amz-security-token"));
@@ -1087,19 +1086,15 @@ mod tests {
         credentials["secret_access_key"] = "rotated-secret".into();
         credentials["session_token"] = "rotated-session".into();
         let replacement = directory.path().join("replacement.json");
-        fs::write(
-            &replacement,
-            serde_json::to_vec(&credentials).expect("JSON"),
-        )
-        .expect("replacement file");
-        fs::rename(&replacement, &path).expect("atomic rotation");
+        fs::write(&replacement, serde_json::to_vec(&credentials).expect("")).expect("");
+        fs::rename(&replacement, &path).expect("");
         let second = backend
             .build_signed_request("PUT", "org/db/example", b"data")
-            .expect("rotated request");
+            .expect("");
         assert_eq!(second["x-amz-security-token"], "rotated-session");
         assert!(second["Authorization"].contains("Credential=rotated-access/"));
         assert_ne!(first["Authorization"], second["Authorization"]);
-        fs::remove_file(&path).expect("remove credentials");
+        fs::remove_file(&path).expect("");
         assert!(backend
             .build_signed_request("GET", "org/db/example", b"")
             .is_err());
@@ -1107,7 +1102,7 @@ mod tests {
 
     #[test]
     fn invalid_temporary_file_never_falls_back_or_exposes_material() {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("credentials.json");
         let backend = S3Backend::new(
             S3Config::generic(
@@ -1136,24 +1131,20 @@ mod tests {
         ] {
             let mut value_object = scoped_credentials();
             value_object[field] = value;
-            fs::write(&path, serde_json::to_vec(&value_object).expect("JSON")).expect("file");
+            fs::write(&path, serde_json::to_vec(&value_object).expect("")).expect("");
             let error = backend
                 .build_signed_request("GET", "org/db/example", b"")
                 .expect_err("reject invalid credentials");
             let message = error.to_string();
-            assert!(!message.contains("secret") && !message.contains(path.to_str().expect("path")));
+            assert!(!message.contains("secret") && !message.contains(path.to_str().expect("")));
         }
         for bytes in [b"malformed-secret-json".to_vec(), vec![b'x'; 32 * 1024 + 1]] {
-            fs::write(&path, bytes).expect("file");
+            fs::write(&path, bytes).expect("");
             assert!(backend
                 .build_signed_request("GET", "org/db/example", b"")
                 .is_err());
         }
-        fs::write(
-            &path,
-            serde_json::to_vec(&scoped_credentials()).expect("JSON"),
-        )
-        .expect("file");
+        fs::write(&path, serde_json::to_vec(&scoped_credentials()).expect("")).expect("");
         let insecure = S3Backend::new(
             S3Config::generic(
                 "http://synthetic.invalid",
@@ -1359,14 +1350,14 @@ mod tests {
 
     fn canned_server(responses: Vec<(u16, &'static [u8])>) -> String {
         use std::io::{BufRead, BufReader, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let endpoint = format!("http://{}", listener.local_addr().expect(""));
         std::thread::spawn(move || {
             for (status, body) in responses {
                 let Ok((stream, _)) = listener.accept() else {
                     return;
                 };
-                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut reader = BufReader::new(stream.try_clone().expect(""));
                 loop {
                     let mut line = String::new();
                     if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
@@ -1387,9 +1378,9 @@ mod tests {
 
     #[test]
     fn failed_download_never_touches_the_existing_target() {
-        let dir = tempfile::tempdir().expect("dir");
+        let dir = tempfile::tempdir().expect("");
         let target = dir.path().join("data.rdb");
-        std::fs::write(&target, b"live database").expect("seed target");
+        std::fs::write(&target, b"live database").expect("");
         let endpoint = canned_server(vec![
             (503, b"<Error>SlowDown</Error>"),
             (403, b"<Error>AccessDenied</Error>"),
@@ -1406,18 +1397,18 @@ mod tests {
             Err(BackendError::Auth(_))
         ));
         assert!(matches!(backend.download("data.rdb", &target), Ok(false)));
-        assert_eq!(std::fs::read(&target).expect("target"), b"live database");
+        assert_eq!(std::fs::read(&target).expect(""), b"live database");
         assert!(matches!(backend.download("data.rdb", &target), Ok(true)));
-        assert_eq!(std::fs::read(&target).expect("target"), b"restored bytes");
+        assert_eq!(std::fs::read(&target).expect(""), b"restored bytes");
         let unreachable = S3Backend::new(S3Config::generic("http://127.0.0.1:9", "b", "k", "s"));
         assert!(unreachable.download("data.rdb", &target).is_err());
-        assert_eq!(std::fs::read(&target).expect("target"), b"restored bytes");
+        assert_eq!(std::fs::read(&target).expect(""), b"restored bytes");
         let leftovers: Vec<_> = std::fs::read_dir(dir.path())
-            .expect("list")
+            .expect("")
             .filter_map(Result::ok)
             .filter(|entry| entry.file_name().to_string_lossy().contains(".download-"))
             .collect();
-        assert!(leftovers.is_empty(), "temporary downloads are removed");
+        assert!(leftovers.is_empty());
     }
 
     #[test]
@@ -1450,8 +1441,7 @@ mod tests {
     fn conditional_put_version_comes_from_the_put_response() {
         let headers = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\
             ETag: \"put-etag\"\r\nContent-Length: 0\r\n\r\n";
-        let version = S3Backend::conditional_put_version("https://s3/b/k", 200, headers)
-            .expect("2xx with ETag");
+        let version = S3Backend::conditional_put_version("https://s3/b/k", 200, headers).expect("");
         assert_eq!(version.token, "\"put-etag\"");
     }
 
@@ -1471,15 +1461,15 @@ mod tests {
     #[test]
     fn download_range_sends_signed_range_header_and_reads_partial_extent() {
         use std::io::{BufRead, BufReader, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let endpoint = format!("http://{}", listener.local_addr().expect(""));
         let full_object = b"0123456789abcdefghijklmnopqrstuvwxyz";
         let server = std::thread::spawn(move || {
             for _ in 0..3 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
                 };
-                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut reader = BufReader::new(stream.try_clone().expect(""));
                 let mut request_line = String::new();
                 let _ = reader.read_line(&mut request_line);
                 let mut range_hdr = None;
@@ -1503,12 +1493,9 @@ mod tests {
                         "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
                     );
                 } else if range_hdr.as_deref() == Some("bytes=10-15") {
-                    assert!(
-                        auth_hdr
-                            .as_deref()
-                            .is_some_and(|a| a.contains("SignedHeaders=") && a.contains("range")),
-                        "Range header must be included in SigV4 SignedHeaders"
-                    );
+                    assert!(auth_hdr
+                        .as_deref()
+                        .is_some_and(|a| a.contains("SignedHeaders=") && a.contains("range")));
                     let slice = &full_object[10..=15];
                     let _ = write!(
                         stream,
@@ -1528,18 +1515,16 @@ mod tests {
         let backend = S3Backend::new(S3Config::generic(&endpoint, "b", "k", "s"));
         let slice = backend
             .download_range("extents/g1.redpack", 10, 6)
-            .expect("206 range succeeds")
-            .expect("extent exists");
+            .expect("")
+            .expect("");
         assert_eq!(slice, b"abcdef");
 
-        let missing = backend
-            .download_range("missing.redpack", 0, 4)
-            .expect("404 maps to Ok(None)");
+        let missing = backend.download_range("missing.redpack", 0, 4).expect("");
         assert!(missing.is_none());
 
         let oob = backend.download_range("extents/g1.redpack", 999, 8);
         assert!(matches!(oob, Err(BackendError::Transport(_))));
 
-        server.join().expect("server thread");
+        server.join().expect("");
     }
 }

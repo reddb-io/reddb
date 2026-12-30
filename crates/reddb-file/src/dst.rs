@@ -431,7 +431,7 @@ mod tests {
     fn every_fault_class_is_off_by_default() {
         let context = SimulationContext::new(7);
         for class in FaultClass::ALL {
-            assert_eq!(context.fault_ppm(class), 0, "{class} must default to off");
+            assert_eq!(context.fault_ppm(class), 0);
         }
         let guard = context.install();
         for class in FaultClass::ALL {
@@ -452,13 +452,10 @@ mod tests {
             for class in FaultClass::ALL {
                 let decision = crate::buggify_fault!(class, SECTOR_BYTES + 8, 64);
                 if class == armed {
-                    let decision = decision.unwrap_or_else(|| panic!("{armed} must fire at 1e6"));
+                    let decision = decision.unwrap_or_else(|| panic!("{armed}"));
                     assert_eq!(decision.class(), armed);
                 } else {
-                    assert_eq!(
-                        decision, None,
-                        "{class} must stay off while {armed} is armed"
-                    );
+                    assert_eq!(decision, None);
                 }
             }
             let trace = String::from_utf8(guard.trace()).unwrap();
@@ -475,13 +472,10 @@ mod tests {
         let Some(FaultDecision::TornWrite { persisted }) =
             crate::buggify_fault!(FaultClass::TornWrite, offset, 1_200)
         else {
-            panic!("torn_write must fire at 1e6")
+            panic!()
         };
-        assert!(
-            (offset + persisted) % SECTOR_BYTES == 0,
-            "cut at {persisted}"
-        );
-        assert!(persisted < 1_200, "a torn write always loses bytes");
+        assert!((offset + persisted) % SECTOR_BYTES == 0);
+        assert!(persisted < 1_200);
         drop(guard);
     }
 
@@ -493,9 +487,9 @@ mod tests {
         let Some(FaultDecision::TornWrite { persisted }) =
             crate::buggify_fault!(FaultClass::TornWrite, 64, 48)
         else {
-            panic!("torn_write must fire at 1e6")
+            panic!()
         };
-        assert!(persisted < 48, "a torn write always loses bytes");
+        assert!(persisted < 48);
     }
 
     #[test]
@@ -507,9 +501,9 @@ mod tests {
             let Some(FaultDecision::MisdirectedWrite { actual_offset }) =
                 crate::buggify_fault!(FaultClass::MisdirectedWrite, offset, 64)
             else {
-                panic!("misdirected_write must fire at 1e6")
+                panic!()
             };
-            assert_ne!(actual_offset, offset, "the write must land elsewhere");
+            assert_ne!(actual_offset, offset);
             assert_eq!(actual_offset.abs_diff(offset) % SECTOR_BYTES, 0);
         }
     }
@@ -523,7 +517,7 @@ mod tests {
             let Some(FaultDecision::BitRot { byte_offset, bit }) =
                 crate::buggify_fault!(FaultClass::BitRot, 100, 40)
             else {
-                panic!("bit_rot must fire at 1e6")
+                panic!()
             };
             assert!((100..140).contains(&byte_offset));
             assert!(bit < 8);
@@ -535,8 +529,7 @@ mod tests {
         let guard = SimulationContext::new(21)
             .with_fault_class(FaultClass::LostWrite, 1_000_000)
             .install();
-        let decision = crate::buggify_fault!(FaultClass::LostWrite, 4_096, 512)
-            .expect("lost_write must fire at 1e6");
+        let decision = crate::buggify_fault!(FaultClass::LostWrite, 4_096, 512).expect("");
         crate::dst::record_fault(FaultRecord::new("/db/wal.log", 4_096, 512, decision));
 
         let log = guard.fault_log();
@@ -576,9 +569,9 @@ mod tests {
         }
 
         let first = schedule(0xDEAD);
-        assert!(!first.is_empty(), "the sweep must inject something");
-        assert_eq!(first, schedule(0xDEAD), "same seed → same fault schedule");
-        assert_ne!(first, schedule(0xBEEF), "different seeds must diverge");
+        assert!(!first.is_empty());
+        assert_eq!(first, schedule(0xDEAD));
+        assert_ne!(first, schedule(0xBEEF));
     }
 
     #[test]
@@ -597,11 +590,7 @@ mod tests {
             out.extend_from_slice(guard.fault_log_lines().as_bytes());
             out
         }
-        assert_eq!(
-            run(1234),
-            run(1234),
-            "crash + torn_write must replay exactly"
-        );
+        assert_eq!(run(1234), run(1234));
     }
 
     #[test]
@@ -620,7 +609,7 @@ mod tests {
         if cfg!(debug_assertions) {
             assert_eq!(fired, Some(FaultDecision::LostWrite));
         } else {
-            assert_eq!(fired, None, "release builds must never inject a fault");
+            assert_eq!(fired, None);
         }
     }
 }

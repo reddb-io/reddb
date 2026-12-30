@@ -377,10 +377,7 @@ mod tests {
         assert!(cache.get("c").is_some());
         cache.insert("d".to_string(), CachedPlan::new(make_test_plan()));
 
-        assert!(
-            cache.peek("b").is_none(),
-            "b was least-recently-used and must be the eviction victim"
-        );
+        assert!(cache.peek("b").is_none());
         assert!(cache.peek("a").is_some());
         assert!(cache.peek("c").is_some());
         assert!(cache.peek("d").is_some());

@@ -210,7 +210,7 @@ impl ScalarFunctionHost for Host<'_> {
             None,
             None,
         )
-        .expect("fixture filter evaluation")
+        .expect("")
     }
     fn fallback_function(&self, _: &str, _: &[Projection], _: &UnifiedRecord) -> Option<Value> {
         Some(Value::text("host fallback"))
@@ -299,13 +299,11 @@ pub fn runtime_clock_values() -> Vec<i64> {
     ["NOW", "CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME"]
         .iter()
         .map(|name| {
-            match evaluate_scalar_function_with_host(&host, name, &[], &source)
-                .expect("clock scalar")
-            {
+            match evaluate_scalar_function_with_host(&host, name, &[], &source).expect("") {
                 Value::TimestampMs(ms) => ms,
                 Value::Date(days) => i64::from(days),
                 Value::Time(ms) => i64::from(ms),
-                other => panic!("unexpected clock result {other:?}"),
+                other => panic!("{other:?}"),
             }
         })
         .collect()
@@ -331,19 +329,11 @@ fn scalar_clock_values() {
                     &[Projection::Column("ignored".into()),],
                     &source
                 ),
-                Some(expected),
-                "{name}"
+                Some(expected)
             );
         }
-        assert_eq!(
-            host.clock_reads.get(),
-            4,
-            "each clock scalar reads the host once"
-        );
-        assert!(
-            host.resolved_columns.borrow().is_empty(),
-            "native clock calls ignore extra arguments"
-        );
+        assert_eq!(host.clock_reads.get(), 4);
+        assert!(host.resolved_columns.borrow().is_empty());
     }
     let before = reddb_engine::query::runtime::temporal::current_unix_ms();
     let clocks = runtime_clock_values();
@@ -416,10 +406,7 @@ fn scalar_time_bucket_inputs() {
             ),
             None
         );
-        assert!(
-            host.resolved_columns.borrow().is_empty(),
-            "invalid duration skips timestamp resolution"
-        );
+        assert!(host.resolved_columns.borrow().is_empty());
     }
     source.set("timestamp_ns", Value::Null);
     assert_eq!(
@@ -439,8 +426,7 @@ fn scalar_time_bucket_inputs() {
             std::slice::from_ref(&duration),
             &source
         ),
-        Some(Value::UnsignedInteger(15_000_000)),
-        "field labels do not infer timestamp units"
+        Some(Value::UnsignedInteger(15_000_000))
     );
     source.set("timestamp_ms", Value::Null);
     source.set("timestamp", Value::Timestamp(2));
@@ -456,8 +442,7 @@ fn scalar_time_bucket_inputs() {
     source.set("timestamp", Value::TimestampMs(i64::MAX));
     assert_eq!(
         evaluate_scalar_function_with_host(&host, "TIME_BUCKET", &[duration], &source),
-        None,
-        "overflow is unresolved rather than a wrapped bucket"
+        None
     );
     source.set("timestamp_ns", Value::Integer(17_000_000));
     let host = Host {
@@ -474,8 +459,7 @@ fn scalar_time_bucket_inputs() {
             ],
             &source
         ),
-        Some(Value::UnsignedInteger(15_000_000)),
-        "denied/missing explicit argument retains native raw-field fallback"
+        Some(Value::UnsignedInteger(15_000_000))
     );
 }
 
@@ -552,7 +536,7 @@ fn scalar_substrings_and_patterns() {
             None,
         ),
     ] {
-        assert_eq!(scalar_values(name, values), expected, "{name}");
+        assert_eq!(scalar_values(name, values), expected);
     }
     let host = Host::new(None);
     let source = source();
@@ -567,8 +551,7 @@ fn scalar_substrings_and_patterns() {
             ],
             &source
         ),
-        Some(Value::text("ee")),
-        "absent optional count retains unbounded-tail behavior"
+        Some(Value::text("ee"))
     );
     assert_eq!(
         evaluate_scalar_function_with_host(
@@ -669,7 +652,7 @@ fn scalar_trim_slice_and_quote() {
         ),
         ("QUOTE_LITERAL", vec![Value::Null], Some(Value::Null)),
     ] {
-        assert_eq!(scalar_values(name, values), expected, "{name}");
+        assert_eq!(scalar_values(name, values), expected);
     }
     let source = source();
     let host = Host::new(None);
@@ -687,8 +670,7 @@ fn scalar_trim_slice_and_quote() {
     ] {
         assert_eq!(
             evaluate_scalar_function_with_host(&host, name, &[], &source),
-            None,
-            "{name}"
+            None
         );
     }
     assert_eq!(
@@ -701,8 +683,7 @@ fn scalar_trim_slice_and_quote() {
             ],
             &source
         ),
-        Some(Value::text("é")),
-        "missing optional trim characters retain whitespace trimming"
+        Some(Value::text("é"))
     );
     let host = Host {
         deny_input: true,
@@ -755,7 +736,7 @@ fn scalar_arithmetic_and_cast() {
         ("ROUND", vec![Value::Float(2.5)], Value::Float(3.0)),
         ("ROUND", vec![Value::text("2.5")], Value::text("2.5")),
     ] {
-        assert_eq!(scalar_values(name, values), Some(expected), "{name}");
+        assert_eq!(scalar_values(name, values), Some(expected));
     }
     let host = Host::new(None);
     let source = source();
@@ -862,8 +843,7 @@ fn scalar_case_and_coalesce() {
             &[condition(CompareOp::Eq, 3), column("missing"),],
             &source
         ),
-        Some(Value::Null),
-        "selected missing value becomes NULL"
+        Some(Value::Null)
     );
     host.resolved_columns.borrow_mut().clear();
     assert_eq!(
@@ -953,7 +933,7 @@ fn scalar_text_and_lengths() {
         ("REVERSE", vec![Value::text("é🦀a")], Value::text("a🦀é")),
         ("REVERSE", vec![Value::Integer(1)], Value::Null),
     ] {
-        assert_eq!(scalar_values(name, values), Some(expected), "{name}");
+        assert_eq!(scalar_values(name, values), Some(expected));
     }
 }
 
@@ -1015,8 +995,7 @@ fn scalar_money() {
     );
     assert_eq!(
         *host.resolved_columns.borrow(),
-        ["left", "right", "right", "left"],
-        "retain native reversed retry and admission order"
+        ["left", "right", "right", "left"]
     );
 }
 
@@ -1045,8 +1024,7 @@ fn scalar_missing_and_fallback() {
     ] {
         assert_eq!(
             evaluate_scalar_function_with_host(&host, name, &[], &source),
-            None,
-            "{name}"
+            None
         );
     }
     let missing = [
@@ -1059,11 +1037,7 @@ fn scalar_missing_and_fallback() {
             evaluate_scalar_function_with_host(&host, name, &missing, &source),
             None
         );
-        assert_eq!(
-            *host.resolved_columns.borrow(),
-            ["missing"],
-            "do not resolve past an absent argument"
-        );
+        assert_eq!(*host.resolved_columns.borrow(), ["missing"]);
     }
     for name in ["NATIVE_ONLY:label", "upper", ""] {
         host.resolved_columns.borrow_mut().clear();
@@ -1071,10 +1045,7 @@ fn scalar_missing_and_fallback() {
             evaluate_scalar_function_with_host(&host, name, &missing, &source),
             Some(Value::text("host fallback"))
         );
-        assert!(
-            host.resolved_columns.borrow().is_empty(),
-            "fallback owns its own arguments"
-        );
+        assert!(host.resolved_columns.borrow().is_empty());
     }
     let host = Host {
         deny_input: true,
@@ -1087,8 +1058,7 @@ fn scalar_missing_and_fallback() {
             &[Projection::Column("nickname".into()),],
             &source
         ),
-        None,
-        "shared dispatch must honor input denial"
+        None
     );
 }
 
@@ -1122,18 +1092,17 @@ fn legacy_literals() {
         ("LIT:@RL:[\"a,b\"]", Value::text("@RL:[\"a,b\"]")),
         (r#"LIT:@RL:"a\"b\\c""#, Value::text("a\"b\\c")),
     ] {
-        assert_eq!(decode_projection_literal(input), Some(expected), "{input}");
+        assert_eq!(decode_projection_literal(input), Some(expected));
     }
     assert_eq!(decode_projection_literal("quantity"), None);
     let depth = reddb_rql::limits::JSON_LITERAL_MAX_DEPTH as usize;
     let payload = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
     let value = decode_projection_literal(&format!("LIT:@RL:{payload}"));
-    assert!(matches!(value, Some(Value::Array(_))), "depth boundary");
+    assert!(matches!(value, Some(Value::Array(_))));
     let payload = format!("[{payload}]");
     assert_eq!(
         decode_projection_literal(&format!("LIT:@RL:{payload}")),
-        Some(Value::text(format!("@RL:{payload}"))),
-        "over-depth retains text fallback"
+        Some(Value::text(format!("@RL:{payload}")))
     );
 }
 
@@ -1175,21 +1144,13 @@ fn value_resolution_and_fallback() {
         eval_projection_value_with_host(&host, &columns[1], &source),
         Some(Value::Boolean(true))
     );
-    assert_eq!(
-        host.fallback_calls.get(),
-        0,
-        "successful typed arguments skip fallback"
-    );
+    assert_eq!(host.fallback_calls.get(), 0);
     let columns = projections("SELECT (quantity + 1) * 2 AS nested FROM orders");
     assert_eq!(
         eval_projection_value_with_host(&host, &columns[0], &source),
         Some(Value::Integer(8))
     );
-    assert_eq!(
-        host.fallback_calls.get(),
-        2,
-        "nested ADD and MUL use canonical legacy arguments"
-    );
+    assert_eq!(host.fallback_calls.get(), 2);
     let host = Host {
         forced_error: Some(EvalError::DivisionByZero),
         ..Host::new(None)
@@ -1204,11 +1165,7 @@ fn value_resolution_and_fallback() {
         eval_projection_value_with_host(&host, &columns[1], &source),
         Some(Value::Boolean(true))
     );
-    assert_eq!(
-        host.fallback_calls.get(),
-        2,
-        "optional arguments fall back even on typed data errors"
-    );
+    assert_eq!(host.fallback_calls.get(), 2);
 }
 
 fn secret_input_order() {
@@ -1220,22 +1177,14 @@ fn secret_input_order() {
         eval_projection_value_with_host(&host, &alias, &source),
         Some(Value::Integer(3))
     );
-    assert_eq!(
-        host.input_calls.get(),
-        2,
-        "column and outer alias each admit input"
-    );
+    assert_eq!(host.input_calls.get(), 2);
     host.input_calls.set(0);
     let literal = Projection::Column("LIT:7".into());
     assert_eq!(
         eval_projection_value_with_host(&host, &literal, &source),
         Some(Value::Integer(7))
     );
-    assert_eq!(
-        host.input_calls.get(),
-        0,
-        "direct literal returns before admission"
-    );
+    assert_eq!(host.input_calls.get(), 0);
     let host = Host {
         deny_input: true,
         ..Host::new(None)
@@ -1250,11 +1199,7 @@ fn secret_input_order() {
         eval_projection_value_with_host(&host, &alias, &source),
         None
     );
-    assert_eq!(
-        host.input_calls.get(),
-        1,
-        "denied inner value skips outer admission"
-    );
+    assert_eq!(host.input_calls.get(), 1);
     assert_eq!(
         eval_projection_value_with_host(&host, &literal, &source),
         Some(Value::Integer(7))
@@ -1265,11 +1210,7 @@ fn secret_input_order() {
         eval_projection_value_with_host(&host, &alias, &source),
         None
     );
-    assert_eq!(
-        host.input_calls.get(),
-        1,
-        "aliased literal still requires admission"
-    );
+    assert_eq!(host.input_calls.get(), 1);
 }
 
 fn field(column: &str) -> FieldRef {
@@ -1302,7 +1243,7 @@ fn projections(sql: &str) -> Vec<Projection> {
 
 fn expression(text: &str) -> Expr {
     reddb_rql::schema_expression::SchemaExpression::parse(text.into())
-        .expect("bounded expression")
+        .expect("")
         .expression()
         .clone()
 }
@@ -1324,7 +1265,7 @@ fn fields_aliases_and_literals() {
         Projection::Column("missing".into()),
         Projection::Alias("LIT:42".into(), "answer".into()),
     ];
-    let row = project(&Host::new(None), &source, &projections).expect("projection");
+    let row = project(&Host::new(None), &source, &projections).expect("");
     assert_eq!(row.get("amount"), Some(&Value::Integer(3)));
     assert_eq!(row.get("identity"), source.get("rid"));
     assert_eq!(row.get("entity_id"), source.get("rid"));
@@ -1342,7 +1283,7 @@ fn star_and_column_layout() {
         vec![Value::Integer(3), Value::text("internal")],
     );
     row.set("nickname", Value::text("Bee"));
-    let projected = project(&Host::new(None), &row, &[Projection::All]).expect("star");
+    let projected = project(&Host::new(None), &row, &[Projection::All]).expect("");
     assert_eq!(visible_value_keys(&projected), ["nickname", "quantity"]);
     assert!(projected.get("_private").is_none());
     assert_eq!(projected.get("quantity"), Some(&Value::Integer(3)));
@@ -1357,8 +1298,7 @@ fn star_and_column_layout() {
         records[at].set("rare", Value::Integer(7));
         assert_eq!(
             collect_visible_columns(&records),
-            ["nickname", "quantity", "rare"],
-            "{at}"
+            ["nickname", "quantity", "rare"]
         );
     }
     assert_eq!(
@@ -1369,12 +1309,8 @@ fn star_and_column_layout() {
         Projection::Alias("quantity".into(), "same".into()),
         Projection::Alias("nickname".into(), "same".into()),
     ];
-    let projected = project(&Host::new(None), &row, &collision).expect("colliding labels");
-    assert_eq!(
-        projected.get("same"),
-        Some(&Value::text("Bee")),
-        "last projection retains the native overwrite rule"
-    );
+    let projected = project(&Host::new(None), &row, &collision).expect("");
+    assert_eq!(projected.get("same"), Some(&Value::text("Bee")));
     assert_eq!(
         projected_columns(&[projected], &collision),
         ["same", "same"]
@@ -1384,15 +1320,13 @@ fn star_and_column_layout() {
 fn document_paths() {
     let mut binary = vec![];
     reddb_types::document_body_codec::encode(&[("score", &Value::Integer(9))], &mut binary)
-        .expect("binary document");
+        .expect("");
     let mut source = source();
     source.set("body", Value::Json(binary));
     let columns = [Projection::Alias("body.score".into(), "score".into())];
     let host = Host::new(None);
     assert_eq!(
-        project(&host, &source, &columns)
-            .expect("plain row")
-            .get("score"),
+        project(&host, &source, &columns).expect("").get("score"),
         Some(&Value::Null)
     );
     for (document, entity) in [(true, false), (false, true)] {
@@ -1405,14 +1339,12 @@ fn document_paths() {
             document,
             entity,
         )
-        .expect("document path");
+        .expect("");
         assert_eq!(row.get("score"), Some(&Value::Integer(9)));
     }
     let columns = [Projection::Field(field("body.score"), Some("score".into()))];
     assert_eq!(
-        project(&host, &source, &columns)
-            .expect("explicit field")
-            .get("score"),
+        project(&host, &source, &columns).expect("").get("score"),
         Some(&Value::Integer(9))
     );
 }
@@ -1438,7 +1370,7 @@ fn bindings_and_window_output() {
     source.set("position", Value::Integer(8));
     let columns =
         projections("SELECT ROW_NUMBER() OVER (ORDER BY quantity) AS position FROM orders");
-    let row = project(&Host::new(None), &source, &columns).expect("materialized window");
+    let row = project(&Host::new(None), &source, &columns).expect("");
     assert_eq!(row.get("position"), Some(&Value::Integer(8)));
     assert_eq!(row.nodes["n"].id, "one");
     assert_eq!(row.edges["e"].to, "two");
@@ -1447,7 +1379,7 @@ fn bindings_and_window_output() {
 
 fn typed_values_and_labels() {
     let columns = projections("SELECT o.rid AS identity, ABS(quantity) AS magnitude, UPPER(nickname) AS display, quantity > 1 AS accepted FROM orders AS o");
-    let row = project(&Host::new(None), &source(), &columns).expect("typed projection");
+    let row = project(&Host::new(None), &source(), &columns).expect("");
     assert_eq!(
         row.get("identity"),
         Some(&Value::UnsignedInteger(9_007_199_254_740_993))
@@ -1483,8 +1415,7 @@ fn fallback_and_data_errors() {
             forced_error: Some(error),
             ..Host::new(None)
         };
-        let row =
-            project(&host, &source(), &[function.clone(), boolean.clone()]).expect("host fallback");
+        let row = project(&host, &source(), &[function.clone(), boolean.clone()]).expect("");
         assert_eq!(row.get("UPPER(nickname)"), Some(&Value::text("BEE")));
         assert_eq!(row.get("accepted"), Some(&Value::Boolean(true)));
         assert_eq!(host.fallback_calls.get(), 2);
@@ -1501,11 +1432,7 @@ fn fallback_and_data_errors() {
         project(&host, &source(), &[boolean]).expect_err("data error"),
         EvalError::DivisionByZero.to_string()
     );
-    assert_eq!(
-        host.fallback_calls.get(),
-        0,
-        "data errors never invoke the legacy dispatcher"
-    );
+    assert_eq!(host.fallback_calls.get(), 0);
     let columns = projections("SELECT quantity / 0 > 1 AS invalid FROM orders");
     assert_eq!(
         project(&Host::new(None), &source(), &columns).expect_err("actual arithmetic error"),
@@ -1552,7 +1479,7 @@ fn secret_sensitivity() {
         Some("orders"),
         Some("o")
     ));
-    let projection = reddb_rql::sql_lowering::expr_to_projection(&case).expect("CASE lowering");
+    let projection = reddb_rql::sql_lowering::expr_to_projection(&case).expect("");
     let host = Host {
         deny_output: true,
         ..Host::new(None)
@@ -1593,16 +1520,9 @@ fn output_policy_and_redaction() {
     );
     assert_eq!(host.fallback_calls.get(), 0);
     let host = Host::new(None);
-    let row = project(&host, &source, &[Projection::All]).expect("star preserves wrappers");
-    assert!(
-        matches!(row.get("protected"), Some(Value::Secret(_))),
-        "star must not decrypt or stringify a secret"
-    );
-    assert_eq!(
-        host.output_calls.get(),
-        0,
-        "native star handling retains wrappers for downstream output policy"
-    );
+    let row = project(&host, &source, &[Projection::All]).expect("");
+    assert!(matches!(row.get("protected"), Some(Value::Secret(_))));
+    assert_eq!(host.output_calls.get(), 0);
 }
 
 pub fn verify_recovered(records: &[UnifiedRecord], contract: &CollectionContract, updated: bool) {
@@ -1615,7 +1535,7 @@ pub fn verify_recovered(records: &[UnifiedRecord], contract: &CollectionContract
     let host = Host::new(Some(contract));
     let projected = selected
         .iter()
-        .map(|source| project(&host, source, &columns).expect("recovered projection"))
+        .map(|source| project(&host, source, &columns).expect(""))
         .collect::<Vec<_>>();
     let expected = if updated {
         vec![(3, 20, 4, "none", 20), (2, 15, 3, "Bee", 15)]
@@ -1637,16 +1557,12 @@ pub fn verify_recovered(records: &[UnifiedRecord], contract: &CollectionContract
         projected_columns(&projected, &columns),
         ["identity", "amount", "magnitude", "display", "score"]
     );
-    assert_eq!(
-        host.fallback_calls.get(),
-        0,
-        "the recovered query executes through canonical typed evaluation"
-    );
+    assert_eq!(host.fallback_calls.get(), 0);
     let query = super::record_filters::table_query("SELECT o.rid AS identity, quantity * 2 AS doubled, (quantity + 1) * 2 AS nested, total / quantity AS unit_price FROM orders AS o WHERE total >= 10 ORDER BY total DESC LIMIT 2 OFFSET 1");
     let columns = reddb_rql::sql_lowering::effective_table_projections(&query);
     let selected = super::record_ordering::ordered_records(records, &query, Some(contract), false);
     for (index, source) in selected.iter().enumerate() {
-        let projected = project(&host, source, &columns).expect("recovered legacy arithmetic");
+        let projected = project(&host, source, &columns).expect("");
         assert_eq!(projected.get("identity"), source.get("rid"));
         let doubled = if updated { [8, 6] } else { [6, 4] };
         assert_eq!(
@@ -1664,14 +1580,10 @@ pub fn verify_recovered(records: &[UnifiedRecord], contract: &CollectionContract
             EvalError::DivisionByZero.to_string()
         );
     }
-    assert_eq!(
-        host.fallback_calls.get(),
-        6,
-        "three legacy operations including nested arguments per recovered row"
-    );
+    assert_eq!(host.fallback_calls.get(), 6);
     let columns = projections("SELECT CASE WHEN quantity > 2 THEN quantity * 2 ELSE quantity + 100 END AS adjusted, CONCAT(LOWER(COALESCE(nickname, 'none')), ':', CAST(quantity AS TEXT)) AS caption FROM orders");
     for (index, source) in selected.iter().enumerate() {
-        let projected = project(&host, source, &columns).expect("recovered shared scalar dispatch");
+        let projected = project(&host, source, &columns).expect("");
         let adjusted = if updated { [8, 6] } else { [6, 102] };
         let captions = if updated {
             ["none:4", "bee:3"]
@@ -1689,7 +1601,7 @@ pub fn verify_recovered(records: &[UnifiedRecord], contract: &CollectionContract
     }
     let columns = projections("SELECT SUBSTRING(COALESCE(nickname, 'none'), 1, 4294967296) AS wide_name, RIGHT(CONCAT(COALESCE(nickname, 'none'), ':', CAST(quantity AS TEXT)), 2) AS suffix, SUBSTRING(CONCAT(COALESCE(nickname, 'none'), '42'), '([0-9]+)') AS digits, QUOTE_LITERAL(COALESCE(nickname, 'none')) AS quoted FROM orders");
     for (index, source) in selected.iter().enumerate() {
-        let projected = project(&host, source, &columns).expect("recovered shared text scalars");
+        let projected = project(&host, source, &columns).expect("");
         let names = if updated {
             ["none", "Bee"]
         } else {
@@ -1710,7 +1622,7 @@ pub fn verify_recovered(records: &[UnifiedRecord], contract: &CollectionContract
         ..Host::new(Some(contract))
     };
     for (index, source) in selected.iter().enumerate() {
-        let projected = project(&host, source, &columns).expect("recovered temporal scalars");
+        let projected = project(&host, source, &columns).expect("");
         let buckets = if updated {
             [20_000_000, 10_000_000]
         } else {
@@ -1738,7 +1650,7 @@ pub fn verify_recovered(records: &[UnifiedRecord], contract: &CollectionContract
 impl reddb_engine::query::runtime::window_phase::WindowHost for Host<'_> {
     type Error = String;
     fn guard_materialization(&self, rows: usize) -> Result<(), String> {
-        assert!(rows <= 4, "recovered fixture row bound");
+        assert!(rows <= 4);
         Ok(())
     }
     fn evaluate_expression(&self, expression: &Expr, source: &UnifiedRecord) -> Option<Value> {

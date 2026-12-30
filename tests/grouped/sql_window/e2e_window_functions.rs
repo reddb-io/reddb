@@ -4,7 +4,7 @@ use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn setup_events() -> RedDBRuntime {
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     let q = &rt;
     q.exec("CREATE TABLE events (id INTEGER, user_id TEXT, ts BIGINT)");
     rt
@@ -17,23 +17,20 @@ fn insert(rt: &RedDBRuntime, id: i64, user: &str, ts: i64) {
 }
 
 fn id_int(row: &reddb::storage::query::unified::UnifiedRecord) -> i64 {
-    match row.get("id").expect("id column") {
+    match row.get("id").expect("") {
         Value::Integer(v) => *v,
         Value::BigInt(v) => *v,
         Value::UnsignedInteger(v) => *v as i64,
-        other => panic!("expected integer id, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
 fn col_int(row: &reddb::storage::query::unified::UnifiedRecord, col: &str) -> i64 {
-    match row
-        .get(col)
-        .unwrap_or_else(|| panic!("column {col} missing"))
-    {
+    match row.get(col).unwrap_or_else(|| panic!("{col}")) {
         Value::Integer(v) => *v,
         Value::BigInt(v) => *v,
         Value::UnsignedInteger(v) => *v as i64,
-        other => panic!("expected integer {col}, got {other:?}"),
+        other => panic!("{col} {other:?}"),
     }
 }
 
@@ -43,7 +40,7 @@ fn col_int_opt(row: &reddb::storage::query::unified::UnifiedRecord, col: &str) -
         Some(Value::Integer(v)) => Some(*v),
         Some(Value::BigInt(v)) => Some(*v),
         Some(Value::UnsignedInteger(v)) => Some(*v as i64),
-        Some(other) => panic!("expected integer {col} or NULL, got {other:?}"),
+        Some(other) => panic!("{col} {other:?}"),
     }
 }
 
@@ -63,7 +60,7 @@ fn row_number_partitioned_per_user() {
                     FROM events"
                 .into(),
         })
-        .expect("row_number select");
+        .expect("");
     let rows = &res.result.records;
     assert_eq!(rows.len(), 5);
     let by_id: std::collections::HashMap<i64, i64> =
@@ -90,7 +87,7 @@ fn rank_and_dense_rank_show_tie_gap_difference() {
                     FROM events"
                 .into(),
         })
-        .expect("rank select");
+        .expect("");
     let rows = &res.result.records;
     assert_eq!(rows.len(), 3);
     let by_id: std::collections::HashMap<i64, (i64, i64)> = rows
@@ -117,7 +114,7 @@ fn lag_returns_prior_ts_per_user_and_null_on_first_row() {
                     FROM events"
                 .into(),
         })
-        .expect("lag select");
+        .expect("");
     let rows = &res.result.records;
     assert_eq!(rows.len(), 4);
     let by_id: std::collections::HashMap<i64, Option<i64>> = rows
@@ -144,7 +141,7 @@ fn lead_returns_next_ts_or_null_on_last_row() {
                     FROM events"
                 .into(),
         })
-        .expect("lead select");
+        .expect("");
     let rows = &res.result.records;
     assert_eq!(rows.len(), 3);
     let by_id: std::collections::HashMap<i64, Option<i64>> = rows
@@ -171,7 +168,7 @@ fn lag_with_offset_and_default_value() {
                     FROM events"
                 .into(),
         })
-        .expect("lag(offset, default) select");
+        .expect("");
     let rows = &res.result.records;
     let by_id: std::collections::HashMap<i64, i64> = rows
         .iter()
@@ -197,9 +194,9 @@ fn mixed_select_window_alongside_columns_does_not_promote_to_aggregate() {
                     FROM events"
                 .into(),
         })
-        .expect("mixed select");
+        .expect("");
     let rows = &res.result.records;
-    assert_eq!(rows.len(), 3, "non-aggregate: one row per input event");
+    assert_eq!(rows.len(), 3);
 
     let mut ids: Vec<i64> = rows.iter().map(id_int).collect();
     ids.sort();
@@ -207,7 +204,7 @@ fn mixed_select_window_alongside_columns_does_not_promote_to_aggregate() {
     for row in rows {
         match row.get("rn") {
             Some(Value::Integer(_)) | Some(Value::BigInt(_)) => {}
-            other => panic!("expected integer rn, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 }

@@ -255,7 +255,7 @@ mod tests {
 
         let (first_label, first_neighbor, first_weight) = graph.outgoing_edges("A").remove(0);
         let result = BFS::shortest_path(&graph, "A", "E");
-        let path = result.path.expect("both neighbors reach E in one hop");
+        let path = result.path.expect("");
         assert_eq!(result.nodes_visited, 2);
         assert_eq!(path.nodes, ["A", first_neighbor.as_str(), "E"]);
         assert_eq!(path.edge_types, [first_label.as_str(), "connects_to"]);

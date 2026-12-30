@@ -1,7 +1,7 @@
 use super::*;
 
 fn runtime(statements: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in statements {
         runtime.execute_query(sql).expect(sql);
     }
@@ -32,7 +32,7 @@ fn cell(value: Option<&Value>) -> String {
         Some(Value::Integer(n) | Value::BigInt(n)) => n.to_string(),
         Some(Value::Float(n)) => n.to_string(),
         Some(Value::Text(text)) => text.to_string(),
-        Some(other) => panic!("unexpected value {other:?}"),
+        Some(other) => panic!("{other:?}"),
     }
 }
 
@@ -70,8 +70,7 @@ fn a_joined_row_reads_the_column_of_the_relation_it_names() {
                     format!("SELECT p.n AS n, o.email AS o, p.email AS p FROM {from}"),
                     &["n", "o", "p"]
                 ),
-                ["1 own p1", "2 - p2"],
-                "{from}"
+                ["1 own p1", "2 - p2"]
             );
             for (filter, expected) in [
                 ("o.email IS NULL", "2"),
@@ -85,18 +84,14 @@ fn a_joined_row_reads_the_column_of_the_relation_it_names() {
                         format!("SELECT p.n AS n FROM {from} WHERE {filter}"),
                         &["n"]
                     ),
-                    [expected],
-                    "{from} WHERE {filter}"
+                    [expected]
                 );
             }
-            assert!(
-                read(
-                    format!("SELECT p.n AS n FROM {from} WHERE o.email = p.email"),
-                    &["n"]
-                )
-                .is_empty(),
-                "{from}"
-            );
+            assert!(read(
+                format!("SELECT p.n AS n FROM {from} WHERE o.email = p.email"),
+                &["n"]
+            )
+            .is_empty());
             if from.contains("link") {
                 continue;
             }
@@ -105,8 +100,7 @@ fn a_joined_row_reads_the_column_of_the_relation_it_names() {
                     format!("SELECT o.email AS o, COUNT(*) AS c FROM {from} GROUP BY o.email"),
                     &["o", "c"]
                 ),
-                ["- 1", "own 1"],
-                "{from}"
+                ["- 1", "own 1"]
             );
         }
     }
@@ -130,22 +124,18 @@ fn a_write_chooses_its_rows_by_the_column_that_a_join_names() {
         fill();
         let sql = format!("DELETE FROM copies WHERE email IN ({join})");
         runtime.execute_query(&sql).expect(&sql);
-        assert_eq!(copies(), ["2 p2", "3 c"], "{sql}");
+        assert_eq!(copies(), ["2 p2", "3 c"]);
         fill();
         let sql = format!("UPDATE copies SET email = 'x' WHERE email IN ({join})");
         runtime.execute_query(&sql).expect(&sql);
-        assert_eq!(copies(), ["1 x", "2 p2", "3 c"], "{sql}");
+        assert_eq!(copies(), ["1 x", "2 p2", "3 c"]);
         fill();
         let sql = format!("INSERT INTO copies (n, email) VALUES (2, 'x') ON CONFLICT (n) DO UPDATE SET email = 'x' WHERE copies.email IN ({join})");
         runtime.execute_query(&sql).expect(&sql);
-        assert_eq!(copies(), ["1 own", "2 p2", "3 c"], "{sql}");
+        assert_eq!(copies(), ["1 own", "2 p2", "3 c"]);
         let sql = format!("INSERT INTO copies (n, email) SELECT p.n + 10, o.email FROM people p JOIN {table} o ON o.n = p.n");
         runtime.execute_query(&sql).expect(&sql);
-        assert_eq!(
-            copies(),
-            ["1 own", "11 own", "12 -", "2 p2", "3 c"],
-            "{sql}"
-        );
+        assert_eq!(copies(), ["1 own", "11 own", "12 -", "2 p2", "3 c"]);
     }
 }
 
@@ -156,8 +146,7 @@ fn a_table_beside_itself_keeps_its_own_values() {
         let sql = format!("SELECT {table}.n AS n, {table}.email AS o, b.email AS b FROM {table} JOIN {table} b ON {table}.n <> b.n");
         assert_eq!(
             rows(&runtime, &sql, &["n", "o", "b"]),
-            ["1 own -", "2 - own"],
-            "{sql}"
+            ["1 own -", "2 - own"]
         );
     }
 }
@@ -173,12 +162,9 @@ fn select_star_shows_no_name_that_the_join_added() {
         .iter()
         .map(|name| name.to_string())
         .collect();
-    assert!(
-        !names
-            .iter()
-            .any(|name| name.contains("join_hidden") || name == "o.email"),
-        "{names:?}"
-    );
+    assert!(!names
+        .iter()
+        .any(|name| name.contains("join_hidden") || name == "o.email"));
     let sql = "SELECT * FROM has o JOIN people p ON o.n = p.n WHERE o.n = 2";
     assert_eq!(rows(&runtime, sql, &["email", "p.email"]), ["- p2"]);
 }
@@ -198,7 +184,7 @@ fn a_third_relation_keeps_the_values_of_the_first_two() {
             format!("SELECT {name}.email AS e, q.email AS p FROM link l JOIN {first} ON l.n = {name}.n JOIN people q ON q.n = {name}.n"),
             format!("SELECT {name}.email AS e, q.email AS p FROM {first} JOIN link l ON l.n = {name}.n JOIN people q ON q.n = {name}.n"),
         ] {
-            assert_eq!(rows(&runtime, &sql, &["e", "p"]), ["own p1"], "{sql}");
+            assert_eq!(rows(&runtime, &sql, &["e", "p"]), ["own p1"]);
         }
     }
 }

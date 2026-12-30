@@ -716,44 +716,29 @@ mod tests {
     fn embedded_identity_authorizes_the_full_tool_catalog() {
         for tool in all_tools() {
             authorize_tool(&tool.name, McpIdentityPosture::EmbeddedImplicitAdmin)
-                .unwrap_or_else(|err| panic!("embedded tool {} was denied: {err}", tool.name));
+                .unwrap_or_else(|err| panic!("{} {err}", tool.name));
         }
         authorize_tool(
             crate::runtime::ai::mcp_ask_tool::TOOL_NAME,
             McpIdentityPosture::EmbeddedImplicitAdmin,
         )
-        .expect("embedded reddb.ask is authorized");
+        .expect("");
     }
 
     #[test]
     fn tool_descriptors_document_catalog_authorization_posture() {
         for tool in all_tools() {
             let description = tool.descriptor_description();
-            assert!(
-                description.contains("Embedded/local mode runs as implicit admin"),
-                "embedded posture missing from {}: {}",
-                tool.name,
-                description
-            );
-            assert!(
-                description.contains("Remote mode requires credentials"),
-                "remote posture missing from {}: {}",
-                tool.name,
-                description
-            );
-            assert!(
-                description.contains(tool.command_id),
-                "canonical command id {} missing from {} descriptor",
-                tool.command_id,
-                tool.name
-            );
+            assert!(description.contains("Embedded/local mode runs as implicit admin"));
+            assert!(description.contains("Remote mode requires credentials"));
+            assert!(description.contains(tool.command_id));
         }
 
         let ask = ask_descriptor();
         let ask_description = ask
             .get("description")
             .and_then(JsonValue::as_str)
-            .expect("reddb.ask description");
+            .expect("");
         assert!(ask_description.contains("Embedded/local mode runs as implicit admin"));
         assert!(ask_description.contains("Remote mode requires credentials"));
         assert!(ask_description.contains("ai.ask"));
@@ -807,7 +792,7 @@ mod tests {
         let tool = tools
             .iter()
             .find(|t| t.name == "reddb_rql_validate")
-            .expect("reddb_rql_validate registered");
+            .expect("");
         let props = tool
             .input_schema
             .get("properties")
@@ -829,7 +814,7 @@ mod tests {
         let tool = tools
             .iter()
             .find(|t| t.name == "reddb_rql_explain")
-            .expect("reddb_rql_explain registered");
+            .expect("");
         let props = tool
             .input_schema
             .get("properties")
@@ -850,9 +835,7 @@ mod tests {
         for tool in all_tools() {
             assert_eq!(
                 tool.input_schema.get("type").and_then(|v| v.as_str()),
-                Some("object"),
-                "tool '{}' schema must have type=object",
-                tool.name,
+                Some("object")
             );
         }
     }
@@ -862,7 +845,7 @@ mod tests {
         let tool = tools
             .into_iter()
             .find(|t| t.name == name)
-            .unwrap_or_else(|| panic!("tool {name} should exist"));
+            .unwrap_or_else(|| panic!("{name}"));
         let props = tool
             .input_schema
             .get("properties")
@@ -889,7 +872,7 @@ mod tests {
             .get("items")
             .and_then(|v| v.get("anyOf"))
             .and_then(|v| v.as_array())
-            .expect("query params enumerate the supported JSON value types");
+            .expect("");
         assert_eq!(accepted_param_types.len(), 6);
         assert!(required.iter().any(|s| s == "sql"));
         assert!(!required.iter().any(|s| s == "params"));

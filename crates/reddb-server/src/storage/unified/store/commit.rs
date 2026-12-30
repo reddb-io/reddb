@@ -4540,7 +4540,7 @@ impl UnifiedStore {
 
     #[cfg(test)]
     pub(crate) fn fail_writes_for_test(&self, error: &str) {
-        let commit = self.commit.as_ref().expect("a database with a log");
+        let commit = self.commit.as_ref().expect("");
         commit.primary().state.0.lock().last_error = Some(error.into());
     }
 
@@ -4729,7 +4729,7 @@ impl UnifiedStore {
     pub(crate) fn test_fail_wal_flush_after(&self, bytes: usize) {
         self.commit
             .as_ref()
-            .expect("fixture requires an external WAL")
+            .expect("")
             .primary()
             .wal
             .lock()
@@ -6418,7 +6418,7 @@ mod tests {
 
     #[test]
     fn strict_to_grouped_starts_a_timer_for_each_wal_lane() {
-        let directory = tempfile::tempdir().expect("temporary WAL directory");
+        let directory = tempfile::tempdir().expect("");
         let mut coordinator = StoreCommitCoordinator::open_with_options(
             directory.path().join("data.wal"),
             DurabilityMode::Strict,
@@ -6426,11 +6426,11 @@ mod tests {
             2,
             None,
         )
-        .expect("open strict WAL");
+        .expect("");
         coordinator.window = Duration::from_millis(1);
         coordinator
             .set_live_durability(DurabilityMode::WalDurableGrouped, None)
-            .expect("switch to grouped");
+            .expect("");
         for (id, lane) in coordinator.lanes.iter().enumerate() {
             assert!(lane.background_flusher_started.load(Ordering::Acquire));
             let _epoch = lane.queue.epoch.read();
@@ -6441,24 +6441,24 @@ mod tests {
             let end = lane.queue.enqueue_bytes(&record, 0);
             coordinator
                 .wait_until_durable_on_lane(id, end, 0, false, None)
-                .expect("ordinary grouped commit");
+                .expect("");
             assert!(lane.state.0.lock().durable_lsn >= end);
         }
         coordinator
             .set_live_durability(DurabilityMode::Strict, None)
-            .expect("switch back to strict");
+            .expect("");
     }
 
     #[test]
     fn strict_flush_covers_only_appends_within_the_durable_end() {
-        let directory = tempfile::tempdir().expect("temporary WAL directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("strict.wal");
         let coordinator = StoreCommitCoordinator::open(
             &path,
             DurabilityMode::Strict,
             GroupCommitOptions::default(),
         )
-        .expect("open strict WAL");
+        .expect("");
         let _epoch = coordinator.primary().queue.epoch.read();
         let append = |tx_id| {
             let record = WalRecord::Commit { tx_id }.encode();
@@ -6467,25 +6467,25 @@ mod tests {
         let wait = |end| coordinator.wait_until_durable_on_lane(0, end, 0, false, None);
         let first = append(1);
         let second = append(2);
-        wait(first).expect("first sync");
+        wait(first).expect("");
         assert_eq!(coordinator.primary().state.0.lock().durable_lsn, second);
-        wait(second).expect("already synced");
+        wait(second).expect("");
         assert_eq!(coordinator.fsync_count(), 1);
 
         drop(_epoch);
         coordinator
             .append_single_record(WalRecord::Commit { tx_id: 3 })
-            .expect("next record needs a new sync");
+            .expect("");
         let third = coordinator.primary().wal.lock().current_lsn();
         assert_eq!(coordinator.fsync_count(), 2);
-        coordinator.force_sync().expect("explicit barrier");
+        coordinator.force_sync().expect("");
         assert_eq!(coordinator.fsync_count(), 3);
         let records = WalReader::open(&path)
-            .expect("read strict WAL")
+            .expect("")
             .iter()
             .map(|item| item.map(|(_, record)| record))
             .collect::<io::Result<Vec<_>>>()
-            .expect("decode commits");
+            .expect("");
         assert_eq!(
             records,
             (1..=3)
@@ -6504,15 +6504,15 @@ mod tests {
 
     #[test]
     fn failed_checkpoint_truncate_blocks_async_acknowledgements() {
-        let directory = tempfile::tempdir().expect("temporary WAL directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("data.wal");
-        std::fs::write(&path, reddb_file::encode_wal_file_header()).expect("legacy WAL");
+        std::fs::write(&path, reddb_file::encode_wal_file_header()).expect("");
         let coordinator = StoreCommitCoordinator::open(
             &path,
             DurabilityMode::Async,
             GroupCommitOptions::default(),
         )
-        .expect("async coordinator");
+        .expect("");
         coordinator.primary().wal.lock().test_fail_flush_after(1);
         assert_eq!(
             coordinator.truncate().expect_err("torn header").kind(),
@@ -6528,11 +6528,11 @@ mod tests {
     fn coordinator_in(directory: &Path, mode: DurabilityMode) -> Arc<StoreCommitCoordinator> {
         let path = directory.join("data.wal");
         let coordinator = StoreCommitCoordinator::open(path, mode, GroupCommitOptions::default());
-        Arc::new(coordinator.expect("coordinator"))
+        Arc::new(coordinator.expect(""))
     }
 
     fn commits_in(directory: &Path) -> Vec<u64> {
-        let records = WalReader::open(directory.join("data.wal")).expect("log");
+        let records = WalReader::open(directory.join("data.wal")).expect("");
         let records = records.iter().map_while(Result::ok);
         records
             .filter_map(|(_, record)| match record {
@@ -6546,11 +6546,11 @@ mod tests {
     fn a_checkpoint_behind_a_failed_flush_confirms_no_lost_record() {
         for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
             for keeps_a_record in [false, true] {
-                let directory = tempfile::tempdir().expect("temporary WAL directory");
+                let directory = tempfile::tempdir().expect("");
                 let coordinator = coordinator_in(directory.path(), mode);
                 coordinator
                     .append_single_record(WalRecord::Commit { tx_id: 1 })
-                    .expect("first record");
+                    .expect("");
                 if keeps_a_record {
                     coordinator
                         .append_single_record(WalRecord::ProbabilisticDelta {
@@ -6559,7 +6559,7 @@ mod tests {
                             name: "visitors".into(),
                             operands: vec![vec![1]],
                         })
-                        .expect("kept record");
+                        .expect("");
                 }
                 let generation = coordinator.wal_generation.load(Ordering::Acquire);
                 let boundary = coordinator.checkpoint_boundary();
@@ -6573,7 +6573,7 @@ mod tests {
                 };
                 let end = Instant::now() + Duration::from_secs(30);
                 while lane.queue.epoch.try_read().is_some() {
-                    assert!(Instant::now() < end, "the checkpoint does not come");
+                    assert!(Instant::now() < end);
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 lane.wal.lock().test_fail_flush_after(1);
@@ -6581,7 +6581,7 @@ mod tests {
                     .wait_until_durable_on_lane(0, lost, record.len() as u64, false, None)
                     .expect_err("no write");
                 drop(lease);
-                let checkpoint = checkpoint.join().expect("checkpoint");
+                let checkpoint = checkpoint.join().expect("");
                 checkpoint.expect_err("a checkpoint over a lost record");
                 assert_eq!(
                     coordinator.wal_generation.load(Ordering::Acquire),
@@ -6601,7 +6601,7 @@ mod tests {
                 let reopened = coordinator_in(directory.path(), mode);
                 reopened
                     .append_single_record(WalRecord::Commit { tx_id: 4 })
-                    .expect("a write after the start");
+                    .expect("");
             }
         }
     }
@@ -6609,7 +6609,7 @@ mod tests {
     #[test]
     fn a_waiter_hears_of_a_failed_write_when_the_lane_forgot_it() {
         for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
-            let directory = tempfile::tempdir().expect("temporary WAL directory");
+            let directory = tempfile::tempdir().expect("");
             let coordinator = coordinator_in(directory.path(), mode);
             coordinator.primary().wal.lock().test_fail_flush_after(1);
             coordinator
@@ -6625,7 +6625,7 @@ mod tests {
                 let _ = send.send(waiter.wait_until_durable_on_lane(0, target, 1, false, None));
             });
             let answer = receive.recv_timeout(Duration::from_secs(30));
-            answer.expect("a circle").expect_err("a lost record");
+            answer.expect("").expect_err("a lost record");
             forget();
             coordinator.force_sync().expect_err("sync");
             forget();
@@ -6640,7 +6640,7 @@ mod tests {
 
     #[test]
     fn runtime_wal_retention_serializes_concurrent_appends() {
-        let directory = tempfile::tempdir().expect("temporary WAL directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("data.wal");
         let coordinator = Arc::new(
             StoreCommitCoordinator::open(
@@ -6648,7 +6648,7 @@ mod tests {
                 DurabilityMode::WalDurableGrouped,
                 GroupCommitOptions::default(),
             )
-            .expect("coordinator"),
+            .expect(""),
         );
         let barrier = Arc::new(Barrier::new(5));
         let mut workers = Vec::new();
@@ -6665,24 +6665,24 @@ mod tests {
                             name: "visitors".into(),
                             operands: vec![vec![worker, index]],
                         })
-                        .expect("append delta");
+                        .expect("");
                 }
             }));
         }
         barrier.wait();
         for _ in 0..5 {
-            coordinator.truncate().expect("retain while appending");
+            coordinator.truncate().expect("");
         }
         for worker in workers {
-            worker.join().expect("worker");
+            worker.join().expect("");
         }
-        coordinator.truncate().expect("final retention");
+        coordinator.truncate().expect("");
         let entries: std::collections::HashSet<_> = WalReader::open(&path)
-            .expect("reader")
+            .expect("")
             .iter()
-            .map(|entry| match entry.expect("record").1 {
+            .map(|entry| match entry.expect("").1 {
                 WalRecord::ProbabilisticDelta { operands, .. } => operands[0].clone(),
-                _ => panic!("unexpected retained record"),
+                _ => panic!(),
             })
             .collect();
         assert_eq!(entries.len(), 80);
@@ -6757,7 +6757,7 @@ mod tests {
                     actions: retained, ..
                 }) = records.next()
                 else {
-                    panic!("later transaction missing");
+                    panic!();
                 };
                 assert_eq!(retained, actions.map(|action| action.encode()));
                 assert_eq!(records.next(), Some(delta(2)));
@@ -6799,7 +6799,7 @@ mod tests {
             });
             commit.append_actions(&rows).unwrap();
             commit.truncate_through(boundary, true).unwrap();
-            panic!("WAL publication interruption was not reached");
+            panic!();
         }
         for (hook, code) in [
             ("REDDB_TEST_EXIT_BEFORE_RUNTIME_WAL_RENAME", 211),
@@ -6817,12 +6817,7 @@ mod tests {
                 .env(CHILD, &path)
                 .env(hook, "1")
                 .output().unwrap();
-            assert_eq!(
-                child.status.code(),
-                Some(code),
-                "{}",
-                String::from_utf8_lossy(&child.stderr)
-            );
+            assert_eq!(child.status.code(), Some(code));
             let recovered = UnifiedStore::open(&path).unwrap();
             for id in [101, 102] {
                 assert_eq!(
@@ -6841,7 +6836,7 @@ mod tests {
             DurabilityMode::WalDurableGrouped,
             DurabilityMode::Async,
         ] {
-            let directory = tempfile::tempdir().expect("temporary WAL directory");
+            let directory = tempfile::tempdir().expect("");
             let path = directory.path().join("data.wal");
             let record = WalRecord::ProbabilisticDelta {
                 kind: 1,
@@ -6858,44 +6853,37 @@ mod tests {
                 },
             );
             {
-                let mut writer = WalWriter::open(&path).expect("WAL writer");
-                writer
-                    .append(&WalRecord::Begin { tx_id: 1 })
-                    .expect("logical begin");
-                writer.append_bytes(&frame).expect("runtime record");
-                writer
-                    .append(&WalRecord::Commit { tx_id: 1 })
-                    .expect("logical commit");
-                writer.sync().expect("sync");
+                let mut writer = WalWriter::open(&path).expect("");
+                writer.append(&WalRecord::Begin { tx_id: 1 }).expect("");
+                writer.append_bytes(&frame).expect("");
+                writer.append(&WalRecord::Commit { tx_id: 1 }).expect("");
+                writer.sync().expect("");
             }
             let coordinator =
-                StoreCommitCoordinator::open(&path, mode, GroupCommitOptions::default())
-                    .expect("coordinator");
-            coordinator.truncate().expect("retain runtime records");
+                StoreCommitCoordinator::open(&path, mode, GroupCommitOptions::default()).expect("");
+            coordinator.truncate().expect("");
             let mut expected = reddb_file::encode_wal_file_header().to_vec();
             expected.extend_from_slice(&frame);
-            assert_eq!(std::fs::read(&path).expect("retained WAL"), expected);
+            assert_eq!(std::fs::read(&path).expect(""), expected);
             let later = WalRecord::ProbabilisticDelta {
                 kind: 1,
                 operation: 1,
                 name: "visitors".into(),
                 operands: vec![b"bob".to_vec()],
             };
-            coordinator
-                .append_single_record(later.clone())
-                .expect("append after rewrite");
-            coordinator.truncate().expect("retain queued record");
+            coordinator.append_single_record(later.clone()).expect("");
+            coordinator.truncate().expect("");
             let records: Vec<_> = WalReader::open(&path)
-                .expect("reader")
+                .expect("")
                 .iter()
-                .map(|entry| entry.expect("record").1)
+                .map(|entry| entry.expect("").1)
                 .collect();
             assert_eq!(records, vec![record, later]);
             coordinator
                 .truncate_through(coordinator.checkpoint_boundary(), true)
-                .expect("runtime snapshot permits truncation");
+                .expect("");
             assert_eq!(
-                std::fs::read(&path).expect("checkpointed WAL"),
+                std::fs::read(&path).expect(""),
                 reddb_file::encode_wal_file_header()
             );
         }
@@ -6919,7 +6907,7 @@ mod tests {
         };
         let first = delta(16);
         coordinator.append_single_record(first.clone()).unwrap();
-        coordinator.truncate().expect("publish retained WAL");
+        coordinator.truncate().expect("");
         let large = delta(300 * 1024);
         let last = delta(32);
         coordinator.append_single_record(large.clone()).unwrap();
@@ -6930,7 +6918,7 @@ mod tests {
             .iter()
             .map(|entry| entry.map(|(_, record)| record))
             .collect::<io::Result<Vec<_>>>()
-            .expect("no holes between acknowledged frames after a WAL rewrite");
+            .expect("");
         assert_eq!(records.len(), 3);
         assert_eq!(records, vec![first, large, last]);
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
@@ -6947,15 +6935,15 @@ mod tests {
                 DurabilityMode::Strict,
                 GroupCommitOptions::default(),
             )
-            .expect("child coordinator");
-            coordinator.truncate().expect("fault injection");
-            panic!("interruption point was not reached");
+            .expect("");
+            coordinator.truncate().expect("");
+            panic!();
         }
         for (hook, code, replaced) in [
             ("REDDB_TEST_EXIT_BEFORE_RUNTIME_WAL_RENAME", 211, false),
             ("REDDB_TEST_EXIT_AFTER_RUNTIME_WAL_RENAME", 212, true),
         ] {
-            let directory = tempfile::tempdir().expect("temporary WAL directory");
+            let directory = tempfile::tempdir().expect("");
             let path = directory.path().join("data.wal");
             let record = WalRecord::ProbabilisticDelta {
                 kind: 1,
@@ -6964,31 +6952,21 @@ mod tests {
                 operands: vec![b"alice".to_vec()],
             };
             {
-                let mut writer = WalWriter::open(&path).expect("WAL writer");
-                writer
-                    .append(&WalRecord::Begin { tx_id: 1 })
-                    .expect("begin");
-                writer.append(&record).expect("runtime record");
-                writer
-                    .append(&WalRecord::Commit { tx_id: 1 })
-                    .expect("commit");
-                writer.sync().expect("sync");
+                let mut writer = WalWriter::open(&path).expect("");
+                writer.append(&WalRecord::Begin { tx_id: 1 }).expect("");
+                writer.append(&record).expect("");
+                writer.append(&WalRecord::Commit { tx_id: 1 }).expect("");
+                writer.sync().expect("");
             }
-            let original = std::fs::read(&path).expect("original WAL");
-            let child =
-                std::process::Command::new(std::env::current_exe().expect("test executable"))
-                    .args(["--exact", TEST, "--nocapture"])
-                    .env(CHILD, &path)
-                    .env(hook, "1")
-                    .output()
-                    .expect("child");
-            assert_eq!(
-                child.status.code(),
-                Some(code),
-                "{}",
-                String::from_utf8_lossy(&child.stderr)
-            );
-            let after = std::fs::read(&path).expect("WAL after interruption");
+            let original = std::fs::read(&path).expect("");
+            let child = std::process::Command::new(std::env::current_exe().expect(""))
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, &path)
+                .env(hook, "1")
+                .output()
+                .expect("");
+            assert_eq!(child.status.code(), Some(code));
+            let after = std::fs::read(&path).expect("");
             if replaced {
                 let mut expected = reddb_file::encode_wal_file_header().to_vec();
                 expected.extend_from_slice(&record.encode());
@@ -7001,12 +6979,12 @@ mod tests {
                 DurabilityMode::Strict,
                 GroupCommitOptions::default(),
             )
-            .expect("reopen");
-            coordinator.truncate().expect("retry rewrite");
+            .expect("");
+            coordinator.truncate().expect("");
             let records: Vec<_> = WalReader::open(&path)
-                .expect("reader")
+                .expect("")
                 .iter()
-                .map(|entry| entry.expect("record").1)
+                .map(|entry| entry.expect("").1)
                 .collect();
             assert_eq!(records, vec![record]);
         }
@@ -7014,23 +6992,21 @@ mod tests {
 
     #[test]
     fn ownership_epoch_rejects_nested_begin_and_wrong_finish() {
-        let directory = tempfile::tempdir().expect("temporary store");
-        let store = UnifiedStore::open(directory.path().join("data.rdb")).expect("store");
-        store.create_collection("rows").expect("collection");
-        store.persist().expect("baseline");
-        let coordinator = store.commit.as_ref().expect("WAL coordinator");
+        let directory = tempfile::tempdir().expect("");
+        let store = UnifiedStore::open(directory.path().join("data.rdb")).expect("");
+        store.create_collection("rows").expect("");
+        store.persist().expect("");
+        let coordinator = store.commit.as_ref().expect("");
         assert!(coordinator.begin_page_ownership_epoch(&store, 0).is_err());
         assert!(coordinator.finish_page_ownership_epoch(&store, 1).is_err());
-        coordinator
-            .begin_page_ownership_epoch(&store, 2)
-            .expect("begin epoch");
+        coordinator.begin_page_ownership_epoch(&store, 2).expect("");
         assert!(coordinator.begin_page_ownership_epoch(&store, 3).is_err());
         assert!(coordinator.finish_page_ownership_epoch(&store, 3).is_err());
         assert!(coordinator.finish_page_ownership_epoch(&store, 2).is_err());
-        store.flush_paged_registry().expect("publish epoch");
+        store.flush_paged_registry().expect("");
         coordinator
             .finish_page_ownership_epoch(&store, 2)
-            .expect("finish epoch");
+            .expect("");
         assert_eq!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
     }
 
@@ -7038,41 +7014,31 @@ mod tests {
     fn a_rewritten_page_is_undoable_until_its_generation_is_published() {
         use crate::storage::engine::pager::PageOwnershipRecorder;
 
-        let directory = tempfile::tempdir().expect("temporary store");
+        let directory = tempfile::tempdir().expect("");
         let coordinator = Arc::new(
             StoreCommitCoordinator::open(
                 directory.path().join("ownership.wal"),
                 DurabilityMode::Strict,
                 GroupCommitOptions::default(),
             )
-            .expect("open WAL"),
+            .expect(""),
         );
-        let recorder =
-            StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect("begin epoch");
-        recorder.reserve_pages(90, 1).expect("reserve");
+        let recorder = StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect("");
+        recorder.reserve_pages(90, 1).expect("");
         let mut rewritten =
             crate::storage::engine::Page::new(crate::storage::engine::PageType::BTreeLeaf, 80);
         rewritten.update_checksum();
-        assert!(recorder.needs_page_image(80).expect("ask"));
-        assert!(!recorder.unpublished_overwrite(80), "not captured yet");
-        recorder.capture_page_image(&rewritten).expect("capture");
-        recorder.flush_page_ownership().expect("flush the image");
+        assert!(recorder.needs_page_image(80).expect(""));
+        assert!(!recorder.unpublished_overwrite(80));
+        recorder.capture_page_image(&rewritten).expect("");
+        recorder.flush_page_ownership().expect("");
         assert!(recorder.unpublished_overwrite(80));
-        assert!(!recorder.unpublished_overwrite(81), "never captured");
-        assert!(
-            !recorder.unpublished_overwrite(90),
-            "reserved, not rewritten"
-        );
-        assert!(
-            !recorder.unpublished_overwrite(3),
-            "the manifest pages are never an undo target"
-        );
+        assert!(!recorder.unpublished_overwrite(81));
+        assert!(!recorder.unpublished_overwrite(90));
+        assert!(!recorder.unpublished_overwrite(3));
 
         recorder.generation_published();
-        assert!(
-            !recorder.unpublished_overwrite(80),
-            "a page of a published generation is double-written again"
-        );
+        assert!(!recorder.unpublished_overwrite(80));
     }
 
     #[test]
@@ -7080,7 +7046,7 @@ mod tests {
         use crate::storage::engine::pager::PageOwnershipRecorder;
         use reddb_file::page_ownership_journal::PageOwnershipRecord;
 
-        let directory = tempfile::tempdir().expect("temporary store");
+        let directory = tempfile::tempdir().expect("");
         let wal_path = directory.path().join("ownership.wal");
         let coordinator = Arc::new(
             StoreCommitCoordinator::open(
@@ -7088,46 +7054,30 @@ mod tests {
                 DurabilityMode::Strict,
                 GroupCommitOptions::default(),
             )
-            .expect("open WAL"),
+            .expect(""),
         );
-        let recorder =
-            StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect("begin epoch");
-        recorder.reserve_pages(90, 2).expect("reserve");
-        recorder.flush_page_ownership().expect("flush reservations");
+        let recorder = StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect("");
+        recorder.reserve_pages(90, 2).expect("");
+        recorder.flush_page_ownership().expect("");
         assert!(recorder.unpublished_reservation(90));
         assert!(recorder.unpublished_reservation(91));
-        assert!(!recorder.unpublished_reservation(92), "never reserved");
+        assert!(!recorder.unpublished_reservation(92));
         let begun = coordinator.fsync_count();
 
-        recorder.retire_deferred_page(70).expect("queue");
-        recorder.retire_deferred_page(71).expect("queue");
-        assert_eq!(
-            coordinator.fsync_count(),
-            begun,
-            "a retirement of an unpublished generation was awaited"
-        );
-        recorder.flush_page_ownership().expect("flush");
-        assert_eq!(
-            coordinator.fsync_count(),
-            begun + 1,
-            "one sync makes both durable"
-        );
+        recorder.retire_deferred_page(70).expect("");
+        recorder.retire_deferred_page(71).expect("");
+        assert_eq!(coordinator.fsync_count(), begun);
+        recorder.flush_page_ownership().expect("");
+        assert_eq!(coordinator.fsync_count(), begun + 1);
 
         recorder.generation_published();
-        assert!(
-            !recorder.unpublished_reservation(90),
-            "a published page is double-written again"
-        );
-        recorder.retire_deferred_page(72).expect("durable");
-        assert_eq!(
-            coordinator.fsync_count(),
-            begun + 2,
-            "a retirement of a published generation was not awaited"
-        );
+        assert!(!recorder.unpublished_reservation(90));
+        recorder.retire_deferred_page(72).expect("");
+        assert_eq!(coordinator.fsync_count(), begun + 2);
         let records: Vec<_> = WalReader::open(&wal_path)
-            .expect("read WAL")
+            .expect("")
             .iter()
-            .map(|item| item.expect("WAL record").1)
+            .map(|item| item.expect("").1)
             .collect();
         let retire = |page_id| WalRecord::PageOwnership {
             record: PageOwnershipRecord::Retire { epoch: 7, page_id },
@@ -7154,37 +7104,31 @@ mod tests {
     fn native_pager_records_page_ownership_in_durable_wal() {
         use reddb_file::page_ownership_journal::PageOwnershipRecord;
 
-        let directory = tempfile::tempdir().expect("temporary store");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("data.rdb");
         let wal_path = reddb_file::layout::unified_wal_path(&path);
-        let pager = crate::storage::engine::Pager::open(&path, Default::default())
-            .expect("open native pager");
+        let pager = crate::storage::engine::Pager::open(&path, Default::default()).expect("");
         let coordinator = Arc::new(
             StoreCommitCoordinator::open(
                 &wal_path,
                 DurabilityMode::Async,
                 GroupCommitOptions::default(),
             )
-            .expect("open WAL"),
+            .expect(""),
         );
-        let recorder = Arc::new(
-            StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect("begin epoch"),
-        );
-        pager
-            .install_ownership_recorder(recorder)
-            .expect("install recorder");
+        let recorder =
+            Arc::new(StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect(""));
+        pager.install_ownership_recorder(recorder).expect("");
         let page = pager
             .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
-            .expect("allocate")
+            .expect("")
             .page_id();
-        pager
-            .record_retirement_intent(&[page])
-            .expect("record retirement");
-        pager.free_retired_pages(&[page]).expect("retire");
+        pager.record_retirement_intent(&[page]).expect("");
+        pager.free_retired_pages(&[page]).expect("");
         let records: Vec<_> = WalReader::open(&wal_path)
-            .expect("read WAL")
+            .expect("")
             .iter()
-            .map(|item| item.expect("WAL record").1)
+            .map(|item| item.expect("").1)
             .collect();
         assert_eq!(
             records,
@@ -7212,14 +7156,8 @@ mod tests {
                 },
             ]
         );
-        assert!(
-            coordinator.fsync_count() >= 3,
-            "async ownership writes must sync"
-        );
-        assert!(
-            coordinator.truncate().is_err(),
-            "ownership WAL remains protected"
-        );
+        assert!(coordinator.fsync_count() >= 3);
+        assert!(coordinator.truncate().is_err());
     }
 
     #[test]
@@ -7227,64 +7165,48 @@ mod tests {
         use reddb_file::page_ownership_journal::PageOwnershipRecord;
 
         for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
-            let directory = tempfile::tempdir().expect("temporary store");
+            let directory = tempfile::tempdir().expect("");
             let path = directory.path().join("data.rdb");
             let wal_path = reddb_file::layout::unified_wal_path(&path);
-            let pager = crate::storage::engine::Pager::open(&path, Default::default())
-                .expect("open native pager");
+            let pager = crate::storage::engine::Pager::open(&path, Default::default()).expect("");
             let coordinator = Arc::new(
                 StoreCommitCoordinator::open(&wal_path, mode, GroupCommitOptions::default())
-                    .expect("open WAL"),
+                    .expect(""),
             );
             let published: Vec<_> = (0..8)
                 .map(|_| {
                     pager
                         .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
-                        .expect("allocate")
+                        .expect("")
                 })
                 .collect();
-            pager.flush().expect("publish earlier pages");
-            let recorder = Arc::new(
-                StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect("begin epoch"),
-            );
-            pager
-                .install_ownership_recorder(recorder)
-                .expect("install recorder");
+            pager.flush().expect("");
+            let recorder =
+                Arc::new(StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect(""));
+            pager.install_ownership_recorder(recorder).expect("");
             let syncs = coordinator.fsync_count();
             for page in &published {
-                pager
-                    .write_page(page.page_id(), page.clone())
-                    .expect("overwrite");
+                pager.write_page(page.page_id(), page.clone()).expect("");
             }
             let pages: Vec<u32> = (0..48)
                 .map(|_| {
                     pager
                         .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
-                        .expect("allocate")
+                        .expect("")
                         .page_id()
                 })
                 .collect();
-            assert!(
-                coordinator.deferred_ownership.lock().is_some(),
-                "{mode:?}: reservations were not queued"
-            );
+            assert!(coordinator.deferred_ownership.lock().is_some());
             if mode == DurabilityMode::Strict {
-                assert_eq!(
-                    coordinator.fsync_count(),
-                    syncs,
-                    "a reservation or a page image waited for its own sync"
-                );
+                assert_eq!(coordinator.fsync_count(), syncs);
             }
-            pager.flush().expect("flush");
-            assert!(
-                coordinator.deferred_ownership.lock().is_none(),
-                "{mode:?}: a page reached the file ahead of its reservation"
-            );
+            pager.flush().expect("");
+            assert!(coordinator.deferred_ownership.lock().is_none());
             let mut images = Vec::new();
             let reserved: Vec<u32> = WalReader::open(&wal_path)
-                .expect("read WAL")
+                .expect("")
                 .iter()
-                .filter_map(|item| match item.expect("WAL record").1 {
+                .filter_map(|item| match item.expect("").1 {
                     WalRecord::PageOwnership {
                         record: PageOwnershipRecord::Reserve { epoch: 7, page_id },
                     } => Some(page_id),
@@ -7295,20 +7217,16 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(reserved, pages, "{mode:?}");
+            assert_eq!(reserved, pages);
             assert_eq!(
                 images,
                 published
                     .iter()
                     .map(|page| page.page_id())
-                    .collect::<Vec<_>>(),
-                "{mode:?}"
+                    .collect::<Vec<_>>()
             );
             if mode == DurabilityMode::Strict {
-                assert!(
-                    coordinator.fsync_count() - syncs < pages.len() as u64 / 4,
-                    "the reservations and images were not flushed together"
-                );
+                assert!(coordinator.fsync_count() - syncs < pages.len() as u64 / 4);
             }
         }
     }
@@ -7317,25 +7235,24 @@ mod tests {
     fn replay_reclaims_unpublished_ownership_reservations() {
         use reddb_file::page_ownership_journal::PageOwnershipRecord;
 
-        let directory = tempfile::tempdir().expect("temporary store");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("data.rdb");
         {
-            let store = UnifiedStore::open(&path).expect("create store");
-            store.create_collection("rows").expect("collection");
-            store.persist().expect("persist baseline");
+            let store = UnifiedStore::open(&path).expect("");
+            store.create_collection("rows").expect("");
+            store.persist().expect("");
         }
         let wal_path = reddb_file::layout::unified_wal_path(&path);
         let ids;
         {
-            let pager =
-                crate::storage::engine::Pager::open(&path, Default::default()).expect("pager");
-            let first = pager.page_count().expect("page count");
+            let pager = crate::storage::engine::Pager::open(&path, Default::default()).expect("");
+            let first = pager.page_count().expect("");
             let coordinator = StoreCommitCoordinator::open(
                 &wal_path,
                 DurabilityMode::Strict,
                 GroupCommitOptions::default(),
             )
-            .expect("WAL");
+            .expect("");
             coordinator
                 .append_durable_page_ownership_batch(&[
                     PageOwnershipRecord::Begin { epoch: 2 },
@@ -7348,37 +7265,37 @@ mod tests {
                         page_id: first + 1,
                     },
                 ])
-                .expect("reserve pages durably");
+                .expect("");
             ids = [
                 pager
                     .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
-                    .expect("allocate")
+                    .expect("")
                     .page_id(),
                 pager
                     .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
-                    .expect("allocate")
+                    .expect("")
                     .page_id(),
             ];
             assert_eq!(ids, [first, first + 1]);
-            pager.sync().expect("persist abandoned pages");
+            pager.sync().expect("");
         }
-        let reopened = UnifiedStore::open(&path).expect("recover ownership");
-        let pager = reopened.pager.as_ref().expect("pager");
+        let reopened = UnifiedStore::open(&path).expect("");
+        let pager = reopened.pager.as_ref().expect("");
         let a = pager
             .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
-            .expect("reuse")
+            .expect("")
             .page_id();
         let b = pager
             .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
-            .expect("reuse")
+            .expect("")
             .page_id();
         assert_ne!(a, b);
         assert!(ids.contains(&a) && ids.contains(&b));
         let records: Vec<_> = WalReader::open(&wal_path)
-            .expect("read WAL")
+            .expect("")
             .iter()
             .collect::<io::Result<Vec<_>>>()
-            .expect("records");
+            .expect("");
         assert!(matches!(
             records.last(),
             Some((
@@ -7388,12 +7305,7 @@ mod tests {
                 }
             ))
         ));
-        reopened
-            .commit
-            .as_ref()
-            .expect("coordinator")
-            .truncate()
-            .expect("completed ownership can be truncated");
+        reopened.commit.as_ref().expect("").truncate().expect("");
     }
 
     #[cfg(target_os = "linux")]
@@ -7403,8 +7315,8 @@ mod tests {
 
         const CHILD: &str = "REDDB_EXPERIMENTAL_OWNERSHIP_RECOVERY_PATH";
         if let Some(path) = std::env::var_os(CHILD) {
-            let _store = UnifiedStore::open(path).expect("recover store");
-            panic!("recovery interruption hook was not reached");
+            let _store = UnifiedStore::open(path).expect("");
+            panic!();
         }
         for (published, hook, exit_code) in [
             (
@@ -7422,15 +7334,15 @@ mod tests {
             (true, "REDDB_EXPERIMENTAL_EXIT_AFTER_OWNERSHIP_SYNC", 188),
             (true, "REDDB_EXPERIMENTAL_EXIT_AFTER_OWNERSHIP_FINISH", 189),
         ] {
-            let directory = tempfile::tempdir().expect("temporary store");
+            let directory = tempfile::tempdir().expect("");
             let path = directory.path().join("data.rdb");
             {
-                let store = UnifiedStore::open(&path).expect("create store");
-                store.create_collection("rows").expect("collection");
-                store.persist().expect("baseline");
+                let store = UnifiedStore::open(&path).expect("");
+                store.create_collection("rows").expect("");
+                store.persist().expect("");
                 if published {
                     store.ownership_active_epoch.store(2, Ordering::Release);
-                    store.flush_paged_registry().expect("publish epoch");
+                    store.flush_paged_registry().expect("");
                     store.ownership_active_epoch.store(0, Ordering::Release);
                 }
             }
@@ -7438,14 +7350,14 @@ mod tests {
             let ids;
             {
                 let pager =
-                    crate::storage::engine::Pager::open(&path, Default::default()).expect("pager");
-                let first = pager.page_count().expect("page count");
+                    crate::storage::engine::Pager::open(&path, Default::default()).expect("");
+                let first = pager.page_count().expect("");
                 let coordinator = StoreCommitCoordinator::open(
                     &wal_path,
                     DurabilityMode::Strict,
                     GroupCommitOptions::default(),
                 )
-                .expect("WAL");
+                .expect("");
                 let intent = |page_id| {
                     if published {
                         PageOwnershipRecord::Retire { epoch: 2, page_id }
@@ -7456,7 +7368,7 @@ mod tests {
                 let allocate = || {
                     pager
                         .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
-                        .expect("allocate")
+                        .expect("")
                         .page_id()
                 };
                 if published {
@@ -7467,7 +7379,7 @@ mod tests {
                             intent(ids[0]),
                             intent(ids[1]),
                         ])
-                        .expect("retire");
+                        .expect("");
                 } else {
                     coordinator
                         .append_durable_page_ownership_batch(&[
@@ -7475,44 +7387,32 @@ mod tests {
                             intent(first),
                             intent(first + 1),
                         ])
-                        .expect("reserve");
+                        .expect("");
                     ids = [allocate(), allocate()];
-                    assert_eq!(
-                        ids,
-                        [first, first + 1],
-                        "reserved pages were not the next ones"
-                    );
+                    assert_eq!(ids, [first, first + 1]);
                 }
-                pager.sync().expect("persist abandoned pages");
+                pager.sync().expect("");
             }
             for _ in 0..if exit_code == 189 { 1 } else { 2 } {
-                let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                let output = std::process::Command::new(std::env::current_exe().expect(""))
                     .args(["--exact", "storage::unified::store::commit::tests::ownership_recovery_survives_interruption_and_retry", "--nocapture"])
                     .env(CHILD, &path)
                     .env(hook, "1")
-                    .output().expect("run interrupted recovery");
-                assert_eq!(
-                    output.status.code(),
-                    Some(exit_code),
-                    "published={published} {hook}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
+                    .output().expect("");
+                assert_eq!(output.status.code(), Some(exit_code));
             }
-            let reopened = UnifiedStore::open(&path).expect("recover after interruptions");
-            let pager = reopened.pager.as_ref().expect("pager");
+            let reopened = UnifiedStore::open(&path).expect("");
+            let pager = reopened.pager.as_ref().expect("");
             let a = pager
                 .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
-                .expect("reuse")
+                .expect("")
                 .page_id();
             let b = pager
                 .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
-                .expect("reuse")
+                .expect("")
                 .page_id();
-            assert_ne!(a, b, "published={published} {hook}: duplicate page");
-            assert!(
-                ids.contains(&a) && ids.contains(&b),
-                "published={published} {hook}: lost recovered page"
-            );
+            assert_ne!(a, b);
+            assert!(ids.contains(&a) && ids.contains(&b));
         }
     }
 
@@ -7525,11 +7425,10 @@ mod tests {
             DurabilityMode::WalDurableGrouped,
             DurabilityMode::Async,
         ] {
-            let directory = tempfile::tempdir().expect("temporary WAL");
+            let directory = tempfile::tempdir().expect("");
             let path = directory.path().join("ownership");
             let coordinator =
-                StoreCommitCoordinator::open(&path, mode, GroupCommitOptions::default())
-                    .expect("open coordinator");
+                StoreCommitCoordinator::open(&path, mode, GroupCommitOptions::default()).expect("");
             let intent = PageOwnershipRecord::Reserve {
                 epoch: 1,
                 page_id: 67,
@@ -7540,16 +7439,13 @@ mod tests {
             };
             coordinator
                 .append_durable_page_ownership_batch(&[intent, detach])
-                .expect("durable intent");
-            assert!(
-                coordinator.fsync_count() > 0,
-                "ownership intent must be synced in {mode:?}"
-            );
+                .expect("");
+            assert!(coordinator.fsync_count() > 0);
             let records: Vec<_> = WalReader::open(&path)
-                .expect("open WAL")
+                .expect("")
                 .iter()
                 .collect::<io::Result<Vec<_>>>()
-                .expect("read records");
+                .expect("");
             assert!(
                 matches!(records.as_slice(), [(_, WalRecord::PageOwnership { record: first }), (_, WalRecord::PageOwnership { record: second })] if *first == intent && *second == detach)
             );
@@ -7559,20 +7455,14 @@ mod tests {
             assert!(coordinator
                 .append_durable_page_ownership(PageOwnershipRecord::Begin { epoch: 0 })
                 .is_err());
-            assert!(
-                coordinator.truncate().is_err(),
-                "active ownership must prevent truncation"
-            );
-            let before = std::fs::read(&path).expect("ownership WAL");
+            assert!(coordinator.truncate().is_err());
+            let before = std::fs::read(&path).expect("");
             drop(coordinator);
-            let reopened = StoreCommitCoordinator::open(&path, mode, GroupCommitOptions::default())
-                .expect("reopen coordinator");
-            assert!(
-                reopened.truncate().is_err(),
-                "reopen must rediscover ownership records"
-            );
+            let reopened =
+                StoreCommitCoordinator::open(&path, mode, GroupCommitOptions::default()).expect("");
+            assert!(reopened.truncate().is_err());
             use crate::storage::wal::reader::log_up_to_its_last_record;
-            let after = std::fs::read(&path).expect("preserved WAL");
+            let after = std::fs::read(&path).expect("");
             assert_eq!(
                 log_up_to_its_last_record(&after),
                 log_up_to_its_last_record(&before)
@@ -7583,17 +7473,17 @@ mod tests {
     #[test]
     fn unresolved_ownership_intent_blocks_store_replay() {
         for truncated in [false, true] {
-            let directory = tempfile::tempdir().expect("temporary store");
+            let directory = tempfile::tempdir().expect("");
             let path = directory.path().join("data.rdb");
             {
-                let store = UnifiedStore::open(&path).expect("create store");
-                store.create_collection("rows").expect("create collection");
-                store.persist().expect("persist baseline");
+                let store = UnifiedStore::open(&path).expect("");
+                store.create_collection("rows").expect("");
+                store.persist().expect("");
             }
             let wal_path = reddb_file::layout::unified_wal_path(&path);
             let record_end;
             {
-                let mut writer = WalWriter::open(&wal_path).expect("open WAL");
+                let mut writer = WalWriter::open(&wal_path).expect("");
                 writer
                     .append(&WalRecord::PageOwnership {
                         record: reddb_file::page_ownership_journal::PageOwnershipRecord::Reserve {
@@ -7601,35 +7491,32 @@ mod tests {
                             page_id: 67,
                         },
                     })
-                    .expect("append ownership intent");
-                writer.sync().expect("sync ownership intent");
+                    .expect("");
+                writer.sync().expect("");
                 record_end = writer.current_lsn();
             }
             if truncated {
                 let wal = std::fs::OpenOptions::new()
                     .write(true)
                     .open(&wal_path)
-                    .expect("WAL");
-                wal.set_len(record_end - 1).expect("truncate last byte");
-                wal.sync_all().expect("sync truncation");
+                    .expect("");
+                wal.set_len(record_end - 1).expect("");
+                wal.sync_all().expect("");
             }
-            let before = std::fs::read(&path).expect("baseline data");
+            let before = std::fs::read(&path).expect("");
             let opened = UnifiedStore::open(&path);
             if truncated {
-                let store = opened.expect("a torn ownership record has no effect to recover");
+                let store = opened.expect("");
                 assert!(store.get_collection("rows").is_some());
             } else {
                 let error = match opened {
-                    Ok(_) => panic!("unresolved ownership must prevent opening"),
+                    Ok(_) => panic!(),
                     Err(error) => error,
                 };
-                assert!(
-                    error
-                        .to_string()
-                        .contains("page ownership journal requires recovery"),
-                    "{error}"
-                );
-                assert_eq!(std::fs::read(&path).expect("preserved data"), before);
+                assert!(error
+                    .to_string()
+                    .contains("page ownership journal requires recovery"));
+                assert_eq!(std::fs::read(&path).expect(""), before);
             }
         }
     }
@@ -7638,15 +7525,13 @@ mod tests {
     fn logical_wal_replay_restores_a_deleted_physical_identity() {
         for flat in [false, true] {
             let store = UnifiedStore::new();
-            store.create_collection("replay").expect("collection");
+            store.create_collection("replay").expect("");
             let id = EntityId::new(42);
             let entity = UnifiedEntity::table_row(id, "replay", 42, vec![Value::Integer(1)]);
             if flat {
-                store
-                    .bulk_insert("replay", vec![entity])
-                    .expect("flat seed");
+                store.bulk_insert("replay", vec![entity]).expect("");
             } else {
-                store.insert_auto("replay", entity).expect("hash seed");
+                store.insert_auto("replay", entity).expect("");
             }
             let metadata = Metadata::with_fields(HashMap::from([(
                 "source".into(),
@@ -7659,7 +7544,7 @@ mod tests {
                 };
                 store
                     .apply_encoded_store_wal_action(&delete.encode())
-                    .expect("replay delete");
+                    .expect("");
                 let mut restored =
                     UnifiedEntity::table_row(id, "replay", 42, vec![Value::Integer(2)]);
                 restored.ensure_table_logical_id();
@@ -7672,9 +7557,9 @@ mod tests {
                 );
                 store
                     .apply_encoded_store_wal_action(&upsert.encode())
-                    .expect("replay upsert");
-                let manager = store.get_collection("replay").expect("restored collection");
-                let stored = manager.get(id).expect("restored entity is readable");
+                    .expect("");
+                let manager = store.get_collection("replay").expect("");
+                let stored = manager.get(id).expect("");
                 assert_eq!(store.entity_cache_stats().entries, 0);
                 assert_eq!(manager.count(), 1);
                 assert_eq!(manager.query_all(|_| true).len(), 1);
@@ -7700,11 +7585,11 @@ mod tests {
         mode: DurabilityMode,
         background_bytes: usize,
     ) -> (tempfile::TempDir, PathBuf, UnifiedStore) {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("data.rdb");
         let mut store =
             UnifiedStore::with_config(UnifiedStoreConfig::default().with_durability_mode(mode));
-        store.create_collection("keys").expect("collection");
+        store.create_collection("keys").expect("");
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let aux: Vec<u8> = (0..background_bytes)
             .map(|_| {
@@ -7717,9 +7602,9 @@ mod tests {
         store.set_aux_metadata(aux);
         crate::storage::EmbeddedRdbArtifact::create_with_snapshot(
             &path,
-            &store.to_binary_dump_bytes().expect("encode test snapshot"),
+            &store.to_binary_dump_bytes().expect(""),
         )
-        .expect("snapshot");
+        .expect("");
         store.config.embedded_wal_path = Some(path.clone());
         (directory, path, store)
     }
@@ -7732,21 +7617,21 @@ mod tests {
                 .append_embedded_store_wal_actions(&[StoreWalAction::CreateCollection {
                     name: "keys".into(),
                 }])
-                .expect("another writer appended after reclaiming space");
-            let before = crate::storage::EmbeddedRdbArtifact::open(&path).expect("before");
+                .expect("");
+            let before = crate::storage::EmbeddedRdbArtifact::open(&path).expect("");
             let payloads = vec![StoreWalAction::CreateCollection {
                 name: "after".into(),
             }
             .encode()];
-            let length = crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)
-                .expect("encoded length");
+            let length =
+                crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads).expect("");
             store
                 .recover_full_embedded_wal(&path, &payloads, length)
-                .expect("revalidate after acquiring publication");
-            let after = crate::storage::EmbeddedRdbArtifact::open(&path).expect("after");
+                .expect("");
+            let after = crate::storage::EmbeddedRdbArtifact::open(&path).expect("");
             assert_eq!(
-                after.selected_superblock.generation, before.selected_superblock.generation,
-                "only the V3 single-barrier retry is published, without an unnecessary checkpoint"
+                after.selected_superblock.generation,
+                before.selected_superblock.generation
             );
             assert_eq!(
                 after.manifest.wal_live_bytes,
@@ -7754,7 +7639,7 @@ mod tests {
             );
             assert_eq!(
                 crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&after)
-                    .expect("both appends retained")
+                    .expect("")
                     .len(),
                 2
             );
@@ -7765,7 +7650,7 @@ mod tests {
     fn embedded_full_wal_reserves_bounded_headroom_for_populated_store() {
         for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
             let (_directory, path, store) = embedded_fixture(mode, 2 * 1024 * 1024);
-            let initial = crate::storage::EmbeddedRdbArtifact::open(&path).expect("initial");
+            let initial = crate::storage::EmbeddedRdbArtifact::open(&path).expect("");
             let action = StoreWalAction::CreateCollection {
                 name: "keys".into(),
             };
@@ -7774,7 +7659,7 @@ mod tests {
                     action.encode();
                     copies
                 ])
-                .expect("encoded length")
+                .expect("")
             };
             let free = initial.manifest.wal_region_bytes - length(2);
             let copies = 2 + (free / (length(3) - length(2))) as usize;
@@ -7782,24 +7667,23 @@ mod tests {
                 &path,
                 &vec![action.encode(); copies],
             )
-            .expect("fill the initial region with valid records");
+            .expect("");
             store
                 .append_embedded_store_wal_actions(&[action])
-                .expect("overflow");
-            let open = crate::storage::EmbeddedRdbArtifact::open(&path).expect("checkpoint");
+                .expect("");
+            let open = crate::storage::EmbeddedRdbArtifact::open(&path).expect("");
             assert_eq!(open.manifest.wal_region_bytes, 1024 * 1024);
             let snapshot = crate::storage::EmbeddedRdbArtifact::read_snapshot(&open)
-                .expect("snapshot")
-                .expect("populated image");
+                .expect("")
+                .expect("");
             let recovered =
                 UnifiedStore::load_from_bytes_with_config(&snapshot, UnifiedStoreConfig::default())
-                    .expect("recover snapshot");
-            for payload in
-                crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&open).expect("WAL")
+                    .expect("");
+            for payload in crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&open).expect("")
             {
                 recovered
                     .apply_encoded_store_wal_action(&payload)
-                    .expect("replay");
+                    .expect("");
             }
             assert_eq!(
                 recovered.resident.aux_metadata.read().len(),
@@ -7834,7 +7718,7 @@ mod tests {
             let mut id = 1;
             loop {
                 id += 1;
-                assert!(id <= 20, "fixture must cross the expanded region");
+                assert!(id <= 20);
                 store.insert("keys", row(id)).unwrap();
                 let now = manifest();
                 if now.snapshot_offset != previous.snapshot_offset {
@@ -7862,7 +7746,7 @@ mod tests {
             );
             for key in 1..=id {
                 let actual = recovered.get("keys", EntityId::new(key)).unwrap();
-                assert!(actual.data == row(key).data, "row {key} diverged");
+                assert!(actual.data == row(key).data);
             }
         }
     }
@@ -7893,20 +7777,19 @@ mod tests {
             StoreWalAction::upsert_entity("keys", &row(0, 0), None, store.format_version())
                 .encode()
                 .len()
-                >= 2048,
-            "fixture must exert physical WAL pressure after value compression"
+                >= 2048
         );
         let mut ids: Vec<_> = (0..8)
             .map(|writer| {
                 store
                     .write_keyed_row("keys", row(writer, 0), None, None)
-                    .expect("seed")
+                    .expect("")
             })
             .collect();
-        let initial = crate::storage::EmbeddedRdbArtifact::open(&path).expect("initial roots");
+        let initial = crate::storage::EmbeddedRdbArtifact::open(&path).expect("");
         let mut previous_snapshot = crate::storage::EmbeddedRdbArtifact::read_snapshot(&initial)
-            .expect("initial snapshot")
-            .expect("image");
+            .expect("")
+            .expect("");
         for wave in 0..3 {
             let barrier = Barrier::new(ids.len());
             ids = std::thread::scope(|scope| {
@@ -7927,7 +7810,7 @@ mod tests {
                                         None,
                                         Some(id),
                                     )
-                                    .expect("durable overwrite");
+                                    .expect("");
                             }
                             id
                         })
@@ -7935,41 +7818,35 @@ mod tests {
                     .collect();
                 workers
                     .into_iter()
-                    .map(|worker| worker.join().expect("writer"))
+                    .map(|worker| worker.join().expect(""))
                     .collect()
             });
-            let open = crate::storage::EmbeddedRdbArtifact::open(&path).expect("wave roots");
+            let open = crate::storage::EmbeddedRdbArtifact::open(&path).expect("");
             assert_eq!(open.manifest.wal_region_bytes, EMBEDDED_WAL_HEADROOM_LIMIT);
             let snapshot = crate::storage::EmbeddedRdbArtifact::read_snapshot(&open)
-                .expect("wave snapshot")
-                .expect("image");
-            assert!(snapshot != previous_snapshot, "wave {wave} must checkpoint");
+                .expect("")
+                .expect("");
+            assert!(snapshot != previous_snapshot);
             previous_snapshot = snapshot;
         }
-        let open = crate::storage::EmbeddedRdbArtifact::open(&path).expect("recover roots");
+        let open = crate::storage::EmbeddedRdbArtifact::open(&path).expect("");
         let snapshot = crate::storage::EmbeddedRdbArtifact::read_snapshot(&open)
-            .expect("snapshot")
-            .expect("image");
+            .expect("")
+            .expect("");
         let recovered =
             UnifiedStore::load_from_bytes_with_config(&snapshot, UnifiedStoreConfig::default())
-                .expect("snapshot replay");
-        for payload in crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&open).expect("WAL") {
+                .expect("");
+        for payload in crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&open).expect("") {
             recovered
                 .apply_encoded_store_wal_action(&payload)
-                .expect("WAL replay");
+                .expect("");
         }
-        assert_eq!(recovered.get_collection("keys").expect("keys").count(), 8);
+        assert_eq!(recovered.get_collection("keys").expect("").count(), 8);
         for (writer, id) in ids.iter().enumerate() {
-            let entity = recovered
-                .get("keys", *id)
-                .expect("last acknowledged version");
+            let entity = recovered.get("keys", *id).expect("");
             assert_eq!(
-                entity.data.as_row().expect("row").get_field("value"),
-                row(writer, 191)
-                    .data
-                    .as_row()
-                    .expect("expected row")
-                    .get_field("value")
+                entity.data.as_row().expect("").get_field("value"),
+                row(writer, 191).data.as_row().expect("").get_field("value")
             );
         }
     }
@@ -7977,7 +7854,7 @@ mod tests {
     #[test]
     fn b73_corrupt_subaction_in_tx_batch_envelope_applies_zero_actions() {
         let (_directory, _path, store) = embedded_fixture(DurabilityMode::WalDurableGrouped, 0);
-        store.create_collection("items").expect("create collection");
+        store.create_collection("items").expect("");
         let make_row = |id: u64| {
             let entity = UnifiedEntity::table_row(
                 EntityId::new(id),
@@ -7992,26 +7869,15 @@ mod tests {
         let corrupt_3 = vec![reddb_file::STORE_WAL_ACTION_VERSION, 99u8];
         let bad_envelope =
             reddb_file::encode_store_wal_tx_batch(&[valid_1.clone(), valid_2.clone(), corrupt_3])
-                .expect("encode envelope");
-        assert!(
-            store.apply_encoded_store_wal_action(&bad_envelope).is_err(),
-            "envelope with corrupt 3rd sub-action must fail replay"
-        );
-        assert_eq!(
-            store.get_collection("items").expect("collection").count(),
-            0,
-            "zero sub-actions may be applied when any sub-action in the envelope fails decode"
-        );
+                .expect("");
+        assert!(store.apply_encoded_store_wal_action(&bad_envelope).is_err());
+        assert_eq!(store.get_collection("items").expect("").count(), 0);
 
-        let good_envelope =
-            reddb_file::encode_store_wal_tx_batch(&[valid_1, valid_2]).expect("good envelope");
+        let good_envelope = reddb_file::encode_store_wal_tx_batch(&[valid_1, valid_2]).expect("");
         store
             .apply_encoded_store_wal_action(&good_envelope)
-            .expect("good envelope applies atomically");
-        assert_eq!(
-            store.get_collection("items").expect("collection").count(),
-            2
-        );
+            .expect("");
+        assert_eq!(store.get_collection("items").expect("").count(), 2);
     }
 
     #[test]
@@ -8048,10 +7914,7 @@ mod tests {
         );
         let first =
             compute_embedded_wal_growth_capacity(200 * 1024, 35 * 1024, true, 1, 64 * 1024, None);
-        assert!(
-            first > EMBEDDED_WAL_HEADROOM_LIMIT && first <= 2 * EMBEDDED_WAL_HEADROOM_LIMIT,
-            "first multi-row overflow should request >1 MiB..=2 MiB, got {first}"
-        );
+        assert!(first > EMBEDDED_WAL_HEADROOM_LIMIT && first <= 2 * EMBEDDED_WAL_HEADROOM_LIMIT);
         let second = compute_embedded_wal_growth_capacity(
             400 * 1024,
             35 * 1024,
@@ -8115,39 +7978,28 @@ mod tests {
             DurabilityMode::WalDurableGrouped,
             DurabilityMode::Async,
         ] {
-            let directory = tempfile::tempdir().expect("temporary store");
+            let directory = tempfile::tempdir().expect("");
             let wal_path = directory.path().join("ownership_batch.wal");
             let coordinator = Arc::new(
                 StoreCommitCoordinator::open(&wal_path, mode, GroupCommitOptions::default())
-                    .expect("open WAL"),
+                    .expect(""),
             );
-            let recorder =
-                StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 11).expect("begin epoch");
+            let recorder = StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 11).expect("");
             let pages: Vec<u32> = (100..1124).collect();
 
             let before_retire = coordinator.fsync_count();
-            recorder.retire_pages(&pages).expect("retire 1024 pages");
-            assert_eq!(
-                coordinator.fsync_count(),
-                before_retire + 1,
-                "retiring 4x256 chunks must issue ONE durability sync ({mode:?})"
-            );
+            recorder.retire_pages(&pages).expect("");
+            assert_eq!(coordinator.fsync_count(), before_retire + 1);
 
             let before_detach = coordinator.fsync_count();
-            recorder
-                .detach_free_pages(&pages)
-                .expect("detach 1024 pages");
-            assert_eq!(
-                coordinator.fsync_count(),
-                before_detach + 1,
-                "detaching 4x256 chunks must issue ONE durability sync ({mode:?})"
-            );
+            recorder.detach_free_pages(&pages).expect("");
+            assert_eq!(coordinator.fsync_count(), before_detach + 1);
             let records: Vec<_> = WalReader::open(&wal_path)
-                .expect("read WAL")
+                .expect("")
                 .iter()
-                .map(|item| item.expect("WAL record").1)
+                .map(|item| item.expect("").1)
                 .collect();
-            assert_eq!(records.len(), 1 + pages.len() * 2, "{mode:?}");
+            assert_eq!(records.len(), 1 + pages.len() * 2);
             assert_eq!(
                 records[0],
                 WalRecord::PageOwnership {
@@ -8173,7 +8025,7 @@ mod tests {
 
     #[test]
     fn b72b_truncate_through_skips_redundant_syncs_and_truncates_on_clean_lanes() {
-        let directory = tempfile::tempdir().expect("temporary store");
+        let directory = tempfile::tempdir().expect("");
         let wal_path = directory.path().join("striped.wal");
         let coordinator = StoreCommitCoordinator::open_with_options(
             &wal_path,
@@ -8182,21 +8034,19 @@ mod tests {
             4,
             None,
         )
-        .expect("open 4-lane WAL");
+        .expect("");
         coordinator
             .append_actions(&[StoreWalAction::CreateCollection {
                 name: "striped_test".into(),
             }])
-            .expect("append lane 0");
+            .expect("");
         let boundary = coordinator.checkpoint_boundary();
         for lane in &coordinator.lanes[1..] {
             let wal = lane.wal.lock();
             assert_eq!(wal.current_lsn(), reddb_file::WAL_FILE_HEADER_BYTES as u64);
             assert_eq!(wal.durable_lsn(), reddb_file::WAL_FILE_HEADER_BYTES as u64);
         }
-        coordinator
-            .truncate_through(boundary, true)
-            .expect("truncate across striped lanes");
+        coordinator.truncate_through(boundary, true).expect("");
         assert_eq!(
             coordinator.primary().wal.lock().current_lsn(),
             reddb_file::WAL_FILE_HEADER_BYTES as u64
@@ -8205,11 +8055,11 @@ mod tests {
             .append_actions(&[StoreWalAction::CreateCollection {
                 name: "after_truncate".into(),
             }])
-            .expect("follow-up append after clean-lane truncate");
+            .expect("");
         let records: Vec<_> = WalReader::open(&wal_path)
-            .expect("read post-truncate WAL")
+            .expect("")
             .iter()
-            .map(|item| item.expect("record").1)
+            .map(|item| item.expect("").1)
             .collect();
         assert!(!records.is_empty());
     }
@@ -8284,8 +8134,8 @@ mod tests {
                     UnifiedStore::serialize_entity_record(&entity, None, STORE_VERSION_V11);
                 store.apply_replayed_upsert("rows", &record, false).unwrap();
             }
-            store.persist().expect("must exit during checkpoint");
-            panic!("checkpoint rebuild hook was not reached");
+            store.persist().expect("");
+            panic!();
         }
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("data.rdb");
@@ -8320,12 +8170,7 @@ mod tests {
                 .env("REDDB_EXPERIMENTAL_EXIT_DURING_CHECKPOINT_REBUILD", "1")
                 .output()
                 .unwrap();
-            assert_eq!(
-                output.status.code(),
-                Some(183),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            assert_eq!(output.status.code(), Some(183));
             assert!(String::from_utf8_lossy(&output.stderr)
                 .contains("experimental checkpoint exit before manifest"));
             last = std::fs::metadata(&path).unwrap().len();
@@ -8348,8 +8193,7 @@ mod tests {
                 vec![Value::text(format!("initial-{id}"))]
             );
         }
-        assert!(last <= first + 2 * crate::storage::engine::PAGE_SIZE as u64,
-            "repeated interrupted checkpoint must bound page growth: first={first}, after_12={last}");
+        assert!(last <= first + 2 * crate::storage::engine::PAGE_SIZE as u64);
     }
 
     #[cfg(target_os = "linux")]
@@ -8400,8 +8244,8 @@ mod tests {
                 .unwrap()
                 .append_actions(&actions)
                 .unwrap();
-            store.persist().expect("must exit during checkpoint");
-            panic!("checkpoint rebuild hook was not reached");
+            store.persist().expect("");
+            panic!();
         }
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("data.rdb");
@@ -8436,12 +8280,7 @@ mod tests {
                 .env(ROUND, round.to_string())
                 .env("REDDB_EXPERIMENTAL_EXIT_DURING_CHECKPOINT_REBUILD", "1")
                 .output().unwrap();
-            assert_eq!(
-                output.status.code(),
-                Some(183),
-                "round {round}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            assert_eq!(output.status.code(), Some(183));
             assert!(String::from_utf8_lossy(&output.stderr)
                 .contains("experimental checkpoint exit before manifest"));
             let meta = std::fs::metadata(&path).unwrap();
@@ -8483,8 +8322,7 @@ mod tests {
                 vec![Value::text(replay_crash_payload(id, 12))]
             );
         }
-        assert!(last <= fourth + 2 * crate::storage::engine::PAGE_SIZE as u64,
-            "repeated interrupted WAL-backed checkpoints must bound page growth: round4={fourth}, round12={last}");
+        assert!(last <= fourth + 2 * crate::storage::engine::PAGE_SIZE as u64);
     }
 
     #[cfg(any(target_os = "linux", windows))]
@@ -8512,8 +8350,8 @@ mod tests {
         if let Some(path) = std::env::var_os(CHILD_PATH) {
             let store = UnifiedStore::open_with_config(path, config()).unwrap();
             mutate(&store, 2);
-            store.persist().expect("must exit at retired free boundary");
-            panic!("retired free hook was not reached");
+            store.persist().expect("");
+            panic!();
         }
         let mut reuse = Vec::new();
         for (label, env_name, exit_code, message) in [
@@ -8567,12 +8405,7 @@ mod tests {
                 .env(CHILD_PATH, &path)
                 .env(env_name, "1")
                 .output().unwrap();
-            assert_eq!(
-                output.status.code(),
-                Some(exit_code),
-                "{label}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            assert_eq!(output.status.code(), Some(exit_code));
             assert!(String::from_utf8_lossy(&output.stderr).contains(message));
             eprintln!(
                 "retired_reclaim_{label} child={}",
@@ -8600,7 +8433,7 @@ mod tests {
                     .allocate_page(crate::storage::engine::page::PageType::BTreeLeaf)
                     .unwrap();
                 let id = page.page_id();
-                assert!(ids.insert(id), "duplicate allocation");
+                assert!(ids.insert(id));
                 reused += u32::from(id < before_pages);
                 pager.write_page(id, page).unwrap();
             }
@@ -8625,13 +8458,7 @@ mod tests {
             }
             reuse.push(reused);
         }
-        assert!(
-            reuse[0] >= reuse[2] && reuse[1] >= reuse[2],
-            "recovery must not lose retired pages before allocator publication: before={} enqueued={} after={}",
-            reuse[0],
-            reuse[1],
-            reuse[2]
-        );
+        assert!(reuse[0] >= reuse[2] && reuse[1] >= reuse[2]);
     }
 
     #[cfg(any(target_os = "linux", windows))]
@@ -8680,30 +8507,24 @@ mod tests {
             .env("REDDB_EXPERIMENTAL_RETAIN_RELEASED_ROOT", "1")
             .env("REDDB_EXPERIMENTAL_EXIT_AFTER_RETIRED_FREE", "1")
             .output().unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(185),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_eq!(output.status.code(), Some(185));
         assert!(String::from_utf8_lossy(&output.stderr)
             .contains("experimental exit after retired free"));
 
-        let original = std::fs::read(&path).expect("read the fault-injected image");
+        let original = std::fs::read(&path).expect("");
         let error = UnifiedStore::open_with_config(&path, config())
             .err()
-            .expect("opening a released root requires its published generation proof");
+            .expect("");
         let StoreError::StorageIntegrity(integrity) = error else {
-            panic!("expected a page integrity error, got {error}");
+            panic!("{error}");
         };
         assert_eq!(integrity.zone, "page");
         assert_eq!(integrity.detail, "missing published tree generation proof");
         let retained = format!("experimental retained released root {}", integrity.id);
-        assert!(
-            String::from_utf8_lossy(&output.stderr).lines().any(|line| line == retained),
-            "the rejected page must be one of the released roots retained by the fault: {integrity:?}"
-        );
-        assert!(std::fs::read(&path).expect("read the rejected image") == original);
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .any(|line| line == retained));
+        assert!(std::fs::read(&path).expect("") == original);
     }
 
     #[cfg(target_os = "linux")]
@@ -8716,9 +8537,8 @@ mod tests {
                 .with_page_cache_slots(4)
         };
         if let Some(path) = std::env::var_os(CHILD_PATH) {
-            let _store = UnifiedStore::open_with_config(path, config())
-                .expect("must exit while replay rebuilds");
-            panic!("replay rebuild hook was not reached");
+            let _store = UnifiedStore::open_with_config(path, config()).expect("");
+            panic!();
         }
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("data.rdb");
@@ -8798,12 +8618,7 @@ mod tests {
                 "experimental replay rebuild exit before manifest"
             };
             let output = command.output().unwrap();
-            assert_eq!(
-                output.status.code(),
-                Some(182),
-                "cycle {cycle}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            assert_eq!(output.status.code(), Some(182));
             assert!(String::from_utf8_lossy(&output.stderr).contains(message));
             let now = snapshot();
             eprintln!("replay_exit_cycle={cycle} data_logical={} data_allocated={} wal_logical={} wal_allocated={}",now.0,now.1,now.2,now.3);
@@ -8855,7 +8670,7 @@ mod tests {
                 .allocate_page(crate::storage::engine::page::PageType::BTreeLeaf)
                 .unwrap();
             let id = page.page_id();
-            assert!(ids.insert(id), "allocator returned the same page twice");
+            assert!(ids.insert(id));
             reused += u32::from(id < before_probe);
             pager.write_page(id, page).unwrap();
         }
@@ -8876,12 +8691,7 @@ mod tests {
                 vec![Value::text(replay_crash_payload(id, 8))]
             );
         }
-        assert!(
-            previous.0 <= first_failure.0 + 2 * crate::storage::engine::PAGE_SIZE as u64,
-            "repeated interrupted replay must bound page growth: first={}, after_12={}",
-            first_failure.0,
-            previous.0
-        );
+        assert!(previous.0 <= first_failure.0 + 2 * crate::storage::engine::PAGE_SIZE as u64);
     }
 
     #[test]
@@ -8889,7 +8699,7 @@ mod tests {
         const CHILD_PATH: &str = "REDDB_TEST_REPLAY_CRASH_PATH";
         let config = || UnifiedStoreConfig::default().with_page_cache_slots(4);
         if let Some(path) = std::env::var_os(CHILD_PATH) {
-            let store = UnifiedStore::open_with_config(path, config()).expect("replay child");
+            let store = UnifiedStore::open_with_config(path, config()).expect("");
             assert_eq!(store.get_collection("rows").unwrap().count(), 400);
             std::process::exit(0);
         }
@@ -8939,16 +8749,13 @@ mod tests {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "storage::unified::store::commit::tests::paged_wal_replay_survives_immediate_process_exit", "--nocapture"])
             .env(CHILD_PATH, &path).status().unwrap();
-        assert!(status.success(), "replay process failed");
-        let reopened = UnifiedStore::open_with_config(&path, config())
-            .expect("cold reopen after replay crash");
+        assert!(status.success());
+        let reopened = UnifiedStore::open_with_config(&path, config()).expect("");
         assert_eq!(reopened.get_collection("rows").unwrap().count(), 400);
         for id in 1..=400 {
-            let entity = reopened
-                .get("rows", EntityId::new(id))
-                .expect("retained entity");
+            let entity = reopened.get("rows", EntityId::new(id)).expect("");
             let EntityData::Row(row) = entity.data else {
-                panic!("expected row")
+                panic!()
             };
             assert_eq!(row.columns, vec![Value::text(replay_crash_payload(id, 2))]);
         }
@@ -8956,11 +8763,7 @@ mod tests {
         let stable_bytes = std::fs::metadata(&path).unwrap().len();
         let repeated = UnifiedStore::open_with_config(&path, config()).unwrap();
         assert_eq!(repeated.get_collection("rows").unwrap().count(), 400);
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().len(),
-            stable_bytes,
-            "idempotent replay must not allocate another tree generation"
-        );
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), stable_bytes);
     }
 
     #[test]
@@ -9029,14 +8832,8 @@ mod tests {
             .unwrap()
             .unwrap();
         reset.join().unwrap();
-        assert!(
-            !discarded_before_ack,
-            "checkpoint discarded an unacknowledged WAL record"
-        );
-        assert!(
-            acknowledged.unwrap().is_ok(),
-            "durable writer did not finish"
-        );
+        assert!(!discarded_before_ack);
+        assert!(acknowledged.unwrap().is_ok());
         drop(coordinator);
         let _ = std::fs::remove_file(path);
     }
@@ -9051,7 +8848,7 @@ mod tests {
         };
         let coordinator = Arc::new(
             StoreCommitCoordinator::open(path.clone(), DurabilityMode::WalDurableGrouped, options)
-                .expect("coordinator"),
+                .expect(""),
         );
         let wal = coordinator.primary().wal.lock();
         let acknowledged = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -9066,25 +8863,22 @@ mod tests {
                         }],
                         false,
                     )
-                    .expect("durable publication");
+                    .expect("");
                 acknowledged.store(true, Ordering::Release);
             })
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         while coordinator.primary().state.0.lock().pending_statements == 0 {
-            assert!(Instant::now() < deadline, "writer did not enqueue");
+            assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
         assert_eq!(
             coordinator.primary().state.0.lock().pending_statements,
             options.max_statements
         );
-        assert!(
-            !acknowledged.load(Ordering::Acquire),
-            "must wait for WAL sync"
-        );
+        assert!(!acknowledged.load(Ordering::Acquire));
         drop(wal);
-        writer.join().expect("writer");
+        writer.join().expect("");
         assert!(acknowledged.load(Ordering::Acquire));
         assert_eq!(coordinator.fsync_count(), 1);
         drop(coordinator);
@@ -9147,7 +8941,7 @@ mod tests {
                 DurabilityMode::WalDurableGrouped,
                 GroupCommitOptions::default(),
             )
-            .expect("open commit coordinator"),
+            .expect(""),
         );
 
         const WRITERS: usize = 32;
@@ -9163,19 +8957,15 @@ mod tests {
                 };
                 coord_c
                     .append_actions(std::slice::from_ref(&action))
-                    .expect("append_actions");
+                    .expect("");
             }));
         }
         for h in handles {
-            h.join().expect("writer thread");
+            h.join().expect("");
         }
         let fsyncs = coord.fsync_count();
-        assert!(fsyncs > 0, "expected at least one fsync, got {fsyncs}");
-        assert!(
-            fsyncs < WRITERS as u64,
-            "expected fsyncs ({fsyncs}) to be strictly less than \
-             concurrent writers ({WRITERS}); coalescing failed"
-        );
+        assert!(fsyncs > 0);
+        assert!(fsyncs < WRITERS as u64);
 
         drop(coord);
         let _ = std::fs::remove_file(&path);
@@ -9193,7 +8983,7 @@ mod tests {
                 DurabilityMode::WalDurableGrouped,
                 GroupCommitOptions::default(),
             )
-            .expect("open commit coordinator"),
+            .expect(""),
         );
 
         const WRITERS: usize = 8;
@@ -9209,14 +8999,14 @@ mod tests {
                 };
                 coord_c
                     .append_actions(std::slice::from_ref(&action))
-                    .expect("append_actions");
+                    .expect("");
             }));
         }
         for h in handles {
-            h.join().expect("writer thread");
+            h.join().expect("");
         }
         let fsyncs = coord.fsync_count();
-        assert!(fsyncs >= 1, "expected at least one fsync, got {fsyncs}");
+        assert!(fsyncs >= 1);
 
         std::env::remove_var("REDDB_GROUP_COMMIT_WINDOW_US");
         drop(coord);
@@ -9279,7 +9069,7 @@ mod tests {
                 DurabilityMode::WalDurableGrouped,
                 GroupCommitOptions::default(),
             )
-            .expect("open commit coordinator"),
+            .expect(""),
         );
 
         const WRITERS: usize = 8;
@@ -9297,33 +9087,21 @@ mod tests {
                     };
                     coord_c
                         .append_actions(std::slice::from_ref(&action))
-                        .expect("append_actions");
+                        .expect("");
                 }
             }));
         }
         for h in handles {
-            h.join().expect("writer thread");
+            h.join().expect("");
         }
 
         let total_commits = (WRITERS * ROUNDS) as u64;
         let fsyncs = coord.fsync_count();
-        assert!(
-            fsyncs < total_commits,
-            "expected sustained concurrent writes to coalesce fsyncs ({fsyncs} < {total_commits})"
-        );
+        assert!(fsyncs < total_commits);
         let state = coord.primary().state.0.lock();
-        assert_eq!(
-            state.pending_statements, 0,
-            "pending_statements must reset to 0"
-        );
-        assert_eq!(
-            state.pending_wal_bytes, 0,
-            "pending_wal_bytes must reset to 0"
-        );
-        assert!(
-            state.first_pending_at.is_none(),
-            "first_pending_at must reset to None"
-        );
+        assert_eq!(state.pending_statements, 0);
+        assert_eq!(state.pending_wal_bytes, 0);
+        assert!(state.first_pending_at.is_none());
         drop(state);
 
         drop(coord);
@@ -9338,7 +9116,7 @@ mod tests {
 
     #[test]
     fn striped_wal_lanes_distribute_concurrent_writes_tail_stream_and_k_way_recover() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("striped_wal.rdb");
         let config_4 = UnifiedStoreConfig {
             durability_mode: DurabilityMode::WalDurableGrouped,
@@ -9346,15 +9124,9 @@ mod tests {
             wal_prealloc_bytes: Some(4 * 1024 * 1024),
             ..UnifiedStoreConfig::default()
         };
-        let store = Arc::new(UnifiedStore::open_with_config(&path, config_4).expect("open 4-lane"));
-        assert_eq!(
-            store.commit.as_ref().expect("commit").wal_lane_count(),
-            4,
-            "expected 4 active WAL lanes"
-        );
-        store
-            .create_collection("orders")
-            .expect("create orders collection");
+        let store = Arc::new(UnifiedStore::open_with_config(&path, config_4).expect(""));
+        assert_eq!(store.commit.as_ref().expect("").wal_lane_count(), 4);
+        store.create_collection("orders").expect("");
 
         const THREADS: usize = 8;
         const PER_THREAD: u64 = 8;
@@ -9373,87 +9145,67 @@ mod tests {
                         vec![Value::Integer(id as i64), Value::text(format!("v1-{id}"))],
                         vec!["id".into(), "tag".into()],
                     ));
-                    store_c.insert("orders", entity).expect("insert row");
+                    store_c.insert("orders", entity).expect("");
                 }
             }));
         }
         for h in handles {
-            h.join().expect("writer thread");
+            h.join().expect("");
         }
-        let orders_mgr = store.get_collection("orders").expect("orders manager");
+        let orders_mgr = store.get_collection("orders").expect("");
         for id in (1..=(THREADS as u64 * PER_THREAD)).step_by(2) {
             let mut entity = UnifiedEntity::table_row(EntityId::new(id), "orders", id, vec![]);
             entity.data = EntityData::Row(RowData::with_names(
                 vec![Value::Integer(id as i64), Value::text(format!("v2-{id}"))],
                 vec!["id".into(), "tag".into()],
             ));
-            orders_mgr.update(entity.clone()).expect("update odd row");
+            orders_mgr.update(entity.clone()).expect("");
             store
                 .persist_entities_to_pager("orders", &[entity])
-                .expect("persist updated odd row");
+                .expect("");
         }
 
-        let commit = store.commit.as_ref().expect("commit");
+        let commit = store.commit.as_ref().expect("");
         let lane_fsyncs = commit.lane_fsync_counts();
         let active_lanes = lane_fsyncs.iter().filter(|&&c| c > 0).count();
-        assert!(
-            active_lanes >= 2,
-            "expected concurrent inserts to distribute across multiple WAL lanes, got {lane_fsyncs:?}"
-        );
+        assert!(active_lanes >= 2);
         let watermark = commit.durable_commit_seq();
-        assert!(watermark > 0, "durable_commit_seq must advance");
-        let batches = commit
-            .read_committed_batches_after(0, 512)
-            .expect("read_committed_batches_after");
-        assert!(
-            batches.len() >= (THREADS * PER_THREAD as usize),
-            "expected all committed batches in K-way tail stream, got {}",
-            batches.len()
-        );
+        assert!(watermark > 0);
+        let batches = commit.read_committed_batches_after(0, 512).expect("");
+        assert!(batches.len() >= (THREADS * PER_THREAD as usize));
         for pair in batches.windows(2) {
-            assert!(
-                pair[0].tx_id < pair[1].tx_id,
-                "tail stream must be strictly ordered by global tx_id: {} vs {}",
-                pair[0].tx_id,
-                pair[1].tx_id
-            );
+            assert!(pair[0].tx_id < pair[1].tx_id);
         }
         let distinct_tail_lanes: std::collections::BTreeSet<u8> =
             batches.iter().map(|b| b.lane).collect();
-        assert!(
-            distinct_tail_lanes.len() >= 2,
-            "tail stream must merge batches from multiple lanes, saw {distinct_tail_lanes:?}"
-        );
+        assert!(distinct_tail_lanes.len() >= 2);
         drop(store);
         let config_1 = UnifiedStoreConfig {
             durability_mode: DurabilityMode::WalDurableGrouped,
             wal_lanes: Some(1),
             ..UnifiedStoreConfig::default()
         };
-        let recovered = UnifiedStore::open_with_config(&path, config_1).expect("reopen 1-lane");
+        let recovered = UnifiedStore::open_with_config(&path, config_1).expect("");
         for id in 1..=(THREADS as u64 * PER_THREAD) {
             let entity = recovered
                 .get("orders", EntityId::new(id))
-                .unwrap_or_else(|| panic!("row {id} missing after K-way recovery"));
+                .unwrap_or_else(|| panic!("{id}"));
             let expected_tag = if id % 2 == 1 {
                 format!("v2-{id}")
             } else {
                 format!("v1-{id}")
             };
             let EntityData::Row(row) = &entity.data else {
-                panic!("expected row data for {id}");
+                panic!("{id}");
             };
             assert_eq!(row.columns[1], Value::text(expected_tag));
         }
-        recovered.persist().expect("checkpoint after recovery");
+        recovered.persist().expect("");
         drop(recovered);
         let final_store =
-            UnifiedStore::open_with_config(&path, UnifiedStoreConfig::default()).expect("reopen 2");
+            UnifiedStore::open_with_config(&path, UnifiedStoreConfig::default()).expect("");
         assert_eq!(
-            final_store
-                .get_collection("orders")
-                .expect("orders")
-                .count(),
+            final_store.get_collection("orders").expect("").count(),
             THREADS * PER_THREAD as usize
         );
     }
@@ -9461,7 +9213,7 @@ mod tests {
     #[test]
     fn striped_wal_lane_torn_tail_recovers_cleanly_without_losing_committed_peers() {
         use std::io::{Seek, SeekFrom, Write};
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("striped_torn.rdb");
         let config = UnifiedStoreConfig {
             durability_mode: DurabilityMode::WalDurableGrouped,
@@ -9469,28 +9221,25 @@ mod tests {
             ..UnifiedStoreConfig::default()
         };
         {
-            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open 2-lane");
-            store.create_collection("items").expect("create items");
+            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("");
+            store.create_collection("items").expect("");
             for id in 1..=20u64 {
                 let mut entity = UnifiedEntity::table_row(EntityId::new(id), "items", id, vec![]);
                 entity.data = EntityData::Row(RowData::with_names(
                     vec![Value::Integer(id as i64)],
                     vec!["id".into()],
                 ));
-                store.insert("items", entity).expect("insert");
+                store.insert("items", entity).expect("");
             }
         }
         let primary_wal = reddb_file::unified_wal_path(&path);
         let lane1_path = reddb_file::unified_wal_lane_path(&primary_wal, 1);
-        assert!(lane1_path.exists(), "lane 1 file must exist");
+        assert!(lane1_path.exists());
         let append_offset = WalReader::open(&lane1_path)
-            .expect("open lane1 reader")
+            .expect("")
             .append_offset_for_test()
-            .expect("append offset");
-        assert!(
-            append_offset > reddb_file::WAL_FILE_HEADER_BYTES as u64,
-            "lane 1 must contain committed records before injecting torn tail"
-        );
+            .expect("");
+        assert!(append_offset > reddb_file::WAL_FILE_HEADER_BYTES as u64);
         let mut torn_frame = WalRecord::TxCommitBatch {
             tx_id: 999_999,
             actions: vec![b"partial-torn-action-payload".to_vec()],
@@ -9500,18 +9249,15 @@ mod tests {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .open(&lane1_path)
-            .expect("open lane1 for torn write");
-        file.seek(SeekFrom::Start(append_offset)).expect("seek");
-        file.write_all(&torn_frame).expect("write torn tail");
-        file.sync_all().expect("sync torn tail");
+            .expect("");
+        file.seek(SeekFrom::Start(append_offset)).expect("");
+        file.write_all(&torn_frame).expect("");
+        file.sync_all().expect("");
         drop(file);
 
-        let recovered = UnifiedStore::open_with_config(&path, config).expect("recover torn lane1");
+        let recovered = UnifiedStore::open_with_config(&path, config).expect("");
         for id in 1..=20u64 {
-            assert!(
-                recovered.get("items", EntityId::new(id)).is_some(),
-                "committed row {id} lost after torn tail recovery on lane 1"
-            );
+            assert!(recovered.get("items", EntityId::new(id)).is_some());
         }
     }
 }
@@ -9558,7 +9304,7 @@ mod bounded_wal_replay_tests {
 
     #[test]
     fn bounded_streaming_wal_replay_evicts_stays_under_budget_and_is_idempotent() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("bounded_replay.rdb");
         let budget: u64 = 4 * 1024 * 1024;
         let config = UnifiedStoreConfig {
@@ -9568,27 +9314,23 @@ mod bounded_wal_replay_tests {
             ..UnifiedStoreConfig::default()
         };
         {
-            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open G0");
-            store
-                .create_collection("seed_col")
-                .expect("create seed_col");
+            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("");
+            store.create_collection("seed_col").expect("");
             for id in 1..=20u64 {
                 store
                     .insert(
                         "seed_col",
                         make_named_row("seed_col", id, "v0", 2048, 10 + id, 0),
                     )
-                    .expect("seed insert");
+                    .expect("");
             }
-            store.persist().expect("persist G0");
+            store.persist().expect("");
         }
         let unbounded_resident_bytes: u64;
         {
-            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open writer");
-            store.create_collection("events").expect("create events");
-            store
-                .create_collection("documents")
-                .expect("create documents");
+            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("");
+            store.create_collection("events").expect("");
+            store.create_collection("documents").expect("");
             for id in 1..=1200u64 {
                 let xmax = if id % 10 == 0 { 5000 + id } else { 0 };
                 store
@@ -9596,204 +9338,130 @@ mod bounded_wal_replay_tests {
                         "events",
                         make_named_row("events", id, "initial", 8 * 1024, 100 + id, xmax),
                     )
-                    .expect("insert event");
+                    .expect("");
             }
             let bulk_docs: Vec<UnifiedEntity> = (1..=400u64)
                 .map(|id| make_named_row("documents", id, "bulk", 8 * 1024, 2000 + id, 0))
                 .collect();
-            store
-                .bulk_insert("documents", bulk_docs)
-                .expect("bulk insert documents");
-            let events_mgr = store.get_collection("events").expect("events manager");
+            store.bulk_insert("documents", bulk_docs).expect("");
+            let events_mgr = store.get_collection("events").expect("");
             for id in 1..=50u64 {
                 let updated = make_named_row("events", id, "updated_v2", 8 * 1024, 3000 + id, 0);
-                events_mgr.update(updated.clone()).expect("update event");
+                events_mgr.update(updated.clone()).expect("");
                 store
                     .persist_entities_to_pager("events", &[updated])
-                    .expect("log updated event");
+                    .expect("");
             }
             for id in 51..=100u64 {
-                assert!(
-                    store
-                        .delete("events", EntityId::new(id))
-                        .expect("delete event"),
-                    "expected event {id} to exist"
-                );
+                assert!(store.delete("events", EntityId::new(id)).expect(""));
             }
-            let seed_mgr = store.get_collection("seed_col").expect("seed manager");
+            let seed_mgr = store.get_collection("seed_col").expect("");
             for id in 1..=10u64 {
                 let updated = make_named_row("seed_col", id, "seed_v2", 2048, 4000 + id, 4500 + id);
-                seed_mgr.update(updated.clone()).expect("update seed");
+                seed_mgr.update(updated.clone()).expect("");
                 store
                     .persist_entities_to_pager("seed_col", &[updated])
-                    .expect("log updated seed");
+                    .expect("");
             }
             for id in 11..=15u64 {
-                assert!(
-                    store
-                        .delete("seed_col", EntityId::new(id))
-                        .expect("delete seed"),
-                    "expected seed {id} to exist"
-                );
+                assert!(store.delete("seed_col", EntityId::new(id)).expect(""));
             }
 
             unbounded_resident_bytes = store.segment_memory_bytes();
-            assert!(
-                unbounded_resident_bytes > budget * 2,
-                "fixture must exceed 2x budget ({budget}); got {unbounded_resident_bytes}"
-            );
+            assert!(unbounded_resident_bytes > budget * 2);
         }
         let wal_path = reddb_file::layout::unified_wal_path(&path);
-        let wal_size_before = std::fs::metadata(&wal_path).expect("wal exists").len();
-        assert!(wal_size_before > budget, "WAL should be multi-MB");
+        let wal_size_before = std::fs::metadata(&wal_path).expect("").len();
+        assert!(wal_size_before > budget);
 
         let verify_all = |store: &UnifiedStore, label: &str| {
-            assert_eq!(
-                store.get_collection("events").expect("events").count(),
-                1150,
-                "{label}: events count"
-            );
-            assert_eq!(
-                store
-                    .get_collection("documents")
-                    .expect("documents")
-                    .count(),
-                400,
-                "{label}: documents count"
-            );
-            assert_eq!(
-                store.get_collection("seed_col").expect("seed_col").count(),
-                15,
-                "{label}: seed_col count"
-            );
+            assert_eq!(store.get_collection("events").expect("").count(), 1150);
+            assert_eq!(store.get_collection("documents").expect("").count(), 400);
+            assert_eq!(store.get_collection("seed_col").expect("").count(), 15);
             for id in [1u64, 25, 50] {
-                let e = store
-                    .get("events", EntityId::new(id))
-                    .expect("updated event");
-                assert_eq!(e.xmin, 3000 + id, "{label}: event {id} xmin");
-                assert_eq!(e.xmax, 0, "{label}: event {id} xmax");
+                let e = store.get("events", EntityId::new(id)).expect("");
+                assert_eq!(e.xmin, 3000 + id);
+                assert_eq!(e.xmax, 0);
                 assert_eq!(
-                    e.data.as_row().expect("row").get_field("tag"),
-                    Some(&Value::text("updated_v2")),
-                    "{label}: event {id} tag"
+                    e.data.as_row().expect("").get_field("tag"),
+                    Some(&Value::text("updated_v2"))
                 );
             }
             for id in [51u64, 75, 100] {
-                assert!(
-                    store.get("events", EntityId::new(id)).is_none(),
-                    "{label}: event {id} should be deleted"
-                );
+                assert!(store.get("events", EntityId::new(id)).is_none());
             }
             for id in [101u64, 110, 600, 1200] {
-                let e = store
-                    .get("events", EntityId::new(id))
-                    .expect("intact event");
-                assert_eq!(e.xmin, 100 + id, "{label}: event {id} xmin");
+                let e = store.get("events", EntityId::new(id)).expect("");
+                assert_eq!(e.xmin, 100 + id);
                 let expected_xmax = if id % 10 == 0 { 5000 + id } else { 0 };
-                assert_eq!(e.xmax, expected_xmax, "{label}: event {id} xmax");
+                assert_eq!(e.xmax, expected_xmax);
                 assert_eq!(
-                    e.data.as_row().expect("row").get_field("tag"),
-                    Some(&Value::text("initial")),
-                    "{label}: event {id} tag"
+                    e.data.as_row().expect("").get_field("tag"),
+                    Some(&Value::text("initial"))
                 );
             }
             for id in [1u64, 200, 400] {
-                let d = store.get("documents", EntityId::new(id)).expect("document");
-                assert_eq!(d.xmin, 2000 + id, "{label}: doc {id} xmin");
+                let d = store.get("documents", EntityId::new(id)).expect("");
+                assert_eq!(d.xmin, 2000 + id);
                 assert_eq!(
-                    d.data.as_row().expect("row").get_field("tag"),
-                    Some(&Value::text("bulk")),
-                    "{label}: doc {id} tag"
+                    d.data.as_row().expect("").get_field("tag"),
+                    Some(&Value::text("bulk"))
                 );
             }
             for id in [1u64, 10] {
-                let s = store
-                    .get("seed_col", EntityId::new(id))
-                    .expect("seed updated");
-                assert_eq!(s.xmin, 4000 + id, "{label}: seed {id} xmin");
-                assert_eq!(s.xmax, 4500 + id, "{label}: seed {id} xmax");
+                let s = store.get("seed_col", EntityId::new(id)).expect("");
+                assert_eq!(s.xmin, 4000 + id);
+                assert_eq!(s.xmax, 4500 + id);
                 assert_eq!(
-                    s.data.as_row().expect("row").get_field("tag"),
+                    s.data.as_row().expect("").get_field("tag"),
                     Some(&Value::text("seed_v2"))
                 );
             }
             for id in 11..=15u64 {
-                assert!(
-                    store.get("seed_col", EntityId::new(id)).is_none(),
-                    "{label}: seed {id} deleted"
-                );
+                assert!(store.get("seed_col", EntityId::new(id)).is_none());
             }
             for id in [16u64, 20] {
-                let s = store
-                    .get("seed_col", EntityId::new(id))
-                    .expect("seed untouched");
-                assert_eq!(s.xmin, 10 + id, "{label}: seed {id} xmin");
-                assert_eq!(s.xmax, 0, "{label}: seed {id} xmax");
+                let s = store.get("seed_col", EntityId::new(id)).expect("");
+                assert_eq!(s.xmin, 10 + id);
+                assert_eq!(s.xmax, 0);
                 assert_eq!(
-                    s.data.as_row().expect("row").get_field("tag"),
+                    s.data.as_row().expect("").get_field("tag"),
                     Some(&Value::text("v0"))
                 );
             }
         };
         let (pass1_flushes, pass1_peak) = {
-            let reopened =
-                UnifiedStore::open_with_config(&path, config.clone()).expect("recovery pass 1");
+            let reopened = UnifiedStore::open_with_config(&path, config.clone()).expect("");
             let flushes = reopened.replay_checkpoint_flushes();
             let peak = reopened.replay_peak_segment_bytes();
             let post_open = reopened.segment_memory_bytes();
             eprintln!(
                 "bounded replay pass 1: unbounded={unbounded_resident_bytes}B peak={peak}B post_open={post_open}B flushes={flushes} budget={budget}B"
             );
-            assert!(
-                flushes >= 2,
-                "expected multiple mid-replay incremental flushes, got {flushes}"
-            );
-            assert!(
-                peak < budget,
-                "peak replay resident bytes ({peak}) must stay below budget ({budget}); unbounded was {unbounded_resident_bytes}"
-            );
-            assert!(
-                post_open < budget,
-                "post-open resident bytes ({post_open}) must stay below budget ({budget})"
-            );
-            let wal_size_after_p1 = std::fs::metadata(&wal_path)
-                .expect("wal still exists")
-                .len();
-            assert!(
-                wal_size_after_p1 >= wal_size_before,
-                "mid-replay flush must never truncate the WAL (before={wal_size_before}, after={wal_size_after_p1})"
-            );
+            assert!(flushes >= 2);
+            assert!(peak < budget);
+            assert!(post_open < budget);
+            let wal_size_after_p1 = std::fs::metadata(&wal_path).expect("").len();
+            assert!(wal_size_after_p1 >= wal_size_before);
             verify_all(&reopened, "pass1");
             (flushes, peak)
         };
         {
-            let reopened2 =
-                UnifiedStore::open_with_config(&path, config.clone()).expect("recovery pass 2");
+            let reopened2 = UnifiedStore::open_with_config(&path, config.clone()).expect("");
             let flushes2 = reopened2.replay_checkpoint_flushes();
             let peak2 = reopened2.replay_peak_segment_bytes();
             eprintln!(
                 "bounded replay pass 2 (idempotent re-replay): peak={peak2}B flushes={flushes2} budget={budget}B (pass1: peak={pass1_peak}B flushes={pass1_flushes})"
             );
-            assert!(
-                peak2 < budget,
-                "re-replay peak resident bytes ({peak2}) must stay below budget ({budget})"
-            );
+            assert!(peak2 < budget);
             verify_all(&reopened2, "pass2");
-            reopened2.persist().expect("final persist after recovery");
+            reopened2.persist().expect("");
         }
-        let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub_paged");
-        assert!(
-            scrub.trees.findings.is_empty(),
-            "scrub findings: {:?}",
-            scrub.trees.findings
-        );
-        assert_eq!(
-            scrub.unclassified_pages, 0,
-            "scrub reported unclassified pages after bounded replay + idempotent re-replay"
-        );
+        let scrub = crate::storage::compact::scrub_paged(&path).expect("");
+        assert!(scrub.trees.findings.is_empty());
+        assert_eq!(scrub.unclassified_pages, 0);
         {
-            let clean =
-                UnifiedStore::open_with_config(&path, config).expect("clean reopen after persist");
+            let clean = UnifiedStore::open_with_config(&path, config).expect("");
             assert_eq!(clean.replay_checkpoint_flushes(), 0);
             verify_all(&clean, "pass3");
         }
@@ -9835,7 +9503,7 @@ mod bounded_wal_replay_tests {
     fn bounded_streaming_wal_replay_truncates_torn_tail_before_mid_replay_flush() {
         use std::io::Write;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("torn_tail_bounded_replay.rdb");
         let budget: u64 = 2 * 1024 * 1024;
         let config = UnifiedStoreConfig {
@@ -9845,65 +9513,55 @@ mod bounded_wal_replay_tests {
             ..UnifiedStoreConfig::default()
         };
         {
-            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open");
-            store.create_collection("logs").expect("create logs");
+            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("");
+            store.create_collection("logs").expect("");
             for id in 1..=450u64 {
                 store
                     .insert(
                         "logs",
                         make_named_row("logs", id, "ok", 8 * 1024, 50 + id, 0),
                     )
-                    .expect("insert log");
+                    .expect("");
             }
         }
         let wal_path = reddb_file::layout::unified_wal_path(&path);
         let append_offset = WalReader::open(&wal_path)
-            .expect("wal reader")
+            .expect("")
             .append_offset_for_test()
-            .expect("append offset");
+            .expect("");
         {
             use std::io::{Seek, SeekFrom};
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .open(&wal_path)
-                .expect("open wal for torn tail");
-            file.seek(SeekFrom::Start(append_offset)).expect("seek");
+                .expect("");
+            file.seek(SeekFrom::Start(append_offset)).expect("");
             file.write_all(&[
                 reddb_file::MainWalRecordType::TxCommitBatch as u8,
                 0x10,
                 0x00,
                 0x00,
             ])
-            .expect("write torn frame");
-            file.sync_all().expect("sync torn tail");
+            .expect("");
+            file.sync_all().expect("");
         }
         {
-            let reopened =
-                UnifiedStore::open_with_config(&path, config.clone()).expect("recover torn tail");
-            assert!(
-                reopened.replay_checkpoint_flushes() >= 1,
-                "expected mid-replay flush on torn-tail WAL"
-            );
+            let reopened = UnifiedStore::open_with_config(&path, config.clone()).expect("");
+            assert!(reopened.replay_checkpoint_flushes() >= 1);
             assert!(
                 reopened.replay_peak_segment_bytes() < budget,
-                "peak ({}) must stay under budget ({budget})",
+                "{} {budget}",
                 reopened.replay_peak_segment_bytes()
             );
-            assert_eq!(reopened.get_collection("logs").expect("logs").count(), 450);
+            assert_eq!(reopened.get_collection("logs").expect("").count(), 450);
             for id in [1u64, 225, 450] {
-                let row = reopened.get("logs", EntityId::new(id)).expect("log row");
+                let row = reopened.get("logs", EntityId::new(id)).expect("");
                 assert_eq!(row.xmin, 50 + id);
             }
-            reopened
-                .persist()
-                .expect("persist after torn tail recovery");
+            reopened.persist().expect("");
         }
-        let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub torn tail");
-        assert!(
-            scrub.trees.findings.is_empty(),
-            "{:?}",
-            scrub.trees.findings
-        );
+        let scrub = crate::storage::compact::scrub_paged(&path).expect("");
+        assert!(scrub.trees.findings.is_empty());
         assert_eq!(scrub.unclassified_pages, 0);
     }
 
@@ -9961,14 +9619,14 @@ mod bounded_wal_replay_tests {
 
     #[test]
     fn stage_range_cursor_reuses_entity_id_in_place_inside_wal_capture() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("inplace_cursor.rdb");
         let config = UnifiedStoreConfig {
             durability_mode: DurabilityMode::WalDurableGrouped,
             ..UnifiedStoreConfig::default()
         };
         {
-            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open");
+            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("");
             {
                 let _pub_lock = store.vault_publication_lock.lock();
                 let capture = StoreWalCaptureGuard::begin(None);
@@ -9983,11 +9641,9 @@ mod bounded_wal_replay_tests {
                             tail: None,
                         }),
                     )
-                    .expect("seed cursor");
+                    .expect("");
                 let actions = capture.finish();
-                store
-                    .append_deferred_store_wal_actions(actions)
-                    .expect("flush seed");
+                store.append_deferred_store_wal_actions(actions).expect("");
             }
             let next_id_after_seed = store.next_entity_id_snapshot();
             for lsn in 2..=10u64 {
@@ -10004,38 +9660,17 @@ mod bounded_wal_replay_tests {
                             tail: None,
                         }),
                     )
-                    .expect("update cursor");
+                    .expect("");
                 let actions = capture.finish();
-                assert_eq!(
-                    actions.actions.len(),
-                    1,
-                    "in-place cursor update should emit exactly 1 WAL action (no delete)"
-                );
-                store
-                    .append_deferred_store_wal_actions(actions)
-                    .expect("flush cursor");
+                assert_eq!(actions.actions.len(), 1);
+                store.append_deferred_store_wal_actions(actions).expect("");
             }
-            assert_eq!(
-                store.next_entity_id_snapshot(),
-                next_id_after_seed,
-                "in-place cursor updates must not allocate new EntityIds"
-            );
-            assert_eq!(
-                store
-                    .range_cursor("users", 0)
-                    .expect("read cursor")
-                    .unwrap()
-                    .lsn,
-                10
-            );
+            assert_eq!(store.next_entity_id_snapshot(), next_id_after_seed);
+            assert_eq!(store.range_cursor("users", 0).expect("").unwrap().lsn, 10);
         }
-        let reopened = UnifiedStore::open_with_config(&path, config).expect("reopen");
+        let reopened = UnifiedStore::open_with_config(&path, config).expect("");
         assert_eq!(
-            reopened
-                .range_cursor("users", 0)
-                .expect("read reopened cursor")
-                .unwrap()
-                .lsn,
+            reopened.range_cursor("users", 0).expect("").unwrap().lsn,
             10
         );
     }
@@ -10085,7 +9720,7 @@ mod bounded_wal_replay_tests {
 
     #[test]
     fn async_window_bounded_ring_acks_immediately_applies_backpressure_and_flushes_durably() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("async_ring.rdb");
         let mut group = GroupCommitOptions::default();
         group.window_ms = 40;
@@ -10098,50 +9733,37 @@ mod bounded_wal_replay_tests {
             ..UnifiedStoreConfig::default()
         };
         {
-            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open async");
-            store.create_collection("telemetry").expect("create");
+            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("");
+            store.create_collection("telemetry").expect("");
             for id in 1..=200u64 {
                 store
                     .insert(
                         "telemetry",
                         make_named_row("telemetry", id, "fast", 256, id, 0),
                     )
-                    .expect("insert small row");
+                    .expect("");
             }
-            let fsyncs_small = store.commit.as_ref().expect("commit").fsync_count();
-            assert!(
-                fsyncs_small < 50,
-                "async_window should coalesce 200 small writes into far fewer fsyncs, got {fsyncs_small}"
-            );
+            let fsyncs_small = store.commit.as_ref().expect("").fsync_count();
+            assert!(fsyncs_small < 50);
             for id in 201..=240u64 {
                 store
                     .insert(
                         "telemetry",
                         make_named_row("telemetry", id, "bulk", 8 * 1024, id, 0),
                     )
-                    .expect("insert bulk row");
+                    .expect("");
                 let queued = store
                     .commit
                     .as_ref()
-                    .expect("commit")
+                    .expect("")
                     .primary()
                     .queue
                     .queued_bytes();
-                assert!(
-                    queued <= 256 * 1024,
-                    "bounded async ring backpressure must cap queued bytes, saw {queued}"
-                );
+                assert!(queued <= 256 * 1024);
             }
         }
-        let reopened = UnifiedStore::open_with_config(&path, config).expect("reopen async");
-        assert_eq!(
-            reopened
-                .get_collection("telemetry")
-                .expect("telemetry")
-                .count(),
-            240,
-            "every acknowledged async_window row must recover after clean shutdown"
-        );
+        let reopened = UnifiedStore::open_with_config(&path, config).expect("");
+        assert_eq!(reopened.get_collection("telemetry").expect("").count(), 240);
     }
 
     #[test]
@@ -10245,7 +9867,7 @@ mod bounded_wal_replay_tests {
 
     #[test]
     fn burst_linger_predictor_keeps_lone_writer_immediate_and_coalesces_concurrent_burst() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("burst_predictor_lane.wal");
         let coord = Arc::new(
             StoreCommitCoordinator::open(
@@ -10253,7 +9875,7 @@ mod bounded_wal_replay_tests {
                 DurabilityMode::WalDurableGrouped,
                 GroupCommitOptions::default(),
             )
-            .expect("open commit coordinator"),
+            .expect(""),
         );
         for i in 0..4 {
             let action = StoreWalAction::CreateCollection {
@@ -10261,7 +9883,7 @@ mod bounded_wal_replay_tests {
             };
             coord
                 .append_actions(std::slice::from_ref(&action))
-                .expect("solo append");
+                .expect("");
         }
         assert_eq!(coord.primary().predictor.predicted_writers(), 1);
         assert!(coord.primary().predictor.ewma_fsync_us() > 0);
@@ -10281,19 +9903,16 @@ mod bounded_wal_replay_tests {
                     };
                     coord_c
                         .append_actions(std::slice::from_ref(&action))
-                        .expect("burst append");
+                        .expect("");
                 }
             }));
         }
         for h in handles {
-            h.join().expect("worker");
+            h.join().expect("");
         }
         let burst_fsyncs = coord.fsync_count().saturating_sub(before_burst);
         let total_commits = (WRITERS * ROUNDS) as u64;
-        assert!(
-            burst_fsyncs < total_commits / 2,
-            "expected BurstLingerPredictor to coalesce >=2x on 8-thread burst ({burst_fsyncs} vs {total_commits})"
-        );
+        assert!(burst_fsyncs < total_commits / 2);
     }
 
     #[test]
@@ -10356,13 +9975,13 @@ mod bounded_wal_replay_tests {
     #[test]
     fn b54_collection_async_window_honors_accompanying_range_cursor_and_keeps_standalone_cursor_sync(
     ) {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b54_cursor_async.rdb");
         let rt = crate::RedDBRuntime::with_options(
             crate::RedDBOptions::persistent(&db_path)
                 .with_durability_mode(DurabilityMode::WalDurableGrouped),
         )
-        .expect("open persistent runtime");
+        .expect("");
         rt.exec(
             "CREATE TABLE fast_tbl (id INT PRIMARY KEY, body TEXT) WITH (durability = 'async_window(1000)')",
         );
@@ -10387,7 +10006,7 @@ mod bounded_wal_replay_tests {
             let pending = {
                 let _pub_guard = store.vault_publication_lock.lock();
                 let capture = StoreWalCaptureGuard::begin(None);
-                store.insert("fast_tbl", entity).expect("insert fast row");
+                store.insert("fast_tbl", entity).expect("");
                 store
                     .stage_range_cursor(
                         "fast_tbl",
@@ -10399,22 +10018,20 @@ mod bounded_wal_replay_tests {
                             tail: None,
                         }),
                     )
-                    .expect("stage range cursor");
+                    .expect("");
                 let actions = capture.finish();
-                store
-                    .enqueue_deferred_store_wal_actions(actions)
-                    .expect("enqueue async mirror batch")
+                store.enqueue_deferred_store_wal_actions(actions).expect("")
             };
             if let Some((mut pending, fallback)) = pending {
                 store
                     .complete_grouped_actions(&mut pending, &fallback)
-                    .expect("complete async mirror batch");
+                    .expect("");
             }
         }
         let after_fast = store.wal_fsync_count();
         assert!(
             after_fast.saturating_sub(baseline) < 4,
-            "async-window hot-mirror batches with range cursor must not fsync per batch (got {} fsyncs for 24 batches)",
+            "{}",
             after_fast.saturating_sub(baseline)
         );
         let before_reset = store.wal_fsync_count();
@@ -10422,24 +10039,17 @@ mod bounded_wal_replay_tests {
             let pending = {
                 let _pub_guard = store.vault_publication_lock.lock();
                 let capture = StoreWalCaptureGuard::begin(None);
-                store
-                    .stage_range_cursor("fast_tbl", 1, None)
-                    .expect("clear range cursor");
+                store.stage_range_cursor("fast_tbl", 1, None).expect("");
                 let actions = capture.finish();
-                store
-                    .enqueue_deferred_store_wal_actions(actions)
-                    .expect("enqueue cursor clear")
+                store.enqueue_deferred_store_wal_actions(actions).expect("")
             };
             if let Some((mut pending, fallback)) = pending {
                 store
                     .complete_grouped_actions(&mut pending, &fallback)
-                    .expect("complete cursor clear");
+                    .expect("");
             }
         }
-        assert!(
-            store.wal_fsync_count() > before_reset,
-            "standalone range cursor reset must remain synchronously durable"
-        );
+        assert!(store.wal_fsync_count() > before_reset);
         let before_strict = store.wal_fsync_count();
         for seq in 1u64..=3 {
             let entity = UnifiedEntity::new(
@@ -10459,9 +10069,7 @@ mod bounded_wal_replay_tests {
             let pending = {
                 let _pub_guard = store.vault_publication_lock.lock();
                 let capture = StoreWalCaptureGuard::begin(None);
-                store
-                    .insert("strict_tbl", entity)
-                    .expect("insert strict row");
+                store.insert("strict_tbl", entity).expect("");
                 store
                     .stage_range_cursor(
                         "strict_tbl",
@@ -10473,22 +10081,17 @@ mod bounded_wal_replay_tests {
                             tail: None,
                         }),
                     )
-                    .expect("stage strict cursor");
+                    .expect("");
                 let actions = capture.finish();
-                store
-                    .enqueue_deferred_store_wal_actions(actions)
-                    .expect("enqueue strict mirror batch")
+                store.enqueue_deferred_store_wal_actions(actions).expect("")
             };
             if let Some((mut pending, fallback)) = pending {
                 store
                     .complete_grouped_actions(&mut pending, &fallback)
-                    .expect("complete strict mirror batch");
+                    .expect("");
             }
         }
-        assert!(
-            store.wal_fsync_count().saturating_sub(before_strict) >= 3,
-            "strict collection hot-mirror batches must remain synchronously durable"
-        );
+        assert!(store.wal_fsync_count().saturating_sub(before_strict) >= 3);
     }
 
     #[test]
@@ -10590,14 +10193,14 @@ mod bounded_wal_replay_tests {
 
     #[test]
     fn b54_background_flusher_wakes_handoff_waiters_without_deadlock() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("handoff.rdb");
         let rt = crate::RedDBRuntime::with_options(
             crate::RedDBOptions::persistent(&db_path)
                 .with_durability_mode(DurabilityMode::WalDurableGrouped)
                 .with_group_commit_window_ms(0),
         )
-        .expect("open persistent runtime");
+        .expect("");
         rt.exec(
             "CREATE TABLE async_tbl (id INT PRIMARY KEY) WITH (durability = 'async_window(1)')",
         );
@@ -10629,12 +10232,12 @@ mod bounded_wal_replay_tests {
                                 vec!["id".to_string()],
                             )),
                         );
-                        st.insert(coll, entity).expect("concurrent insert");
+                        st.insert(coll, entity).expect("");
                     }
                 }));
             }
             for h in handles {
-                h.join().expect("worker join");
+                h.join().expect("");
             }
             let _ = done_tx.send(());
         });
@@ -10642,7 +10245,7 @@ mod bounded_wal_replay_tests {
         done_rx.recv_timeout(Duration::from_secs(10)).expect(
             "concurrent sync + async_window writes must never deadlock on next_leader_cond",
         );
-        worker.join().expect("driver join");
+        worker.join().expect("");
     }
 
     #[test]
@@ -10709,12 +10312,12 @@ mod bounded_wal_replay_tests {
     #[test]
     fn b58_embedded_single_file_live_async_window_defers_fsyncs_and_recovers_on_reopen() {
         use crate::application::ports::RuntimeEntityPort;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b58_embedded_async.rdb");
         let rt = crate::RedDBRuntime::with_options(
-            crate::RedDBOptions::embedded_single_file(&db_path).expect("embedded options"),
+            crate::RedDBOptions::embedded_single_file(&db_path).expect(""),
         )
-        .expect("open embedded runtime");
+        .expect("");
         rt.exec("CREATE KV bench_kv");
         rt.exec("CREATE TABLE bench_tbl (id INT PRIMARY KEY, body TEXT)");
         rt.exec("SET CONFIG durability.mode = 'async_window(1000)'");
@@ -10730,19 +10333,13 @@ mod bounded_wal_replay_tests {
             ));
         }
         let during_window = rt.db().store().wal_fsync_count().saturating_sub(before);
-        assert!(
-            during_window <= 2,
-            "200 embedded async_window(1000) writes must not fsync per op (got {during_window})"
-        );
+        assert!(during_window <= 2);
         rt.exec("SET CONFIG durability.mode = 'sync'");
         assert_eq!(
             rt.db().store().effective_durability_mode(),
             DurabilityMode::WalDurableGrouped
         );
-        assert!(
-            rt.db().store().wal_fsync_count() > before,
-            "tightening from async_window to sync must flush buffered writes durably"
-        );
+        assert!(rt.db().store().wal_fsync_count() > before);
         rt.exec("SET CONFIG durability.mode = 'async_window(40)'");
         let before_timer = rt.db().store().wal_fsync_count();
         for i in 100..120 {
@@ -10752,20 +10349,17 @@ mod bounded_wal_replay_tests {
         while rt.db().store().wal_fsync_count() == before_timer && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(
-            rt.db().store().wal_fsync_count() > before_timer,
-            "embedded async_window(40) timer must flush idle buffered writes"
-        );
+        assert!(rt.db().store().wal_fsync_count() > before_timer);
         drop(rt);
         let reopened = crate::RedDBRuntime::with_options(
-            crate::RedDBOptions::embedded_single_file(&db_path).expect("reopen options"),
+            crate::RedDBOptions::embedded_single_file(&db_path).expect(""),
         )
-        .expect("reopen");
+        .expect("");
         for i in 0..120 {
             let (v, _) = reopened
                 .get_kv("bench_kv", &format!("ak_{i:03}"))
-                .expect("get kv")
-                .expect("kv key survived reopen");
+                .expect("")
+                .expect("");
             assert_eq!(v, reddb_types::Value::text(format!("av_{i:03}")));
         }
         let cnt = reopened.exec("SELECT COUNT(*) AS c FROM bench_tbl");
@@ -10915,13 +10509,12 @@ mod bounded_wal_replay_tests {
 
     #[test]
     fn b106_multi_collection_writes_with_concurrent_checkpoints_and_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b106_ckpt.rdb");
         let mut opts = crate::RedDBOptions::persistent(&db_path);
         opts.durability_mode = DurabilityMode::WalDurableGrouped;
         opts.wal_lanes = Some(4);
-        let mut rt =
-            Arc::new(crate::RedDBRuntime::with_options(opts.clone()).expect("open runtime"));
+        let mut rt = Arc::new(crate::RedDBRuntime::with_options(opts.clone()).expect(""));
 
         let tables = ["b106_orders", "b106_payments", "b106_ledger", "b106_events"];
         const SEED_ROWS: i64 = 16;
@@ -10938,13 +10531,11 @@ mod bounded_wal_replay_tests {
                 ));
             }
         }
-        rt.flush().expect("initial checkpoint");
-        assert!(
-            rt.db()
-                .store()
-                .can_use_collection_publication_fence(tables[0]),
-            "default paged RedDBRuntime must use shared per-collection publication fence"
-        );
+        rt.flush().expect("");
+        assert!(rt
+            .db()
+            .store()
+            .can_use_collection_publication_fence(tables[0]));
 
         let stop_ckpt = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ckpt_runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10958,7 +10549,7 @@ mod bounded_wal_replay_tests {
             let ckpt_handle = scope.spawn(move || {
                 ckpt_barrier.wait();
                 while !ckpt_stop.load(Ordering::Acquire) {
-                    ckpt_rt.flush().expect("concurrent checkpoint flush");
+                    ckpt_rt.flush().expect("");
                     ckpt_count.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(Duration::from_millis(2));
                 }
@@ -10988,52 +10579,32 @@ mod bounded_wal_replay_tests {
             }
 
             for w in workers {
-                w.join().expect("writer thread");
+                w.join().expect("");
             }
             stop_ckpt.store(true, Ordering::Release);
-            ckpt_handle.join().expect("checkpoint thread");
+            ckpt_handle.join().expect("");
         });
 
-        assert!(
-            ckpt_runs.load(Ordering::Relaxed) >= 1,
-            "expected at least one concurrent checkpoint during multi-collection writes"
-        );
+        assert!(ckpt_runs.load(Ordering::Relaxed) >= 1);
         Arc::get_mut(&mut rt)
-            .expect("no thread uses the runtime any more")
+            .expect("")
             .stop_background_tasks_for_test();
-        rt.flush().expect("final checkpoint");
+        rt.flush().expect("");
         drop(rt);
-        let report = crate::storage::compact::scrub_paged(&db_path).expect("scrub_paged");
-        assert!(
-            report.trees.findings.is_empty(),
-            "scrub_paged reported findings: {:?}",
-            report.trees.findings
-        );
-        assert!(
-            report.trees.trees_verified >= tables.len() as u64,
-            "expected at least {} scrubbed trees, got {}",
-            tables.len(),
-            report.trees.trees_verified
-        );
-        assert_eq!(
-            report.unclassified_pages, 0,
-            "scrub_paged found unclassified pages"
-        );
+        let report = crate::storage::compact::scrub_paged(&db_path).expect("");
+        assert!(report.trees.findings.is_empty());
+        assert!(report.trees.trees_verified >= tables.len() as u64);
+        assert_eq!(report.unclassified_pages, 0);
 
-        let reopened = crate::RedDBRuntime::with_options(opts).expect("reopen runtime");
+        let reopened = crate::RedDBRuntime::with_options(opts).expect("");
         for tbl in &tables {
             let cnt = reopened.exec(&format!("SELECT COUNT(*) AS c FROM {tbl}"));
             assert_eq!(
                 cnt.result.records[0].get("c"),
-                Some(&Value::Integer(SEED_ROWS + INSERTS_PER_TABLE)),
-                "row count mismatch after reopen for {tbl}"
+                Some(&Value::Integer(SEED_ROWS + INSERTS_PER_TABLE))
             );
             let row = reopened.exec(&format!("SELECT val FROM {tbl} WHERE id = 1"));
-            assert_eq!(
-                row.result.records[0].get("val"),
-                Some(&Value::Integer(170)),
-                "updated value mismatch after reopen for {tbl}"
-            );
+            assert_eq!(row.result.records[0].get("val"), Some(&Value::Integer(170)));
         }
     }
 }

@@ -1,5 +1,4 @@
-use crate::runtime_ext::rt;
-use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{rt, RuntimeTestExt};
 use reddb::application::ExecuteQueryInput;
 use reddb::storage::engine::PageLocation;
 use reddb::storage::timeseries::{ChunkId, ChunkMeta};
@@ -31,25 +30,16 @@ fn columnar_chunk_evicts_via_sweep_expired_over_sql() {
     rt.db()
         .hypertables()
         .restore_chunk(columnar_chunk("metrics", 0, 0));
-    assert!(
-        rt.db().hypertables().show_chunks("metrics")[0]
-            .columnar_page
-            .is_some(),
-        "precondition: the chunk is columnar-backed"
-    );
+    assert!(rt.db().hypertables().show_chunks("metrics")[0]
+        .columnar_page
+        .is_some());
     let now_ns = 3 * HOUR_NS;
     let r = q.exec(&format!(
         "SELECT HYPERTABLE_SWEEP_EXPIRED('metrics', {now_ns}) AS n"
     ));
-    let n = r.result.records[0].get("n").expect("n");
-    assert!(
-        matches!(n, Value::Integer(1)),
-        "columnar chunk must evict via the existing TTL sweep, got {n:?}"
-    );
-    assert!(
-        rt.db().hypertables().show_chunks("metrics").is_empty(),
-        "sweep must reclaim the columnar chunk metadata"
-    );
+    let n = r.result.records[0].get("n").expect("");
+    assert!(matches!(n, Value::Integer(1)));
+    assert!(rt.db().hypertables().show_chunks("metrics").is_empty());
 }
 
 #[test]
@@ -64,11 +54,8 @@ fn columnar_chunk_drops_via_drop_chunks_before_over_sql() {
     let r = q.exec(&format!(
         "SELECT HYPERTABLE_DROP_CHUNKS_BEFORE('metrics', {HOUR_NS}) AS n"
     ));
-    let n = r.result.records[0].get("n").expect("n");
-    assert!(
-        matches!(n, Value::Integer(1)),
-        "drop_chunks_before must drop the columnar chunk, got {n:?}"
-    );
+    let n = r.result.records[0].get("n").expect("");
+    assert!(matches!(n, Value::Integer(1)));
     assert!(rt.db().hypertables().show_chunks("metrics").is_empty());
 }
 
@@ -90,14 +77,10 @@ fn columnar_chunk_is_pruned_outside_time_range_over_sql() {
                 hi = 2 * HOUR_NS,
             ),
         })
-        .expect("prune ok");
-    let kept = r.result.records[0].get("kept").expect("kept");
+        .expect("");
+    let kept = r.result.records[0].get("kept").expect("");
     match kept {
-        Value::Array(v) => assert_eq!(
-            v.len(),
-            1,
-            "exactly one in-window columnar chunk kept, got {v:?}"
-        ),
-        other => panic!("expected Array, got {other:?}"),
+        Value::Array(v) => assert_eq!(v.len(), 1),
+        other => panic!("{other:?}"),
     }
 }

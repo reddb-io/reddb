@@ -9,7 +9,7 @@ fn run(runtime: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
 fn names(result: RuntimeQueryResult, column: &str) -> Vec<String> {
     let records = result.result.records.iter();
     let mut names: Vec<_> = records
-        .map(|row| row.get(column).expect("name").display_string())
+        .map(|row| row.get(column).expect("").display_string())
         .collect();
     names.sort();
     names
@@ -59,17 +59,17 @@ fn check(runtime: &RedDBRuntime, when: &str) {
             let sql =
                 format!("VECTOR SEARCH v SIMILAR TO [1.0, 0.5] WHERE {condition}{mode} LIMIT 50");
             let found = names(run(runtime, &sql), "content");
-            assert_eq!(found, expected, "{when}: {sql}");
+            assert_eq!(found, expected);
         }
     }
 }
 
 #[test]
 fn a_condition_does_not_find_an_entry_without_the_key() {
-    let folder = tempfile::tempdir().expect("folder");
+    let folder = tempfile::tempdir().expect("");
     let open = || {
         let options = RedDBOptions::persistent(folder.path().join("data.rdb"));
-        RedDBRuntime::with_options(options).expect("open")
+        RedDBRuntime::with_options(options).expect("")
     };
     let runtime = open();
     run(&runtime, "CREATE VECTOR v DIM 2 METRIC cosine");
@@ -94,7 +94,7 @@ fn a_condition_does_not_find_an_entry_without_the_key() {
         }
     }
     check(&runtime, "in memory");
-    runtime.checkpoint().expect("checkpoint");
+    runtime.checkpoint().expect("");
     check(&runtime, "saved");
     drop(runtime);
     check(&open(), "after a restart");

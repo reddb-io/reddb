@@ -86,10 +86,7 @@ fn wait_for_http_health(port: u16, child: &mut ChildGuard, label: &str) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         if let Ok(Some(status)) = child.child.try_wait() {
-            panic!(
-                "{label} exited prematurely with {status}\nlog:\n{}",
-                child.read_log()
-            );
+            panic!("{label} {status} {}", child.read_log());
         }
         if let Ok((code, _)) = http_request(port, "GET", "/health/live", None) {
             if code == 200 {
@@ -98,10 +95,7 @@ fn wait_for_http_health(port: u16, child: &mut ChildGuard, label: &str) {
         }
         std::thread::sleep(Duration::from_millis(40));
     }
-    panic!(
-        "{label} did not become HTTP-ready\nlog:\n{}",
-        child.read_log()
-    );
+    panic!("{label} {}", child.read_log());
 }
 
 fn spawn_cli_witness(
@@ -110,8 +104,8 @@ fn spawn_cli_witness(
     peers: &str,
     log_path: PathBuf,
 ) -> ChildGuard {
-    let out = File::create(&log_path).expect("witness log");
-    let err = out.try_clone().expect("clone witness log");
+    let out = File::create(&log_path).expect("");
+    let err = out.try_clone().expect("");
     let mut cmd = Command::new(red_binary());
     cmd.args([
         "server",
@@ -132,7 +126,7 @@ fn spawn_cli_witness(
     .envs(SUPERVISOR_TIMINGS)
     .stdout(Stdio::from(out))
     .stderr(Stdio::from(err));
-    let child = cmd.spawn().expect("spawn witness child");
+    let child = cmd.spawn().expect("");
     ChildGuard { child, log_path }
 }
 
@@ -147,8 +141,8 @@ fn spawn_cli_data_node(
     sync_quorum: bool,
     log_path: PathBuf,
 ) -> ChildGuard {
-    let out = File::create(&log_path).expect("data log");
-    let err = out.try_clone().expect("clone data log");
+    let out = File::create(&log_path).expect("");
+    let err = out.try_clone().expect("");
     let mut cmd = Command::new(red_binary());
     cmd.args([
         "server",
@@ -178,13 +172,13 @@ fn spawn_cli_data_node(
             .env("RED_REPLICATION_QUORUM_MIN_REPLICAS", "1");
     }
     cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
-    let child = cmd.spawn().expect("spawn data child");
+    let child = cmd.spawn().expect("");
     ChildGuard { child, log_path }
 }
 
 #[test]
 fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
-    let dir = tempfile::tempdir().expect("multiprocess fixture");
+    let dir = tempfile::tempdir().expect("");
     let ports = free_ports(5);
     let (p_http, p_grpc, r_http, r_grpc, w_grpc) =
         (ports[0], ports[1], ports[2], ports[3], ports[4]);
@@ -201,7 +195,7 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .expect("tokio test rt");
+        .expect("");
     let mut witness =
         spawn_cli_witness(&witness_dir, w_grpc, &peers, dir.path().join("witness.log"));
     rt.block_on(async {
@@ -220,15 +214,10 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
-        panic!(
-            "witness CLI process did not come up\nlog:\n{}",
-            witness.read_log()
-        );
+        panic!("{}", witness.read_log());
     });
     rt.block_on(async {
-        let mut data_client = RedDbClient::connect(w_addr.clone())
-            .await
-            .expect("connect witness tcp");
+        let mut data_client = RedDbClient::connect(w_addr.clone()).await.expect("");
         let err = data_client
             .health(Request::new(Empty {}))
             .await
@@ -239,7 +228,7 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
         .unwrap()
         .filter_map(Result::ok)
         .any(|e| e.path().extension().and_then(|ext| ext.to_str()) == Some("rdb"));
-    assert!(!has_rdb, "witness process must create zero .rdb files");
+    assert!(!has_rdb);
     let mut primary = spawn_cli_data_node(
         "primary",
         "cli-primary",
@@ -271,16 +260,15 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
         "/query",
         Some(r#"{"query":"CREATE TABLE mp_orders (id INT, note TEXT)","commit_policy":"local"}"#),
     )
-    .expect("create table");
-    assert_eq!(st, 200, "create table failed: {body}");
+    .expect("");
+    assert_eq!(st, 200);
 
     for i in 1..=20 {
         let payload = format!(
             r#"{{"query":"INSERT INTO mp_orders (id, note) VALUES ({i}, 'mp-{i}')","commit_policy":"ack_n=1"}}"#
         );
-        let (code, reply) =
-            http_request(p_http, "POST", "/query", Some(&payload)).expect("ack_n=1 insert");
-        assert_eq!(code, 200, "ack_n=1 insert {i} failed: {reply}");
+        let (code, reply) = http_request(p_http, "POST", "/query", Some(&payload)).expect("");
+        assert_eq!(code, 200);
     }
     rt.block_on(async {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -297,25 +285,25 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
-        panic!("witness did not observe a committed write");
+        panic!();
     });
     let t_kill = Instant::now();
     primary.kill_hard();
     let new_term = rt.block_on(async {
         let mut client = RedDbSupervisorClient::connect(r_addr.clone())
             .await
-            .expect("connect surviving replica supervisor");
+            .expect("");
         loop {
             assert!(
                 t_kill.elapsed() < Duration::from_secs(10),
-                "replica did not promote after SIGKILL\nreplica: {}\nwitness: {}",
+                "{} {}",
                 replica.read_log(),
                 witness.read_log()
             );
             let st = client
                 .supervisor_status(Request::new(SupervisorStatusRequest {}))
                 .await
-                .expect("status")
+                .expect("")
                 .into_inner();
             if st.role == "primary" && st.lease_valid {
                 assert!(st.term >= 2);
@@ -332,13 +320,10 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
             r#"{"query":"INSERT INTO mp_orders (id, note) VALUES (21, 'post-sigkill')","commit_policy":"local"}"#,
         ),
     )
-    .expect("first write after promotion");
-    assert_eq!(code, 200, "{body}");
+    .expect("");
+    assert_eq!(code, 200);
     let elapsed = t_kill.elapsed();
-    assert!(
-        elapsed < Duration::from_secs(10),
-        "failover took {elapsed:?}"
-    );
+    assert!(elapsed < Duration::from_secs(10));
     let post_write_ms = elapsed.as_millis();
 
     let (status_code, rows_body) = http_request(
@@ -347,20 +332,20 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
         "/query",
         Some(r#"{"query":"SELECT id, note FROM mp_orders ORDER BY id"}"#),
     )
-    .expect("rows after sigkill failover");
-    assert_eq!(status_code, 200, "{rows_body}");
-    let response: serde_json::Value = serde_json::from_str(&rows_body).expect("row response");
-    let rows = response["result"]["records"].as_array().expect("records");
-    assert_eq!(rows.len(), 21, "{rows_body}");
+    .expect("");
+    assert_eq!(status_code, 200);
+    let response: serde_json::Value = serde_json::from_str(&rows_body).expect("");
+    let rows = response["result"]["records"].as_array().expect("");
+    assert_eq!(rows.len(), 21);
     for (index, row) in rows.iter().enumerate() {
         let id = index + 1;
-        assert_eq!(row["values"]["id"], id, "{row}");
+        assert_eq!(row["values"]["id"], id);
         let expected = if id == 21 {
             "post-sigkill".to_string()
         } else {
             format!("mp-{id}")
         };
-        assert_eq!(row["values"]["note"], expected, "{row}");
+        assert_eq!(row["values"]["note"], expected);
     }
 
     println!(

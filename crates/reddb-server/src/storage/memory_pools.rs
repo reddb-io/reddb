@@ -1404,16 +1404,13 @@ mod tests {
     fn every_policy_claims_at_most_the_whole_budget() {
         for profile in PROFILES {
             let policy = BudgetSharePolicy::for_profile(profile);
-            assert!(policy.total_basis_points() > 0, "{profile:?}");
+            assert!(policy.total_basis_points() > 0);
             assert!(
                 policy.total_basis_points() <= BASIS_POINTS_PER_WHOLE,
-                "{profile:?} claims {} bp",
+                "{profile:?} {}",
                 policy.total_basis_points()
             );
-            assert!(
-                policy.reserve_basis_points() > 0,
-                "{profile:?} must leave an unpooled reserve for plan caches and slack"
-            );
+            assert!(policy.reserve_basis_points() > 0);
         }
     }
 
@@ -1442,16 +1439,12 @@ mod tests {
                 let shares = BudgetShares::resolve(budget(bytes), profile);
                 assert!(
                     shares.total_share_bytes() <= bytes,
-                    "{profile:?} budget {bytes}: Σ(shares) = {}",
+                    "{profile:?} {bytes} {}",
                     shares.total_share_bytes()
                 );
                 if bytes >= u64::from(BASIS_POINTS_PER_WHOLE) {
                     for pool in MEMORY_POOLS {
-                        assert!(
-                            shares.share_bytes(pool) > 0,
-                            "{profile:?} budget {bytes}: {} starved",
-                            pool.as_str()
-                        );
+                        assert!(shares.share_bytes(pool) > 0);
                     }
                 }
             }
@@ -1466,7 +1459,7 @@ mod tests {
                 let shares = BudgetShares::resolve(budget(bytes), profile);
                 assert!(
                     shares.total_share_bytes() <= bytes,
-                    "{profile:?} budget {bytes}: Σ(shares) = {}",
+                    "{profile:?} {bytes} {}",
                     shares.total_share_bytes()
                 );
             }
@@ -1479,15 +1472,10 @@ mod tests {
             let base = BudgetShares::resolve(budget(GIB), profile);
             let doubled = BudgetShares::resolve(budget(2 * GIB), profile);
 
-            assert_eq!(
-                doubled.page_cache_slots(),
-                base.page_cache_slots() * 2,
-                "{profile:?} page cache slots must scale with the budget"
-            );
+            assert_eq!(doubled.page_cache_slots(), base.page_cache_slots() * 2);
             assert_eq!(
                 doubled.blob_cache_l1_bytes(),
-                base.blob_cache_l1_bytes() * 2,
-                "{profile:?} blob L1 ceiling must scale with the budget"
+                base.blob_cache_l1_bytes() * 2
             );
             assert_eq!(
                 doubled.share_bytes(MemoryPool::SegmentArena),
@@ -1507,7 +1495,7 @@ mod tests {
     #[test]
     fn a_budget_too_small_to_fill_a_slot_still_yields_a_usable_page_cache() {
         let shares = BudgetShares::resolve(budget(1), DeployProfile::Serverless);
-        assert_eq!(shares.total_share_bytes(), 0, "nothing reaches the pools");
+        assert_eq!(shares.total_share_bytes(), 0);
         assert_eq!(shares.page_cache_slots(), MIN_CACHE_CAPACITY);
         assert_eq!(shares.blob_cache_l1_bytes(), 0);
     }
@@ -1522,8 +1510,7 @@ mod tests {
         assert!(serverless.total_share_bytes() < embedded.total_share_bytes());
         assert_eq!(
             serverless.share_bytes(MemoryPool::SegmentArena),
-            embedded.share_bytes(MemoryPool::SegmentArena),
-            "the RAM-resident store keeps its share on every profile"
+            embedded.share_bytes(MemoryPool::SegmentArena)
         );
     }
 
@@ -1535,7 +1522,7 @@ mod tests {
         );
         assert!(
             shares.blob_cache_l1_bytes() < crate::storage::cache::blob::DEFAULT_BLOB_L1_BYTES_MAX,
-            "serverless L1 = {} bytes",
+            "{}",
             shares.blob_cache_l1_bytes()
         );
     }
@@ -1558,7 +1545,7 @@ mod tests {
         assert_eq!(unique.len(), MEMORY_POOL_COUNT);
 
         for (position, pool) in MEMORY_POOLS.iter().enumerate() {
-            assert_eq!(pool.index(), position, "{} index", pool.as_str());
+            assert_eq!(pool.index(), position);
         }
     }
 
@@ -1630,10 +1617,7 @@ mod tests {
 
         let seg_share = accounting.share_bytes(MemoryPool::SegmentArena);
         let seg_ceiling = accounting.elastic_ceiling_bytes(MemoryPool::SegmentArena);
-        assert!(
-            seg_ceiling > seg_share,
-            "SegmentArena should borrow idle capacity from unused sibling pools (ceiling={seg_ceiling}, share={seg_share})"
-        );
+        assert!(seg_ceiling > seg_share);
         let other_floors: u64 = MEMORY_POOLS
             .iter()
             .filter(|&&p| p != MemoryPool::SegmentArena)
@@ -1759,7 +1743,7 @@ mod tests {
             }));
         }
         for h in handles {
-            h.join().expect("worker join");
+            h.join().expect("");
         }
         assert_eq!(
             accounting.used_bytes(MemoryPool::SegmentArena),
@@ -1767,7 +1751,7 @@ mod tests {
         );
         assert!(
             accounting.ledger_flushes_total() <= 64,
-            "expected <= 64 shared flushes for 32,000 batched ops, got {}",
+            "{}",
             accounting.ledger_flushes_total()
         );
     }
@@ -1817,7 +1801,7 @@ mod tests {
                 );
                 for pool in pools {
                     let (before, now) = (before.share_bytes(pool), now.share_bytes(pool));
-                    assert!(now >= before, "{pool:?} at {mib} MiB: {before}, then {now}");
+                    assert!(now >= before);
                 }
                 before = now;
             }
@@ -1854,7 +1838,7 @@ mod tests {
                             MemoryPool::SegmentArena
                             | MemoryPool::PageCache
                             | MemoryPool::QueryBuffers => {
-                                assert!(share >= previous.share_bytes(pool), "{pool:?} at {bytes}");
+                                assert!(share >= previous.share_bytes(pool));
                             }
                             _ => assert_eq!(share, raw.share_bytes(pool)),
                         }
@@ -1961,9 +1945,7 @@ mod tests {
                 acc_clone.release_query_buffer(16 * MIB);
                 assert_eq!(acc_clone.used_bytes(MemoryPool::QueryBuffers), 0);
             });
-            handle
-                .join()
-                .expect("lock-free query buffer charge/release must not block on non-query mutex");
+            handle.join().expect("");
         }
         let tight = Arc::new(MemoryAccounting::new(
             budget(4 * MIB),
@@ -2015,13 +1997,13 @@ mod tests {
             }));
         }
         for h in handles {
-            h.join().expect("stress worker");
+            h.join().expect("");
         }
         tight.reconcile_non_query_admission(0);
 
         assert!(
             max_observed.load(Ordering::Acquire) <= budget_bytes,
-            "committed ledger must never exceed budget ({} > {budget_bytes})",
+            "{} {budget_bytes}",
             max_observed.load(Ordering::Acquire)
         );
         assert_eq!(tight.used_bytes(MemoryPool::QueryBuffers), 0);
@@ -2059,7 +2041,7 @@ mod tests {
             accounting.used_bytes(MemoryPool::QueryBuffers);
         }
         for worker in workers {
-            worker.join().expect("every buffer was released once");
+            worker.join().expect("");
         }
         assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), 0);
         assert_eq!(
@@ -2123,14 +2105,11 @@ mod tests {
                     assert!(a.try_charge_query_buffer(64 * 1024));
                     a.release_query_buffer(64 * 1024);
                 }
-                assert!(
-                    a.tls_query_buffer_leased_bytes() > 0,
-                    "large server budget with ample headroom must hold bounded TLS lease"
-                );
+                assert!(a.tls_query_buffer_leased_bytes() > 0);
             }));
         }
         for w in workers {
-            w.join().expect("b105 tls worker");
+            w.join().expect("");
         }
         assert_eq!(large.used_bytes(MemoryPool::QueryBuffers), 0);
         assert_eq!(large.tls_query_buffer_leased_bytes(), 0);
@@ -2161,11 +2140,7 @@ mod tests {
         large.reconcile_non_query_admission(800 * MIB);
         assert!(large.try_charge_query_buffer(64 * 1024));
         large.release_query_buffer(64 * 1024);
-        assert_eq!(
-            large.tls_query_buffer_leased_bytes(),
-            0,
-            "low headroom (<25% free) must drain and bypass TLS query-buffer lease"
-        );
+        assert_eq!(large.tls_query_buffer_leased_bytes(), 0);
         assert_eq!(
             large.admission_committed_bytes.load(Ordering::Acquire),
             800 * MIB
@@ -2181,11 +2156,7 @@ mod tests {
         large.set_working_set_quarters(3);
         assert!(large.try_charge_query_buffer(64 * 1024));
         large.release_query_buffer(64 * 1024);
-        assert_eq!(
-            large.tls_query_buffer_leased_bytes(),
-            0,
-            "working_set_quarters < 4 must drain and bypass TLS query-buffer lease"
-        );
+        assert_eq!(large.tls_query_buffer_leased_bytes(), 0);
         assert_eq!(large.admission_committed_bytes.load(Ordering::Acquire), 0);
         large.flush_thread_ledger();
     }

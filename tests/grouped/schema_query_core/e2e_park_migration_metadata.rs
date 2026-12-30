@@ -21,9 +21,9 @@ fn park_migration_catalog_commands_survive_cache_hits_and_switching_tables() {
             .any(|record| record.get("name") == Some(&Value::text(column))));
         let ddl = runtime.exec(&format!("SHOW CREATE TABLE {table}"));
         let Some(Value::Text(text)) = ddl.result.records[0].get("ddl") else {
-            panic!("DDL text required")
+            panic!()
         };
-        assert!(text.contains(table) && text.contains(column), "{text}");
+        assert!(text.contains(table) && text.contains(column));
     }
 }
 
@@ -46,15 +46,11 @@ fn park_migration_implicit_index_survives_reopen_without_another_insert() {
         let indices = reopened.exec(&format!(
             "SELECT * FROM red.indices WHERE collection = '{table}'"
         ));
-        assert!(
-            indices
-                .result
-                .records
-                .iter()
-                .any(|record| record.get("name") == Some(&Value::text(name))),
-            "{table}: {:?}",
-            indices.result.records
-        );
+        assert!(indices
+            .result
+            .records
+            .iter()
+            .any(|record| record.get("name") == Some(&Value::text(name))));
     }
     let rows = reopened.exec("SELECT value FROM transfer_data WHERE id = 7");
     assert_eq!(

@@ -147,7 +147,7 @@ mod tests {
             tokio::pin!(run);
             tokio::select! {
                 biased;
-                _ = &mut run => panic!("transfers should still be in flight"),
+                _ = &mut run => panic!(),
                 _ = std::future::ready(()) => {}
             }
             let ids = started.lock();
@@ -175,7 +175,7 @@ mod tests {
         tokio::pin!(run);
         tokio::select! {
             biased;
-            _ = &mut run => panic!("range 5 is still awaiting publication"),
+            _ = &mut run => panic!(),
             _ = std::future::ready(()) => {}
         }
         assert_eq!(*started.lock(), [5, 9, 11]);
@@ -205,7 +205,7 @@ mod tests {
         tokio::pin!(run);
         tokio::select! {
             biased;
-            _ = &mut run => panic!("background copy started before the batch could resume"),
+            _ = &mut run => panic!(),
             _ = std::future::ready(()) => {}
         }
         assert_eq!(*started.lock(), [5]);
@@ -243,7 +243,7 @@ mod tests {
             )
             .await;
         let mut order = completed.lock();
-        assert_eq!(order[0], 4, "{order:?}");
+        assert_eq!(order[0], 4);
         order.sort_unstable();
         assert_eq!(*order, [1, 2, 3, 4]);
     }

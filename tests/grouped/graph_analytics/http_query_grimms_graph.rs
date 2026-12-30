@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 fn spawn_http_server() -> (support::TempDbFile, String) {
     let (db, rt) = support::persistent_runtime("grimms-graph-http");
     let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("local addr");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("");
     server.serve_in_background_on(listener);
     (db, addr.to_string())
 }
@@ -31,35 +31,30 @@ fn post_query(addr: &str, query: &str) -> Value {
         body
     );
 
-    let mut stream = TcpStream::connect(addr).expect("connect");
+    let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set read timeout");
+        .expect("");
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
-        .expect("set write timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.flush().expect("flush request");
+        .expect("");
+    stream.write_all(request.as_bytes()).expect("");
+    stream.flush().expect("");
 
     let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read response");
-    assert!(
-        response.starts_with("HTTP/1.1 200"),
-        "expected 200 for query {query:?}, got:\n{response}"
-    );
+    stream.read_to_string(&mut response).expect("");
+    assert!(response.starts_with("HTTP/1.1 200"));
     let body = response
         .split_once("\r\n\r\n")
         .map(|(_, body)| body)
-        .expect("HTTP response has body");
-    let parsed: Value = serde_json::from_str(body).expect("json body");
+        .expect("");
+    let parsed: Value = serde_json::from_str(body).expect("");
     assert_eq!(parsed.get("ok").and_then(Value::as_bool), Some(true));
     parsed
 }
 
 fn records(response: &Value) -> &[Value] {
-    response["result"]["records"]
-        .as_array()
-        .expect("result.records array")
+    response["result"]["records"].as_array().expect("")
 }
 
 fn value<'a>(record: &'a Value, column: &str) -> &'a Value {
@@ -71,18 +66,18 @@ fn first_value<'a>(record: &'a Value, columns: &[&str]) -> &'a Value {
         .iter()
         .map(|column| value(record, column))
         .find(|value| !value.is_null())
-        .unwrap_or_else(|| panic!("missing any of columns {columns:?} in {record}"))
+        .unwrap_or_else(|| panic!("{columns:?} {record}"))
 }
 
 fn number(record: &Value, column: &str) -> f64 {
     value(record, column)
         .as_f64()
-        .unwrap_or_else(|| panic!("expected numeric column {column} in {record}"))
+        .unwrap_or_else(|| panic!("{column} {record}"))
 }
 
 fn only_record(response: &Value) -> &Value {
     let rows = records(response);
-    assert_eq!(rows.len(), 1, "expected one record in {response}");
+    assert_eq!(rows.len(), 1);
     &rows[0]
 }
 

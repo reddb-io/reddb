@@ -458,13 +458,13 @@ mod tests {
             crate::api::RedDBError::InvalidOperation(s) => {
                 assert!(s.starts_with("SignedWriteError:UnknownSigner"));
             }
-            other => panic!("unexpected mapping: {other:?}"),
+            other => panic!("{other:?}"),
         }
         match map_error(SignedWriteError::InvalidSignature) {
             crate::api::RedDBError::InvalidOperation(s) => {
                 assert_eq!(s, "SignedWriteError:InvalidSignature");
             }
-            other => panic!("unexpected mapping: {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 

@@ -50,33 +50,30 @@ fn column(name: &str) -> Expr {
 
 pub(super) fn alias_resolution() {
     let aliased = query("SELECT category AS tenant, COUNT(*) AS n FROM orders GROUP BY TENANT");
-    let bindings = prepare_aggregate_group_bindings(&aliased).expect("case-insensitive alias");
+    let bindings = prepare_aggregate_group_bindings(&aliased).expect("");
     assert_eq!(bindings.len(), 1);
     assert_eq!(bindings[0].expression, column("category"));
     assert_eq!(bindings[0].key.as_deref(), Some("category"));
     assert_eq!(bindings[0].output_label, "tenant");
-    validate_aggregate_projection_shape_with_host(&ShapeHost::default(), &aliased)
-        .expect("aliased group shape");
+    validate_aggregate_projection_shape_with_host(&ShapeHost::default(), &aliased).expect("");
     let qualified =
         query("SELECT category AS tenant, COUNT(*) AS n FROM orders AS o GROUP BY o.tenant");
-    let binding =
-        prepare_aggregate_group_bindings(&qualified).expect("qualified field stays a field");
+    let binding = prepare_aggregate_group_bindings(&qualified).expect("");
     assert!(
         matches!(&binding[0].expression, Expr::Column { field: FieldRef::TableColumn { table, column }, .. } if table == "o" && column == "tenant")
     );
     assert!(
-        validate_aggregate_projection_shape_with_host(&ShapeHost::default(), &qualified).is_err(),
-        "qualified names must not become SELECT aliases"
+        validate_aggregate_projection_shape_with_host(&ShapeHost::default(), &qualified).is_err()
     );
     let mut legacy = aliased.clone();
     legacy.group_by_exprs.clear();
     legacy.group_by = vec!["TENANT".into()];
-    let binding = prepare_aggregate_group_bindings(&legacy).expect("legacy GROUP BY authority");
+    let binding = prepare_aggregate_group_bindings(&legacy).expect("");
     assert_eq!(binding[0].key.as_deref(), Some("category"));
     legacy.group_by_exprs = vec![column("category")];
     legacy.group_by = vec!["ignored".into()];
     assert_eq!(
-        prepare_aggregate_group_bindings(&legacy).expect("canonical group authority")[0]
+        prepare_aggregate_group_bindings(&legacy).expect("")[0]
             .key
             .as_deref(),
         Some("category")
@@ -89,17 +86,15 @@ pub(super) fn expression_labels() {
         "SELECT ABS(quantity) AS magnitude, COUNT(*) AS n FROM orders GROUP BY ABS(quantity)",
     ] {
         let query = query(sql);
-        validate_aggregate_projection_shape_with_host(&ShapeHost::default(), &query)
-            .expect("function grouping");
-        let plan = prepare_aggregate_runtime_plan(&query).expect("prepared function binding");
+        validate_aggregate_projection_shape_with_host(&ShapeHost::default(), &query).expect("");
+        let plan = prepare_aggregate_runtime_plan(&query).expect("");
         assert_eq!(plan.group_bindings[0].key.as_deref(), Some("ABS(quantity)"));
         assert_eq!(plan.group_bindings[0].output_label, "magnitude");
     }
     let json =
         query("SELECT o.meta.tenant AS tenant, COUNT(*) AS n FROM orders AS o GROUP BY tenant");
-    validate_aggregate_projection_shape_with_host(&ShapeHost::default(), &json)
-        .expect("JSON alias shape");
-    let binding = prepare_aggregate_group_bindings(&json).expect("JSON alias binding");
+    validate_aggregate_projection_shape_with_host(&ShapeHost::default(), &json).expect("");
+    let binding = prepare_aggregate_group_bindings(&json).expect("");
     assert_eq!(binding[0].output_label, "tenant");
     assert_eq!(
         binding[0].key,
@@ -119,9 +114,8 @@ pub(super) fn expression_labels() {
         projection("COUNT", "*", "n"),
     ];
     legacy.group_by = vec!["TIME_BUCKET(1h,timestamp_ns)".into()];
-    validate_aggregate_projection_shape_with_host(&ShapeHost::default(), &legacy)
-        .expect("legacy TIME_BUCKET matching");
-    let binding = prepare_aggregate_group_bindings(&legacy).expect("legacy time binding");
+    validate_aggregate_projection_shape_with_host(&ShapeHost::default(), &legacy).expect("");
+    let binding = prepare_aggregate_group_bindings(&legacy).expect("");
     assert_eq!(
         binding[0].key.as_deref(),
         Some("TIME_BUCKET(1h,timestamp_ns)")
@@ -147,8 +141,7 @@ pub(super) fn shape_and_host_admission() {
     let valid =
         query("SELECT category AS tenant, SUM(quantity) AS amount FROM orders GROUP BY tenant");
     let host = ShapeHost::default();
-    validate_aggregate_projection_shape_with_host(&host, &valid)
-        .expect("structural and host validation");
+    validate_aggregate_projection_shape_with_host(&host, &valid).expect("");
     assert_eq!(
         &*host.calls.borrow(),
         &["projection", "projection", "group"]
@@ -195,17 +188,13 @@ pub(super) fn depth_limits() {
     assert!(prepare_aggregate_runtime_plan(&query).is_err());
     let host = ShapeHost::default();
     assert!(validate_aggregate_projection_shape_with_host(&host, &query).is_err());
-    assert_eq!(
-        &*host.calls.borrow(),
-        &["query_error"],
-        "bounds precede backend callbacks"
-    );
+    assert_eq!(&*host.calls.borrow(), &["query_error"]);
 }
 
 pub(super) fn result_metadata() {
     let query = query("SELECT SUM(quantity) AS amount, category AS tenant, region AS zone FROM orders GROUP BY tenant, zone");
-    let runtime = prepare_aggregate_runtime_plan(&query).expect("multi-group metadata");
-    let slots = CompiledAggPlan::compile(&runtime.aggregate_projections).expect("slot plan");
+    let runtime = prepare_aggregate_runtime_plan(&query).expect("");
+    let slots = CompiledAggPlan::compile(&runtime.aggregate_projections).expect("");
     let (_, state) = state(
         &runtime.aggregate_projections,
         &[Value::Integer(10), Value::Integer(20)],
@@ -226,7 +215,7 @@ pub(super) fn result_metadata() {
             state: &state,
         }),
     )
-    .expect("compiled result bindings");
+    .expect("");
     assert_eq!(result.columns, ["tenant", "zone", "amount"]);
     assert_eq!(result.records[0].get("tenant"), Some(&Value::text("red")));
     assert_eq!(result.records[0].get("category"), Some(&Value::text("red")));

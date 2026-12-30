@@ -197,7 +197,7 @@ mod tests {
                 result.expect_err("second block exceeds budget"),
                 "exhausted"
             );
-            assert_eq!(charged, 32, "only the first block was admitted");
+            assert_eq!(charged, 32);
         }
     }
 
@@ -224,9 +224,6 @@ mod tests {
         let scores = codec.score_many(&[1.0, 0.0], &storage, distance::DistanceMetric::Cosine);
         let s0 = scores[h0.block_idx as usize * BLOCK_LANES + h0.lane as usize];
         let s1 = scores[h1.block_idx as usize * BLOCK_LANES + h1.lane as usize];
-        assert!(
-            s0 >= s1,
-            "expected vector aligned with query to outrank orthogonal one: s0={s0}, s1={s1}",
-        );
+        assert!(s0 >= s1);
     }
 }

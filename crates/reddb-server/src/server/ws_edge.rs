@@ -398,8 +398,8 @@ mod tests {
     fn assert_data(got: WsInbound, expected: &[u8]) {
         match got {
             WsInbound::Data(b) => assert_eq!(&b[..], expected),
-            WsInbound::Ignore => panic!("expected Data, got Ignore"),
-            WsInbound::Eof => panic!("expected Data, got Eof"),
+            WsInbound::Ignore => panic!(),
+            WsInbound::Eof => panic!(),
         }
     }
 

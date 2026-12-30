@@ -73,7 +73,7 @@ pub fn temp_data_dir(tag: &str) -> TempDataDir {
     let inner = tempfile::Builder::new()
         .prefix(&format!("reddb-{tag}-"))
         .tempdir()
-        .unwrap_or_else(|err| panic!("failed to create temp dir for tag '{tag}': {err}"));
+        .unwrap_or_else(|err| panic!("{tag} {err}"));
     TempDataDir { inner }
 }
 
@@ -81,7 +81,7 @@ pub fn temp_db_file(tag: &str) -> TempDbFile {
     let dir = tempfile::Builder::new()
         .prefix(&format!("reddb-{tag}-"))
         .tempdir()
-        .unwrap_or_else(|err| panic!("failed to create temp dir for tag '{tag}': {err}"));
+        .unwrap_or_else(|err| panic!("{tag} {err}"));
     let path = dir.path().join("data.rdb");
     TempDbFile { _dir: dir, path }
 }
@@ -89,7 +89,7 @@ pub fn temp_db_file(tag: &str) -> TempDbFile {
 pub fn persistent_runtime(tag: &str) -> (TempDbFile, RedDBRuntime) {
     let path = temp_db_file(tag);
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(path.path()))
-        .unwrap_or_else(|err| panic!("failed to open persistent runtime for '{tag}': {err:?}"));
+        .unwrap_or_else(|err| panic!("{tag} {err:?}"));
     (path, runtime)
 }
 
@@ -154,7 +154,7 @@ impl TestDb {
         let dir = tempfile::Builder::new()
             .prefix("reddb-test-db-")
             .tempdir()
-            .expect("temp test db dir");
+            .expect("");
         let path = dir.path().join("data.rdb");
         Self { dir, path }
     }
@@ -168,12 +168,8 @@ impl TestDb {
     }
 
     pub fn open_runtime(&self) -> RedDBRuntime {
-        RedDBRuntime::with_options(RedDBOptions::persistent(&self.path)).unwrap_or_else(|err| {
-            panic!(
-                "failed to open persistent runtime at {}: {err:?}",
-                self.path.display()
-            )
-        })
+        RedDBRuntime::with_options(RedDBOptions::persistent(&self.path))
+            .unwrap_or_else(|err| panic!("{} {err:?}", self.path.display()))
     }
 
     pub fn into_parts(self) -> (TempDir, PathBuf) {
@@ -202,7 +198,7 @@ impl PersistentDbPath {
         let dir = tempfile::Builder::new()
             .prefix(&format!("reddb-{prefix}-"))
             .tempdir()
-            .unwrap_or_else(|err| panic!("failed to create temp dir for '{prefix}': {err}"));
+            .unwrap_or_else(|err| panic!("{prefix} {err}"));
         let base = dir.path().join("data.rdb");
         Self { _dir: dir, base }
     }
@@ -211,9 +207,8 @@ impl PersistentDbPath {
         let path = self.path_string();
         let options = RedDBOptions::persistent(&path)
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
-            .unwrap_or_else(|err| panic!("serverless storage profile should be valid: {err}"));
-        RedDBRuntime::with_options(options)
-            .unwrap_or_else(|err| panic!("failed to open persistent runtime at {path}: {err:?}"))
+            .expect("");
+        RedDBRuntime::with_options(options).unwrap_or_else(|err| panic!("{path} {err:?}"))
     }
 
     fn path_string(&self) -> String {
@@ -475,7 +470,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             timestamps: true,
             ..Default::default()
         })
-        .expect("api create_table accounts should succeed");
+        .expect("");
 
     entity
         .create_row(CreateRowInput {
@@ -488,7 +483,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             ],
             ..Default::default()
         })
-        .expect("api row alice should succeed");
+        .expect("");
     entity
         .create_row(CreateRowInput {
             collection: "accounts".into(),
@@ -501,7 +496,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             ],
             ..Default::default()
         })
-        .expect("api row bob should succeed");
+        .expect("");
     entity
         .create_row(CreateRowInput {
             collection: "accounts".into(),
@@ -514,7 +509,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             ],
             ..Default::default()
         })
-        .expect("api row carol should succeed");
+        .expect("");
 
     entity
         .create_document(CreateDocumentInput {
@@ -526,7 +521,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             }),
             ..Default::default()
         })
-        .expect("api document guide should succeed");
+        .expect("");
     entity
         .create_document(CreateDocumentInput {
             collection: "docs".into(),
@@ -537,7 +532,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             }),
             ..Default::default()
         })
-        .expect("api document runbook should succeed");
+        .expect("");
 
     entity
         .create_kv(CreateKvInput {
@@ -546,7 +541,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             value: Value::Boolean(true),
             metadata: vec![],
         })
-        .expect("api kv feature_flag should succeed");
+        .expect("");
     entity
         .create_kv(CreateKvInput {
             collection: "settings".into(),
@@ -554,7 +549,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             value: Value::Integer(3),
             metadata: vec![],
         })
-        .expect("api kv max_retries should succeed");
+        .expect("");
 
     exec(
         &query,
@@ -572,7 +567,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             properties: vec![("role".into(), Value::text("gateway"))],
             ..Default::default()
         })
-        .expect("api graph node gateway should succeed");
+        .expect("");
     let app = entity
         .create_node(CreateNodeInput {
             collection: "network".into(),
@@ -581,7 +576,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             properties: vec![("role".into(), Value::text("application"))],
             ..Default::default()
         })
-        .expect("api graph node app should succeed");
+        .expect("");
     let db = entity
         .create_node(CreateNodeInput {
             collection: "network".into(),
@@ -590,7 +585,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             properties: vec![("role".into(), Value::text("database"))],
             ..Default::default()
         })
-        .expect("api graph node db should succeed");
+        .expect("");
 
     entity
         .create_edge(CreateEdgeInput {
@@ -602,7 +597,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             properties: vec![],
             metadata: vec![],
         })
-        .expect("api graph edge gateway->app should succeed");
+        .expect("");
     entity
         .create_edge(CreateEdgeInput {
             collection: "network".into(),
@@ -613,7 +608,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             properties: vec![],
             metadata: vec![],
         })
-        .expect("api graph edge app->db should succeed");
+        .expect("");
     entity
         .create_edge(CreateEdgeInput {
             collection: "network".into(),
@@ -624,7 +619,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             properties: vec![],
             metadata: vec![],
         })
-        .expect("api graph edge gateway->db should succeed");
+        .expect("");
 
     entity
         .create_vector(CreateVectorInput {
@@ -633,7 +628,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             content: Some("gateway guide".into()),
             ..Default::default()
         })
-        .expect("api vector gateway should succeed");
+        .expect("");
     entity
         .create_vector(CreateVectorInput {
             collection: "embeddings".into(),
@@ -641,7 +636,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             content: Some("database manual".into()),
             ..Default::default()
         })
-        .expect("api vector database should succeed");
+        .expect("");
     entity
         .create_vector(CreateVectorInput {
             collection: "embeddings".into(),
@@ -649,7 +644,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             content: Some("shared note".into()),
             ..Default::default()
         })
-        .expect("api vector shared should succeed");
+        .expect("");
 
     schema
         .create_timeseries(CreateTimeSeriesInput {
@@ -659,7 +654,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             downsample_policies: vec!["1h:5m:avg".into()],
             if_not_exists: false,
         })
-        .expect("api create_timeseries should succeed");
+        .expect("");
 
     entity
         .create_timeseries_point(CreateTimeSeriesPointInput {
@@ -673,7 +668,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             ],
             metadata: vec![],
         })
-        .expect("api timeseries point 1 should succeed");
+        .expect("");
     entity
         .create_timeseries_point(CreateTimeSeriesPointInput {
             collection: "metrics".into(),
@@ -686,7 +681,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             ],
             metadata: vec![],
         })
-        .expect("api timeseries point 2 should succeed");
+        .expect("");
     entity
         .create_timeseries_point(CreateTimeSeriesPointInput {
             collection: "metrics".into(),
@@ -699,17 +694,13 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             ],
             metadata: vec![],
         })
-        .expect("api timeseries point 3 should succeed");
+        .expect("");
 }
 
 pub fn checkpoint_and_reopen(path: &PersistentDbPath, rt: RedDBRuntime) -> RedDBRuntime {
     let native = NativeUseCases::new(&rt);
-    native
-        .create_snapshot()
-        .expect("create_snapshot should succeed before reopen");
-    native
-        .checkpoint()
-        .expect("checkpoint should succeed before reopen");
+    native.create_snapshot().expect("");
+    native.checkpoint().expect("");
     drop(rt);
     std::thread::sleep(Duration::from_millis(50));
     path.open_runtime()
@@ -918,32 +909,16 @@ pub fn apply_end_to_end_mutations(rt: &RedDBRuntime) {
         "QUEUE READ workflow GROUP workers CONSUMER worker1 COUNT 1",
     );
     let message_id = text(&delivered.result.records[0], "message_id");
-    assert_eq!(
-        text(&delivered.result.records[0], "payload"),
-        "task-a",
-        "workflow read should deliver the inserted payload"
-    );
-    assert_eq!(
-        text(&delivered.result.records[0], "consumer"),
-        "worker1",
-        "workflow read should bind the first consumer"
-    );
+    assert_eq!(text(&delivered.result.records[0], "payload"), "task-a");
+    assert_eq!(text(&delivered.result.records[0], "consumer"), "worker1");
 
     std::thread::sleep(Duration::from_millis(5));
     let claimed = exec(
         &query,
         "QUEUE CLAIM workflow GROUP workers CONSUMER worker2 MIN_IDLE 0",
     );
-    assert_eq!(
-        text(&claimed.result.records[0], "message_id"),
-        message_id,
-        "workflow claim should keep the same message id"
-    );
-    assert_eq!(
-        text(&claimed.result.records[0], "consumer"),
-        "worker2",
-        "workflow claim should transfer the pending message"
-    );
+    assert_eq!(text(&claimed.result.records[0], "message_id"), message_id);
+    assert_eq!(text(&claimed.result.records[0], "consumer"), "worker2");
     exec(
         &query,
         &format!("QUEUE ACK workflow GROUP workers '{message_id}'"),
@@ -990,11 +965,7 @@ pub fn assert_end_to_end_query_behavior(rt: &RedDBRuntime) {
         .iter()
         .map(|record| text(record, "username"))
         .collect::<Vec<_>>();
-    assert_eq!(
-        active_names,
-        vec!["alice".to_string(), "bob".to_string()],
-        "post-mutation filtered account query should match expected rows"
-    );
+    assert_eq!(active_names, vec!["alice".to_string(), "bob".to_string()]);
 
     let accounts = exec(
         &query,
@@ -1030,8 +1001,7 @@ pub fn assert_end_to_end_query_behavior(rt: &RedDBRuntime) {
                 "suspended".to_string(),
                 "basic".to_string(),
             ),
-        ],
-        "account rows should reflect insert/update/delete mutations"
+        ]
     );
 
     let grouped_accounts = exec(
@@ -1046,8 +1016,7 @@ pub fn assert_end_to_end_query_behavior(rt: &RedDBRuntime) {
         .collect::<Vec<_>>();
     assert_eq!(
         grouped_rows,
-        vec![("active".to_string(), 2), ("suspended".to_string(), 1)],
-        "GROUP BY over accounts should reflect the final state"
+        vec![("active".to_string(), 2), ("suspended".to_string(), 1)]
     );
 
     let docs = exec(&query, "SELECT slug, title FROM docs ORDER BY slug ASC");
@@ -1062,8 +1031,7 @@ pub fn assert_end_to_end_query_behavior(rt: &RedDBRuntime) {
         vec![
             ("faq".to_string(), "FAQ".to_string()),
             ("guide".to_string(), "Guide".to_string()),
-        ],
-        "document collection should reflect delete + insert mutations"
+        ]
     );
 
     let settings = exec(&query, "SELECT key, value FROM settings ORDER BY key ASC");
@@ -1074,7 +1042,7 @@ pub fn assert_end_to_end_query_behavior(rt: &RedDBRuntime) {
         .map(|record| {
             (
                 text(record, "key"),
-                value_repr(record.get("value").expect("setting should have value")),
+                value_repr(record.get("value").expect("")),
             )
         })
         .collect::<Vec<_>>();
@@ -1083,22 +1051,14 @@ pub fn assert_end_to_end_query_behavior(rt: &RedDBRuntime) {
         vec![
             ("feature_flag".to_string(), "false".to_string()),
             ("max_retries".to_string(), "5".to_string()),
-        ],
-        "KV collection should reflect the final values"
+        ]
     );
 
     let queue_len = exec(&query, "QUEUE LEN workflow");
-    assert_eq!(
-        uint(&queue_len.result.records[0], "len"),
-        0,
-        "workflow queue should be empty after the claimed message is acked"
-    );
+    assert_eq!(uint(&queue_len.result.records[0], "len"), 0);
 
     let queue_pending = exec(&query, "QUEUE PENDING workflow GROUP workers");
-    assert!(
-        queue_pending.result.records.is_empty(),
-        "workflow pending list should be empty after ack"
-    );
+    assert!(queue_pending.result.records.is_empty());
 
     let metrics = exec(
         &query,
@@ -1124,8 +1084,7 @@ pub fn assert_end_to_end_query_behavior(rt: &RedDBRuntime) {
             ("cpu.usage".to_string(), FIVE_MINUTES_NS, 30.0, 1),
             ("cpu.usage".to_string(), 600_000_000_000, 50.0, 1),
             ("mem.usage".to_string(), 0, 70.0, 1),
-        ],
-        "time-series aggregation should reflect inserted points"
+        ]
     );
 
     let gateway = graph_node_id(rt, "network", "gateway");
@@ -1139,16 +1098,8 @@ pub fn assert_end_to_end_query_behavior(rt: &RedDBRuntime) {
             gateway, cache
         ),
     );
-    assert_eq!(
-        uint(&shortest.result.records[0], "hop_count"),
-        2,
-        "gateway -> cache should resolve through the app node"
-    );
-    assert_eq!(
-        float(&shortest.result.records[0], "total_weight"),
-        1.5,
-        "gateway -> app -> cache should weigh 1.5 total"
-    );
+    assert_eq!(uint(&shortest.result.records[0], "hop_count"), 2);
+    assert_eq!(float(&shortest.result.records[0], "total_weight"), 1.5);
 
     let neighborhood = exec(&query, &format!("GRAPH NEIGHBORHOOD '{}' DEPTH 1", app));
     let mut seen = neighborhood
@@ -1158,24 +1109,14 @@ pub fn assert_end_to_end_query_behavior(rt: &RedDBRuntime) {
         .map(|record| text(record, "label"))
         .collect::<Vec<_>>();
     seen.sort();
-    assert!(
-        seen.contains(&"cache".to_string()),
-        "graph neighborhood should include the inserted cache node"
-    );
-    assert!(
-        seen.contains(&"db".to_string()),
-        "graph neighborhood should still include the original db node"
-    );
+    assert!(seen.contains(&"cache".to_string()));
+    assert!(seen.contains(&"db".to_string()));
 
     let vectors = exec(
         &query,
         "VECTOR SEARCH embeddings SIMILAR TO [1.0, 0.0] LIMIT 2",
     );
-    assert_eq!(
-        vectors.result.records.len(),
-        2,
-        "vector search should return the top two matches"
-    );
+    assert_eq!(vectors.result.records.len(), 2);
     let vector_contents = vectors
         .result
         .records
@@ -1184,13 +1125,9 @@ pub fn assert_end_to_end_query_behavior(rt: &RedDBRuntime) {
         .collect::<Vec<_>>();
     assert_eq!(
         vector_contents.first().map(String::as_str),
-        Some("gateway guide"),
-        "the exact vector should remain the top result"
+        Some("gateway guide")
     );
-    assert!(
-        vector_contents.contains(&"gateway followup".to_string()),
-        "the inserted near-neighbor vector should rank in the top two"
-    );
+    assert!(vector_contents.contains(&"gateway followup".to_string()));
 }
 
 pub fn assert_sql_function_queries(rt: &RedDBRuntime) {
@@ -1214,49 +1151,35 @@ pub fn assert_native_consistency(rt: &RedDBRuntime) {
     let catalog = rt;
 
     let health = native.health();
-    assert!(
-        health.state != HealthState::Unhealthy,
-        "runtime health should not be unhealthy after reopen: {:?}",
-        health
-    );
+    assert!(health.state != HealthState::Unhealthy);
     for key in [
         "native_header.registry_page",
         "native_header.recovery_page",
         "native_header.catalog_page",
     ] {
-        assert_ne!(
-            health.diagnostics.get(key).map(String::as_str),
-            Some("0"),
-            "{key} must be non-zero (native page was not written)",
-        );
-        assert!(
-            health.diagnostics.get(key).is_some(),
-            "{key} must be present in diagnostics",
-        );
+        assert_ne!(health.diagnostics.get(key).map(String::as_str), Some("0"));
+        assert!(health.diagnostics.get(key).is_some());
     }
     assert_eq!(
         health
             .diagnostics
             .get("native_header.matches_metadata")
             .map(String::as_str),
-        Some("true"),
-        "native header should match physical metadata after reopen"
+        Some("true")
     );
     assert_eq!(
         health
             .diagnostics
             .get("readiness_for_write")
             .map(String::as_str),
-        Some("true"),
-        "runtime should remain writable after reopen"
+        Some("true")
     );
     assert_eq!(
         health
             .diagnostics
             .get("readiness_for_repair")
             .map(String::as_str),
-        Some("true"),
-        "runtime should remain repairable after reopen"
+        Some("true")
     );
 
     let report = catalog.catalog_consistency_report();
@@ -1267,23 +1190,15 @@ pub fn assert_native_consistency(rt: &RedDBRuntime) {
     assert!(report.missing_operational_analytics_jobs.is_empty());
     assert!(report.undeclared_operational_analytics_jobs.is_empty());
 
-    let physical = native
-        .physical_metadata()
-        .expect("physical metadata should be readable");
-    assert!(
-        physical
-            .collection_contracts
-            .iter()
-            .any(|contract| contract.name == "accounts"),
-        "physical metadata should include accounts contract"
-    );
-    assert!(
-        physical
-            .collection_contracts
-            .iter()
-            .any(|contract| contract.name == "metrics"),
-        "physical metadata should include metrics contract"
-    );
+    let physical = native.physical_metadata().expect("");
+    assert!(physical
+        .collection_contracts
+        .iter()
+        .any(|contract| contract.name == "accounts"));
+    assert!(physical
+        .collection_contracts
+        .iter()
+        .any(|contract| contract.name == "metrics"));
     assert_eq!(
         physical.collection_ttl_defaults_ms.get("accounts").copied(),
         Some(ACCOUNTS_TTL_MS)
@@ -1292,40 +1207,21 @@ pub fn assert_native_consistency(rt: &RedDBRuntime) {
         physical.collection_ttl_defaults_ms.get("metrics").copied(),
         Some(METRICS_RETENTION_MS)
     );
-    assert!(
-        !physical.snapshots.is_empty(),
-        "physical metadata should retain at least one snapshot"
-    );
-    assert!(
-        !physical.manifest_events.is_empty(),
-        "physical metadata should retain manifest events"
-    );
+    assert!(!physical.snapshots.is_empty());
+    assert!(!physical.manifest_events.is_empty());
 
-    let snapshots = native
-        .snapshots()
-        .expect("native snapshots should be readable");
-    assert!(
-        !snapshots.is_empty(),
-        "native snapshots should be present after create_snapshot + checkpoint"
-    );
+    let snapshots = native.snapshots().expect("");
+    assert!(!snapshots.is_empty());
 
-    let native_state = native
-        .native_physical_state()
-        .expect("native physical state should be readable");
-    assert!(
-        !native_state.collection_roots.is_empty(),
-        "native physical state should expose persisted collection roots"
-    );
-    assert!(
-        native_state.header.sequence > 0,
-        "native physical header sequence should advance after checkpoint"
-    );
+    let native_state = native.native_physical_state().expect("");
+    assert!(!native_state.collection_roots.is_empty());
+    assert!(native_state.header.sequence > 0);
 }
 
 fn exec(query: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
     query
         .execute_query(sql)
-        .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
+        .unwrap_or_else(|err| panic!("{sql} {err:?}"))
 }
 
 fn graph_node_id(rt: &RedDBRuntime, collection: &str, label: &str) -> String {
@@ -1335,14 +1231,14 @@ fn graph_node_id(rt: &RedDBRuntime, collection: &str, label: &str) -> String {
             EntityKind::GraphNode(node) if node.label == label => Some(entity.id.raw().to_string()),
             _ => None,
         })
-        .unwrap_or_else(|| panic!("graph node '{label}' not found in collection '{collection}'"))
+        .unwrap_or_else(|| panic!("{label} {collection}"))
 }
 
 fn collection_entities(rt: &RedDBRuntime, collection: &str) -> Vec<reddb::storage::UnifiedEntity> {
     rt.db()
         .store()
         .get_collection(collection)
-        .unwrap_or_else(|| panic!("collection '{collection}' should exist"))
+        .unwrap_or_else(|| panic!("{collection}"))
         .query_all(|entity| entity.xmax == 0)
 }
 
@@ -1357,14 +1253,14 @@ fn row_fields(entity: &reddb::storage::UnifiedEntity) -> BTreeMap<String, Value>
             } else {
                 row.schema
                     .as_ref()
-                    .expect("row schema should exist for columnar rows")
+                    .expect("")
                     .iter()
                     .cloned()
                     .zip(row.columns.iter().cloned())
                     .collect()
             }
         }
-        other => panic!("expected row entity, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -1407,12 +1303,10 @@ fn normalized_document_collection(rt: &RedDBRuntime, collection: &str) -> Vec<St
         .into_iter()
         .map(|entity| {
             let fields = row_fields(&entity);
-            let body = fields
-                .get("body")
-                .unwrap_or_else(|| panic!("document in '{collection}' should have body"));
+            let body = fields.get("body").unwrap_or_else(|| panic!("{collection}"));
             match body {
                 Value::Json(bytes) => canonical_json_bytes(bytes),
-                other => panic!("document body should be JSON, got {other:?}"),
+                other => panic!("{other:?}"),
             }
         })
         .collect::<Vec<_>>();
@@ -1427,12 +1321,12 @@ fn normalized_kv_collection(rt: &RedDBRuntime, collection: &str) -> Vec<(String,
             let fields = row_fields(&entity);
             let key = match fields.get("key") {
                 Some(Value::Text(value)) => value.to_string(),
-                other => panic!("kv key should be text, got {other:?}"),
+                other => panic!("{other:?}"),
             };
             let value = value_repr(
                 fields
                     .get("value")
-                    .unwrap_or_else(|| panic!("kv row in '{collection}' missing value")),
+                    .unwrap_or_else(|| panic!("{collection}")),
             );
             (key, value)
         })
@@ -1592,7 +1486,7 @@ fn text(record: &UnifiedRecord, column: &str) -> String {
         Some(Value::Text(value)) => value.to_string(),
         Some(Value::UnsignedInteger(value)) => value.to_string(),
         Some(Value::Integer(value)) => value.to_string(),
-        other => panic!("expected text-like value for {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -1600,7 +1494,7 @@ fn uint(record: &UnifiedRecord, column: &str) -> u64 {
     match record.get(column) {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected unsigned integer for {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -1609,14 +1503,14 @@ fn float(record: &UnifiedRecord, column: &str) -> f64 {
         Some(Value::Float(value)) => *value,
         Some(Value::Integer(value)) => *value as f64,
         Some(Value::UnsignedInteger(value)) => *value as f64,
-        other => panic!("expected numeric value for {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
 fn boolean(record: &UnifiedRecord, column: &str) -> bool {
     match record.get(column) {
         Some(Value::Boolean(value)) => *value,
-        other => panic!("expected boolean for {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 

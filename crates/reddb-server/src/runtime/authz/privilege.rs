@@ -4066,7 +4066,7 @@ mod collection_boundary_tests {
 
     #[test]
     fn system_collection_alias_cannot_bypass_prefix_deny() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let store = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
@@ -4075,18 +4075,18 @@ mod collection_boundary_tests {
         let principal = UserId::platform("reader");
         store
             .create_user("reader", "password", Role::Read)
-            .expect("reader");
+            .expect("");
         store
             .put_policy(
                 Policy::from_json_str(
                     r#"{"id":"protect_system","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["collection:*","table:*"]},{"effect":"deny","actions":["select"],"resources":["collection:red.*","table:red.*"]}]}"#,
                 )
-                .expect("policy"),
+                .expect(""),
             )
-            .expect("put policy");
+            .expect("");
         store
             .attach_policy(PrincipalRef::User(principal.clone()), "protect_system")
-            .expect("attach policy");
+            .expect("");
         runtime.set_auth_store(store);
 
         let reader = SnapshotBundle {
@@ -4096,22 +4096,16 @@ mod collection_boundary_tests {
         };
         with_snapshot_bundle(&reader, || {
             assert!(runtime.scan_collection("red.config", None, 10).is_err());
-            assert!(
-                runtime.scan_collection("red_config", None, 10).is_err(),
-                "the legacy alias must authorize as its canonical system collection"
-            );
+            assert!(runtime.scan_collection("red_config", None, 10).is_err());
             let query =
                 reddb_rql::ast::QueryExpr::Table(reddb_rql::ast::TableQuery::new("red_config"));
-            assert!(
-                runtime.check_query_privilege(&query).is_err(),
-                "the statement privilege gate must canonicalize the legacy alias"
-            );
+            assert!(runtime.check_query_privilege(&query).is_err());
         });
     }
 
     #[test]
     fn shared_collection_boundary_enforces_role_and_tenant_aware_iam() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.exec("CREATE TABLE secret_rows (id INT, value TEXT)");
         runtime.exec("INSERT INTO secret_rows (id, value) VALUES (1, 'seed')");
 
@@ -4123,18 +4117,18 @@ mod collection_boundary_tests {
         let principal = UserId::from_parts(Some("acme"), "alice");
         store
             .create_user_in_tenant(Some("acme"), "alice", "password", Role::Write)
-            .expect("tenant writer");
+            .expect("");
         store
             .put_policy(
                 Policy::from_json_str(
                     r#"{"id":"deny_secret_rows","version":1,"statements":[{"effect":"deny","actions":["select","insert"],"resources":["collection:tenant/acme/secret_rows"]}]}"#,
                 )
-                .expect("policy"),
+                .expect(""),
             )
-            .expect("put policy");
+            .expect("");
         store
             .attach_policy(PrincipalRef::User(principal), "deny_secret_rows")
-            .expect("attach policy");
+            .expect("");
         runtime.set_auth_store(Arc::clone(&store));
 
         let writer = SnapshotBundle {
@@ -4167,13 +4161,13 @@ mod collection_boundary_tests {
                     vec![vec![Value::Integer(1)]],
                 )
                 .expect_err("read role must not bulk insert");
-            assert!(error.to_string().contains("cannot insert"), "{error}");
+            assert!(error.to_string().contains("cannot insert"));
         });
 
         assert_eq!(
             runtime
                 .scan_collection("secret_rows", None, 10)
-                .expect("platform scan")
+                .expect("")
                 .total,
             1
         );
@@ -4327,17 +4321,16 @@ mod b155_tests {
                 r#"{"effect":"allow","actions":["*"],"resources":["*"]},{"effect":"deny","actions":["select","insert","update","delete"],"resources":["table:b155_kv","table:b155_cfg","table:b155_hll","table:b155_sketch","table:b155_filter"]}"#,
             ),
         ] {
-            auth.create_user(user, "pw", Role::Write).expect("user");
+            auth.create_user(user, "pw", Role::Write).expect("");
             let policy = format!(r#"{{"id":"{user}","version":1,"statements":[{statements}]}}"#);
-            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-                .expect("install policy");
+            auth.put_policy(Policy::from_json_str(&policy).expect(""))
+                .expect("");
             auth.attach_policy(PrincipalRef::User(UserId::platform(user)), user)
-                .expect("attach policy");
+                .expect("");
         }
-        auth.create_user("no_policy", "pw", Role::Write)
-            .expect("user");
+        auth.create_user("no_policy", "pw", Role::Write).expect("");
         auth.create_user_in_tenant(Some("acme"), "outsider", "pw", Role::Write)
-            .expect("tenant user");
+            .expect("");
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
         runtime.set_auth_store(Arc::clone(&auth));
 
@@ -4346,11 +4339,11 @@ mod b155_tests {
         assert_refused(&runtime, Some("acme"), "outsider");
         for statement in GATED.iter().filter(|s| !s.starts_with("DROP ")) {
             let seen = run(&runtime, None, "deny_table", statement);
-            assert!(seen.is_err(), "deny_table: {statement}: {seen:?}");
+            assert!(seen.is_err());
         }
         for statement in VALUE_READS {
             let seen = run(&runtime, None, "deny_table", statement).unwrap_or_default();
-            assert!(!seen.contains(CANARY), "deny_table: {statement}: {seen}");
+            assert!(!seen.contains(CANARY));
         }
         for (user, reads) in [
             ("table_reader", &VALUE_READS[..7]),
@@ -4367,19 +4360,19 @@ mod b155_tests {
             for statement in reads {
                 let seen = run(&runtime, None, user, statement)
                     .unwrap_or_else(|error| panic!("{user}: {statement}: {error}"));
-                assert!(seen.contains(CANARY), "{user}: {statement}: {seen}");
+                assert!(seen.contains(CANARY));
             }
             let error = run(&runtime, None, user, "KV PUT b155_kv.other = 'x'").unwrap_err();
-            assert!(error.contains("denied"), "{user}: {error}");
+            assert!(error.contains("denied"));
         }
         let seen = run(&runtime, None, "config_reader", "KV GET b155_kv.token");
-        assert!(seen.is_err(), "config_reader: {seen:?}");
+        assert!(seen.is_err());
         for statement in ["HLL COUNT b155_hll", "KV PUT b155_kv.counter = 1"]
             .iter()
             .chain(GATED.iter().filter(|s| !s.starts_with("KV CAS")))
         {
             run(&runtime, None, "writer", statement)
-                .unwrap_or_else(|error| panic!("writer: {statement}: {error}"));
+                .unwrap_or_else(|error| panic!("{statement} {error}"));
         }
     }
 
@@ -4525,7 +4518,7 @@ mod b155_tests {
             source("s_first", "b312_hidden"),
         ] {
             let error = run(&runtime, None, "limited", &statement).expect_err(&statement);
-            assert!(error.contains("denied"), "{statement}: {error}");
+            assert!(error.contains("denied"));
             run(&runtime, None, "owner", &statement).expect(&statement);
         }
         for statement in [
@@ -4535,15 +4528,12 @@ mod b155_tests {
             run(&runtime, None, "limited", &statement).expect(&statement);
         }
 
-        let listed = |user: &str| run(&runtime, None, user, "SHOW RANKINGS").expect("listing");
+        let listed = |user: &str| run(&runtime, None, user, "SHOW RANKINGS").expect("");
         let all = listed("owner");
-        assert!(all.contains("r_first") && all.contains("r_open"), "{all}");
+        assert!(all.contains("r_first") && all.contains("r_open"));
         let own = listed("limited");
-        assert!(own.contains("r_open"), "{own}");
-        assert!(
-            !own.contains("r_first") && !own.contains("b312_hidden"),
-            "{own}"
-        );
+        assert!(own.contains("r_open"));
+        assert!(!own.contains("r_first") && !own.contains("b312_hidden"));
     }
 
     #[test]
@@ -4693,11 +4683,11 @@ mod b155_tests {
             ..AuthConfig::default()
         }));
         for user in ["writer", "stranger"] {
-            auth.create_user(user, "pw", Role::Write).expect("user");
+            auth.create_user(user, "pw", Role::Write).expect("");
         }
         runtime.set_auth_store(Arc::clone(&auth));
-        let seen = run(&runtime, None, "stranger", "KV GET b155_kv.token").expect("role read");
-        assert!(seen.contains(CANARY), "{seen}");
+        let seen = run(&runtime, None, "stranger", "KV GET b155_kv.token").expect("");
+        assert!(seen.contains(CANARY));
 
         auth.grant(
             &UserId::platform("root"),
@@ -4708,13 +4698,13 @@ mod b155_tests {
             false,
             None,
         )
-        .expect("grant");
+        .expect("");
         runtime.invalidate_result_cache();
         for statement in ["KV GET b155_kv.token", "SELECT KV('b155_kv', 'token')"] {
             let seen = run(&runtime, None, "writer", statement).expect(statement);
-            assert!(seen.contains(CANARY), "writer: {statement}: {seen}");
+            assert!(seen.contains(CANARY));
             let seen = run(&runtime, None, "stranger", statement).unwrap_or_default();
-            assert!(!seen.contains(CANARY), "stranger: {statement}: {seen}");
+            assert!(!seen.contains(CANARY));
         }
     }
 }
@@ -4854,7 +4844,7 @@ mod b163_tests {
 
     #[test]
     fn b163_graph_reads_follow_the_collection_policy() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let pair = seed(&runtime);
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
@@ -4870,45 +4860,45 @@ mod b163_tests {
             ("deny_graph", format!(r#"{ALLOW},{{"effect":"deny","actions":["select"],"resources":["graph:b163_hidden"]}}"#)),
             ("deny_verbs", format!(r#"{ALLOW},{{"effect":"deny","actions":["graph:*"],"resources":["graph:*"]}}"#)),
         ] {
-            auth.create_user(user, "password", Role::Write).expect("user");
+            auth.create_user(user, "password", Role::Write).expect("");
             let policy = format!(r#"{{"id":"p_{user}","version":1,"statements":[{statements}]}}"#);
-            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-                .expect("put policy");
+            auth.put_policy(Policy::from_json_str(&policy).expect(""))
+                .expect("");
             auth.attach_policy(
                 PrincipalRef::User(UserId::platform(user)),
                 &format!("p_{user}"),
             )
-            .expect("attach policy");
+            .expect("");
         }
         auth.create_user("no_policy", "password", Role::Write)
-            .expect("user");
+            .expect("");
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
         runtime.set_auth_store(auth);
 
         for (read, seen) in reads(&runtime, None, "full", &pair) {
-            let seen = seen.unwrap_or_else(|error| panic!("full: {read}: {error}"));
+            let seen = seen.unwrap_or_else(|error| panic!("{read} {error}"));
             let marker = if read.contains("topological") {
                 pair.0.as_str()
             } else {
                 HIDDEN
             };
-            assert!(seen.contains(marker), "full: {read}: {seen}");
+            assert!(seen.contains(marker));
         }
         assert_eq!(node_count(&runtime, "full"), Ok(3));
         let seen = run(None, "graph_only", || {
             runtime.execute_query("MATCH (n) RETURN n")
         })
-        .expect("graph privilege");
+        .expect("");
         assert!(format!("{:?}", seen.result).contains(HIDDEN));
         for user in ["deny_collection", "deny_table", "deny_graph"] {
             for (read, seen) in reads(&runtime, None, user, &pair) {
                 let seen = seen.unwrap_or_else(|error| error.replace(HIDDEN, ""));
-                assert!(!seen.contains(HIDDEN), "{user}: {read} leaked: {seen}");
+                assert!(!seen.contains(HIDDEN));
             }
             let seen = run(None, user, || runtime.execute_query("MATCH (n) RETURN n"))
                 .unwrap_or_else(|error| panic!("{user}: {error}"));
-            assert!(format!("{:?}", seen.result).contains(OPEN), "{user}");
-            assert_eq!(node_count(&runtime, user), Ok(1), "{user}");
+            assert!(format!("{:?}", seen.result).contains(OPEN));
+            assert_eq!(node_count(&runtime, user), Ok(1));
         }
         for (tenant, user) in [
             (None, "deny_verbs"),
@@ -4918,9 +4908,9 @@ mod b163_tests {
             for (read, seen) in reads(&runtime, tenant, user, &pair) {
                 let error = match seen {
                     Err(error) => error,
-                    Ok(seen) => panic!("{user}: {read} was allowed: {seen}"),
+                    Ok(seen) => panic!("{user} {read} {seen}"),
                 };
-                assert!(error.contains("denied"), "{user}: {read}: {error}");
+                assert!(error.contains("denied"));
             }
         }
     }
@@ -5105,13 +5095,13 @@ mod b186_tests {
                     .map(|(_, marker)| *marker)
                     .filter(|marker| seen.contains(marker))
                     .collect();
-                assert_eq!(universal, direct, "{user}: {statement}");
+                assert_eq!(universal, direct);
             }
             match user {
-                "no_policy" => assert_eq!(answered, 0, "{user}"),
-                _ => assert!(answered >= UNIVERSAL.len() - 1, "{user}: {answered}"),
+                "no_policy" => assert_eq!(answered, 0),
+                _ => assert!(answered >= UNIVERSAL.len() - 1),
             }
-            assert!(!direct.contains(&"MARKSSN"), "{user}: {direct:?}");
+            assert!(!direct.contains(&"MARKSSN"));
             match user {
                 "full" => assert_eq!(direct, ["MARKPLAIN", "MARKDOCS", "MARKKV", "MARKCFG"]),
                 "recipe" => assert_eq!(
@@ -5119,14 +5109,14 @@ mod b186_tests {
                     ["MARKPLAIN", "MARKDOCS", "MARKKV", "MARKCFG", "MARKACME"]
                 ),
                 "deny_table" | "only_universal" | "no_policy" => {
-                    assert!(direct.is_empty(), "{user}: {direct:?}")
+                    assert!(direct.is_empty())
                 }
                 "deny_config" => assert_eq!(direct, ["MARKPLAIN", "MARKDOCS", "MARKKV"]),
-                _ => assert!(!direct.contains(&"MARKPLAIN"), "{user}: {direct:?}"),
+                _ => assert!(!direct.contains(&"MARKPLAIN")),
             }
         }
-        let seen = run(&runtime, None, "full", "SELECT * FROM any").expect("full");
-        assert!(seen.contains("MARKSHOWN"), "{seen}");
+        let seen = run(&runtime, None, "full", "SELECT * FROM any").expect("");
+        assert!(seen.contains("MARKSHOWN"));
     }
 
     #[test]
@@ -5180,7 +5170,7 @@ mod b186_tests {
         let (runtime, auth) = seed();
         let statement = "SELECT * FROM any WHERE note = 'MARKPLAIN'";
         assert!(run(&runtime, None, "full", statement)
-            .expect("before")
+            .expect("")
             .contains("MARKPLAIN"));
         attach(
             &auth,
@@ -5190,16 +5180,16 @@ mod b186_tests {
                 r#"{ALL},{{"effect":"deny","actions":["select"],"resources":["table:b186_plain"]}}"#
             ),
         );
-        let seen = run(&runtime, None, "full", statement).expect("after the denial");
-        assert!(!seen.contains("MARKPLAIN"), "{seen}");
+        let seen = run(&runtime, None, "full", statement).expect("");
+        assert!(!seen.contains("MARKPLAIN"));
         let statement = "SELECT * FROM any WHERE id = 77";
         assert!(!run(&runtime, None, "deny_any_note", statement)
-            .expect("before the write")
+            .expect("")
             .contains("77"));
         runtime.exec("CREATE TABLE b186_late (id INTEGER)");
         runtime.exec("INSERT INTO b186_late (id) VALUES (77)");
         assert!(run(&runtime, None, "deny_any_note", statement)
-            .expect("after the write")
+            .expect("")
             .contains("77"));
     }
 
@@ -5275,7 +5265,7 @@ mod b186_tests {
             ] {
                 let rows = with_snapshot_bundle(&bundle, || runtime.execute_query(statement))
                     .unwrap_or_else(|error| panic!("{user}: {statement}: {error}"));
-                assert_eq!(rows.result.records.len(), 1, "{user}: {statement}");
+                assert_eq!(rows.result.records.len(), 1);
             }
         }
         let error = crate::runtime::record_search::scan_runtime_universal_source_records_limited(
@@ -5284,7 +5274,7 @@ mod b186_tests {
             None,
         )
         .expect_err("no statement context");
-        assert!(error.to_string().contains("inside a statement"), "{error}");
+        assert!(error.to_string().contains("inside a statement"));
     }
 }
 
@@ -5324,13 +5314,13 @@ mod b187_tests {
 
     fn policy(auth: &AuthStore, tenant: Option<&str>, user: &str, statements: &str) {
         let policy = format!(r#"{{"id":"p_{user}","version":1,"statements":[{statements}]}}"#);
-        auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-            .expect("install policy");
+        auth.put_policy(Policy::from_json_str(&policy).expect(""))
+            .expect("");
         auth.attach_policy(
             PrincipalRef::User(UserId::from_parts(tenant, user)),
             &format!("p_{user}"),
         )
-        .expect("attach policy");
+        .expect("");
     }
 
     fn deny(resources: &str) -> String {
@@ -5348,7 +5338,7 @@ mod b187_tests {
     }
 
     fn seed() -> (RedDBRuntime, Arc<AuthStore>) {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         for statement in [
             "CREATE TABLE b187_secret (id INTEGER, note TEXT)",
             "INSERT INTO b187_secret (id, note) VALUES (1, 'MARKSECRET')",
@@ -5375,7 +5365,7 @@ mod b187_tests {
             (Some("victim"), "vic"),
         ] {
             auth.create_user_in_tenant(tenant, user, "pw", Role::Write)
-                .expect("user");
+                .expect("");
         }
         policy(&auth, None, "root", ALL);
         policy(
@@ -5415,7 +5405,7 @@ mod b187_tests {
             let statement =
                 format!("CREATE MATERIALIZED VIEW b187_mv{n} AS {body} REFRESH EVERY 1 s");
             let error = run(&runtime, None, "writer", &statement).expect_err(&statement);
-            assert!(error.contains("denied"), "{statement}: {error}");
+            assert!(error.contains("denied"));
             assert!(scheduled_refresh(&runtime, &format!("b187_mv{n}")).is_err());
         }
         run(
@@ -5424,18 +5414,17 @@ mod b187_tests {
             "writer",
             "CREATE MATERIALIZED VIEW b187_ok AS SELECT * FROM b187_open",
         )
-        .expect("a readable source");
-        scheduled_refresh(&runtime, "b187_ok").expect("refresh");
-        let seen = run(&runtime, None, "writer", "SELECT * FROM b187_ok").expect("read");
-        assert!(seen.contains("MARKOPEN"), "{seen}");
+        .expect("");
+        scheduled_refresh(&runtime, "b187_ok").expect("");
+        let seen = run(&runtime, None, "writer", "SELECT * FROM b187_ok").expect("");
+        assert!(seen.contains("MARKOPEN"));
     }
 
     #[test]
     fn b187_every_refresh_uses_the_current_rights_of_the_owner() {
         let (runtime, auth) = seed();
-        let read = |view: &str| {
-            run(&runtime, None, "root", &format!("SELECT * FROM {view}")).expect("root reads")
-        };
+        let read =
+            |view: &str| run(&runtime, None, "root", &format!("SELECT * FROM {view}")).expect("");
         for (view, body) in [
             ("b187_mask", "SELECT * FROM b187_pii"),
             ("b187_expr", "SELECT KV('b187_kv', 'k') AS v"),
@@ -5466,23 +5455,23 @@ mod b187_tests {
             "root",
             "CREATE VIEW b187_src AS SELECT * FROM b187_open",
         )
-        .expect("source view");
+        .expect("");
         run(
             &runtime,
             None,
             "writer",
             "CREATE MATERIALIZED VIEW b187_over AS SELECT * FROM b187_src",
         )
-        .expect("view over a view");
+        .expect("");
         run(
             &runtime,
             None,
             "root",
             "CREATE OR REPLACE VIEW b187_src AS SELECT * FROM b187_secret",
         )
-        .expect("replace");
+        .expect("");
         let error = scheduled_refresh(&runtime, "b187_over").expect_err("replaced source");
-        assert!(error.contains("denied"), "{error}");
+        assert!(error.contains("denied"));
         assert!(!read("b187_over").contains("MARKSECRET"));
         policy(
             &auth,
@@ -5492,18 +5481,15 @@ mod b187_tests {
         );
         runtime.exec("INSERT INTO b187_open (id, note) VALUES (2, 'MARKLATER')");
         let error = scheduled_refresh(&runtime, "b187_live").expect_err("revoked");
-        assert!(error.contains("denied"), "{error}");
+        assert!(error.contains("denied"));
         let seen = read("b187_live");
-        assert!(
-            seen.contains("MARKOPEN") && !seen.contains("MARKLATER"),
-            "{seen}"
-        );
+        assert!(seen.contains("MARKOPEN") && !seen.contains("MARKLATER"));
         policy(&auth, None, "writer", ALL);
-        scheduled_refresh(&runtime, "b187_live").expect("granted again");
+        scheduled_refresh(&runtime, "b187_live").expect("");
         assert!(read("b187_live").contains("MARKLATER"));
-        auth.delete_user("writer").expect("delete user");
+        auth.delete_user("writer").expect("");
         let error = scheduled_refresh(&runtime, "b187_live").expect_err("no owner");
-        assert!(error.contains("no longer an enabled user"), "{error}");
+        assert!(error.contains("no longer an enabled user"));
     }
 
     #[test]
@@ -5515,13 +5501,13 @@ mod b187_tests {
             "ann",
             "CREATE MATERIALIZED VIEW b187_mine AS SELECT * FROM b187_orders",
         )
-        .expect("create");
+        .expect("");
         let check = |by: &str| {
-            let seen = run(&runtime, None, "root", "SELECT * FROM b187_mine").expect("read");
-            assert!(seen.contains("MARKACME"), "{by}: {seen}");
-            assert!(!seen.contains("MARKVICTIM"), "{by}: {seen}");
+            let seen = run(&runtime, None, "root", "SELECT * FROM b187_mine").expect("");
+            assert!(seen.contains("MARKACME"));
+            assert!(!seen.contains("MARKVICTIM"));
         };
-        scheduled_refresh(&runtime, "b187_mine").expect("scheduled");
+        scheduled_refresh(&runtime, "b187_mine").expect("");
         check("scheduler");
         let refresh = "REFRESH MATERIALIZED VIEW b187_mine";
         for (tenant, user, statement) in [
@@ -5537,7 +5523,7 @@ mod b187_tests {
     #[test]
     fn b187_a_refresh_has_no_more_than_the_role_of_the_creating_credential() {
         let (runtime, auth) = seed();
-        auth.create_user("boss", "pw", Role::Admin).expect("user");
+        auth.create_user("boss", "pw", Role::Admin).expect("");
         policy(&auth, None, "boss", ALL);
         run(
             &runtime,
@@ -5545,13 +5531,10 @@ mod b187_tests {
             "boss",
             "CREATE MATERIALIZED VIEW b187_role AS SELECT CURRENT_ROLE() AS r",
         )
-        .expect("create");
-        scheduled_refresh(&runtime, "b187_role").expect("refresh");
-        let seen = run(&runtime, None, "root", "SELECT * FROM b187_role").expect("read");
-        assert!(
-            seen.contains("\"write\"") && !seen.contains("\"admin\""),
-            "{seen}"
-        );
+        .expect("");
+        scheduled_refresh(&runtime, "b187_role").expect("");
+        let seen = run(&runtime, None, "root", "SELECT * FROM b187_role").expect("");
+        assert!(seen.contains("\"write\"") && !seen.contains("\"admin\""));
     }
 
     #[test]
@@ -5568,7 +5551,7 @@ mod b187_tests {
                     "CREATE OR REPLACE MATERIALIZED VIEW b187_race AS SELECT note, 'BY{tenant}' AS made FROM b187_orders"
                 ),
             )
-            .expect("replace");
+            .expect("");
         };
         create("acme", "ann");
         let (done, refreshed) = (AtomicBool::new(false), AtomicUsize::new(0));
@@ -5576,7 +5559,7 @@ mod b187_tests {
             scope.spawn(|| {
                 let drop = |tenant: &str, user: &str| {
                     let statement = "DROP MATERIALIZED VIEW b187_race";
-                    run(&runtime, Some(tenant), user, statement).expect("drop");
+                    run(&runtime, Some(tenant), user, statement).expect("");
                 };
                 let began = std::time::Instant::now();
                 for round in 0.. {
@@ -5600,16 +5583,16 @@ mod b187_tests {
                 };
                 for (owner, hidden) in [("BYacme", "MARKVICTIM"), ("BYvictim", "MARKACME")] {
                     let mixed = seen.contains(owner) && seen.contains(hidden);
-                    assert!(!mixed, "{seen}");
+                    assert!(!mixed);
                 }
             }
-            assert!(refreshed.load(Ordering::Acquire) > 0, "no refresh ran");
+            assert!(refreshed.load(Ordering::Acquire) > 0);
         });
     }
 
     #[test]
     fn b187_a_view_without_a_recorded_owner_stops_refreshing_until_recreated() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         for statement in [
             "CREATE TABLE b187_t (id INTEGER, note TEXT)",
             "INSERT INTO b187_t (id, note) VALUES (1, 'MARKOLD')",
@@ -5620,12 +5603,12 @@ mod b187_tests {
             runtime.exec(statement);
         }
         let auth = auth_store();
-        auth.create_user("root", "pw", Role::Write).expect("user");
+        auth.create_user("root", "pw", Role::Write).expect("");
         policy(&auth, None, "root", ALL);
         runtime.set_auth_store(auth);
 
         let error = scheduled_refresh(&runtime, "b187_legacy").expect_err("no owner");
-        assert!(error.contains("no recorded owner"), "{error}");
+        assert!(error.contains("no recorded owner"));
         let error = run(
             &runtime,
             None,
@@ -5633,12 +5616,9 @@ mod b187_tests {
             "REFRESH MATERIALIZED VIEW b187_legacy",
         )
         .expect_err("no owner, by hand");
-        assert!(error.contains("CREATE OR REPLACE"), "{error}");
-        let seen = run(&runtime, None, "root", "SELECT * FROM b187_legacy").expect("still served");
-        assert!(
-            seen.contains("MARKOLD") && !seen.contains("MARKNEW"),
-            "{seen}"
-        );
+        assert!(error.contains("CREATE OR REPLACE"));
+        let seen = run(&runtime, None, "root", "SELECT * FROM b187_legacy").expect("");
+        assert!(seen.contains("MARKOLD") && !seen.contains("MARKNEW"));
 
         run(
             &runtime,
@@ -5646,10 +5626,10 @@ mod b187_tests {
             "root",
             "CREATE OR REPLACE MATERIALIZED VIEW b187_legacy AS SELECT * FROM b187_t",
         )
-        .expect("recreate");
-        scheduled_refresh(&runtime, "b187_legacy").expect("refresh");
-        let seen = run(&runtime, None, "root", "SELECT * FROM b187_legacy").expect("read");
-        assert!(seen.contains("MARKNEW"), "{seen}");
+        .expect("");
+        scheduled_refresh(&runtime, "b187_legacy").expect("");
+        let seen = run(&runtime, None, "root", "SELECT * FROM b187_legacy").expect("");
+        assert!(seen.contains("MARKNEW"));
     }
 }
 
@@ -5768,15 +5748,15 @@ mod b192_tests {
         ] {
             let results = with_snapshot_bundle(&bundle(user, role), || writes(name));
             for (index, result) in results.into_iter().enumerate() {
-                assert!(result.is_err(), "{user}: {name}: write {index}");
+                assert!(result.is_err());
             }
-            assert_eq!(runtime.db().collections(), before, "{user}: {name}");
+            assert_eq!(runtime.db().collections(), before);
         }
         for result in with_snapshot_bundle(&bundle("writer", Role::Write), || writes("b192_kv"))
             .into_iter()
             .take(2)
         {
-            result.expect("permitted write");
+            result.expect("");
         }
         assert!(runtime.db().collections().contains(&"b192_kv".to_string()));
     }
@@ -5907,10 +5887,7 @@ mod b192_tests {
             QueryExpr::Table(TableQuery::new("red.vault")),
         ] {
             let error = check(&expr).expect_err(&format!("{expr:?}"));
-            assert!(
-                error.contains("platform administrator") || error.contains("read-only"),
-                "{error}"
-            );
+            assert!(error.contains("platform administrator") || error.contains("read-only"));
         }
     }
 
@@ -6020,21 +5997,18 @@ mod b192_tests {
                 runtime.execute_query(&statement)
             })
             .expect_err(&statement);
-            assert!(
-                error.to_string().contains("platform administrator"),
-                "{statement}: {error}"
-            );
+            assert!(error.to_string().contains("platform administrator"));
         }
         for (user, role) in [("writer", Role::Write), ("boss", Role::Admin)] {
             with_snapshot_bundle(&bundle(user, role), || {
                 runtime.authorize_index_maintenance(None)
             })
-            .expect("index maintenance");
+            .expect("");
         }
         let seen = with_snapshot_bundle(&bundle("boss", Role::Admin), || {
             runtime.execute_query(&format!("SELECT * FROM \"{CATALOG}\""))
         })
-        .expect("administrator");
+        .expect("");
         assert!(format!("{:?}", seen.result).contains("b192_view"));
         for view in ["red.collections", "red.materialized_views", "red.tables"] {
             let mut member = bundle("member", Role::Write);
@@ -6052,10 +6026,7 @@ mod b192_tests {
             )
         })
         .expect_err("stored control events");
-        assert!(
-            error.to_string().contains("platform administrator"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("platform administrator"));
     }
 }
 
@@ -6101,7 +6072,7 @@ mod b196_tests {
     }
 
     fn seed(mode: PolicyEnforcementMode) -> RedDBRuntime {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
@@ -6109,17 +6080,17 @@ mod b196_tests {
         }));
         for (user, tenant, role) in [ANN, BOB, VIC, CHIEF, PLAIN, ROOT] {
             auth.create_user_in_tenant(tenant, user, "pw", role)
-                .expect("user");
+                .expect("");
             let policy = format!(
                 r#"{{"id":"p_{user}","version":1,"statements":[{{"effect":"allow","actions":["*"],"resources":["*"]}}]}}"#
             );
-            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-                .expect("install policy");
+            auth.put_policy(Policy::from_json_str(&policy).expect(""))
+                .expect("");
             auth.attach_policy(
                 PrincipalRef::User(UserId::from_parts(tenant, user)),
                 &format!("p_{user}"),
             )
-            .expect("attach policy");
+            .expect("");
         }
         auth.set_enforcement_mode(mode);
         runtime.set_auth_store(auth);
@@ -6145,7 +6116,7 @@ mod b196_tests {
         ] {
             ok(&runtime, user, statement);
         }
-        let auth = runtime.inner.auth_store.read().clone().expect("auth");
+        let auth = runtime.inner.auth_store.read().clone().expect("");
         auth.invalidate_visible_collections_cache();
         runtime
     }
@@ -6160,17 +6131,10 @@ mod b196_tests {
             let read = "SELECT * FROM b196_mv";
             for user in [ANN, BOB, ROOT] {
                 let seen = ok(&runtime, user, read);
-                assert!(
-                    seen.contains("MARKACME") && !seen.contains("MARKVICTIM"),
-                    "{}: {seen}",
-                    user.0
-                );
+                assert!(seen.contains("MARKACME") && !seen.contains("MARKVICTIM"));
             }
             let source = ok(&runtime, VIC, "SELECT * FROM b196_src");
-            assert!(
-                source.contains("MARKVICTIM") && !source.contains("MARKACME"),
-                "{source}"
-            );
+            assert!(source.contains("MARKVICTIM") && !source.contains("MARKACME"));
             for user in [VIC, CHIEF, PLAIN] {
                 for statement in [
                     read,
@@ -6200,9 +6164,7 @@ mod b196_tests {
                     let error = run(&runtime, user, statement).expect_err(statement);
                     assert!(
                         error.contains("another tenant")
-                            || statement.starts_with("WITHIN") && error.contains("denied"),
-                        "{mode:?}: {}: {statement}: {error}",
-                        user.0
+                            || statement.starts_with("WITHIN") && error.contains("denied")
                     );
                 }
                 for action in [
@@ -6215,7 +6177,7 @@ mod b196_tests {
                         runtime.check_collection_privilege(action, "b196_mv")
                     })
                     .expect_err("collection gate");
-                    assert!(error.to_string().contains("another tenant"), "{error}");
+                    assert!(error.to_string().contains("another tenant"));
                 }
             }
             let mut anonymous = bundle(PLAIN);
@@ -6230,7 +6192,7 @@ mod b196_tests {
             );
             assert!(ok(&runtime, BOB, "SELECT * FROM b196_chain").contains("MARKACME"));
             let error = run(&runtime, VIC, "SELECT * FROM b196_chain").expect_err("chain");
-            assert!(error.contains("another tenant"), "{error}");
+            assert!(error.contains("another tenant"));
             assert!(ok(&runtime, BOB, read).contains("MARKACME"));
         }
     }
@@ -6240,20 +6202,17 @@ mod b196_tests {
         let runtime = seed(PolicyEnforcementMode::PolicyOnly);
         assert!(ok(&runtime, ANN, "SELECT * FROM any").contains("MARKACME"));
         let seen = ok(&runtime, VIC, "SELECT * FROM any");
-        assert!(
-            seen.contains("MARKVICTIM") && !seen.contains("MARKACME"),
-            "{seen}"
-        );
+        assert!(seen.contains("MARKVICTIM") && !seen.contains("MARKACME"));
         let stored = "SELECT * FROM \"red.materialized_view.definitions\"";
         for user in [ANN, CHIEF] {
             let error = run(&runtime, user, stored).expect_err("stored definitions");
-            assert!(error.contains("platform administrator"), "{error}");
+            assert!(error.contains("platform administrator"));
         }
         assert!(ok(&runtime, ROOT, stored).contains("b196_mv"));
         for (user, visible) in [(ANN, true), (ROOT, true), (VIC, false), (CHIEF, false)] {
             let scope = with_snapshot_bundle(&bundle(user), || runtime.ai_scope());
-            let names = scope.visible_collections.expect("scope");
-            assert_eq!(names.contains("b196_mv"), visible, "{}", user.0);
+            let names = scope.visible_collections.expect("");
+            assert_eq!(names.contains("b196_mv"), visible);
         }
         for view in [
             "red.collections",
@@ -6264,7 +6223,7 @@ mod b196_tests {
             let statement = format!("SELECT * FROM {view}");
             for (user, visible) in [(ANN, true), (ROOT, true), (VIC, false), (CHIEF, false)] {
                 let seen = ok(&runtime, user, &statement);
-                assert_eq!(seen.contains("b196_mv"), visible, "{}: {statement}", user.0);
+                assert_eq!(seen.contains("b196_mv"), visible);
             }
         }
     }
@@ -6287,29 +6246,23 @@ mod b196_tests {
         ] {
             for user in [VIC, CHIEF] {
                 let seen = ok(&runtime, user, statement);
-                assert!(
-                    !seen.contains("MARKACME") && !seen.contains("MARKMASK"),
-                    "{}: {statement}: {seen}",
-                    user.0
-                );
+                assert!(!seen.contains("MARKACME") && !seen.contains("MARKMASK"));
             }
         }
         let seen = ok(&runtime, VIC, "SHOW STATS b196_src");
         assert!(
             seen.contains("current_lsn")
                 && !seen.contains("row_count")
-                && !seen.contains("distinct_count"),
-            "{seen}"
+                && !seen.contains("distinct_count")
         );
         let all = ok(&runtime, ROOT, "SHOW STATS b196_src");
         assert!(
             !all.contains("MARKACME")
                 && all.contains("row_count")
-                && all.contains("distinct_count"),
-            "{all}"
+                && all.contains("distinct_count")
         );
         let plain = ok(&runtime, ROOT, "SHOW STATS b198_masked");
-        assert!(plain.contains("MARKMASK"), "{plain}");
+        assert!(plain.contains("MARKMASK"));
     }
 
     #[test]
@@ -6329,7 +6282,7 @@ mod b196_tests {
             ok(&runtime, replacement.0, replacement.1);
             for user in [ANN, VIC, ROOT] {
                 let seen = run(&runtime, user, read).unwrap_or_default();
-                assert!(!seen.contains("MARKACME"), "{}: {seen}", user.0);
+                assert!(!seen.contains("MARKACME"));
             }
         }
         let runtime = seed(PolicyEnforcementMode::PolicyOnly);
@@ -6356,9 +6309,9 @@ mod b196_tests {
 
         let runtime = seed(PolicyEnforcementMode::PolicyOnly);
         let store = runtime.db().store();
-        for mut view in load_all(&store).expect("definitions") {
+        for mut view in load_all(&store).expect("") {
             view.owner = None;
-            persist_descriptor(&store, &view).expect("forget the owner");
+            persist_descriptor(&store, &view).expect("");
         }
         let replace = "CREATE OR REPLACE MATERIALIZED VIEW b196_mv AS SELECT * FROM b196_src";
         for user in [ANN, VIC, CHIEF] {
@@ -6369,11 +6322,7 @@ mod b196_tests {
                 replace,
             ] {
                 let error = run(&runtime, user, statement).expect_err(statement);
-                assert!(
-                    error.contains("no recorded owner"),
-                    "{}: {statement}: {error}",
-                    user.0
-                );
+                assert!(error.contains("no recorded owner"));
             }
         }
         assert!(run(&runtime, BOB, "SELECT * FROM b196_mv").is_err());
@@ -6393,7 +6342,7 @@ mod b196_tests {
             "CREATE MATERIALIZED VIEW b196_other AS SELECT * FROM b196_src",
         )
         .expect_err("existing collection");
-        assert!(error.contains("already exists"), "{error}");
+        assert!(error.contains("already exists"));
         ok(
             &runtime,
             ANN,
@@ -6440,7 +6389,7 @@ mod b189_tests {
 
     #[test]
     fn b189_a_denied_entry_is_not_readable_as_a_table() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         for statement in [
             "CREATE CONFIG b189_cfg".to_string(),
             format!("PUT CONFIG b189_cfg secret = '{CANARY}'"),
@@ -6466,22 +6415,22 @@ mod b189_tests {
             ("all", deny("config:read", "config:b189_cfg.*")),
             ("verbs", deny("config:*", "config:b189_cfg.*")),
         ] {
-            auth.create_user(user, "pw", Role::Write).expect("user");
+            auth.create_user(user, "pw", Role::Write).expect("");
             let policy = format!(
                 r#"{{"id":"p_{user}","version":1,"statements":[{{"effect":"allow","actions":["*"],"resources":["*"]}}{extra}]}}"#
             );
-            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-                .expect("install policy");
+            auth.put_policy(Policy::from_json_str(&policy).expect(""))
+                .expect("");
             auth.attach_policy(
                 PrincipalRef::User(UserId::platform(user)),
                 &format!("p_{user}"),
             )
-            .expect("attach policy");
+            .expect("");
         }
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
         runtime.set_auth_store(auth);
         assert!(run(&runtime, "full", "SELECT * FROM b189_cfg")
-            .expect("no denial")
+            .expect("")
             .contains(CANARY));
         for user in ["one", "all", "verbs"] {
             for statement in [
@@ -6496,26 +6445,23 @@ mod b189_tests {
                 "CREATE MATERIALIZED VIEW b189_mv AS SELECT * FROM b189_cfg",
             ] {
                 let error = run(&runtime, user, statement).expect_err(statement);
-                assert!(
-                    error.contains("config:read"),
-                    "{user}: {statement}: {error}"
-                );
+                assert!(error.contains("config:read"));
             }
-            let seen = run(&runtime, user, "SELECT * FROM any").expect("any");
-            assert!(!seen.contains(CANARY), "{user}: {seen}");
+            let seen = run(&runtime, user, "SELECT * FROM any").expect("");
+            assert!(!seen.contains(CANARY));
             with_snapshot_bundle(&bundle(user), || {
                 runtime.check_collection_privilege(PolicyAction::Select, "b189_cfg")
             })
             .expect_err("collection gate");
-            let seen = run(&runtime, user, "LIST CONFIG b189_cfg").expect("list");
-            assert!(!seen.contains(CANARY), "{user}: {seen}");
+            let seen = run(&runtime, user, "LIST CONFIG b189_cfg").expect("");
+            assert!(!seen.contains(CANARY));
             assert!(run(&runtime, user, "SELECT * FROM b189_free")
-                .expect("other config")
+                .expect("")
                 .contains("MARKFREE"));
-            run(&runtime, user, "SELECT * FROM b189_t").expect("table");
+            run(&runtime, user, "SELECT * FROM b189_t").expect("");
         }
         assert!(run(&runtime, "one", "GET CONFIG b189_cfg open")
-            .expect("permitted entry")
+            .expect("")
             .contains("MARKOPEN"));
         assert!(run(&runtime, "one", "GET CONFIG b189_cfg secret").is_err());
     }

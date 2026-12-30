@@ -273,7 +273,7 @@ mod tests {
                 assert!(fields.contains(&RESERVED_SIGNER_PUBKEY_COL));
                 assert!(fields.contains(&RESERVED_SIGNATURE_COL));
             }
-            other => panic!("expected MissingSignatureFields, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 

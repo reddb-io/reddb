@@ -32,7 +32,7 @@ fn ids(result: RuntimeQueryResult) -> Vec<i64> {
         .iter()
         .map(|row| match row.get("id") {
             Some(Value::Integer(id) | Value::BigInt(id)) => *id,
-            other => panic!("expected an id, found {other:?}"),
+            other => panic!("{other:?}"),
         })
         .collect();
     ids.sort_unstable();
@@ -63,7 +63,7 @@ fn fill(runtime: &RedDBRuntime) {
 }
 
 fn deals(index: &str) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     root(
         &runtime,
         "CREATE TABLE deals (id INT PRIMARY KEY, val INT, made TIMESTAMP, seen TIMESTAMPTZ, \
@@ -141,7 +141,7 @@ fn a_policy_on_a_typed_column_shows_only_its_rows() {
             ] {
                 let rows =
                     as_clerk(&runtime, sql).unwrap_or_else(|error| panic!("{what}: {error}"));
-                assert_eq!(ids(rows), *visible, "{sql}: {what}");
+                assert_eq!(ids(rows), *visible);
             }
             let joined = as_clerk(
                 &runtime,
@@ -149,20 +149,20 @@ fn a_policy_on_a_typed_column_shows_only_its_rows() {
             )
             .expect(&what);
             let equal: Vec<i64> = visible.iter().copied().filter(|id| *id != 2).collect();
-            assert_eq!(ids(joined), equal, "join of two types: {what}");
+            assert_eq!(ids(joined), equal);
             let count = as_clerk(&runtime, "SELECT COUNT(*) AS id FROM deals").expect(&what);
             let count = match count.result.records[0].get("id") {
                 Some(Value::Integer(count)) => *count as usize,
                 Some(Value::UnsignedInteger(count)) => *count as usize,
-                other => panic!("expected a count, found {other:?}"),
+                other => panic!("{other:?}"),
             };
-            assert_eq!(count, visible.len(), "COUNT: {what}");
+            assert_eq!(count, visible.len());
 
             as_clerk(&runtime, "UPDATE deals SET val = 1").expect(&what);
-            assert_eq!(stored(&runtime, "val = 1"), *visible, "UPDATE: {what}");
+            assert_eq!(stored(&runtime, "val = 1"), *visible);
             as_clerk(&runtime, "DELETE FROM deals").expect(&what);
             let hidden: Vec<i64> = (1..=4).filter(|id| !visible.contains(id)).collect();
-            assert_eq!(stored(&runtime, "id > 0"), hidden, "DELETE: {what}");
+            assert_eq!(stored(&runtime, "id > 0"), hidden);
 
             root(&runtime, "DROP POLICY p ON deals");
             root(&runtime, "ALTER TABLE deals DISABLE ROW LEVEL SECURITY");
@@ -184,7 +184,7 @@ fn a_policy_that_cannot_be_tested_is_refused() {
         "status NOT LIKE 'sec%'",
     ] {
         let sql = format!("CREATE POLICY p ON deals USING ({using})");
-        assert!(runtime.execute_query(&sql).is_err(), "{using}");
+        assert!(runtime.execute_query(&sql).is_err());
     }
     for sql in [
         "CREATE TABLE moved (id INT, made TEXT)",
@@ -203,11 +203,8 @@ fn a_policy_that_cannot_be_tested_is_refused() {
         "DELETE FROM moved",
     ] {
         let error = as_clerk(&runtime, sql).expect_err(sql).to_string();
-        assert!(
-            error.contains("row policy 'p' on 'moved'"),
-            "{sql}: {error}"
-        );
-        assert!(!error.contains("yesterday"), "{sql}: {error}");
+        assert!(error.contains("row policy 'p' on 'moved'"));
+        assert!(!error.contains("yesterday"));
     }
     root(&runtime, "ALTER TABLE moved DISABLE ROW LEVEL SECURITY");
     assert_eq!(ids(root(&runtime, "SELECT id FROM moved")), [1]);
@@ -254,27 +251,20 @@ fn a_refused_enum_value_tells_nothing_of_a_hidden_row() {
             }
         }
     }
-    assert!(
-        wrong.is_empty(),
-        "{}",
-        wrong.join(
-            "
-"
-        )
-    );
+    assert!(wrong.is_empty());
     assert_eq!(stored(&runtime, "val = 0"), [1, 2, 3, 4]);
     for (test, found) in [
         ("status IN (SELECT status FROM blocked)", vec![1, 3]),
         ("status = (SELECT 'open') AND id > 1", vec![3]),
     ] {
         let sql = format!("UPDATE deals SET val = 1 WHERE {test} RETURNING id");
-        assert_eq!(ids(as_clerk(&runtime, &sql).expect(&sql)), found, "{sql}");
+        assert_eq!(ids(as_clerk(&runtime, &sql).expect(&sql)), found);
     }
 }
 
 #[test]
 fn a_policy_that_fails_on_a_row_hides_it() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     root(&runtime, "CREATE TABLE own (id INT)");
     root(&runtime, "INSERT INTO own (id) VALUES (1), (2), (3), (4)");
     let rows = [
@@ -377,12 +367,5 @@ fn a_policy_that_fails_on_a_row_hides_it() {
             wrong.push(format!("{policy}: {sql}: stored"));
         }
     }
-    assert!(
-        wrong.is_empty(),
-        "{}",
-        wrong.join(
-            "
-"
-        )
-    );
+    assert!(wrong.is_empty());
 }

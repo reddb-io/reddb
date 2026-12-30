@@ -7,7 +7,7 @@ use reddb_types::Value;
 
 fn exec_err(rt: &RedDBRuntime, sql: &str) -> String {
     match rt.execute_query(sql) {
-        Ok(_) => panic!("expected error for {sql}"),
+        Ok(_) => panic!("{sql}"),
         Err(err) => err.to_string(),
     }
 }
@@ -19,7 +19,7 @@ fn setup_event_queue_group(rt: &RedDBRuntime, queue: &str) {
 fn text(record: &reddb::storage::query::unified::UnifiedRecord, field: &str) -> String {
     match record.get(field) {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text field {field}, got {other:?}"),
+        other => panic!("{field} {other:?}"),
     }
 }
 
@@ -27,7 +27,7 @@ fn uint(record: &reddb::storage::query::unified::UnifiedRecord, field: &str) -> 
     match record.get(field) {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected unsigned integer field {field}, got {other:?}"),
+        other => panic!("{field} {other:?}"),
     }
 }
 
@@ -37,10 +37,10 @@ fn text_array(record: &reddb::storage::query::unified::UnifiedRecord, field: &st
             .iter()
             .map(|value| match value {
                 Value::Text(text) => text.to_string(),
-                other => panic!("expected text array item in {field}, got {other:?}"),
+                other => panic!("{field} {other:?}"),
             })
             .collect(),
-        other => panic!("expected array field {field}, got {other:?}"),
+        other => panic!("{field} {other:?}"),
     }
 }
 
@@ -125,10 +125,7 @@ fn create_table_with_events_persists_subscription_and_auto_queue() {
         "CREATE TABLE users (id INT, email TEXT, phone TEXT, status TEXT) WITH EVENTS (INSERT, UPDATE) REDACT (email, phone) WHERE status = 'active'",
     );
 
-    let users = rt
-        .db()
-        .collection_contract("users")
-        .expect("users contract");
+    let users = rt.db().collection_contract("users").expect("");
     assert_eq!(users.subscriptions.len(), 1);
     let subscription = &users.subscriptions[0];
     assert_eq!(subscription.source, "users");
@@ -143,18 +140,13 @@ fn create_table_with_events_persists_subscription_and_auto_queue() {
         Some("status = 'active'")
     );
 
-    let queue = rt
-        .db()
-        .collection_contract("users_events")
-        .expect("auto-created event queue");
+    let queue = rt.db().collection_contract("users_events").expect("");
     assert_eq!(queue.declared_model, CollectionModel::Queue);
-    assert!(
-        rt.db()
-            .store()
-            .get_config("queue.users_events.mode")
-            .is_some_and(|value| format!("{value:?}").contains("fanout")),
-        "auto-created queue should be marked fanout"
-    );
+    assert!(rt
+        .db()
+        .store()
+        .get_config("queue.users_events.mode")
+        .is_some_and(|value| format!("{value:?}").contains("fanout")));
 }
 
 #[test]
@@ -165,10 +157,7 @@ fn explicit_event_queue_is_created_and_alter_can_disable_events() {
     assert!(rt.db().collection_contract("audit_log").is_some());
 
     exec(&rt, "ALTER TABLE users DISABLE EVENTS");
-    let users = rt
-        .db()
-        .collection_contract("users")
-        .expect("users contract");
+    let users = rt.db().collection_contract("users").expect("");
     assert!(!users.subscriptions[0].enabled);
 }
 
@@ -180,10 +169,7 @@ fn event_subscription_cycle_is_rejected() {
     exec(&rt, "CREATE TABLE audit (id INT) WITH EVENTS TO users");
 
     let err = exec_err(&rt, "ALTER TABLE users ENABLE EVENTS TO audit");
-    assert!(
-        err.contains("subscription would create cycle"),
-        "unexpected error: {err}"
-    );
+    assert!(err.contains("subscription would create cycle"));
 }
 
 #[test]
@@ -201,17 +187,12 @@ fn redact_flat_field_removed_from_insert_event() {
     );
 
     let payload = read_event_payload(&rt, "users_events");
-    let after = payload.get("after").expect("after field present");
+    let after = payload.get("after").expect("");
     assert_eq!(
         after.get("email").and_then(|v| v.as_str()),
-        Some("[REDACTED]"),
-        "email must be redacted in insert event"
+        Some("[REDACTED]")
     );
-    assert_eq!(
-        after.get("name").and_then(|v| v.as_str()),
-        Some("Alice"),
-        "non-redacted field must be intact"
-    );
+    assert_eq!(after.get("name").and_then(|v| v.as_str()), Some("Alice"));
 }
 
 #[test]
@@ -229,7 +210,7 @@ fn redact_multiple_fields_all_removed() {
     );
 
     let payload = read_event_payload(&rt, "accounts_events");
-    let after = payload.get("after").expect("after field present");
+    let after = payload.get("after").expect("");
     assert_eq!(
         after.get("email").and_then(|v| v.as_str()),
         Some("[REDACTED]")
@@ -242,11 +223,7 @@ fn redact_multiple_fields_all_removed() {
         after.get("ssn").and_then(|v| v.as_str()),
         Some("[REDACTED]")
     );
-    assert_eq!(
-        after.get("label").and_then(|v| v.as_str()),
-        Some("main"),
-        "non-redacted field must remain"
-    );
+    assert_eq!(after.get("label").and_then(|v| v.as_str()), Some("main"));
 }
 
 #[test]
@@ -264,21 +241,13 @@ fn redact_nested_dotted_path() {
     );
 
     let payload = read_event_payload(&rt, "docs_events");
-    let after = payload.get("after").expect("after field present");
-    let user = after
-        .get("body")
-        .and_then(|b| b.get("user"))
-        .expect("body.user present");
+    let after = payload.get("after").expect("");
+    let user = after.get("body").and_then(|b| b.get("user")).expect("");
     assert_eq!(
         user.get("email").and_then(|v| v.as_str()),
-        Some("[REDACTED]"),
-        "nested body.user.email must be redacted"
+        Some("[REDACTED]")
     );
-    assert_eq!(
-        user.get("name").and_then(|v| v.as_str()),
-        Some("Bob"),
-        "sibling field must be intact"
-    );
+    assert_eq!(user.get("name").and_then(|v| v.as_str()), Some("Bob"));
 }
 
 #[test]
@@ -296,28 +265,25 @@ fn redact_wildcard_nested_path() {
     );
 
     let payload = read_event_payload(&rt, "events_log_events");
-    let after = payload.get("after").expect("after field present");
-    let body = after.get("body").expect("body present");
+    let after = payload.get("after").expect("");
+    let body = after.get("body").expect("");
     assert_eq!(
         body.get("sender")
             .and_then(|v| v.get("email"))
             .and_then(|v| v.as_str()),
-        Some("[REDACTED]"),
-        "body.sender.email must be redacted via wildcard"
+        Some("[REDACTED]")
     );
     assert_eq!(
         body.get("recipient")
             .and_then(|v| v.get("email"))
             .and_then(|v| v.as_str()),
-        Some("[REDACTED]"),
-        "body.recipient.email must be redacted via wildcard"
+        Some("[REDACTED]")
     );
     assert_eq!(
         body.get("sender")
             .and_then(|v| v.get("name"))
             .and_then(|v| v.as_str()),
-        Some("A"),
-        "non-redacted sibling must remain"
+        Some("A")
     );
 }
 
@@ -339,19 +305,12 @@ fn redact_applied_to_before_in_delete_event() {
     exec(&rt, "DELETE FROM profiles WHERE id = 42");
     let payload = read_event_payload(&rt, "profiles_events");
     assert_eq!(payload.get("op").and_then(|v| v.as_str()), Some("delete"));
-    let before = payload
-        .get("before")
-        .expect("before field present in delete event");
+    let before = payload.get("before").expect("");
     assert_eq!(
         before.get("email").and_then(|v| v.as_str()),
-        Some("[REDACTED]"),
-        "email must be redacted in before of delete event"
+        Some("[REDACTED]")
     );
-    assert_eq!(
-        before.get("role").and_then(|v| v.as_str()),
-        Some("admin"),
-        "non-redacted field must remain in before"
-    );
+    assert_eq!(before.get("role").and_then(|v| v.as_str()), Some("admin"));
 }
 
 #[test]
@@ -363,17 +322,10 @@ fn tenant_insert_routes_to_tenant_scoped_queue() {
     clear_current_tenant();
     exec(&rt, "QUEUE GROUP CREATE acme__users_events evt_readers");
     let payload = read_event_payload(&rt, "acme__users_events");
-    assert_eq!(
-        payload.get("tenant").and_then(|v| v.as_str()),
-        Some("acme"),
-        "event payload must carry acme tenant"
-    );
+    assert_eq!(payload.get("tenant").and_then(|v| v.as_str()), Some("acme"));
     assert_eq!(payload.get("op").and_then(|v| v.as_str()), Some("insert"));
     let globex_queue = rt.db().collection_contract("globex__users_events");
-    assert!(
-        globex_queue.is_none(),
-        "globex queue must not exist: acme event must not bleed"
-    );
+    assert!(globex_queue.is_none());
 }
 
 #[test]
@@ -387,10 +339,7 @@ fn cross_tenant_subscription_rejected_without_capability() {
     );
     clear_current_tenant();
 
-    assert!(
-        err.contains("cross-tenant") || err.contains("cluster-admin"),
-        "unexpected error: {err}"
-    );
+    assert!(err.contains("cross-tenant") || err.contains("cluster-admin"));
 }
 
 #[test]
@@ -402,19 +351,13 @@ fn cross_tenant_subscription_allowed_for_cluster_admin() {
         "ALTER TABLE users ENABLE EVENTS TO global_audit ON ALL TENANTS",
     );
 
-    let contract = rt
-        .db()
-        .collection_contract("users")
-        .expect("users contract");
+    let contract = rt.db().collection_contract("users").expect("");
     let all_tenants_sub = contract
         .subscriptions
         .iter()
         .find(|s| s.target_queue == "global_audit")
-        .expect("global_audit subscription should exist");
-    assert!(
-        all_tenants_sub.all_tenants,
-        "subscription must be all_tenants"
-    );
+        .expect("");
+    assert!(all_tenants_sub.all_tenants);
 }
 
 #[test]
@@ -438,20 +381,16 @@ fn add_two_subscriptions_both_receive_insert_event() {
         .subscriptions
         .iter()
         .any(|s| s.name == "s2" && s.target_queue == "q2"));
-    assert!(
-        rt.db()
-            .store()
-            .get_config("queue.q1.mode")
-            .is_some_and(|value| format!("{value:?}").contains("fanout")),
-        "q1 should be a fanout event queue"
-    );
-    assert!(
-        rt.db()
-            .store()
-            .get_config("queue.q2.mode")
-            .is_some_and(|value| format!("{value:?}").contains("fanout")),
-        "q2 should be a fanout event queue"
-    );
+    assert!(rt
+        .db()
+        .store()
+        .get_config("queue.q1.mode")
+        .is_some_and(|value| format!("{value:?}").contains("fanout")));
+    assert!(rt
+        .db()
+        .store()
+        .get_config("queue.q2.mode")
+        .is_some_and(|value| format!("{value:?}").contains("fanout")));
 
     setup_event_queue_group(&rt, "q1");
     setup_event_queue_group(&rt, "q2");
@@ -521,8 +460,5 @@ fn drop_subscription_stops_events_to_that_queue() {
     assert_eq!(e2["op"], "insert");
     exec(&rt, "QUEUE GROUP CREATE e3_q1 evt_readers");
     let result = &rt.exec("QUEUE READ e3_q1 GROUP evt_readers CONSUMER c1 COUNT 1");
-    assert!(
-        result.result.records.is_empty(),
-        "e3_q1 should be empty after s1 was dropped"
-    );
+    assert!(result.result.records.is_empty());
 }

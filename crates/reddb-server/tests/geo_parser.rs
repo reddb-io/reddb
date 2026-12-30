@@ -101,7 +101,7 @@ use reddb_rql::ast::{QueryExpr, SearchCommand};
 
 fn parse_query(input: &str) -> QueryExpr {
     parser::parse(input)
-        .unwrap_or_else(|e| panic!("expected ok for {input:?}, got error: {e}"))
+        .unwrap_or_else(|e| panic!("{input:?} {e}"))
         .query
 }
 
@@ -127,7 +127,7 @@ fn happy_radius_paris_10km_parses() {
             assert_eq!(column, "location");
             assert_eq!(limit, 50);
         }
-        other => panic!("expected SpatialRadius, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -136,9 +136,9 @@ fn happy_radius_default_limit_is_one_hundred() {
     let q = parse_query("SEARCH SPATIAL RADIUS 0.0 0.0 1.5 COLLECTION sites COLUMN location");
     match q {
         QueryExpr::SearchCommand(SearchCommand::SpatialRadius { limit, .. }) => {
-            assert_eq!(limit, 100, "default limit pinned at 100");
+            assert_eq!(limit, 100);
         }
-        other => panic!("expected SpatialRadius, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -166,7 +166,7 @@ fn happy_bbox_unit_square_parses() {
             assert_eq!(column, "location");
             assert_eq!(limit, 25);
         }
-        other => panic!("expected SpatialBbox, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -189,7 +189,7 @@ fn happy_nearest_k_5_parses() {
             assert_eq!(collection, "sites");
             assert_eq!(column, "location");
         }
-        other => panic!("expected SpatialNearest, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -198,12 +198,9 @@ fn rtree_index_reports_didactic_removal() {
     let err = parser::parse("CREATE INDEX gix_loc ON sites (location) USING RTREE")
         .expect_err("RTREE index DDL must be rejected");
     let msg = err.to_string();
-    assert!(msg.contains("USING RTREE was removed"), "{msg}");
-    assert!(msg.contains("Use USING H3"), "{msg}");
-    assert!(
-        msg.contains("CREATE INDEX idx_loc ON events (gpsLocation) USING H3"),
-        "{msg}"
-    );
+    assert!(msg.contains("USING RTREE was removed"));
+    assert!(msg.contains("Use USING H3"));
+    assert!(msg.contains("CREATE INDEX idx_loc ON events (gpsLocation) USING H3"));
 }
 
 #[test]
@@ -236,26 +233,23 @@ fn negative_latitude_parses() {
     let r = parser::parse(
         "SEARCH SPATIAL NEAREST -33.8688 151.2093 K 5 COLLECTION sites COLUMN location",
     );
-    assert!(
-        r.is_ok(),
-        "negative lat should parse with unary-minus wired into the SPATIAL float position"
-    );
+    assert!(r.is_ok());
 }
 
 #[test]
 fn lat_out_of_range_rejected() {
     let r = parser::parse("SEARCH SPATIAL RADIUS 91.0 0.0 10.0 COLLECTION sites COLUMN location");
-    assert!(r.is_err(), "lat=91 should be rejected as out-of-range");
+    assert!(r.is_err());
 }
 
 #[test]
 fn nearest_k_zero_rejected() {
     let r = parser::parse("SEARCH SPATIAL NEAREST 0.0 0.0 K 0 COLLECTION sites COLUMN location");
-    assert!(r.is_err(), "K=0 should be rejected as degenerate");
+    assert!(r.is_err());
 }
 
 #[test]
 fn radius_zero_rejected() {
     let r = parser::parse("SEARCH SPATIAL RADIUS 0.0 0.0 0.0 COLLECTION sites COLUMN location");
-    assert!(r.is_err(), "radius=0 should be rejected as degenerate");
+    assert!(r.is_err());
 }

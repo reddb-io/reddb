@@ -323,59 +323,47 @@ mod tests {
 
     #[test]
     fn shrinking_native_blob_does_not_read_the_previous_tail() {
-        let directory = tempfile::tempdir().expect("temporary store");
-        let store = UnifiedStore::open(&directory.path().join("blob.rdb")).expect("paged store");
+        let directory = tempfile::tempdir().expect("");
+        let store = UnifiedStore::open(&directory.path().join("blob.rdb")).expect("");
         let capacity = reddb_file::native_blob_chunk_capacity(
             crate::storage::engine::PAGE_SIZE,
             crate::storage::engine::HEADER_SIZE,
         );
         let original = vec![7; capacity * 3];
-        let (root, count, _) = store
-            .write_native_blob_chain(&original, None)
-            .expect("original blob");
+        let (root, count, _) = store.write_native_blob_chain(&original, None).expect("");
         assert_eq!(count, 3);
-        store.persist().expect("publish original blob");
+        store.persist().expect("");
 
         let replacement = vec![9; capacity / 2];
         let (root, count, checksum) = store
             .write_native_blob_chain(&replacement, Some(root))
-            .expect("smaller replacement");
+            .expect("");
         assert_eq!(count, 1);
-        let actual = store
-            .read_native_blob_chain(root)
-            .expect("read replacement");
-        assert_eq!(
-            actual.len(),
-            replacement.len(),
-            "old artifact tail survived shrink"
-        );
+        let actual = store.read_native_blob_chain(root).expect("");
+        assert_eq!(actual.len(), replacement.len());
         assert_eq!(actual, replacement);
         assert_eq!(checksum, crate::storage::engine::crc32(&actual) as u64);
     }
 
     fn publish_artifacts(store: &UnifiedStore, artifacts: &[(String, String, Vec<u8>)]) -> u32 {
-        let mut header = store.physical_file_header().expect("physical header");
+        let mut header = store.physical_file_header().expect("");
         let previous = (header.vector_artifact_page != 0).then_some(header.vector_artifact_page);
         let (page, checksum, _) = store
             .write_native_vector_artifact_store(artifacts, previous)
-            .expect("write artifact summary");
+            .expect("");
         header.vector_artifact_page = page;
         header.vector_artifact_checksum = checksum;
-        store
-            .update_physical_file_header(header)
-            .expect("new header");
-        store.persist().expect("durable native publication");
-        store
-            .publish_detached_native_blob_pages()
-            .expect("quarantine detached pages");
+        store.update_physical_file_header(header).expect("");
+        store.persist().expect("");
+        store.publish_detached_native_blob_pages().expect("");
         page
     }
 
     #[test]
     fn native_blob_retirement_survives_reopen_and_reuses_pages() {
-        let directory = tempfile::tempdir().expect("temporary store");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("retired-blob.rdb");
-        let store = UnifiedStore::open(&path).expect("paged store");
+        let store = UnifiedStore::open(&path).expect("");
         let capacity = reddb_file::native_blob_chunk_capacity(
             crate::storage::engine::PAGE_SIZE,
             crate::storage::engine::HEADER_SIZE,
@@ -383,92 +371,66 @@ mod tests {
         let large = ("rows".into(), "text.fulltext".into(), vec![7; capacity * 4]);
         let small = ("rows".into(), "text.fulltext".into(), vec![9; capacity / 2]);
         publish_artifacts(&store, std::slice::from_ref(&large));
-        let pager = store.pager().expect("pager");
-        let first_root = pager.manifest_page_id().expect("first catalog root");
-        let first_size = std::fs::metadata(&path).expect("first publication").len();
-        store.persist().expect("rotate catalog with unchanged blob");
-        assert_ne!(
-            pager.manifest_page_id().expect("second catalog root"),
-            first_root
-        );
-        let size = std::fs::metadata(&path).expect("allocated file").len();
+        let pager = store.pager().expect("");
+        let first_root = pager.manifest_page_id().expect("");
+        let first_size = std::fs::metadata(&path).expect("").len();
+        store.persist().expect("");
+        assert_ne!(pager.manifest_page_id().expect(""), first_root);
+        let size = std::fs::metadata(&path).expect("").len();
         assert!(size <= first_size + crate::storage::engine::PAGE_SIZE as u64);
         let page = publish_artifacts(&store, std::slice::from_ref(&small));
         let (pending, published) = store
             .pager()
-            .expect("pager")
+            .expect("")
             .deferred_reclamation_pages()
-            .expect("quarantine");
-        assert_eq!(pending.len(), 3, "shrunk tail must remain quarantined");
+            .expect("");
+        assert_eq!(pending.len(), 3);
         assert_eq!(published.len(), 3);
         drop(store);
 
-        let store = UnifiedStore::open(&path).expect("reopen published quarantine");
+        let store = UnifiedStore::open(&path).expect("");
         let (summary, bytes) = store
             .read_native_vector_artifact_blob(page, "rows", Some("text.fulltext"))
-            .expect("read artifact")
-            .expect("artifact survives");
+            .expect("")
+            .expect("");
         assert_eq!(summary.page_count, 1);
         assert_eq!(summary.byte_len as usize, bytes.len());
         assert_eq!(bytes, small.2);
-        store
-            .flush_paged_registry()
-            .expect("release published tail");
-        assert!(
-            store
-                .pager()
-                .expect("pager")
-                .free_page_count()
-                .expect("free pages")
-                >= 2,
-            "one reclaimed page hosts the allocator trunk"
-        );
+        store.flush_paged_registry().expect("");
+        assert!(store.pager().expect("").free_page_count().expect("") >= 2);
         let maximum_size = size + 3 * crate::storage::engine::PAGE_SIZE as u64;
         let mut plateau = None;
         for cycle in 0..8 {
             publish_artifacts(&store, std::slice::from_ref(&large));
             publish_artifacts(&store, std::slice::from_ref(&small));
-            let current_size = std::fs::metadata(&path).expect("reused allocation").len();
-            assert!(
-                current_size <= maximum_size,
-                "cycle {cycle}: allocated {current_size} bytes, maximum {maximum_size}"
-            );
-            let free = store
-                .pager()
-                .expect("pager")
-                .free_page_count()
-                .expect("free pages");
+            let current_size = std::fs::metadata(&path).expect("").len();
+            assert!(current_size <= maximum_size);
+            let free = store.pager().expect("").free_page_count().expect("");
             if cycle >= 2 {
-                assert_eq!(
-                    Some((current_size, free)),
-                    plateau,
-                    "equal churn must preserve allocation and free-page accounting"
-                );
+                assert_eq!(Some((current_size, free)), plateau);
             }
             plateau = Some((current_size, free));
         }
         publish_artifacts(&store, &[]);
-        store
-            .flush_paged_registry()
-            .expect("release dropped artifact");
+        store.flush_paged_registry().expect("");
         assert!(store
             .read_native_vector_artifact_store(page)
-            .expect("empty summary")
+            .expect("")
             .is_empty());
         assert!(store
             .pager()
-            .expect("pager")
+            .expect("")
             .deferred_reclamation_pages()
-            .expect("released quarantine")
+            .expect("")
             .0
             .is_empty());
         publish_artifacts(&store, std::slice::from_ref(&large));
-        assert!(std::fs::metadata(&path).expect("reuse after drop").len() <= maximum_size);
+        assert!(std::fs::metadata(&path).expect("").len() <= maximum_size);
         assert_eq!(
             store
                 .read_native_vector_artifact_blob(page, "rows", Some("text.fulltext"))
-                .expect("recreated artifact")
-                .expect("artifact exists")
+                .expect("")
+                .expect("")
                 .1,
             large.2
         );
@@ -476,35 +438,16 @@ mod tests {
 
     #[test]
     fn retained_blob_retry_cancels_its_unpublished_retirement() {
-        let directory = tempfile::tempdir().expect("temporary store");
-        let store =
-            UnifiedStore::open(&directory.path().join("retry-blob.rdb")).expect("paged store");
+        let directory = tempfile::tempdir().expect("");
+        let store = UnifiedStore::open(&directory.path().join("retry-blob.rdb")).expect("");
         let bytes = vec![42; 1024];
-        let (root, _, _) = store
-            .write_native_blob_chain(&bytes, None)
-            .expect("original blob");
-        store
-            .write_native_blob_chain(&[], Some(root))
-            .expect("stage removal");
-        store
-            .write_native_blob_chain(&bytes, Some(root))
-            .expect("retain on retry");
-        store.persist().expect("retry publication");
-        store
-            .publish_detached_native_blob_pages()
-            .expect("no live retirement");
-        store.flush_paged_registry().expect("later publication");
-        assert_eq!(
-            store.read_native_blob_chain(root).expect("retained page"),
-            bytes
-        );
-        assert_eq!(
-            store
-                .pager()
-                .expect("pager")
-                .free_page_count()
-                .expect("no live free"),
-            0
-        );
+        let (root, _, _) = store.write_native_blob_chain(&bytes, None).expect("");
+        store.write_native_blob_chain(&[], Some(root)).expect("");
+        store.write_native_blob_chain(&bytes, Some(root)).expect("");
+        store.persist().expect("");
+        store.publish_detached_native_blob_pages().expect("");
+        store.flush_paged_registry().expect("");
+        assert_eq!(store.read_native_blob_chain(root).expect(""), bytes);
+        assert_eq!(store.pager().expect("").free_page_count().expect(""), 0);
     }
 }

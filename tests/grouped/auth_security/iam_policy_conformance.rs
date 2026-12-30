@@ -57,7 +57,7 @@ struct Case {
 }
 
 fn runtime_with_auth() -> (RedDBRuntime, Arc<AuthStore>) {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     store.create_user("admin", "p", Role::Admin).unwrap();
     store.create_user("alice", "p", Role::Write).unwrap();
@@ -160,13 +160,13 @@ fn assert_case(idx: usize, case: &Case) {
         (Expected::Allow, Ok(_)) => {}
         (Expected::Allow, Err(err)) => {
             panic!(
-                "case `{}` should allow {} {:?} path `{}` via `{}`; got {err:?}",
+                "{} {} {:?} {} {} {err:?}",
                 case.name, case.action, case.model, case.path, case.sql
             );
         }
         (Expected::Deny { resource }, Ok(ok)) => {
             panic!(
-                "case `{}` should deny {resource} for {} {:?} path `{}` via `{}`; got {ok:?}",
+                "{} {resource} {} {:?} {} {} {ok:?}",
                 case.name, case.action, case.model, case.path, case.sql
             );
         }
@@ -180,18 +180,14 @@ fn assert_error_names_resource(case: &Case, resource: &str, err: RedDBError) {
     let msg = err.to_string();
     let names_resource = msg.contains(resource)
         || resource.strip_prefix("column:").is_some_and(|name| {
-            let (collection, column) = name.split_once('.').expect("column resource");
+            let (collection, column) = name.split_once('.').expect("");
             let column = column.strip_prefix("body.").unwrap_or(column);
             let whole = case.sql.contains('*') || case.sql.contains("SELECT body FROM");
             msg.contains(name)
                 || msg.contains(&format!("column `{column}` of `{collection}`"))
                 || (whole && msg.contains(&format!("a column of `{collection}`")))
         });
-    assert!(
-        names_resource,
-        "case `{}` expected denial for {resource}; got {msg}",
-        case.name
-    );
+    assert!(names_resource);
 }
 
 const TABLE_USERS_WITH_EMAIL_DENY: &str = r#"[
@@ -662,10 +658,7 @@ const CORPUS: &[Case] = &[
 
 #[test]
 fn column_policy_conformance_corpus_covers_required_surface() {
-    assert!(
-        CORPUS.len() >= 30,
-        "issue #271 requires at least 30 path x model x action cases"
-    );
+    assert!(CORPUS.len() >= 30);
 
     let models = CORPUS
         .iter()
@@ -682,10 +675,7 @@ fn column_policy_conformance_corpus_covers_required_surface() {
         ])
     );
     for required_action in ["select", "update", "insert"] {
-        assert!(
-            CORPUS.iter().any(|case| case.action == required_action),
-            "missing action coverage for {required_action}"
-        );
+        assert!(CORPUS.iter().any(|case| case.action == required_action));
     }
 
     for (idx, case) in CORPUS.iter().enumerate() {

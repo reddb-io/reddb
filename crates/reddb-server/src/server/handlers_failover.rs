@@ -364,7 +364,7 @@ mod tests {
             .with_replica_loop_enabled(false)
             .with_atomic_remote_backend(backend);
         options.remote_key = Some(database_key.to_string());
-        let runtime = RedDBRuntime::with_options(options).expect("runtime boots");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         runtime.db().store().set_config_tree(
             "replication",
             &crate::json!({
@@ -386,21 +386,19 @@ mod tests {
         let server = RedDBServer::new(runtime.clone());
 
         let response = server.handle_admin_failover_promote(promote_request());
-        let body = String::from_utf8(response.body.to_vec()).expect("response body");
+        let body = String::from_utf8(response.body.to_vec()).expect("");
 
-        assert_eq!(response.status, 200, "{body}");
-        assert!(body.contains(r#""term":2"#), "{body}");
-        assert!(body.contains(r#""timeline":2"#), "{body}");
-        assert!(body.contains(r#""applied_lsn":42"#), "{body}");
+        assert_eq!(response.status, 200);
+        assert!(body.contains(r#""term":2"#));
+        assert!(body.contains(r#""timeline":2"#));
+        assert!(body.contains(r#""applied_lsn":42"#));
 
-        let path = runtime
-            .primary_replica_timeline_history_path()
-            .expect("timeline history path");
-        assert!(!path.exists(), "timeline metadata stays inside database");
+        let path = runtime.primary_replica_timeline_history_path().expect("");
+        assert!(!path.exists());
         let timeline = runtime
             .primary_replica_timeline_history()
-            .expect("read timeline")
-            .expect("history");
+            .expect("")
+            .expect("");
         assert_eq!(timeline.current(), Some(reddb_file::TimelineId(2)));
         assert_eq!(timeline.ancestor_lsn(reddb_file::TimelineId(2)), Some(42));
         assert_eq!(timeline.entries[1].reason, "promote replica-a");
@@ -414,7 +412,7 @@ mod tests {
 
     #[test]
     fn a_promoted_server_keeps_its_lease_in_the_configured_place() {
-        let root = tempfile::tempdir().expect("lease folder");
+        let root = tempfile::tempdir().expect("");
         let prefix = format!("{}/kept/", root.path().display());
         if crate::ran_with_test_env(&[
             ("RED_LEASE_REQUIRED", "true"),
@@ -422,35 +420,31 @@ mod tests {
         ]) {
             return;
         }
-        let prefix = std::env::var("RED_LEASE_PREFIX").expect("lease prefix");
+        let prefix = std::env::var("RED_LEASE_PREFIX").expect("");
         let data_path = temp_data_path("kept_lease");
         let database_key = format!("admin-promote-{}", crate::utils::now_unix_nanos());
         let runtime = replica_runtime_for_promote(&data_path, &database_key);
         let mut options = runtime.db().options().clone();
         assert!(
             crate::runtime::lease_loop::prepare_lease_loop_if_required(&mut options)
-                .expect("a replica can start with RED_LEASE_REQUIRED")
-                .is_none(),
-            "a replica leaves the lease to its primary"
+                .expect("")
+                .is_none()
         );
 
         let response =
             RedDBServer::new(runtime.clone()).handle_admin_failover_promote(promote_request());
-        let body = String::from_utf8(response.body.to_vec()).expect("response body");
+        let body = String::from_utf8(response.body.to_vec()).expect("");
         assert_eq!(response.status, 200, "{body}");
 
-        let lifecycle = runtime
-            .lease_lifecycle()
-            .expect("the promoted server renews its lease");
+        let lifecycle = runtime.lease_lifecycle().expect("");
         assert!(lifecycle.is_held());
-        lifecycle.refresh().expect("renew the lease");
+        lifecycle.refresh().expect("");
         let bytes = std::fs::read(reddb_file::serverless_writer_lease_key(
             &prefix,
             &database_key,
         ))
-        .expect("the lease is below RED_LEASE_PREFIX");
-        let lease =
-            reddb_file::decode_serverless_writer_lease_json(&bytes).expect("decode the lease");
+        .expect("");
+        let lease = reddb_file::decode_serverless_writer_lease_json(&bytes).expect("");
         assert_eq!((lease.holder_id.as_str(), lease.term), ("replica-a", 2));
         runtime.exec("CREATE TABLE kept_lease (id INT)");
         cleanup(&data_path, &database_key);
@@ -470,10 +464,10 @@ mod tests {
         let server = RedDBServer::new(runtime);
 
         let response = server.handle_admin_failover_promote(promote_request());
-        let body = String::from_utf8(response.body.to_vec()).expect("response body");
+        let body = String::from_utf8(response.body.to_vec()).expect("");
 
-        assert_eq!(response.status, 409, "{body}");
-        assert!(body.contains("not promotion-ready"), "{body}");
+        assert_eq!(response.status, 409);
+        assert!(body.contains("not promotion-ready"));
         cleanup(&data_path, &database_key);
     }
 
@@ -495,11 +489,11 @@ mod tests {
         let server = RedDBServer::new(runtime);
 
         let response = server.handle_admin_failover_promote(promote_request());
-        let body = String::from_utf8(response.body.to_vec()).expect("response body");
+        let body = String::from_utf8(response.body.to_vec()).expect("");
 
-        assert_eq!(response.status, 409, "{body}");
-        assert!(body.contains("applied LSN 41"), "{body}");
-        assert!(body.contains("primary LSN 42"), "{body}");
+        assert_eq!(response.status, 409);
+        assert!(body.contains("applied LSN 41"));
+        assert!(body.contains("primary LSN 42"));
         cleanup(&data_path, &database_key);
     }
 
@@ -513,9 +507,9 @@ mod tests {
             let seed = RedDBRuntime::with_options(
                 RedDBOptions::persistent(&data_path)
                     .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-                    .expect("native replication profile"),
+                    .expect(""),
             )
-            .expect("seed runtime");
+            .expect("");
             let payload = "x".repeat(128 * 1024);
             for table in 0..8 {
                 seed.exec(&format!(
@@ -527,18 +521,18 @@ mod tests {
                     ));
                 }
             }
-            seed.checkpoint().expect("seed checkpoint");
+            seed.checkpoint().expect("");
         }
 
         let backend = Arc::new(LocalBackend);
         let mut options = RedDBOptions::persistent(&data_path)
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-            .expect("native replica profile")
+            .expect("")
             .with_replication(ReplicationConfig::replica("http://primary:5050"))
             .with_replica_loop_enabled(false)
             .with_atomic_remote_backend(backend);
         options.remote_key = Some(database_key.clone());
-        let runtime = Arc::new(RedDBRuntime::with_options(options).expect("replica runtime"));
+        let runtime = Arc::new(RedDBRuntime::with_options(options).expect(""));
         runtime.db().store().set_config_tree(
             "replication",
             &crate::json!({
@@ -552,18 +546,16 @@ mod tests {
                 .db()
                 .store()
                 .get_collection(&format!("checkpoint_pad_{table}"))
-                .expect("checkpoint padding collection");
+                .expect("");
             for mut entity in manager.query_all(|_| true) {
                 entity.updated_at = entity.updated_at.saturating_add(1);
-                manager.update(entity).expect("dirty checkpoint page");
+                manager.update(entity).expect("");
             }
         }
 
-        let pager = Arc::clone(runtime.db().store().pager().expect("paged store"));
-        let pages_before = pager.page_count().expect("page count before checkpoint");
-        let free_before = pager
-            .free_page_count()
-            .expect("free pages before checkpoint");
+        let pager = Arc::clone(runtime.db().store().pager().expect(""));
+        let pages_before = pager.page_count().expect("");
+        let free_before = pager.free_page_count().expect("");
         let (publishing_tx, publishing_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let checkpoint = {
@@ -572,21 +564,19 @@ mod tests {
                 let store = runtime.db().store();
                 crate::storage::unified::store::set_checkpoint_hook(move || {
                     assert!(store.vault_publication_lock.is_owned_by_current_thread());
-                    publishing_tx.send(()).expect("report publication");
-                    release_rx
-                        .recv_timeout(Duration::from_secs(120))
-                        .expect("release checkpoint");
+                    publishing_tx.send(()).expect("");
+                    release_rx.recv_timeout(Duration::from_secs(120)).expect("");
                 });
-                runtime.checkpoint().expect("concurrent checkpoint");
+                runtime.checkpoint().expect("");
             })
         };
 
         publishing_rx
             .recv_timeout(Duration::from_secs(30))
-            .expect("checkpoint reached page publication");
+            .expect("");
         assert!(
-            pager.page_count().expect("checkpoint page progress") > pages_before
-                || pager.free_page_count().expect("free-page progress") != free_before
+            pager.page_count().expect("") > pages_before
+                || pager.free_page_count().expect("") != free_before
         );
         let (waiting_tx, waiting_rx) = mpsc::channel();
         let (promotion_tx, promotion_rx) = mpsc::channel();
@@ -601,34 +591,29 @@ mod tests {
                 let response = server.handle_admin_failover_promote(promote_request());
                 promotion_tx
                     .send((response.status, response.body.to_vec()))
-                    .expect("report promotion result");
+                    .expect("");
             })
         };
-        waiting_rx
-            .recv_timeout(Duration::from_secs(30))
-            .expect("promotion reached the replication progress read");
-        assert!(
-            matches!(
-                promotion_rx.recv_timeout(Duration::from_millis(10)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ),
-            "promotion returned while checkpoint publication was still in flight"
-        );
+        waiting_rx.recv_timeout(Duration::from_secs(30)).expect("");
+        assert!(matches!(
+            promotion_rx.recv_timeout(Duration::from_millis(10)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
         assert!(runtime.is_replica());
-        release_tx.send(()).expect("allow checkpoint to publish");
-        checkpoint.join().expect("checkpoint thread");
+        release_tx.send(()).expect("");
+        checkpoint.join().expect("");
         let (status, body) = promotion_rx
             .recv_timeout(Duration::from_secs(10))
-            .expect("promotion completes after checkpoint");
-        promotion.join().expect("promotion thread");
-        let body = String::from_utf8(body).expect("promotion response body");
-        assert_eq!(status, 200, "{body}");
+            .expect("");
+        promotion.join().expect("");
+        let body = String::from_utf8(body).expect("");
+        assert_eq!(status, 200);
         assert!(!runtime.is_replica());
 
         let history = runtime
             .primary_replica_timeline_history()
-            .expect("read promoted timeline")
-            .expect("promoted timeline");
+            .expect("")
+            .expect("");
         assert_eq!(history.current(), Some(reddb_file::TimelineId(2)));
         assert_eq!(history.ancestor_lsn(reddb_file::TimelineId(2)), Some(42));
         drop(pager);
@@ -637,20 +622,20 @@ mod tests {
         let reopened = RedDBRuntime::with_options(
             RedDBOptions::persistent(&data_path)
                 .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-                .expect("cold native profile")
+                .expect("")
                 .with_read_only(true),
         )
-        .expect("cold open after checkpoint and promotion");
+        .expect("");
         for table in 0..8 {
             let rows = reopened.exec(&format!(
                 "SELECT id FROM checkpoint_pad_{table} ORDER BY id"
             ));
-            assert_eq!(rows.result.records.len(), 16, "checkpoint_pad_{table}");
+            assert_eq!(rows.result.records.len(), 16);
         }
         let history = reopened
             .primary_replica_timeline_history()
-            .expect("cold promoted timeline")
-            .expect("cold timeline");
+            .expect("")
+            .expect("");
         assert_eq!(history.current(), Some(reddb_file::TimelineId(2)));
         drop(reopened);
         cleanup(&data_path, &database_key);
@@ -678,9 +663,9 @@ mod tests {
                 reddb_file::PrimaryReplicaFilePlan::new(&root, reddb_file::TimelineId::initial());
             reddb_file::TimelineHistory::new(1)
                 .write_to_path(plan.timeline_history_path())
-                .expect("write initial timeline history");
+                .expect("");
 
-            let child = Command::new(std::env::current_exe().expect("current test exe"))
+            let child = Command::new(std::env::current_exe().expect(""))
                 .arg("admin_failover_promote_timeline_crash_child")
                 .arg("--nocapture")
                 .env(CHILD_ENV, "1")
@@ -688,25 +673,21 @@ mod tests {
                 .env(DATABASE_KEY_ENV, &database_key)
                 .env(CRASH_ENV, point)
                 .status()
-                .expect("run crash child");
-            assert_eq!(
-                child.code(),
-                Some(173),
-                "child should crash at {point}, status={child:?}"
-            );
+                .expect("");
+            assert_eq!(child.code(), Some(173));
 
             let recovered = replica_runtime_for_promote(&data_path, &database_key);
             let history = recovered
                 .primary_replica_timeline_history()
-                .expect("read timeline")
-                .expect("history");
+                .expect("")
+                .expect("");
             if point == "timeline_after_sync" {
                 assert_eq!(history.current(), Some(reddb_file::TimelineId(2)));
             }
             assert!(
                 history.current() == Some(reddb_file::TimelineId(1))
                     || history.current() == Some(reddb_file::TimelineId(2)),
-                "timeline must be old or new after {point}, got {:?}",
+                "{point} {:?}",
                 history.current()
             );
             if history.current() == Some(reddb_file::TimelineId(2)) {
@@ -724,8 +705,8 @@ mod tests {
         if std::env::var(CHILD_ENV).ok().as_deref() != Some("1") {
             return ExitCode::SUCCESS;
         }
-        let data_path = PathBuf::from(std::env::var(DATA_PATH_ENV).expect("data path env"));
-        let database_key = std::env::var(DATABASE_KEY_ENV).expect("database key env");
+        let data_path = PathBuf::from(std::env::var(DATA_PATH_ENV).expect(""));
+        let database_key = std::env::var(DATABASE_KEY_ENV).expect("");
         let runtime = replica_runtime_for_promote(&data_path, &database_key);
         let server = RedDBServer::new(runtime);
         let _ = server.handle_admin_failover_promote(promote_request());

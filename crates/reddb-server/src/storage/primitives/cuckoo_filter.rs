@@ -252,7 +252,7 @@ mod tests {
                 inserted += 1;
             }
         }
-        assert!(inserted > n * 9 / 10, "Only inserted {inserted}/{n}");
+        assert!(inserted > n * 9 / 10);
         let mut found = 0;
         for i in 0..n {
             let key = format!("item_{}", i);
@@ -260,7 +260,7 @@ mod tests {
                 found += 1;
             }
         }
-        assert!(found >= inserted, "found={found}, inserted={inserted}");
+        assert!(found >= inserted);
     }
 
     #[test]
@@ -275,12 +275,12 @@ mod tests {
                 added.push(element);
             } else {
                 refused += 1;
-                assert_eq!(filter.as_bytes(), before, "{element}");
+                assert_eq!(filter.as_bytes(), before);
             }
         }
         assert!(refused > 0);
         for element in &added {
-            assert!(filter.contains(element.as_bytes()), "{element}");
+            assert!(filter.contains(element.as_bytes()));
         }
     }
 
@@ -298,7 +298,7 @@ mod tests {
         }
 
         let fp_rate = fps as f64 / 5000.0;
-        assert!(fp_rate < 0.05, "FP rate too high: {fp_rate:.4}");
+        assert!(fp_rate < 0.05);
     }
 
     #[test]

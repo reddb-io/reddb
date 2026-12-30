@@ -18,7 +18,7 @@ use support::{checkpoint_and_reopen, PersistentDbPath};
 fn text_field<'a>(row: &'a reddb::storage::query::UnifiedRecord, field: &str) -> &'a str {
     match row.get(field) {
         Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected {field} text, got {other:?} in {row:?}"),
+        other => panic!("{field} {other:?} {row:?}"),
     }
 }
 
@@ -26,23 +26,24 @@ fn number_field(row: &reddb::storage::query::UnifiedRecord, field: &str) -> f64 
     match row.get(field) {
         Some(Value::Integer(value)) => *value as f64,
         Some(Value::Float(value)) => *value,
-        other => panic!("expected {field} number, got {other:?} in {row:?}"),
+        other => panic!("{field} {other:?} {row:?}"),
     }
 }
 
 fn json_field(row: &reddb::storage::query::UnifiedRecord, field: &str) -> JsonValue {
     match row.get(field) {
-        Some(Value::Json(value)) => serde_json::from_slice(value)
-            .unwrap_or_else(|err| panic!("expected {field} JSON to decode: {err}")),
-        other => panic!("expected {field} JSON, got {other:?} in {row:?}"),
+        Some(Value::Json(value)) => {
+            serde_json::from_slice(value).unwrap_or_else(|err| panic!("{field} {err}"))
+        }
+        other => panic!("{field} {other:?} {row:?}"),
     }
 }
 
 fn spawn_http_server() -> (support::TempDbFile, String) {
     let (db, rt) = support::persistent_runtime("documents-crud-http");
     let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("local addr");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("");
     server.serve_in_background_on(listener);
     (db, addr.to_string())
 }
@@ -63,10 +64,7 @@ fn create_document_insert_returning_select_and_reopen() {
         );
     assert_eq!(inserted.affected_rows, 1);
     assert_eq!(inserted.result.records.len(), 1);
-    assert!(
-        inserted.result.records[0].get("rid").is_some(),
-        "RETURNING * should expose stable document identity"
-    );
+    assert!(inserted.result.records[0].get("rid").is_some());
     assert_eq!(
         text_field(&inserted.result.records[0], "event_type"),
         "login"
@@ -111,9 +109,9 @@ fn http_document_insert_get_scan_and_delete() {
         "/collections/events/documents",
         Some(payload),
     );
-    assert_eq!(status, 200, "created={created}");
+    assert_eq!(status, 200);
     assert_eq!(created["ok"].as_bool(), Some(true));
-    let id = created["id"].as_u64().expect("created id");
+    let id = created["id"].as_u64().expect("");
 
     let (status, fetched) = http_request(
         &addr,
@@ -121,7 +119,7 @@ fn http_document_insert_get_scan_and_delete() {
         &format!("/collections/events/entities/{id}"),
         None,
     );
-    assert_eq!(status, 200, "fetched={fetched}");
+    assert_eq!(status, 200);
     assert_eq!(fetched["data"]["named"]["event_type"], json!("logout"));
     assert_eq!(
         fetched["data"]["named"]["body"]["details"]["ip"],
@@ -134,7 +132,7 @@ fn http_document_insert_get_scan_and_delete() {
         "/collections/events/scan?offset=0&limit=10",
         None,
     );
-    assert_eq!(status, 200, "scanned={scanned}");
+    assert_eq!(status, 200);
     assert_eq!(scanned["total"].as_u64(), Some(1));
     assert_eq!(
         scanned["items"][0]["data"]["named"]["body"]["roles"][1],
@@ -155,7 +153,7 @@ fn http_document_insert_get_scan_and_delete() {
         &format!("/collections/events/entities/{id}"),
         Some(patch),
     );
-    assert_eq!(status, 200, "patched={patched}");
+    assert_eq!(status, 200);
     assert_eq!(
         patched["entity"]["data"]["named"]["body"]["details"]["reviewed"],
         json!(true)
@@ -164,12 +162,9 @@ fn http_document_insert_get_scan_and_delete() {
         patched["entity"]["data"]["named"]["body"]["preferences"]["notifications"]["email"],
         json!("weekly")
     );
-    assert!(
-        patched["entity"]["data"]["named"]["body"]["details"]
-            .get("agent")
-            .is_none(),
-        "unset should remove nested agent: {patched}"
-    );
+    assert!(patched["entity"]["data"]["named"]["body"]["details"]
+        .get("agent")
+        .is_none());
 
     let array_patch = json!({
         "operations": [
@@ -182,13 +177,10 @@ fn http_document_insert_get_scan_and_delete() {
         &format!("/collections/events/entities/{id}"),
         Some(array_patch),
     );
-    assert_eq!(status, 400, "array_error={array_error}");
-    assert!(
-        array_error["error"]
-            .as_str()
-            .is_some_and(|message| message.contains("array positional document patch paths")),
-        "array positional error should be helpful: {array_error}"
-    );
+    assert_eq!(status, 400);
+    assert!(array_error["error"]
+        .as_str()
+        .is_some_and(|message| message.contains("array positional document patch paths")));
 
     let merge_patch = json!({
         "event_type": "patched",
@@ -201,17 +193,14 @@ fn http_document_insert_get_scan_and_delete() {
         &format!("/collections/events/entities/{id}"),
         Some(merge_patch),
     );
-    assert_eq!(status, 200, "merged={merged}");
+    assert_eq!(status, 200);
     assert_eq!(
         merged["entity"]["data"]["named"]["body"]["event_type"],
         json!("patched")
     );
-    assert!(
-        merged["entity"]["data"]["named"]["body"]["details"]
-            .get("reviewed")
-            .is_none(),
-        "RFC 7396 null values delete keys: {merged}"
-    );
+    assert!(merged["entity"]["data"]["named"]["body"]["details"]
+        .get("reviewed")
+        .is_none());
     assert_eq!(
         merged["entity"]["data"]["named"]["body"]["details"]["ip"],
         json!("127.0.0.1")
@@ -222,8 +211,7 @@ fn http_document_insert_get_scan_and_delete() {
     );
     assert_eq!(
         merged["entity"]["data"]["named"]["body"]["roles"],
-        json!(["reader", "ops"]),
-        "merge patch must preserve untouched sibling fields: {merged}"
+        json!(["reader", "ops"])
     );
     assert_eq!(
         merged["entity"]["data"]["named"]["event_type"],
@@ -236,7 +224,7 @@ fn http_document_insert_get_scan_and_delete() {
         &format!("/collections/events/entities/{id}"),
         None,
     );
-    assert_eq!(status, 200, "deleted={deleted}");
+    assert_eq!(status, 200);
     assert_eq!(deleted["deleted"].as_bool(), Some(true));
 
     let (status, after_delete) = http_request(
@@ -245,7 +233,7 @@ fn http_document_insert_get_scan_and_delete() {
         &format!("/collections/events/entities/{id}"),
         None,
     );
-    assert_eq!(status, 404, "after_delete={after_delete}");
+    assert_eq!(status, 404);
 }
 
 #[test]
@@ -265,12 +253,12 @@ fn rql_document_update_body_replaces_full_body_by_id() {
                     "details": { "ip": "10.0.0.5", "agent": "cli" }
                 }"#,
             )
-            .expect("document body JSON"),
+            .expect(""),
             metadata: Vec::new(),
             node_links: Vec::new(),
             vector_links: Vec::new(),
         })
-        .expect("create document");
+        .expect("");
 
     let replaced = rt.exec(&format!(
         "UPDATE issue1366_rql_replace \
@@ -292,10 +280,7 @@ fn rql_document_update_body_replaces_full_body_by_id() {
     let body = json_field(&selected.result.records[0], "body");
     assert_eq!(body["event_type"], json!("replaced"));
     assert_eq!(body["details"]["ip"], json!("127.0.0.1"));
-    assert!(
-        body.get("roles").is_none(),
-        "full replacement should remove omitted body fields: {body}"
-    );
+    assert!(body.get("roles").is_none());
     let stale_match = rt.exec("SELECT event_type FROM issue1366_rql_replace WHERE success = true");
     assert_eq!(stale_match.result.records.len(), 0);
 }
@@ -318,8 +303,8 @@ fn http_put_document_replaces_full_body_by_id() {
         "/collections/issue1366_http_replace/documents",
         Some(payload),
     );
-    assert_eq!(status, 200, "created={created}");
-    let id = created["id"].as_u64().expect("created id");
+    assert_eq!(status, 200);
+    let id = created["id"].as_u64().expect("");
 
     let replacement = json!({
         "body": {
@@ -333,21 +318,15 @@ fn http_put_document_replaces_full_body_by_id() {
         &format!("/collections/issue1366_http_replace/entities/{id}"),
         Some(replacement),
     );
-    assert_eq!(status, 200, "replaced={replaced}");
+    assert_eq!(status, 200);
     assert_eq!(
         replaced["entity"]["data"]["named"]["body"]["event_type"],
         json!("replaced")
     );
-    assert!(
-        replaced["entity"]["data"]["named"]["body"]
-            .get("roles")
-            .is_none(),
-        "PUT replacement should remove omitted body fields: {replaced}"
-    );
-    assert!(
-        replaced["entity"]["data"]["named"].get("roles").is_none(),
-        "PUT replacement should remove stale promoted fields: {replaced}"
-    );
+    assert!(replaced["entity"]["data"]["named"]["body"]
+        .get("roles")
+        .is_none());
+    assert!(replaced["entity"]["data"]["named"].get("roles").is_none());
 
     let (status, fetched) = http_request(
         &addr,
@@ -355,15 +334,12 @@ fn http_put_document_replaces_full_body_by_id() {
         &format!("/collections/issue1366_http_replace/entities/{id}"),
         None,
     );
-    assert_eq!(status, 200, "fetched={fetched}");
+    assert_eq!(status, 200);
     assert_eq!(
         fetched["data"]["named"]["body"]["details"]["ip"],
         json!("127.0.0.1")
     );
-    assert!(
-        fetched["data"]["named"]["body"].get("success").is_none(),
-        "read-back should show a full overwrite: {fetched}"
-    );
+    assert!(fetched["data"]["named"]["body"].get("success").is_none());
 
     let (status, scanned) = http_request(
         &addr,
@@ -371,7 +347,7 @@ fn http_put_document_replaces_full_body_by_id() {
         "/collections/issue1366_http_replace/scan?offset=0&limit=10",
         None,
     );
-    assert_eq!(status, 200, "scanned={scanned}");
+    assert_eq!(status, 200);
     assert_eq!(scanned["total"].as_u64(), Some(1));
 }
 
@@ -392,12 +368,12 @@ fn runtime_document_patch_updates_nested_body_and_survives_reopen() {
                     "settings": { "theme": "dark" }
                 }"#,
             )
-            .expect("document body JSON"),
+            .expect(""),
             metadata: Vec::new(),
             node_links: Vec::new(),
             vector_links: Vec::new(),
         })
-        .expect("create document");
+        .expect("");
 
     let patched = entity
         .patch(PatchEntityInput {
@@ -432,7 +408,7 @@ fn runtime_document_patch_updates_nested_body_and_survives_reopen() {
                 },
             ],
         })
-        .expect("patch document body");
+        .expect("");
     let patched_body = patched
         .entity
         .as_ref()
@@ -445,7 +421,7 @@ fn runtime_document_patch_updates_nested_body_and_survives_reopen() {
             Value::Json(bytes) => serde_json::from_slice::<JsonValue>(bytes).ok(),
             _ => None,
         })
-        .expect("patched document body");
+        .expect("");
     assert_eq!(patched_body["contact"]["verified"], json!(true));
     assert_eq!(
         patched_body["preferences"]["notifications"]["email"],
@@ -489,11 +465,7 @@ fn document_crud_conformance_persists_mutation_and_delete_across_reopen() {
     let partial = rt.exec("SELECT body FROM conformance_docs WHERE name = 'alpha'");
     let partial_body = json_field(&partial.result.records[0], "body");
     assert_eq!(partial_body["score"], json!(15));
-    assert_eq!(
-        partial_body["keep"],
-        json!("sibling"),
-        "partial document update must not drop sibling fields"
-    );
+    assert_eq!(partial_body["keep"], json!("sibling"));
     assert_eq!(partial_body["status"], json!("draft"));
 
     rt.exec(

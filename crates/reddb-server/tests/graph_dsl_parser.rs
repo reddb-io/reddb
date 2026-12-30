@@ -117,7 +117,7 @@ use reddb_rql::ast::{EdgeDirection, GraphCommand, GraphCommandOrderBy, NodeSelec
 
 fn parse_query(input: &str) -> QueryExpr {
     parser::parse(input)
-        .unwrap_or_else(|e| panic!("expected ok for {input:?}, got error: {e}"))
+        .unwrap_or_else(|e| panic!("{input:?} {e}"))
         .query
 }
 
@@ -134,7 +134,7 @@ fn match_single_hop_outgoing_parses() {
             assert_eq!(g.pattern.edges[0].edge_label.as_deref(), Some("knows"));
             assert_eq!(g.return_.len(), 2);
         }
-        other => panic!("expected Graph, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -146,7 +146,7 @@ fn match_incoming_edge_parses() {
             assert_eq!(g.pattern.edges.len(), 1);
             assert_eq!(g.pattern.edges[0].direction, EdgeDirection::Incoming);
         }
-        other => panic!("expected Graph, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -161,7 +161,7 @@ fn match_multi_hop_pattern_path_parses() {
             assert_eq!(g.pattern.edges.len(), 2);
             assert_eq!(g.return_.len(), 3);
         }
-        other => panic!("expected Graph, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -173,13 +173,13 @@ fn match_with_where_clause_parses() {
     );
     match q {
         QueryExpr::Graph(g) => {
-            assert!(g.filter.is_some(), "WHERE filter must be present");
+            assert!(g.filter.is_some());
             assert_eq!(
                 g.pattern.edges[0].edge_label.as_deref(),
                 Some("collaborates")
             );
         }
-        other => panic!("expected Graph, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -191,7 +191,7 @@ fn match_with_property_filter_parses() {
             assert_eq!(g.pattern.nodes[0].properties.len(), 1);
             assert_eq!(g.pattern.nodes[0].properties[0].name, "name");
         }
-        other => panic!("expected Graph, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -203,7 +203,7 @@ fn match_with_variable_length_edge_parses() {
             assert_eq!(g.pattern.edges[0].min_hops, 1);
             assert_eq!(g.pattern.edges[0].max_hops, 3);
         }
-        other => panic!("expected Graph, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -222,7 +222,7 @@ fn graph_neighborhood_command_parses() {
             assert_eq!(direction, "outgoing");
             assert_eq!(edge_labels, None);
         }
-        other => panic!("expected Neighborhood, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -243,7 +243,7 @@ fn graph_neighborhood_edges_in_filter_parses() {
                 Some(vec!["EATS".to_string(), "KILLS".to_string()])
             );
         }
-        other => panic!("expected Neighborhood, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -261,7 +261,7 @@ fn graph_shortest_path_command_parses() {
             assert_eq!(target, "bob");
             assert_eq!(algorithm, "dijkstra");
         }
-        other => panic!("expected ShortestPath, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -281,7 +281,7 @@ fn graph_traverse_command_parses() {
             assert_eq!(depth, 3);
             assert_eq!(edge_labels, None);
         }
-        other => panic!("expected Traverse, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -301,7 +301,7 @@ fn graph_traverse_edges_in_filter_parses() {
             assert_eq!(depth, 3);
             assert_eq!(edge_labels, Some(vec!["EATS".to_string()]));
         }
-        other => panic!("expected Traverse, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -321,7 +321,7 @@ fn graph_traverse_from_strategy_max_depth_form_parses() {
             assert_eq!(depth, 3);
             assert_eq!(direction, "outgoing");
         }
-        other => panic!("expected Traverse, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -339,7 +339,7 @@ fn graph_shortest_path_from_to_form_parses() {
             assert_eq!(target, "b");
             assert_eq!(algorithm, "dijkstra");
         }
-        other => panic!("expected ShortestPath, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -357,7 +357,7 @@ fn graph_shortest_path_limit_parses() {
             assert_eq!(target, "b");
             assert_eq!(limit, Some(0));
         }
-        other => panic!("expected ShortestPath, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -374,7 +374,7 @@ fn graph_components_limit_parses() {
             assert_eq!(limit, Some(2));
             assert!(order_by.is_none());
         }
-        other => panic!("expected Components, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -394,9 +394,9 @@ fn graph_community_order_by_size_limit_parses() {
             assert_eq!(metric, "size");
             assert!(!ascending);
             assert_eq!(limit, Some(5));
-            assert!(!return_assignments, "RETURN ASSIGNMENTS defaults to false");
+            assert!(!return_assignments);
         }
-        other => panic!("expected Community with ORDER BY size DESC LIMIT 5, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -410,18 +410,15 @@ fn graph_community_return_assignments_parses() {
             ..
         }) => {
             assert_eq!(algorithm, "louvain");
-            assert!(return_assignments, "RETURN ASSIGNMENTS sets the flag");
+            assert!(return_assignments);
         }
-        other => panic!("expected Community with RETURN ASSIGNMENTS, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
 #[test]
 fn graph_community_return_requires_assignments_keyword() {
-    assert!(
-        parser::parse("GRAPH COMMUNITY ALGORITHM louvain RETURN MEMBERS").is_err(),
-        "RETURN <other> must not parse"
-    );
+    assert!(parser::parse("GRAPH COMMUNITY ALGORITHM louvain RETURN MEMBERS").is_err());
 }
 
 #[test]
@@ -439,7 +436,7 @@ fn graph_components_order_by_component_size_asc_limit_parses() {
             assert_eq!(limit, Some(2));
         }
         other => {
-            panic!("expected Components with ORDER BY component_size ASC LIMIT 2, got {other:?}")
+            panic!("{other:?}")
         }
     }
 }
@@ -453,6 +450,6 @@ fn path_query_with_via_parses() {
             assert!(matches!(p.to, NodeSelector::ById(ref id) if id == "b"));
             assert_eq!(p.via.len(), 2);
         }
-        other => panic!("expected Path, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }

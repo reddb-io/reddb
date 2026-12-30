@@ -59,14 +59,14 @@ mod tests {
 
     #[test]
     fn resident_serverless_indexes_reject_physical_projection_verification() {
-        let directory = tempfile::tempdir().expect("serverless index fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = crate::api::RedDBOptions::persistent(directory.path().join("index.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::Serverless.selection(),
             )
-            .expect("serverless profile");
-        let runtime = RedDBRuntime::with_options(options).expect("serverless runtime");
+            .expect("");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         runtime.exec("CREATE TABLE records (id INTEGER)");
         runtime.exec("CREATE INDEX records_id ON records (id) USING HASH");
 

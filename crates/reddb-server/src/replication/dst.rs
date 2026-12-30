@@ -281,11 +281,8 @@ mod tests {
         let trace_b = delivery_trace(0xD57, 0);
         let trace_c = delivery_trace(0xD58, 0);
 
-        assert_eq!(trace_a, trace_b, "same seed must reproduce the trace");
-        assert_ne!(
-            trace_a, trace_c,
-            "different seed should explore a different trace"
-        );
+        assert_eq!(trace_a, trace_b);
+        assert_ne!(trace_a, trace_c);
 
         let mut partitioned = InProcessReplicationNetwork::new(1, NetworkFaults::reliable());
         partitioned.partition("a", "b");
@@ -345,11 +342,7 @@ mod tests {
             let outcome = ElectionCoordinator::run(&candidate, &mut tx, Duration::from_secs(60));
             if let ElectionOutcome::Elected { term, .. } = outcome {
                 let previous = leaders.insert(term, candidate.candidate.id.clone());
-                assert_eq!(
-                    previous, None,
-                    "two leaders elected in term {term}: {previous:?} and {:?}",
-                    candidate.candidate.id
-                );
+                assert_eq!(previous, None);
             }
         }
 
@@ -439,18 +432,9 @@ mod tests {
 
             let mut leaders_by_term = BTreeSet::new();
             for (term, id, lsn) in elected {
-                assert!(
-                    leaders_by_term.insert(term),
-                    "split-brain in term {term} under seed {seed}"
-                );
-                assert!(
-                    lsn >= committed_watermark,
-                    "leader {id} lost committed writes under seed {seed}"
-                );
-                assert!(
-                    committed_writes.iter().all(|committed| *committed <= lsn),
-                    "leader {id} does not cover all committed writes under seed {seed}"
-                );
+                assert!(leaders_by_term.insert(term));
+                assert!(lsn >= committed_watermark);
+                assert!(committed_writes.iter().all(|committed| *committed <= lsn));
             }
         }
     }
@@ -469,28 +453,25 @@ mod tests {
 
         let outcome = ElectionCoordinator::run(&promoted, &mut tx, Duration::from_secs(60));
         let ElectionOutcome::Elected { term: new_term, .. } = outcome else {
-            panic!("expected a replacement primary, got {outcome:?}");
+            panic!("{outcome:?}");
         };
 
         let store = lease_store("dst-fence");
         let lease = store
             .try_acquire_for_term("main", "new-primary", 60_000, new_term)
-            .expect("new primary lease");
+            .expect("");
         assert_eq!(lease.term, new_term);
 
         let err = store
             .try_acquire_for_term("main", "old-primary", 60_000, new_term - 1)
             .expect_err("stale partitioned primary must be fenced");
-        assert!(
-            matches!(
-                err,
-                LeaseError::Fenced {
-                    current_term,
-                    ..
-                } if current_term == new_term
-            ),
-            "got {err:?}"
-        );
+        assert!(matches!(
+            err,
+            LeaseError::Fenced {
+                current_term,
+                ..
+            } if current_term == new_term
+        ));
 
         let stale_lease = WriterLease {
             database_key: "main".to_string(),
@@ -509,18 +490,9 @@ mod tests {
 
         assert_eq!(report.promoted_owner, "replica-a");
         assert_eq!(report.self_fenced_owner, "old-primary");
-        assert!(
-            report.old_owner_late_write_refused,
-            "the deposed owner must be refused by the admission gate"
-        );
-        assert!(
-            report.local_policy_losses > 0,
-            "the schedule should exercise documented local-policy loss"
-        );
-        assert_eq!(
-            report.sync_ack_loss_count, 0,
-            "synchronous acknowledgements must survive recovery"
-        );
+        assert!(report.old_owner_late_write_refused);
+        assert!(report.local_policy_losses > 0);
+        assert_eq!(report.sync_ack_loss_count, 0);
     }
 
     #[test]
@@ -543,12 +515,8 @@ mod tests {
                 if let ElectionOutcome::Elected { term, .. } =
                     ElectionCoordinator::run(&req, &mut tx, Duration::from_secs(60))
                 {
-                    assert!(lsn >= 100, "seed {seed}: elected {id} below watermark");
-                    assert_eq!(
-                        leaders.insert(term, id.to_string()),
-                        None,
-                        "seed {seed}: more than one leader in term {term}"
-                    );
+                    assert!(lsn >= 100);
+                    assert_eq!(leaders.insert(term, id.to_string()), None);
                 }
             }
         }
@@ -559,14 +527,8 @@ mod tests {
     fn dst_seed_sweep_partition_clock_skew_lease_expiry_oracles() {
         for seed in 1..=128 {
             let report = run_partition_clock_skew_lease_expiry_scenario(seed);
-            assert_eq!(
-                report.sync_ack_loss_count, 0,
-                "seed {seed}: synchronous acked writes were lost"
-            );
-            assert!(
-                report.old_owner_late_write_refused,
-                "seed {seed}: stale owner was not refused"
-            );
+            assert_eq!(report.sync_ack_loss_count, 0);
+            assert!(report.old_owner_late_write_refused);
         }
     }
 
@@ -655,11 +617,7 @@ mod tests {
                 write_id,
                 &["replica-a", "replica-b"],
             );
-            assert_eq!(
-                replicated.len(),
-                2,
-                "bootstrap synchronous write must reach a covered quorum"
-            );
+            assert_eq!(replicated.len(), 2);
             self.committed_watermark = write_id;
         }
 
@@ -673,8 +631,7 @@ mod tests {
         fn accept_old_owner_local_write_before_expiry(&mut self) {
             assert!(
                 self.old_owner.local_now_ms(self.network.clock().now_ms())
-                    < self.old_owner.lease_expires_local_ms,
-                "old owner should still believe its lease is alive under skew"
+                    < self.old_owner.lease_expires_local_ms
             );
             let write_id = self.next_write_id();
             self.record_owner_durable_write(
@@ -715,17 +672,13 @@ mod tests {
             );
             let outcome = ElectionCoordinator::run(&request, &mut tx, Duration::from_secs(60));
             let ElectionOutcome::Elected { term, .. } = outcome else {
-                panic!("covered replica must be promoted, got {outcome:?}");
+                panic!("{outcome:?}");
             };
 
             self.current_epoch += 1;
             self.promoted_at_ms = Some(self.network.clock().now_ms());
             self.promoted_owner = Some("replica-a".to_string());
-            assert_eq!(
-                term,
-                self.old_owner.term + 1,
-                "supervisor promotion should advance the term"
-            );
+            assert_eq!(term, self.old_owner.term + 1);
         }
 
         fn accept_promoted_owner_sync_write(&mut self) {
@@ -740,10 +693,7 @@ mod tests {
             );
             let replicated =
                 self.replicate_commit("replica-a", term, write_id, &["replica-b", "replica-c"]);
-            assert!(
-                replicated.len() >= 2,
-                "promoted owner must synchronously replicate write {write_id}"
-            );
+            assert!(replicated.len() >= 2);
         }
 
         fn refuse_old_owner_late_write(&mut self) {
@@ -757,43 +707,30 @@ mod tests {
             };
             self.old_owner_late_write_refused =
                 self.old_owner.self_fenced || stale_lease.fenced_by_term(self.old_owner.term + 1);
-            assert!(
-                self.old_owner_late_write_refused,
-                "old owner must not admit writes after promotion"
-            );
+            assert!(self.old_owner_late_write_refused);
         }
 
         fn assert_no_double_owner_window(&self) {
-            let self_fenced_at_ms = self.self_fenced_at_ms.expect("self fence happened");
-            let promoted_at_ms = self.promoted_at_ms.expect("promotion happened");
-            assert!(
-                self_fenced_at_ms <= promoted_at_ms,
-                "promotion at {promoted_at_ms} overlapped old owner until {self_fenced_at_ms}"
-            );
+            let self_fenced_at_ms = self.self_fenced_at_ms.expect("");
+            let promoted_at_ms = self.promoted_at_ms.expect("");
+            assert!(self_fenced_at_ms <= promoted_at_ms);
 
             let mut writers_by_instant_and_epoch = BTreeMap::new();
             for write in &self.accepted {
-                assert!(write.term > 0, "accepted writes must be term-stamped");
+                assert!(write.term > 0);
                 let previous = writers_by_instant_and_epoch
                     .insert((write.accepted_at_ms, write.epoch), write.owner_id.clone());
-                assert!(
-                    previous
-                        .as_ref()
-                        .is_none_or(|owner| owner == &write.owner_id),
-                    "two owners accepted durable writes at t={} epoch={}: {:?} and {}",
-                    write.accepted_at_ms,
-                    write.epoch,
-                    previous,
-                    write.owner_id
-                );
+                assert!(previous
+                    .as_ref()
+                    .is_none_or(|owner| owner == &write.owner_id));
             }
         }
 
         fn assert_acked_write_loss_oracle(&self) -> DstLeaseExpiryReport {
             let surviving: BTreeSet<u64> = self
                 .replica_logs
-                .get(self.promoted_owner.as_deref().expect("promoted owner"))
-                .expect("promoted owner log")
+                .get(self.promoted_owner.as_deref().expect(""))
+                .expect("")
                 .clone();
             let mut sync_ack_loss_count = 0;
             let mut local_policy_losses = 0;
@@ -815,7 +752,7 @@ mod tests {
             }
 
             DstLeaseExpiryReport {
-                promoted_owner: self.promoted_owner.clone().expect("promoted owner"),
+                promoted_owner: self.promoted_owner.clone().expect(""),
                 self_fenced_owner: self.old_owner.id.clone(),
                 old_owner_late_write_refused: self.old_owner_late_write_refused,
                 sync_ack_loss_count,
@@ -847,10 +784,7 @@ mod tests {
             for peer in peers {
                 for delivery in self.network.drain_ready_for(peer) {
                     if let ReplicationControlMessage::LogicalCommit { lsn, .. } = delivery.message {
-                        self.replica_logs
-                            .get_mut(*peer)
-                            .expect("known peer")
-                            .insert(lsn);
+                        self.replica_logs.get_mut(*peer).expect("").insert(lsn);
                         replicated.insert((*peer).to_string());
                     }
                 }
@@ -868,7 +802,7 @@ mod tests {
         ) {
             self.replica_logs
                 .get_mut(&owner_id)
-                .expect("known owner")
+                .expect("")
                 .insert(write_id);
             self.accepted.push(SimAcceptedWrite {
                 owner_id,
@@ -986,11 +920,9 @@ mod tests {
                 return unreachable_refusal(req);
             };
 
-            let store = self.stores.get(peer_id).expect("known voter").clone();
+            let store = self.stores.get(peer_id).expect("").clone();
             let voter = Voter::new(peer_id, RcStore(store));
-            let decision = voter
-                .consider(&request, self.watermark)
-                .expect("memory vote store");
+            let decision = voter.consider(&request, self.watermark).expect("");
             let outcome = self.network.send(
                 peer_id.to_string(),
                 self.candidate_id.clone(),

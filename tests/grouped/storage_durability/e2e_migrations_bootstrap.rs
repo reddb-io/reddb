@@ -10,7 +10,7 @@ use reddb_types::Value;
 fn text(value: Option<&Value>) -> &str {
     match value {
         Some(Value::Text(s)) => s.as_ref(),
-        other => panic!("expected text value, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -32,44 +32,34 @@ fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
 fn canonical_migration_definitions_exist_and_are_empty() {
     let rt = rt();
     let result = rt.exec("SELECT * FROM red.migration.definitions");
-    assert_eq!(
-        result.result.records.len(),
-        0,
-        "red.migration.definitions should be empty on a fresh instance"
-    );
+    assert_eq!(result.result.records.len(), 0);
 }
 
 #[test]
 fn canonical_migration_dependencies_exist_and_are_empty() {
     let rt = rt();
     let result = rt.exec("SELECT * FROM red.migration.dependencies");
-    assert_eq!(
-        result.result.records.len(),
-        0,
-        "red.migration.dependencies should be empty on a fresh instance"
-    );
+    assert_eq!(result.result.records.len(), 0);
 }
 
 #[test]
 fn migration_registration_is_global_across_vcs_branches() {
     let rt = rt();
-    vcs(&rt)
-        .commit(commit_input(1, "root"))
-        .expect("root commit");
+    vcs(&rt).commit(commit_input(1, "root")).expect("");
     vcs(&rt)
         .branch_create(CreateBranchInput {
             name: "feature-migration".to_string(),
             from: None,
             connection_id: 1,
         })
-        .expect("create feature branch");
+        .expect("");
     vcs(&rt)
         .checkout(CheckoutInput {
             connection_id: 1,
             target: CheckoutTarget::Branch("feature-migration".to_string()),
             force: false,
         })
-        .expect("checkout feature branch");
+        .expect("");
 
     rt.exec(
         "CREATE MIGRATION branch_visible AS \
@@ -82,7 +72,7 @@ fn migration_registration_is_global_across_vcs_branches() {
             target: CheckoutTarget::Branch("main".to_string()),
             force: false,
         })
-        .expect("checkout main");
+        .expect("");
 
     let migrations = rt.exec("SELECT name FROM red.migration.definitions");
     let names: Vec<&str> = migrations
@@ -91,10 +81,7 @@ fn migration_registration_is_global_across_vcs_branches() {
         .iter()
         .map(|record| text(record.get("name")))
         .collect();
-    assert!(
-        names.contains(&"branch_visible"),
-        "migration definitions are currently global across branches: {names:?}"
-    );
+    assert!(names.contains(&"branch_visible"));
 }
 
 #[test]
@@ -127,19 +114,13 @@ fn apply_migration_all_applies_pending_migrations_in_dependency_order() {
 
     let applied = rt.exec("APPLY MIGRATION *");
     let message = text(applied.result.records[0].get("message"));
-    assert!(
-        message.contains("applied 5 migration(s)"),
-        "unexpected bulk apply message: {message}"
-    );
+    assert!(message.contains("applied 5 migration(s)"));
 
     let migrations = rt.exec("SELECT name, status, vcs_commit_hash FROM red.migration.definitions");
     assert_eq!(migrations.result.records.len(), 5);
     for record in &migrations.result.records {
         assert_eq!(text(record.get("status")), "applied");
-        assert!(
-            !text(record.get("vcs_commit_hash")).is_empty(),
-            "applied migration should have a VCS commit hash: {record:?}"
-        );
+        assert!(!text(record.get("vcs_commit_hash")).is_empty());
     }
 
     let accounts = rt.exec("SELECT * FROM mig_accounts");
@@ -195,10 +176,7 @@ fn rollback_migration_refuses_when_applied_dependents_exist() {
 
     let err = rt.exec_err("ROLLBACK MIGRATION create_parent");
     let msg = err.to_string();
-    assert!(
-        msg.contains("'create_parent' was not rolled back and nothing changed"),
-        "rollback error should say that nothing changed, got: {msg}"
-    );
+    assert!(msg.contains("'create_parent' was not rolled back and nothing changed"));
 
     let migrations = rt.exec("SELECT name, status FROM red.migration.definitions");
     for record in &migrations.result.records {
@@ -219,7 +197,7 @@ fn rollback_migration_keeps_status_when_vcs_revert_fails() {
         .db()
         .store()
         .get_collection("red.migration.definitions")
-        .expect("migration definitions");
+        .expect("");
     let mut migration = manager
         .query_all(|entity| {
             entity
@@ -230,22 +208,19 @@ fn rollback_migration_keeps_status_when_vcs_revert_fails() {
         })
         .into_iter()
         .next()
-        .expect("revert_target migration row");
+        .expect("");
     let reddb::storage::EntityData::Row(row) = &mut migration.data else {
-        panic!("migration entity must be a row");
+        panic!();
     };
-    row.named.as_mut().expect("named migration fields").insert(
+    row.named.as_mut().expect("").insert(
         "vcs_commit_hash".to_string(),
         Value::text("not-a-real-commit"),
     );
-    manager.update(migration).expect("replace commit hash");
+    manager.update(migration).expect("");
 
     let err = rt.exec_err("ROLLBACK MIGRATION revert_target");
     let msg = err.to_string();
-    assert!(
-        msg.contains("'revert_target' was not rolled back and nothing changed"),
-        "rollback error should say that nothing changed, got: {msg}"
-    );
+    assert!(msg.contains("'revert_target' was not rolled back and nothing changed"));
 
     let migrations =
         rt.exec("SELECT name, status FROM red.migration.definitions WHERE name = 'revert_target'");

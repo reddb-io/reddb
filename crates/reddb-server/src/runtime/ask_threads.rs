@@ -164,10 +164,7 @@ mod tests {
                 ..alice()
             },
         ] {
-            let err = threads
-                .open(&token, &foreign, follow_up)
-                .err()
-                .expect("foreign scope");
+            let err = threads.open(&token, &foreign, follow_up).err().expect("");
             assert_eq!(err.to_string(), denial);
         }
         let history = threads.open(&token, &owner, follow_up).unwrap();

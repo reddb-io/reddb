@@ -6,15 +6,15 @@ use reddb_types::Value;
 fn text_field(record: &UnifiedRecord, field: &str) -> String {
     match record.get(field) {
         Some(Value::Text(value)) => value.as_ref().to_string(),
-        other => panic!("expected {field} text field, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
 fn uint_field(record: &UnifiedRecord, field: &str) -> u64 {
     match record.get(field) {
         Some(Value::UnsignedInteger(value)) => *value,
-        Some(Value::Integer(value)) => u64::try_from(*value).expect("i64 should fit u64"),
-        other => panic!("expected {field} unsigned integer field, got {other:?} in {record:?}"),
+        Some(Value::Integer(value)) => u64::try_from(*value).expect(""),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
@@ -181,25 +181,19 @@ fn ordered_non_row_updates_require_limit_and_top_level_fields() {
             &rt,
             &format!("UPDATE {collection} {marker}SET touched = 1 ORDER BY score"),
         );
-        assert!(
-            without_limit.contains("ORDER BY requires LIMIT"),
-            "{marker}: {without_limit}"
-        );
+        assert!(without_limit.contains("ORDER BY requires LIMIT"));
 
         let expression = err_string(
             &rt,
             &format!("UPDATE {collection} {marker}SET touched = 1 ORDER BY score + 1 LIMIT 1"),
         );
-        assert!(
-            expression.contains("top-level fields"),
-            "{marker}: {expression}"
-        );
+        assert!(expression.contains("top-level fields"));
 
         let nested = err_string(
             &rt,
             &format!("UPDATE {collection} {marker}SET touched = 1 ORDER BY body.score LIMIT 1"),
         );
-        assert!(nested.contains("top-level fields"), "{marker}: {nested}");
+        assert!(nested.contains("top-level fields"));
     }
 }
 

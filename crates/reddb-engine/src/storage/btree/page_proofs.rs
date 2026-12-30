@@ -1174,7 +1174,7 @@ mod tests {
             }
             self.pages
                 .lock()
-                .expect("pages")
+                .expect("")
                 .get(&id)
                 .cloned()
                 .ok_or_else(|| invalid(id, "missing page"))
@@ -1183,7 +1183,7 @@ mod tests {
             if page.page_type()? == PageType::NativeMeta {
                 self.node_writes.fetch_add(1, AtomicOrdering::Relaxed);
             }
-            self.pages.lock().expect("pages").insert(id, page);
+            self.pages.lock().expect("").insert(id, page);
             Ok(())
         }
         fn allocate_page(&self, kind: PageType) -> Result<Page, PagerError> {
@@ -1191,7 +1191,7 @@ mod tests {
             Ok(Page::new(kind, id))
         }
         fn free_page(&self, id: u32) -> Result<(), PagerError> {
-            self.pages.lock().expect("pages").remove(&id);
+            self.pages.lock().expect("").remove(&id);
             Ok(())
         }
         fn page_count(&self) -> Result<u32, PagerError> {
@@ -1203,7 +1203,7 @@ mod tests {
     }
 
     fn store(pages: &Arc<Pages>, root: PageProofRoot) -> TreePageStore<Pages> {
-        TreePageStore::verified(Arc::clone(pages), root).expect("proof store")
+        TreePageStore::verified(Arc::clone(pages), root).expect("")
     }
 
     fn node_writes(pages: &Pages) -> usize {
@@ -1213,14 +1213,14 @@ mod tests {
     fn leaf(store: &TreePageStore<Pages>) -> u32 {
         store
             .allocate_page(PageType::BTreeLeaf)
-            .expect("allocate")
+            .expect("")
             .page_id()
     }
 
     fn rewrite(store: &TreePageStore<Pages>, id: u32, byte: u8) {
-        let mut page = store.read_page(id).expect("proven page");
+        let mut page = store.read_page(id).expect("");
         page.content_mut()[..8].fill(byte);
-        store.write_page(id, page).expect("rewrite");
+        store.write_page(id, page).expect("");
     }
 
     fn key(id: u32) -> [u8; 4] {
@@ -1229,11 +1229,11 @@ mod tests {
 
     fn sealed_tree() -> (Arc<Pages>, u32, PageProofRoot) {
         let pages = Arc::new(Pages::default());
-        let tree = BTree::new_verified(Arc::clone(&pages)).expect("tree");
+        let tree = BTree::new_verified(Arc::clone(&pages)).expect("");
         for id in (0..4_000).step_by(2) {
-            tree.insert(&key(id), &[7; 40]).expect("insert");
+            tree.insert(&key(id), &[7; 40]).expect("");
         }
-        let (root, proof) = tree.seal_page_proofs().expect("seal").expect("proof");
+        let (root, proof) = tree.seal_page_proofs().expect("").expect("");
         (pages, root, proof)
     }
 
@@ -1251,21 +1251,21 @@ mod tests {
         let (pages, root, proof) = sealed_tree();
         let mut failed = 0;
         for read in 1.. {
-            let tree = BTree::with_verified_root(Arc::clone(&pages), root, proof).expect("tree");
+            let tree = BTree::with_verified_root(Arc::clone(&pages), root, proof).expect("");
             pages.fail_read.store(read, AtomicOrdering::Relaxed);
             let first = tree.get(&key(2_000));
             let answered = pages.fail_read.swap(0, AtomicOrdering::Relaxed) > 0;
-            assert_eq!(first.is_ok(), answered, "read {read}: {first:?}");
-            let value = tree.get(&key(2_000)).expect("the next read");
+            assert_eq!(first.is_ok(), answered);
+            let value = tree.get(&key(2_000)).expect("");
             assert_eq!(value.as_deref(), Some(&[7; 40][..]));
-            assert_eq!(tree.get(&key(2_001)).expect("a missing key"), None);
-            assert_eq!(keys(&tree).expect("a scan").len(), 2_000);
+            assert_eq!(tree.get(&key(2_001)).expect(""), None);
+            assert_eq!(keys(&tree).expect("").len(), 2_000);
             if answered {
                 break;
             }
             failed += 1;
         }
-        assert!(failed > 4, "{failed} reads failed");
+        assert!(failed > 4);
     }
 
     #[test]
@@ -1296,29 +1296,28 @@ mod tests {
             for read in (1..40).chain((40..).step_by(37)) {
                 let pages = Arc::new(Pages {
                     next: AtomicU32::new(sealed.next.load(AtomicOrdering::Relaxed)),
-                    pages: Mutex::new(sealed.pages.lock().expect("pages").clone()),
+                    pages: Mutex::new(sealed.pages.lock().expect("").clone()),
                     ..Default::default()
                 });
-                let tree =
-                    BTree::with_verified_root(Arc::clone(&pages), root, proof).expect("tree");
+                let tree = BTree::with_verified_root(Arc::clone(&pages), root, proof).expect("");
                 pages.fail_read.store(read, AtomicOrdering::Relaxed);
                 let result = change(&tree);
                 if pages.fail_read.swap(0, AtomicOrdering::Relaxed) > 0 {
-                    result.expect("no read failed");
+                    result.expect("");
                     break;
                 }
                 result.expect_err("a read failed");
                 match keys(&tree) {
                     Err(error) => {
-                        assert!(error.to_string().contains("reopen"), "{name}: {error}");
+                        assert!(error.to_string().contains("reopen"));
                         marked += 1;
                     }
                     Ok(before) => {
-                        assert!(before.is_sorted(), "{name}, read {read}");
+                        assert!(before.is_sorted());
                         if name == "batch" {
-                            assert_eq!(before.len(), 2_000, "a part of a batch");
+                            assert_eq!(before.len(), 2_000);
                         }
-                        change(&tree).expect("again");
+                        change(&tree).expect("");
                         whole += 1;
                     }
                 }
@@ -1330,11 +1329,11 @@ mod tests {
                         })
                         .map(|id| key(id).to_vec())
                         .collect();
-                    assert!(after == expected, "{name}, read {read}: {}", after.len());
+                    assert!(after == expected);
                 }
             }
             println!("{name}: {whole} whole, {marked} marked");
-            assert!(whole > 0, "{name}: every failed read marked the tree");
+            assert!(whole > 0);
         }
     }
 
@@ -1346,18 +1345,18 @@ mod tests {
         for byte in 1..=50 {
             rewrite(&live, id, byte);
         }
-        assert_eq!(node_writes(&pages), 0, "an entry reached a node early");
-        let root = live.seal().expect("seal").expect("proof");
-        assert_eq!(node_writes(&pages), 4, "one node per proof level");
+        assert_eq!(node_writes(&pages), 0);
+        let root = live.seal().expect("").expect("");
+        assert_eq!(node_writes(&pages), 4);
         let cold = store(&pages, root);
-        assert_eq!(cold.read_page(id).expect("cold proof").content()[0], 50);
+        assert_eq!(cold.read_page(id).expect("").content()[0], 50);
         for byte in 51..=60 {
             rewrite(&live, id, byte);
         }
-        let next = live.seal().expect("seal").expect("proof");
+        let next = live.seal().expect("").expect("");
         assert_eq!(node_writes(&pages), 8);
         assert_eq!(
-            store(&pages, next).read_page(id).expect("next").content()[0],
+            store(&pages, next).read_page(id).expect("").content()[0],
             60
         );
     }
@@ -1367,11 +1366,11 @@ mod tests {
         let pages = Arc::new(Pages::default());
         let live = store(&pages, PageProofRoot::default());
         let ids: Vec<u32> = (0..300).map(|_| leaf(&live)).collect();
-        let root = live.seal().expect("seal").expect("proof");
+        let root = live.seal().expect("").expect("");
         assert_eq!(node_writes(&pages), 5);
         let cold = store(&pages, root);
         for &id in &ids {
-            cold.read_page(id).expect("cold proof");
+            cold.read_page(id).expect("");
         }
     }
 
@@ -1381,11 +1380,11 @@ mod tests {
         let live = store(&pages, PageProofRoot::default());
         let id = leaf(&live);
         rewrite(&live, id, 1);
-        let old = pages.read_page(id).expect("first image");
+        let old = pages.read_page(id).expect("");
         rewrite(&live, id, 2);
-        live.read_page(id).expect("remembered and current");
-        pages.pages.lock().expect("pages").insert(id, old);
-        assert!(live.read_page(id).is_err(), "stale image was accepted");
+        live.read_page(id).expect("");
+        pages.pages.lock().expect("").insert(id, old);
+        assert!(live.read_page(id).is_err());
     }
 
     #[test]
@@ -1393,14 +1392,14 @@ mod tests {
         let pages = Arc::new(Pages::default());
         let live = store(&pages, PageProofRoot::default());
         let (kept, freed) = (leaf(&live), leaf(&live));
-        live.free_page(freed).expect("free");
-        let root = live.seal().expect("seal").expect("proof");
+        live.free_page(freed).expect("");
+        let root = live.seal().expect("").expect("");
         let cold = store(&pages, root);
-        cold.read_page(kept).expect("kept page");
+        cold.read_page(kept).expect("");
         pages
             .write_page(freed, Page::new(PageType::BTreeLeaf, freed))
-            .expect("reuse the address");
-        assert!(cold.read_page(freed).is_err(), "freed page was proven");
+            .expect("");
+        assert!(cold.read_page(freed).is_err());
     }
 
     #[test]
@@ -1414,12 +1413,12 @@ mod tests {
             rewrite(&live, id, 9);
         }
         for &id in &ids {
-            live.read_page(id).expect("live proof");
+            live.read_page(id).expect("");
         }
-        let root = live.seal().expect("seal").expect("proof");
+        let root = live.seal().expect("").expect("");
         let cold = store(&pages, root);
         for (index, &id) in ids.iter().enumerate() {
-            let page = cold.read_page(id).expect("cold proof");
+            let page = cold.read_page(id).expect("");
             assert_eq!(page.content()[0], if index % 7 == 0 { 9 } else { 0 });
         }
     }
@@ -1449,58 +1448,43 @@ mod tests {
         let live = store(&pages, PageProofRoot::default());
         let id = leaf(&live);
         rewrite(&live, id, 0x33);
-        let root = live.seal().expect("seal").expect("proof");
+        let root = live.seal().expect("").expect("");
         let sealed = store(&pages, root);
         for _ in 0..4 {
-            let b = sealed
-                .with_read_page(id, |p| p.content()[0])
-                .expect("warm verified borrowed read");
+            let b = sealed.with_read_page(id, |p| p.content()[0]).expect("");
             assert_eq!(b, 0x33);
         }
         {
-            let mut map = pages.pages.lock().expect("pages");
-            map.get_mut(&id).expect("stored page").as_bytes_mut()[256] ^= 0x01;
+            let mut map = pages.pages.lock().expect("");
+            map.get_mut(&id).expect("").as_bytes_mut()[256] ^= 0x01;
         }
-        assert!(
-            sealed.with_read_page(id, |p| p.content()[0]).is_err(),
-            "single-bit tampered page must fail borrowed proof verification"
-        );
+        assert!(sealed.with_read_page(id, |p| p.content()[0]).is_err());
         let sealed_disk = store(&pages, root);
         {
-            let mut map = pages.pages.lock().expect("pages");
-            let mut raw = *map.get(&id).expect("stored page").as_bytes();
+            let mut map = pages.pages.lock().expect("");
+            let mut raw = *map.get(&id).expect("").as_bytes();
             raw[256] ^= 0x01;
             raw[512] ^= 0x04;
             map.insert(id, Page::from_bytes(raw));
         }
-        assert!(
-            sealed_disk.read_page(id).is_err(),
-            "tampered disk bytes must fail proof verification"
-        );
+        assert!(sealed_disk.read_page(id).is_err());
         {
-            let mut map = pages.pages.lock().expect("pages");
-            map.get_mut(&id).expect("stored page").as_bytes_mut()[512] ^= 0x04;
+            let mut map = pages.pages.lock().expect("");
+            map.get_mut(&id).expect("").as_bytes_mut()[512] ^= 0x04;
         }
         let live2 = store(&pages, root);
         assert_eq!(
-            live2
-                .with_read_page(id, |p| p.content()[0])
-                .expect("populate hot_slot"),
+            live2.with_read_page(id, |p| p.content()[0]).expect(""),
             0x33
         );
-        let pre_mutation = pages.read_page(id).expect("pre-mutation image");
+        let pre_mutation = pages.read_page(id).expect("");
         rewrite(&live2, id, 0x77);
         assert_eq!(
-            live2
-                .with_read_page(id, |p| p.content()[0])
-                .expect("post-mutation image"),
+            live2.with_read_page(id, |p| p.content()[0]).expect(""),
             0x77
         );
-        pages.pages.lock().expect("pages").insert(id, pre_mutation);
-        assert!(
-            live2.with_read_page(id, |p| p.content()[0]).is_err(),
-            "stale pre-mutation image must be rejected after hot_slots invalidation"
-        );
+        pages.pages.lock().expect("").insert(id, pre_mutation);
+        assert!(live2.with_read_page(id, |p| p.content()[0]).is_err());
     }
 
     #[test]
@@ -1546,7 +1530,7 @@ mod tests {
                 id
             })
             .collect();
-        let root = live.seal().expect("seal").expect("proof");
+        let root = live.seal().expect("").expect("");
         let sealed = Arc::new(store(&pages, root));
         let handles: Vec<_> = (0..8)
             .map(|tid| {
@@ -1558,17 +1542,15 @@ mod tests {
                         for iter in 0..2_000usize {
                             let idx = (iter.wrapping_mul(31) + tid * 17) % ids.len();
                             let expected_byte = (idx as u8).wrapping_add(1);
-                            let got = s
-                                .with_read_page(ids[idx], |p| p.content()[0])
-                                .expect("sealed concurrent read");
+                            let got = s.with_read_page(ids[idx], |p| p.content()[0]).expect("");
                             assert_eq!(got, expected_byte);
                         }
                     })
-                    .expect("spawn reader")
+                    .expect("")
             })
             .collect();
         for h in handles {
-            h.join().expect("reader thread");
+            h.join().expect("");
         }
         let mutable = Arc::new(live);
         let stop = Arc::new(AtomicBool::new(false));
@@ -1583,26 +1565,24 @@ mod tests {
                         let mut iter = 0usize;
                         while !stop.load(AtomicOrdering::Relaxed) {
                             let idx = (iter + tid * 13) % ids.len();
-                            let got = s
-                                .with_read_page(ids[idx], |p| p.content()[0])
-                                .expect("concurrent live read");
+                            let got = s.with_read_page(ids[idx], |p| p.content()[0]).expect("");
                             assert_ne!(got, 0);
                             iter += 1;
                         }
                     })
-                    .expect("spawn live reader")
+                    .expect("")
             })
             .collect();
         for round in 0..32u8 {
             let idx = usize::from(round) % ids.len();
             rewrite(&mutable, ids[idx], round.wrapping_add(100));
             if round % 8 == 7 {
-                mutable.seal().expect("concurrent seal");
+                mutable.seal().expect("");
             }
         }
         stop.store(true, AtomicOrdering::Relaxed);
         for h in reader_handles {
-            h.join().expect("live reader");
+            h.join().expect("");
         }
     }
 
@@ -1613,10 +1593,10 @@ mod tests {
 
         let tree_batched =
             TreePageStore::verified(Arc::clone(&backing_batched), PageProofRoot::default())
-                .expect("batched verified store");
+                .expect("");
         let tree_serial =
             TreePageStore::verified(Arc::clone(&backing_serial), PageProofRoot::default())
-                .expect("serial verified store");
+                .expect("");
 
         let ids_batched = tree_batched
             .allocate_initialized_pages(PageType::Overflow, 600, true, |_ids, pages| {
@@ -1626,38 +1606,33 @@ mod tests {
                         .copy_from_slice(&((i as u32).wrapping_mul(2654435761)).to_le_bytes());
                 }
             })
-            .expect("batched allocate_initialized_pages");
+            .expect("");
         assert_eq!(ids_batched.len(), 600);
 
         let mut ids_serial = Vec::with_capacity(600);
         for i in 0..600usize {
-            let mut page = tree_serial
-                .allocate_page(PageType::Overflow)
-                .expect("serial allocate");
+            let mut page = tree_serial.allocate_page(PageType::Overflow).expect("");
             page.content_mut()[0..4].copy_from_slice(&(i as u32).to_le_bytes());
             page.content_mut()[16..20]
                 .copy_from_slice(&((i as u32).wrapping_mul(2654435761)).to_le_bytes());
             let pid = page.page_id();
-            tree_serial.write_page(pid, page).expect("serial write");
+            tree_serial.write_page(pid, page).expect("");
             ids_serial.push(pid);
         }
         assert_eq!(ids_batched, ids_serial);
 
-        let root_batched = tree_batched.seal().expect("seal batched").expect("root");
-        let root_serial = tree_serial.seal().expect("seal serial").expect("root");
-        assert_eq!(
-            root_batched.reference.digest, root_serial.reference.digest,
-            "batched allocate_initialized_pages + bottom-up proof seal must match serial root digest bit-for-bit"
-        );
+        let root_batched = tree_batched.seal().expect("").expect("");
+        let root_serial = tree_serial.seal().expect("").expect("");
+        assert_eq!(root_batched.reference.digest, root_serial.reference.digest);
         assert_eq!(root_batched.generation, root_serial.generation);
-        let reopened = TreePageStore::verified(Arc::clone(&backing_batched), root_batched)
-            .expect("reopen sealed batched store");
+        let reopened =
+            TreePageStore::verified(Arc::clone(&backing_batched), root_batched).expect("");
         for (i, &pid) in ids_batched.iter().enumerate() {
             let got = reopened
                 .with_read_page(pid, |p| {
                     u32::from_le_bytes(p.content()[0..4].try_into().unwrap())
                 })
-                .expect("verified read");
+                .expect("");
             assert_eq!(got, i as u32);
         }
         let prewritten = backing_batched
@@ -1672,20 +1647,19 @@ mod tests {
                     }
                 },
             )
-            .expect("prewrite on inner store");
+            .expect("");
         tree_batched
             .attach_prewritten_page_proofs(&prewritten)
-            .expect("attach prewritten proofs");
-        let root_gen2 = tree_batched.seal().expect("seal gen2").expect("root gen2");
+            .expect("");
+        let root_gen2 = tree_batched.seal().expect("").expect("");
         assert_eq!(root_gen2.generation, root_batched.generation + 1);
-        let reopened_gen2 =
-            TreePageStore::verified(backing_batched, root_gen2).expect("reopen gen2 store");
+        let reopened_gen2 = TreePageStore::verified(backing_batched, root_gen2).expect("");
         for (i, &(pid, _)) in prewritten.iter().enumerate() {
             let got = reopened_gen2
                 .with_read_page(pid, |p| {
                     u32::from_le_bytes(p.content()[0..4].try_into().unwrap())
                 })
-                .expect("verified prewritten read");
+                .expect("");
             assert_eq!(got, (1000 + i) as u32);
         }
     }

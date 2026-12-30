@@ -10,19 +10,16 @@ fn col_names(r: &RuntimeQueryResult) -> Vec<String> {
 
 fn seed(rt: &RedDBRuntime) {
     rt.execute_query("CREATE TABLE t (id INT, amount INT)")
-        .expect("create t");
+        .expect("");
     rt.execute_query("INSERT INTO t (id, amount) VALUES (1, 10), (2, 20), (3, 30)")
-        .expect("insert t");
+        .expect("");
 }
 
 fn run(rt: &RedDBRuntime, label: &str, sql: &str) -> Vec<String> {
     let r = rt
         .execute_query(sql)
-        .unwrap_or_else(|e| panic!("query failed [{label}]: {sql}\n  err: {e}"));
-    assert!(
-        !r.result.records.is_empty(),
-        "no rows returned for [{label}]: {sql}"
-    );
+        .unwrap_or_else(|e| panic!("{label} {sql} {e}"));
+    assert!(!r.result.records.is_empty());
     let names = col_names(&r);
     println!("[{label:<28}] {sql}\n    -> columns: {names:?}");
     names
@@ -30,7 +27,7 @@ fn run(rt: &RedDBRuntime, label: &str, sql: &str) -> Vec<String> {
 
 #[test]
 fn aggregate_column_name_casing_diag() {
-    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("");
     seed(&rt);
 
     println!("\n===== AGGREGATE COLUMN-NAME CASING DIAGNOSTIC =====\n");
@@ -129,8 +126,5 @@ fn aggregate_column_name_casing_diag() {
 
     println!("COUNT keys consistent across all forms? {count_consistent} ({count_keys:?})");
     println!("SUM   keys consistent across all forms? {sum_consistent} ({sum_keys:?})");
-    assert!(
-        count_consistent && sum_consistent,
-        "INCONSISTENT aggregate column-name casing reproduced. See per-form keys above."
-    );
+    assert!(count_consistent && sum_consistent);
 }

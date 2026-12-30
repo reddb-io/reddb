@@ -153,11 +153,10 @@ mod tests {
             DeployProfile::Serverless,
             DeployProfile::PrimaryReplica,
         ] {
-            assert!(!is_cluster_shaped(profile), "{profile:?} is not cluster");
+            assert!(!is_cluster_shaped(profile));
             assert_eq!(
                 authorize(profile, false, AuthBootstrapInput::Env, false).unwrap(),
-                BootstrapDisposition::ProceedLocal,
-                "{profile:?} should proceed with local bootstrap"
+                BootstrapDisposition::ProceedLocal
             );
         }
     }
@@ -195,8 +194,8 @@ mod tests {
             false,
         )
         .unwrap_err();
-        assert!(err.contains("no concrete authority owner"), "got: {err}");
-        assert!(err.contains("env/preset"), "got: {err}");
+        assert!(err.contains("no concrete authority owner"));
+        assert!(err.contains("env/preset"));
     }
 
     #[test]
@@ -208,8 +207,8 @@ mod tests {
             false,
         )
         .unwrap_err();
-        assert!(err.contains("no concrete authority owner"), "got: {err}");
-        assert!(err.contains("manifest"), "got: {err}");
+        assert!(err.contains("no concrete authority owner"));
+        assert!(err.contains("manifest"));
     }
 
     #[test]
@@ -221,7 +220,7 @@ mod tests {
             false,
         )
         .unwrap_err();
-        assert!(err.contains("no concrete authority owner"), "got: {err}");
+        assert!(err.contains("no concrete authority owner"));
     }
 
     #[test]
@@ -239,7 +238,7 @@ mod tests {
             false,
             Some(&proof),
         )
-        .expect("valid leased system-range owner must be authorized");
+        .expect("");
         assert_eq!(disposition, BootstrapDisposition::ProceedLocal);
 
         let vault = authorize_vault_bootstrap_with_owner_proof(
@@ -249,7 +248,7 @@ mod tests {
             false,
             Some(&proof),
         )
-        .expect("valid owner vault bootstrap plan");
+        .expect("");
         assert_eq!(
             vault,
             VaultBootstrapPlan::OpenClusterGlobalStore {
@@ -289,7 +288,7 @@ mod tests {
                 Some(&bad),
             )
             .expect_err("non-authoritative proof must fail closed");
-            assert!(err.contains("not authoritative"), "got: {err}");
+            assert!(err.contains("not authoritative"));
         }
     }
 
@@ -302,8 +301,7 @@ mod tests {
         ] {
             assert_eq!(
                 authorize(profile, false, AuthBootstrapInput::Env, true).unwrap(),
-                BootstrapDisposition::AlreadyComplete,
-                "{profile:?} restart should be idempotent once completed"
+                BootstrapDisposition::AlreadyComplete
             );
         }
     }
@@ -329,8 +327,7 @@ mod tests {
         ] {
             assert_eq!(
                 authorize(DeployProfile::Cluster, false, input, true).unwrap(),
-                BootstrapDisposition::AlreadyComplete,
-                "{input:?} duplicate after completion should be idempotent"
+                BootstrapDisposition::AlreadyComplete
             );
         }
     }
@@ -379,7 +376,7 @@ mod tests {
         ] {
             let err =
                 authorize_vault_bootstrap(DeployProfile::Cluster, false, input, false).unwrap_err();
-            assert!(err.contains("no concrete authority owner"), "got: {err}");
+            assert!(err.contains("no concrete authority owner"));
         }
     }
 
@@ -394,8 +391,7 @@ mod tests {
                 authorize_vault_bootstrap(profile, false, AuthBootstrapInput::Env, false).unwrap(),
                 VaultBootstrapPlan::OpenClusterGlobalStore {
                     consume_secret_inputs: true,
-                },
-                "{profile:?} owner should open the real store and consume secrets"
+                }
             );
         }
     }

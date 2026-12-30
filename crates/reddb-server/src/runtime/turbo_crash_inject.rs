@@ -12,8 +12,7 @@ pub trait TurboCrashInjector: Send + Sync {
 #[cfg(any(test, feature = "turbo-crash-inject"))]
 mod test_only {
     use super::*;
-    use std::sync::Arc;
-    use std::sync::RwLock;
+    use std::sync::{Arc, RwLock};
 
     static INJECTOR: RwLock<Option<Arc<dyn TurboCrashInjector>>> = RwLock::new(None);
 

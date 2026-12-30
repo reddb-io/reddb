@@ -9,7 +9,7 @@ fn env(key: &str) -> Option<String> {
 }
 
 fn required_env(key: &str) -> String {
-    env(key).unwrap_or_else(|| panic!("missing required env var: {key}"))
+    env(key).unwrap_or_else(|| panic!("{key}"))
 }
 
 fn test_profile() -> String {
@@ -20,13 +20,13 @@ fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .expect("tokio runtime should build")
+        .expect("")
 }
 
 fn unique_table(prefix: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .expect("system time should be after unix epoch")
+        .expect("")
         .as_nanos();
     format!("{}_{}_{}", prefix, std::process::id(), nanos)
 }
@@ -54,7 +54,7 @@ fn http_call(
                 .header("content-type", "application/json")
                 .send(body)
         }
-        other => panic!("unsupported method: {other}"),
+        other => panic!("{other}"),
     };
 
     match response {
@@ -123,12 +123,10 @@ fn external_primary_health_and_query_round_trip() {
     let primary_addr = required_env("REDDB_TEST_PRIMARY_GRPC_ADDR");
 
     runtime().block_on(async {
-        let mut client = RedDBClient::connect(&primary_addr, None)
-            .await
-            .expect("primary grpc connection should succeed");
+        let mut client = RedDBClient::connect(&primary_addr, None).await.expect("");
 
-        let health = client.health_status().await.expect("health should succeed");
-        assert!(health.healthy, "unexpected health: {health:?}");
+        let health = client.health_status().await.expect("");
+        assert!(health.healthy);
 
         let created = client
             .create_row_entity(
@@ -136,20 +134,14 @@ fn external_primary_health_and_query_round_trip() {
                 r#"{"fields":{"name":"external-alice","tier":"gold","age":31}}"#,
             )
             .await
-            .expect("create_row should succeed");
-        assert!(
-            created.ok && created.id > 0,
-            "unexpected create_row response: {created:?}"
-        );
+            .expect("");
+        assert!(created.ok && created.id > 0);
 
         let query = client
             .query("SELECT * FROM external_smoke_users ORDER BY name")
             .await
-            .expect("query should succeed");
-        assert!(
-            query.contains("external-alice"),
-            "round-trip query should contain inserted row: {query}"
-        );
+            .expect("");
+        assert!(query.contains("external-alice"));
     });
 }
 
@@ -163,17 +155,15 @@ fn external_replica_read_only_and_catches_up() {
     let primary_addr = required_env("REDDB_TEST_PRIMARY_GRPC_ADDR");
 
     runtime().block_on(async {
-        let mut primary = RedDBClient::connect(&primary_addr, None)
-            .await
-            .expect("primary grpc connection should succeed");
+        let mut primary = RedDBClient::connect(&primary_addr, None).await.expect("");
         let seed = primary
             .create_row_entity(
                 "external_replica_users",
                 r#"{"fields":{"name":"external-replica-user","role":"reader"}}"#,
             )
             .await
-            .expect("primary write should succeed");
-        assert!(seed.ok && seed.id > 0, "unexpected seed response: {seed:?}");
+            .expect("");
+        assert!(seed.ok && seed.id > 0);
     });
 
     wait_for_replica_visibility(
@@ -181,21 +171,13 @@ fn external_replica_read_only_and_catches_up() {
         "SELECT * FROM external_replica_users ORDER BY name",
         "external-replica-user",
     )
-    .expect("replica should catch up");
+    .expect("");
 
     runtime().block_on(async {
-        let mut replica = RedDBClient::connect(&replica_addr, None)
-            .await
-            .expect("replica grpc connection should succeed");
+        let mut replica = RedDBClient::connect(&replica_addr, None).await.expect("");
 
-        let status = replica
-            .replication_status()
-            .await
-            .expect("replication status should succeed");
-        assert!(
-            status.contains("replica"),
-            "unexpected replica status: {status}"
-        );
+        let status = replica.replication_status().await.expect("");
+        assert!(status.contains("replica"));
 
         let write_error = replica
             .create_row_entity(
@@ -210,8 +192,7 @@ fn external_replica_read_only_and_catches_up() {
                 || rendered.contains("read only")
                 || rendered.contains("permission")
                 || rendered.contains("FAILED_PRECONDITION")
-                || rendered.contains("PERMISSION_DENIED"),
-            "unexpected replica write error: {rendered}"
+                || rendered.contains("PERMISSION_DENIED")
         );
     });
 }
@@ -236,36 +217,29 @@ fn external_ask_on_two_replicas_forwards_audit_and_cost_to_primary() {
     );
 
     runtime().block_on(async {
-        let mut primary = RedDBClient::connect(&primary_addr, None)
-            .await
-            .expect("primary grpc connection should succeed");
+        let mut primary = RedDBClient::connect(&primary_addr, None).await.expect("");
         primary
             .query("SET CONFIG ask.daily_cost_cap_usd = 0.003000")
             .await
-            .expect("set primary ASK daily cap");
+            .expect("");
         let create = format!("CREATE TABLE {table} (body TEXT)");
-        primary
-            .query(&create)
-            .await
-            .expect("create ASK context table");
+        primary.query(&create).await.expect("");
         let insert = format!(
             "INSERT INTO {table} (body) VALUES ({})",
             sql_string(&context)
         );
-        primary.query(&insert).await.expect("seed ASK context");
+        primary.query(&insert).await.expect("");
     });
 
     let select = format!("SELECT * FROM {table}");
-    wait_for_replica_visibility(&replica_addr, &select, &context)
-        .expect("replica-1 should catch up");
-    wait_for_replica_visibility(&secondary_replica_addr, &select, &context)
-        .expect("replica-2 should catch up");
+    wait_for_replica_visibility(&replica_addr, &select, &context).expect("");
+    wait_for_replica_visibility(&secondary_replica_addr, &select, &context).expect("");
 
     runtime().block_on(async {
         let mut replica =
             reddb::grpc::proto::red_db_client::RedDbClient::connect(grpc_endpoint(&replica_addr))
                 .await
-                .expect("replica-1 grpc connection should succeed");
+                .expect("");
         let reply = replica
             .ask(reddb::grpc::proto::AskRequest {
                 question: question_one.clone(),
@@ -280,20 +254,19 @@ fn external_ask_on_two_replicas_forwards_audit_and_cost_to_primary() {
                 strict: Some(false),
             })
             .await
-            .expect("ASK on replica-1 should succeed before cap is exhausted")
+            .expect("")
             .into_inner();
         assert_eq!(reply.answer, "mock response");
     });
 
-    wait_for_primary_query(&primary_addr, "SELECT * FROM red.ask.audit", &question_one)
-        .expect("primary audit row should be visible before the first ASK is considered complete");
+    wait_for_primary_query(&primary_addr, "SELECT * FROM red.ask.audit", &question_one).expect("");
 
     runtime().block_on(async {
         let mut replica = reddb::grpc::proto::red_db_client::RedDbClient::connect(grpc_endpoint(
             &secondary_replica_addr,
         ))
         .await
-        .expect("replica-2 grpc connection should succeed");
+        .expect("");
         let err = replica
             .ask(reddb::grpc::proto::AskRequest {
                 question: question_two,
@@ -313,8 +286,7 @@ fn external_ask_on_two_replicas_forwards_audit_and_cost_to_primary() {
         assert!(
             rendered.contains("RESOURCE_EXHAUSTED")
                 || rendered.contains("daily_cost_cap_usd")
-                || rendered.contains("quota"),
-            "unexpected ASK over-cap error: {rendered}"
+                || rendered.contains("quota")
         );
     });
 }
@@ -338,27 +310,18 @@ fn external_ask_on_replica_answers_while_the_primary_is_down() {
     let context = format!("primary down context is replicated {}", std::process::id());
 
     runtime().block_on(async {
-        let mut primary = RedDBClient::connect(&primary_addr, None)
-            .await
-            .expect("primary grpc connection should succeed");
+        let mut primary = RedDBClient::connect(&primary_addr, None).await.expect("");
         let create = format!("CREATE TABLE {table} (body TEXT)");
-        primary
-            .query(&create)
-            .await
-            .expect("create primary-down ASK context table");
+        primary.query(&create).await.expect("");
         let insert = format!(
             "INSERT INTO {table} (body) VALUES ({})",
             sql_string(&context)
         );
-        primary
-            .query(&insert)
-            .await
-            .expect("seed primary-down ASK context");
+        primary.query(&insert).await.expect("");
     });
 
     let select = format!("SELECT * FROM {table}");
-    wait_for_replica_visibility(&replica_addr, &select, &context)
-        .expect("replica should catch up before primary is stopped");
+    wait_for_replica_visibility(&replica_addr, &select, &context).expect("");
 
     let stop_status = std::process::Command::new("docker")
         .args([
@@ -369,20 +332,17 @@ fn external_ask_on_replica_answers_while_the_primary_is_down() {
             "primary",
         ])
         .status()
-        .expect("docker compose stop primary should run");
-    assert!(stop_status.success(), "docker compose stop primary failed");
+        .expect("");
+    assert!(stop_status.success());
 
     let body = format!(
         "{{\"query\":\"ASK 'issue410 primary down' COLLECTION {} USING openai MODEL 'mock-chat' STRICT OFF LIMIT 1\"}}",
         table
     );
-    let (status, response) = http_call("POST", &format!("{replica_http}/query"), Some(&body))
-        .expect("replica HTTP ASK should respond");
-    assert_eq!(status, 200, "unexpected primary-down ASK body: {response}");
-    assert!(
-        response.contains("mock response"),
-        "unexpected primary-down ASK body: {response}"
-    );
+    let (status, response) =
+        http_call("POST", &format!("{replica_http}/query"), Some(&body)).expect("");
+    assert_eq!(status, 200);
+    assert!(response.contains("mock response"));
 }
 
 #[test]
@@ -391,38 +351,29 @@ fn external_http_control_plane_matches_profile() {
     let profile = test_profile();
     let primary_http = required_env("REDDB_TEST_PRIMARY_HTTP_URL");
 
-    let (status, body) = http_call("GET", &format!("{primary_http}/health"), None)
-        .expect("health endpoint should respond");
-    assert_eq!(status, 200, "unexpected /health response: {body}");
-    assert!(body.contains("healthy"), "unexpected /health body: {body}");
+    let (status, body) = http_call("GET", &format!("{primary_http}/health"), None).expect("");
+    assert_eq!(status, 200);
+    assert!(body.contains("healthy"));
 
-    let (status, body) = http_call("GET", &format!("{primary_http}/ready/query"), None)
-        .expect("ready/query endpoint should respond");
-    assert_eq!(status, 200, "unexpected /ready/query response: {body}");
+    let (status, body) = http_call("GET", &format!("{primary_http}/ready/query"), None).expect("");
+    assert_eq!(status, 200);
 
     match profile.as_str() {
         "replica" | "full" | "remote" => {
             let (status, body) =
-                http_call("GET", &format!("{primary_http}/replication/status"), None)
-                    .expect("replication status should respond");
-            assert_eq!(status, 200, "unexpected replication response: {body}");
-            assert!(
-                body.contains("primary"),
-                "unexpected replication body: {body}"
-            );
+                http_call("GET", &format!("{primary_http}/replication/status"), None).expect("");
+            assert_eq!(status, 200);
+            assert!(body.contains("primary"));
         }
         _ => {}
     }
 
     match profile.as_str() {
         "remote" | "backup" | "pitr" | "serverless" => {
-            let (status, body) = http_call("GET", &format!("{primary_http}/backup/status"), None)
-                .expect("backup status should respond");
-            assert_eq!(status, 200, "unexpected backup status: {body}");
-            assert!(
-                body.contains("\"ok\":true"),
-                "unexpected backup body: {body}"
-            );
+            let (status, body) =
+                http_call("GET", &format!("{primary_http}/backup/status"), None).expect("");
+            assert_eq!(status, 200);
+            assert!(body.contains("\"ok\":true"));
         }
         _ => {}
     }
@@ -434,52 +385,39 @@ fn external_http_control_plane_matches_profile() {
                 &format!("{primary_http}/backup/trigger"),
                 Some("{}"),
             )
-            .expect("backup trigger should respond");
-            assert_eq!(status, 200, "unexpected backup trigger: {body}");
-            assert!(
-                body.contains("\"ok\":true"),
-                "unexpected trigger body: {body}"
-            );
+            .expect("");
+            assert_eq!(status, 200);
+            assert!(body.contains("\"ok\":true"));
 
             let (status, body) = http_call(
                 "GET",
                 &format!("{primary_http}/recovery/restore-points"),
                 None,
             )
-            .expect("restore points should respond");
-            assert_eq!(status, 200, "unexpected restore points: {body}");
-            assert!(
-                body.contains("restore_points"),
-                "unexpected restore body: {body}"
-            );
+            .expect("");
+            assert_eq!(status, 200);
+            assert!(body.contains("restore_points"));
         }
         "serverless" => {
             let (status, body) =
-                http_call("GET", &format!("{primary_http}/ready/serverless"), None)
-                    .expect("serverless readiness should respond");
-            assert!(
-                status == 200 || status == 503,
-                "unexpected serverless readiness status {status}: {body}"
-            );
+                http_call("GET", &format!("{primary_http}/ready/serverless"), None).expect("");
+            assert!(status == 200 || status == 503);
 
             let (status, body) = http_call(
                 "POST",
                 &format!("{primary_http}/serverless/attach"),
                 Some("{}"),
             )
-            .expect("serverless attach should respond");
-            assert_eq!(status, 200, "unexpected serverless attach: {body}");
+            .expect("");
+            assert_eq!(status, 200);
 
             let (status, body) = http_call(
                 "POST",
                 &format!("{primary_http}/serverless/warmup"),
                 Some(r#"{"dry_run":true}"#),
             )
-            .expect("serverless warmup should respond");
-            assert!(
-                status == 200 || status == 503,
-                "unexpected serverless warmup status {status}: {body}"
-            );
+            .expect("");
+            assert!(status == 200 || status == 503);
         }
         _ => {}
     }

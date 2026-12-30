@@ -1,5 +1,4 @@
-use crate::runtime_ext::read_frame;
-use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{read_frame, RuntimeTestExt};
 use std::sync::Arc;
 
 use reddb::wire::redwire::{
@@ -13,10 +12,10 @@ use tokio::net::TcpStream;
 async fn start_server() -> std::net::SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind redwire");
-    let addr = listener.local_addr().expect("local_addr");
+        .expect("");
+    let addr = listener.local_addr().expect("");
 
-    let runtime = Arc::new(RedDBRuntime::in_memory().expect("rt"));
+    let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
     runtime.exec("CREATE TABLE t (id INTEGER, name TEXT)");
     for i in 1..=5 {
         runtime.exec(&format!("INSERT INTO t (id, name) VALUES ({i}, 'row-{i}')"));
@@ -25,7 +24,7 @@ async fn start_server() -> std::net::SocketAddr {
     tokio::spawn(async move {
         start_redwire_listener_on(listener, runtime)
             .await
-            .expect("RedWire server");
+            .expect("");
     });
     addr
 }
@@ -38,11 +37,11 @@ async fn handshake_anonymous(sock: &mut TcpStream) {
     let hello = Frame::new(MessageKind::Hello, 1, hello_body);
     sock.write_all(&encode_frame(&hello)).await.unwrap();
     let ack = read_frame(sock).await;
-    assert_eq!(ack.kind, MessageKind::HelloAck, "expected HelloAck");
+    assert_eq!(ack.kind, MessageKind::HelloAck);
     let resp = Frame::new(MessageKind::AuthResponse, 2, b"{}".to_vec());
     sock.write_all(&encode_frame(&resp)).await.unwrap();
     let ok = read_frame(sock).await;
-    assert_eq!(ok.kind, MessageKind::AuthOk, "expected AuthOk");
+    assert_eq!(ok.kind, MessageKind::AuthOk);
 }
 
 fn open_stream_frame(corr: u64, stream_id: u16, sql: &str) -> Frame {
@@ -83,10 +82,7 @@ async fn ac1_open_ack_then_chunks_then_stream_end() {
     let mut row_count = 0u64;
     loop {
         let f = read_frame(&mut sock).await;
-        assert_eq!(
-            f.stream_id, 7,
-            "every envelope for this stream must carry stream_id=7"
-        );
+        assert_eq!(f.stream_id, 7);
         match f.kind {
             MessageKind::StreamChunk => {
                 let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
@@ -99,10 +95,10 @@ async fn ac1_open_ack_then_chunks_then_stream_end() {
                 assert_eq!(v["stats"]["cancelled"].as_bool(), Some(false));
                 break;
             }
-            other => panic!("unexpected envelope: {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-    assert_eq!(row_count, 5, "5 inserts → 5 streamed rows");
+    assert_eq!(row_count, 5);
 }
 
 #[tokio::test]
@@ -123,24 +119,17 @@ async fn ac2_two_concurrent_streams_interleave_per_stream_id() {
     let mut saw_chunks_9 = false;
     while !(ended_7 && ended_9) {
         let f = read_frame(&mut sock).await;
-        assert!(
-            f.stream_id == 7 || f.stream_id == 9,
-            "frame carried stream_id={}, expected 7 or 9",
-            f.stream_id,
-        );
+        assert!(f.stream_id == 7 || f.stream_id == 9);
         match (f.stream_id, f.kind) {
             (_, MessageKind::OpenAck) => {}
             (7, MessageKind::StreamChunk) => saw_chunks_7 = true,
             (9, MessageKind::StreamChunk) => saw_chunks_9 = true,
             (7, MessageKind::StreamEnd) => ended_7 = true,
             (9, MessageKind::StreamEnd) => ended_9 = true,
-            (sid, kind) => panic!("unexpected envelope on stream {sid}: {kind:?}"),
+            (sid, kind) => panic!("{sid} {kind:?}"),
         }
     }
-    assert!(
-        saw_chunks_7 && saw_chunks_9,
-        "both streams emit StreamChunks"
-    );
+    assert!(saw_chunks_7 && saw_chunks_9);
 }
 
 #[tokio::test]
@@ -155,11 +144,7 @@ async fn ac3_stream_cancel_terminates_one_stream_only() {
     assert_eq!(err.kind, MessageKind::StreamError);
     assert_eq!(err.stream_id, 99);
     let err_json: serde_json::Value = serde_json::from_slice(&err.payload).unwrap();
-    assert_eq!(
-        err_json["code"].as_str(),
-        Some("unknown_stream"),
-        "unknown stream_id cancel must surface as code=unknown_stream"
-    );
+    assert_eq!(err_json["code"].as_str(), Some("unknown_stream"));
     sock.write_all(&encode_frame(&open_stream_frame(10, 7, "SELECT * FROM t")))
         .await
         .unwrap();
@@ -233,7 +218,7 @@ async fn duplicate_open_stream_for_active_stream_id_is_rejected() {
                     saw_in_use_error = true;
                 }
             }
-            other => panic!("unexpected envelope: {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 }

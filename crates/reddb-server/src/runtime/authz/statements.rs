@@ -1255,19 +1255,19 @@ mod b178_tests {
     fn put(store: &AuthStore, id: &str, statements: &str) {
         let policy = format!(r#"{{"id":"{id}","version":1,"statements":[{statements}]}}"#);
         store
-            .put_policy(Policy::from_json_str(&policy).expect("policy"))
-            .expect("install policy");
+            .put_policy(Policy::from_json_str(&policy).expect(""))
+            .expect("");
     }
 
     fn attach(store: &AuthStore, id: &str, to: &str, statements: &str) {
         put(store, id, statements);
         store
             .attach_policy(PrincipalRef::User(user(to)), id)
-            .expect("attach policy");
+            .expect("");
     }
 
     fn setup(boss_policy: &str) -> (RedDBRuntime, Arc<AuthStore>) {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         for sql in [
             "CREATE TABLE b178_own (id INTEGER)",
             "INSERT INTO b178_own (id) VALUES (1)",
@@ -1291,7 +1291,7 @@ mod b178_tests {
             let id = user(raw);
             store
                 .create_user_in_tenant(id.tenant.as_deref(), &id.username, "pw", role)
-                .expect("user");
+                .expect("");
         }
         attach(
             &store,
@@ -1333,7 +1333,7 @@ mod b178_tests {
         );
         store
             .attach_policy(PrincipalRef::Group("readers".into()), "readers")
-            .expect("attach");
+            .expect("");
         let root = || (user("root"), None);
         run(
             &rt,
@@ -1341,16 +1341,16 @@ mod b178_tests {
             Role::Admin,
             "ALTER USER plat ADD GROUP readers",
         )
-        .expect("join");
+        .expect("");
         for _ in 0..3 {
             assert!(reads(&rt, "plat", "b178_own"));
         }
         let before = rt.ddl_epoch();
         let sql = "ALTER USER plat DROP GROUP readers PASSWORD ''";
         run(&rt, root(), Role::Admin, sql).expect_err("no empty password");
-        assert!(rt.ddl_epoch() > before, "the kept answers go");
+        assert!(rt.ddl_epoch() > before);
         assert!(store.user_attributes(&user("plat")).groups.is_empty());
-        assert!(!reads(&rt, "plat", "b178_own"), "an old answer");
+        assert!(!reads(&rt, "plat", "b178_own"));
     }
 
     #[test]
@@ -1363,9 +1363,9 @@ mod b178_tests {
             ("cat", Role::Read),
         ];
 
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let pager = Arc::new(
-            Pager::open(directory.path().join("users.rdb"), PagerConfig::default()).expect("pager"),
+            Pager::open(directory.path().join("users.rdb"), PagerConfig::default()).expect(""),
         );
         let open = || {
             let config = AuthConfig {
@@ -1373,10 +1373,10 @@ mod b178_tests {
                 require_auth: true,
                 ..AuthConfig::default()
             };
-            AuthStore::with_vault_passphrase(config, Arc::clone(&pager), "phrase").expect("vault")
+            AuthStore::with_vault_passphrase(config, Arc::clone(&pager), "phrase").expect("")
         };
 
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         for sql in [
             "CREATE TABLE b393_people (id INTEGER, email TEXT MASKED WITH EMAIL)",
             "INSERT INTO b393_people (id, email) VALUES (1, 'one@example.com')",
@@ -1385,7 +1385,7 @@ mod b178_tests {
         }
         let store = Arc::new(open());
         for (name, role) in USERS {
-            store.create_user(name, "pw", role).expect("user");
+            store.create_user(name, "pw", role).expect("");
         }
         rt.set_auth_store(Arc::clone(&store));
 
@@ -1393,18 +1393,14 @@ mod b178_tests {
             for (name, role) in USERS {
                 let run = |sql: &str| run(&rt, (user(name), None), role, sql);
                 let seen = run("SELECT id, email FROM b393_people");
-                assert_eq!(seen, Ok(1), "{when}: {name}");
+                assert_eq!(seen, Ok(1));
                 for sql in [
                     "INSERT INTO b393_people (id, email) VALUES (2, 'two@example.com')",
                     "UPDATE b393_people SET email = 'new@example.com' WHERE id = 2",
                     "DELETE FROM b393_people WHERE id = 2",
                 ] {
                     let done = run(sql);
-                    assert_eq!(
-                        done.is_ok(),
-                        role == Role::Write,
-                        "{when}: {name}: {sql}: {done:?}"
-                    );
+                    assert_eq!(done.is_ok(), role == Role::Write);
                 }
             }
         };
@@ -1440,11 +1436,8 @@ mod b178_tests {
             "GRANT SELECT (id) ON TABLE b178_other TO PUBLIC",
         ] {
             let error = run(&rt, root(), Role::Admin, sql).expect_err(sql);
-            assert!(
-                error.contains("column") || error.contains("Parse error"),
-                "{sql}: {error}"
-            );
-            assert!(!reads(&rt, "acme.ann", "b178_other"), "{sql}");
+            assert!(error.contains("column") || error.contains("Parse error"));
+            assert!(!reads(&rt, "acme.ann", "b178_other"));
         }
         run(
             &rt,
@@ -1452,7 +1445,7 @@ mod b178_tests {
             Role::Admin,
             "GRANT UNMASK (id) ON TABLE b178_other TO plat",
         )
-        .expect("UNMASK is per column");
+        .expect("");
         assert!(store.can_unmask_column(&user("plat"), Role::Write, "b178_other", "id"));
         assert!(!store.can_unmask_column(&user("plat"), Role::Write, "b178_other", "note"));
         assert!(!reads(&rt, "plat", "b178_other"));
@@ -1471,7 +1464,7 @@ mod b178_tests {
             "GRANT UNMASK ON TABLE b178_other TO acme.ann",
         ] {
             let error = run(&rt, tenant_admin(), Role::Admin, sql).expect_err(sql);
-            assert!(error.contains("GRANT denied"), "{sql}: {error}");
+            assert!(error.contains("GRANT denied"));
         }
         assert!(!reads(&rt, "acme.boss", "b178_other"));
         assert!(!reads(&rt, "acme.ann", "b178_other"));
@@ -1491,8 +1484,8 @@ mod b178_tests {
             ("GRANT SELECT ON DATABASE main TO acme.ann", false),
         ] {
             let outcome = run(&rt, tenant_admin(), Role::Admin, sql);
-            assert_eq!(outcome.is_ok(), allowed, "{sql}: {outcome:?}");
-            assert!(!reads(&rt, "acme.ann", "b178_own"), "{sql}");
+            assert_eq!(outcome.is_ok(), allowed);
+            assert!(!reads(&rt, "acme.ann", "b178_own"));
         }
         run(
             &rt,
@@ -1500,10 +1493,10 @@ mod b178_tests {
             Role::Admin,
             "GRANT SELECT ON TABLE b178_own TO acme.ann",
         )
-        .expect("a held privilege");
+        .expect("");
         assert!(reads(&rt, "acme.ann", "b178_own"));
         for other in ["plat", "globex.gus"] {
-            assert!(!reads(&rt, other, "b178_own"), "{other}");
+            assert!(!reads(&rt, other, "b178_own"));
         }
     }
 
@@ -1529,7 +1522,7 @@ mod b178_tests {
                     r#"{{"effect":"allow","actions":["*"],"resources":["*"],"condition":{{{condition}}}}}"#
                 ),
             );
-            assert!(!grant(&rt, "SELECT ON TABLE b178_own"), "{condition}");
+            assert!(!grant(&rt, "SELECT ON TABLE b178_own"));
         }
         for (resource, own, other, database) in [
             ("table:b178_other", true, false, false),
@@ -1551,18 +1544,10 @@ mod b178_tests {
                     r#"{all},{{"effect":"deny","actions":["select"],"resources":["{resource}"]}}"#
                 ),
             );
-            assert_eq!(grant(&rt, "SELECT ON TABLE b178_own"), own, "{resource}");
-            assert_eq!(
-                grant(&rt, "SELECT ON TABLE b178_other"),
-                other,
-                "{resource}"
-            );
-            assert_eq!(
-                grant(&rt, "SELECT ON DATABASE main"),
-                database,
-                "{resource}"
-            );
-            assert!(grant(&rt, "INSERT ON TABLE b178_other"), "{resource}");
+            assert_eq!(grant(&rt, "SELECT ON TABLE b178_own"), own);
+            assert_eq!(grant(&rt, "SELECT ON TABLE b178_other"), other);
+            assert_eq!(grant(&rt, "SELECT ON DATABASE main"), database);
+            assert!(grant(&rt, "INSERT ON TABLE b178_other"));
         }
         for (resource, table, schema, database) in [
             ("table:*", true, true, true),
@@ -1578,13 +1563,9 @@ mod b178_tests {
                 "boss",
                 &format!(r#"{{"effect":"allow","actions":["select"],"resources":["{resource}"]}}"#),
             );
-            assert_eq!(grant(&rt, "SELECT ON TABLE b178_own"), table, "{resource}");
-            assert_eq!(grant(&rt, "SELECT ON SCHEMA public"), schema, "{resource}");
-            assert_eq!(
-                grant(&rt, "SELECT ON DATABASE main"),
-                database,
-                "{resource}"
-            );
+            assert_eq!(grant(&rt, "SELECT ON TABLE b178_own"), table);
+            assert_eq!(grant(&rt, "SELECT ON SCHEMA public"), schema);
+            assert_eq!(grant(&rt, "SELECT ON DATABASE main"), database);
         }
     }
 
@@ -1612,9 +1593,9 @@ mod b178_tests {
             put(&store, "boss", &denial);
             for name in ["red.users", "RED.USERS", "__red_schema_users"] {
                 let what = format!("TABLE {name}");
-                assert_eq!(grant(&what), users, "{resource}: {name}");
+                assert_eq!(grant(&what), users);
             }
-            assert_eq!(grant("SCHEMA red"), schema, "{resource}");
+            assert_eq!(grant("SCHEMA red"), schema);
         }
         for (resource, users) in [
             ("table:red.users", true),
@@ -1624,8 +1605,8 @@ mod b178_tests {
             let own =
                 format!(r#"{{"effect":"allow","actions":["select"],"resources":["{resource}"]}}"#);
             put(&store, "boss", &own);
-            assert_eq!(grant("TABLE red.users"), users, "{resource}");
-            assert!(!grant("SCHEMA red"), "{resource}");
+            assert_eq!(grant("TABLE red.users"), users);
+            assert!(!grant("SCHEMA red"));
         }
     }
 
@@ -1639,7 +1620,7 @@ mod b178_tests {
             Role::Admin,
             "GRANT SELECT ON TABLE b178_own TO PUBLIC",
         )
-        .expect("platform grant");
+        .expect("");
         assert!(reads(&rt, "plat", "b178_own"));
         run(
             &rt,
@@ -1647,8 +1628,8 @@ mod b178_tests {
             Role::Admin,
             "REVOKE SELECT ON TABLE b178_own FROM PUBLIC",
         )
-        .expect("nothing of theirs to revoke");
-        assert!(reads(&rt, "plat", "b178_own"), "the platform grant stays");
+        .expect("");
+        assert!(reads(&rt, "plat", "b178_own"));
 
         run(
             &rt,
@@ -1656,10 +1637,10 @@ mod b178_tests {
             Role::Admin,
             "GRANT SELECT ON TABLE b178_other TO PUBLIC",
         )
-        .expect("tenant grant");
+        .expect("");
         assert!(reads(&rt, "acme.ann", "b178_other"));
         for other in ["plat", "globex.gus"] {
-            assert!(!reads(&rt, other, "b178_other"), "{other}");
+            assert!(!reads(&rt, other, "b178_other"));
         }
         run(
             &rt,
@@ -1667,7 +1648,7 @@ mod b178_tests {
             Role::Admin,
             "REVOKE SELECT ON TABLE b178_other FROM PUBLIC",
         )
-        .expect("revoke their own");
+        .expect("");
         assert!(!reads(&rt, "acme.ann", "b178_other"));
 
         run(
@@ -1676,7 +1657,7 @@ mod b178_tests {
             Role::Admin,
             "REVOKE SELECT ON TABLE b178_own FROM PUBLIC",
         )
-        .expect("platform revoke");
+        .expect("");
         assert!(!reads(&rt, "plat", "b178_own"));
     }
 
@@ -1691,9 +1672,9 @@ mod b178_tests {
                 "acme.ann",
             ),
         ] {
-            assert!(!reads(&rt, reader, "b178_own"), "{reader}");
+            assert!(!reads(&rt, reader, "b178_own"));
             run(&rt, (user("root"), session), Role::Admin, sql).expect(sql);
-            assert!(reads(&rt, reader, "b178_own"), "{reader}");
+            assert!(reads(&rt, reader, "b178_own"));
         }
     }
 }

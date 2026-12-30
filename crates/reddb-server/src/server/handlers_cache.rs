@@ -441,7 +441,7 @@ mod tests {
     use crate::auth::{AuthConfig, AuthStore, Role, UserId};
 
     fn server() -> RedDBServer {
-        RedDBServer::new(RedDBRuntime::in_memory().expect("test runtime"))
+        RedDBServer::new(RedDBRuntime::in_memory().expect(""))
     }
 
     fn request(
@@ -472,13 +472,8 @@ mod tests {
     }
 
     fn value(response: HttpResponse) -> ::serde_json::Value {
-        assert_eq!(
-            response.status,
-            200,
-            "{}",
-            String::from_utf8_lossy(&response.body)
-        );
-        ::serde_json::from_slice(&response.body).expect("JSON cache response")
+        assert_eq!(response.status, 200);
+        ::serde_json::from_slice(&response.body).expect("")
     }
 
     fn put(server: &RedDBServer, namespace: &str, key: &str, bytes: &[u8], token: Option<&str>) {
@@ -590,7 +585,7 @@ mod tests {
             r#"{"keys":["a","missing","b"]}"#,
             None,
         ));
-        let entries = response["entries"].as_array().expect("batch entries");
+        let entries = response["entries"].as_array().expect("");
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0]["key"], "a");
         assert_eq!(entries[0]["value"], Base64::Standard.encode(b"one"));
@@ -725,7 +720,7 @@ mod tests {
                 "secret",
                 BlobCachePut::new(b"internal".to_vec()),
             )
-            .expect("internal cache value");
+            .expect("");
         assert!(value(request(
             &server,
             "GET",
@@ -794,7 +789,7 @@ mod tests {
                 .runtime
                 .result_blob_cache()
                 .get("runtime.result_cache", "secret")
-                .expect("internal value survived")
+                .expect("")
                 .value(),
             b"internal"
         );
@@ -813,8 +808,7 @@ mod tests {
         ] {
             assert_eq!(
                 request(&server, "PUT", "/cache/ns/reports/key", body, None).status,
-                400,
-                "{body}"
+                400
             );
         }
         for path in [
@@ -877,11 +871,11 @@ mod tests {
             };
             store
                 .create_user_in_tenant(tenant, username, "password", role)
-                .expect("test user");
+                .expect("");
             keys.push(
                 store
                     .create_api_key_in_tenant(tenant, username, "test", role)
-                    .expect("test key")
+                    .expect("")
                     .key,
             );
         }
@@ -955,14 +949,14 @@ mod tests {
             ))["value"],
             Base64::Standard.encode(b"globex")
         );
-        let policy = Policy::from_json_str(r#"{"id":"cache-deny","version":1,"statements":[{"effect":"deny","actions":["cache:read","cache:write","cache:invalidate"],"resources":["cache:reports"]}]}"#).expect("cache policy");
-        store.put_policy(policy).expect("put policy");
+        let policy = Policy::from_json_str(r#"{"id":"cache-deny","version":1,"statements":[{"effect":"deny","actions":["cache:read","cache:write","cache:invalidate"],"resources":["cache:reports"]}]}"#).expect("");
+        store.put_policy(policy).expect("");
         store
             .attach_policy(
                 PrincipalRef::User(UserId::from_parts(Some("globex"), "writer")),
                 "cache-deny",
             )
-            .expect("attach policy");
+            .expect("");
         for (method, path, body) in [
             ("GET", "/cache/ns/reports/key", ""),
             ("PUT", "/cache/ns/reports/key", r#"{"value":"YQ=="}"#),
@@ -1037,7 +1031,7 @@ mod tests {
             .iter()
             .any(|(name, v)| *name == "Cache-Control" && v == "no-store"));
         let miss_json = value(miss_resp);
-        let miss_entries = miss_json["entries"].as_array().expect("miss entries");
+        let miss_entries = miss_json["entries"].as_array().expect("");
         assert_eq!(miss_entries.len(), 3);
         for (idx, expected_key) in ["absent_1", "absent_2", "absent_1"].iter().enumerate() {
             assert_eq!(miss_entries[idx]["key"], *expected_key);
@@ -1066,9 +1060,9 @@ mod tests {
             .extra_headers
             .iter()
             .any(|(name, v)| *name == "Cache-Control" && v == "no-store"));
-        let raw_body = String::from_utf8(resp.body.to_vec()).expect("utf8 json");
+        let raw_body = String::from_utf8(resp.body.to_vec()).expect("");
         let parsed = value(resp);
-        let entries = parsed["entries"].as_array().expect("mixed entries");
+        let entries = parsed["entries"].as_array().expect("");
         assert_eq!(entries.len(), query_keys.len());
         for idx in [0, 6] {
             assert_eq!(entries[idx]["key"], escaped_key);
@@ -1111,7 +1105,7 @@ mod tests {
         assert_eq!(entries[5]["size_bytes"], 0);
         assert_eq!(entries[5]["stale"], false);
         let canonical = crate::serde_json::from_str::<JsonValue>(&raw_body)
-            .expect("valid crate json")
+            .expect("")
             .to_string_compact();
         assert_eq!(raw_body, canonical);
         for bad_body in [
@@ -1121,8 +1115,7 @@ mod tests {
         ] {
             assert_eq!(
                 request(&server, "POST", "/cache/ns/b101/mget", bad_body, None).status,
-                400,
-                "expected 400 for {bad_body}"
+                400
             );
         }
         let single_miss = request(&server, "GET", "/cache/ns/b101/not-here", "", None);
@@ -1133,7 +1126,7 @@ mod tests {
             .iter()
             .any(|(name, v)| *name == "Cache-Control" && v == "no-store"));
         assert_eq!(
-            String::from_utf8(single_miss.body.to_vec()).expect("utf8"),
+            String::from_utf8(single_miss.body.to_vec()).expect(""),
             crate::presentation::cache::cache_miss_json("not-here").to_string_compact()
         );
     }

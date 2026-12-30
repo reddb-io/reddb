@@ -9,9 +9,9 @@ fn scalar(runtime: &RedDBRuntime, call: &str) -> Value {
 
 fn names(runtime: &RedDBRuntime, call: &str) -> Vec<String> {
     let Value::Array(items) = scalar(runtime, call) else {
-        panic!("{call} is not a list");
+        panic!("{call}");
     };
-    let name = |item: &Value| item.as_text().expect("a name").to_string();
+    let name = |item: &Value| item.as_text().expect("").to_string();
     let mut names: Vec<String> = items.iter().map(name).collect();
     names.sort();
     names
@@ -31,14 +31,14 @@ fn model(class: usize) -> String {
 #[test]
 fn registrations_are_there_after_a_restart() {
     for checkpoint in [false, true] {
-        let dir = tempfile::tempdir().expect("folder");
+        let dir = tempfile::tempdir().expect("");
         let open = || {
             let options = RedDBOptions::persistent(dir.path().join("data.rdb"));
-            RedDBRuntime::with_options(options).expect("runtime")
+            RedDBRuntime::with_options(options).expect("")
         };
         let stop = |runtime: RedDBRuntime| {
             if checkpoint {
-                runtime.checkpoint().expect("checkpoint");
+                runtime.checkpoint().expect("");
             }
             drop(runtime);
         };
@@ -67,15 +67,15 @@ fn registrations_are_there_after_a_restart() {
         for start in 1..=2 {
             let runtime = open();
             let case = format!("checkpoint {checkpoint}, start {start}");
-            assert_eq!(names(&runtime, "CA_LIST()"), ["changed", "one"], "{case}");
-            assert_eq!(names(&runtime, "LIST_MODELS()"), ["side"], "{case}");
-            assert_eq!(scalar(&runtime, class), Value::Integer(1), "{case}");
+            assert_eq!(names(&runtime, "CA_LIST()"), ["changed", "one"]);
+            assert_eq!(names(&runtime, "LIST_MODELS()"), ["side"]);
+            assert_eq!(scalar(&runtime, class), Value::Integer(1));
             for (name, value) in [("one", 15.0), ("changed", 20.0)] {
                 let query = format!("CA_QUERY('{name}', 0, 'v')");
-                assert_eq!(scalar(&runtime, &query), Value::Null, "{case}");
+                assert_eq!(scalar(&runtime, &query), Value::Null);
                 let refresh = format!("CA_REFRESH('{name}', 600000000000)");
-                assert_eq!(scalar(&runtime, &refresh), Value::Integer(2), "{case}");
-                assert_eq!(scalar(&runtime, &query), Value::Float(value), "{case}");
+                assert_eq!(scalar(&runtime, &refresh), Value::Integer(2));
+                assert_eq!(scalar(&runtime, &query), Value::Float(value));
             }
             stop(runtime);
         }
@@ -99,7 +99,7 @@ fn registrations_are_there_after_a_restart() {
 fn ca_lookback_never_publishes_a_rolled_back_sample() {
     use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     set_current_connection_id(41);
     for sql in [
         "CREATE TABLE readings (id INT PRIMARY KEY, ts BIGINT, val FLOAT)",
@@ -120,12 +120,10 @@ fn ca_lookback_never_publishes_a_rolled_back_sample() {
     let bucket = "CA_QUERY('total', 0, 's')";
     assert_eq!(scalar(&rt, bucket), Value::Float(10.0));
 
-    rt.execute_query("BEGIN").expect("begin");
+    rt.execute_query("BEGIN").expect("");
     rt.execute_query("INSERT INTO readings (id, ts, val) VALUES (2, 2000000000, 90.0)")
-        .expect("late sample");
-    let readings = rt
-        .execute_query("SELECT id FROM readings")
-        .expect("own writes");
+        .expect("");
+    let readings = rt.execute_query("SELECT id FROM readings").expect("");
     assert_eq!(readings.result.records.len(), 2);
     assert_eq!(scalar(&rt, refresh), Value::Null);
     assert_eq!(scalar(&rt, "CA_REFRESH('total', '1m')"), Value::Null);
@@ -133,7 +131,7 @@ fn ca_lookback_never_publishes_a_rolled_back_sample() {
     assert_eq!(scalar(&rt, bucket), Value::Float(10.0));
     assert_eq!(scalar(&rt, "CA_STATE('total')"), before);
     set_current_connection_id(41);
-    rt.execute_query("ROLLBACK").expect("rollback");
+    rt.execute_query("ROLLBACK").expect("");
     clear_current_connection_id();
     assert_eq!(scalar(&rt, bucket), Value::Float(10.0));
     assert_eq!(scalar(&rt, "CA_STATE('total')"), before);
@@ -143,7 +141,7 @@ fn ca_lookback_never_publishes_a_rolled_back_sample() {
 
 #[test]
 fn ca_lookback_requires_room_for_one_complete_bucket() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE readings (ts BIGINT, val FLOAT)",
         "INSERT INTO readings (ts, val) VALUES (1000000000, 7.0)",
@@ -163,7 +161,7 @@ fn ca_lookback_requires_room_for_one_complete_bucket() {
         "CA_REFRESH('total', '1m')",
         "CA_REFRESH('total', 0, '1m')",
     ] {
-        assert_eq!(scalar(&rt, call), Value::Null, "{call}");
+        assert_eq!(scalar(&rt, call), Value::Null);
         assert_eq!(scalar(&rt, "CA_STATE('total')"), before);
         assert_eq!(scalar(&rt, "CA_QUERY('total', 0, 's')"), Value::Null);
     }
@@ -185,11 +183,11 @@ fn ca_lookback_requires_room_for_one_complete_bucket() {
 fn ca_refresh_lookback_rebuilds_recent_buckets_after_reopen() {
     const MINUTE: u64 = 60_000_000_000;
     const START: u64 = 1_600_000_020_000_000_000;
-    let dir = tempfile::tempdir().expect("folder");
+    let dir = tempfile::tempdir().expect("");
     let open = || {
         let options = RedDBOptions::persistent(dir.path().join("ticks.rdb"))
             .with_bounded_disk_residency(true);
-        RedDBRuntime::with_options(options).expect("runtime")
+        RedDBRuntime::with_options(options).expect("")
     };
     let insert = |rt: &RedDBRuntime, ts: u64, value: u64| {
         let sql = format!(
@@ -198,7 +196,7 @@ fn ca_refresh_lookback_rebuilds_recent_buckets_after_reopen() {
         rt.execute_query(&sql).expect(&sql);
     };
     let rt = open();
-    rt.execute_query("CREATE TIMESERIES ticks").expect("ticks");
+    rt.execute_query("CREATE TIMESERIES ticks").expect("");
     insert(&rt, START, 1);
     insert(&rt, START + MINUTE, 10);
     assert_eq!(
@@ -208,7 +206,7 @@ fn ca_refresh_lookback_rebuilds_recent_buckets_after_reopen() {
         ),
         Value::Boolean(true)
     );
-    rt.checkpoint().expect("checkpoint");
+    rt.checkpoint().expect("");
     drop(rt);
 
     let rt = open();
@@ -256,9 +254,9 @@ fn ca_refresh_lookback_rebuilds_recent_buckets_after_reopen() {
 
 #[test]
 fn registrations_are_no_settings() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     scalar(&runtime, &model(0));
-    let settings = runtime.execute_query("SHOW CONFIG").expect("settings");
+    let settings = runtime.execute_query("SHOW CONFIG").expect("");
     let settings = format!("{:?}", settings.result.records);
-    assert!(!settings.contains("num_features"), "{settings}");
+    assert!(!settings.contains("num_features"));
 }

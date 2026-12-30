@@ -6,30 +6,30 @@ use reddb_types::Value;
 fn int_field(record: &UnifiedRecord, field: &str) -> i64 {
     match record.get(field) {
         Some(Value::Integer(value)) => *value,
-        Some(Value::UnsignedInteger(value)) => i64::try_from(*value).expect("u64 should fit i64"),
-        other => panic!("expected {field} integer field, got {other:?} in {record:?}"),
+        Some(Value::UnsignedInteger(value)) => i64::try_from(*value).expect(""),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
 fn uint_field(record: &UnifiedRecord, field: &str) -> u64 {
     match record.get(field) {
         Some(Value::UnsignedInteger(value)) => *value,
-        Some(Value::Integer(value)) => u64::try_from(*value).expect("i64 should fit u64"),
-        other => panic!("expected {field} unsigned integer field, got {other:?} in {record:?}"),
+        Some(Value::Integer(value)) => u64::try_from(*value).expect(""),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
 fn float_field(record: &UnifiedRecord, field: &str) -> f64 {
     match record.get(field) {
         Some(Value::Float(value)) => *value,
-        other => panic!("expected {field} float field, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
 fn text_field(record: &UnifiedRecord, field: &str) -> String {
     match record.get(field) {
         Some(Value::Text(value)) => value.as_ref().to_string(),
-        other => panic!("expected {field} text field, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
@@ -194,10 +194,7 @@ fn graph_identity_and_topology_update_fields_are_rejected() {
 
     for sql in statements {
         let err = err_string(&rt, &sql);
-        assert!(
-            err.contains("immutable graph field"),
-            "unexpected error for {sql}: {err}"
-        );
+        assert!(err.contains("immutable graph field"));
     }
 
     let node = exec(
@@ -231,7 +228,7 @@ fn graph_compound_failure_aborts_without_partial_write() {
         &rt,
         "UPDATE graph_atomic NODES SET score += 1 WHERE batch = 'same'",
     );
-    assert!(err.contains("numeric field 'score'"), "{err}");
+    assert!(err.contains("numeric field 'score'"));
 
     let ok = exec(&rt, "SELECT score FROM graph_atomic WHERE label = 'ok'");
     assert_eq!(int_field(only_record(&ok), "score"), 10);

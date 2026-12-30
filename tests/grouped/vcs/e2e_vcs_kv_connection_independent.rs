@@ -23,7 +23,7 @@ fn alternating_committers_keep_one_branch_history() {
                 allow_empty: true,
                 ..Default::default()
             })
-            .expect("commit")
+            .expect("")
     };
     let first = commit(8001, "first");
     let second = commit(8002, "second");
@@ -56,13 +56,13 @@ fn simultaneous_committers_do_not_lose_branch_heads() {
                             allow_empty: true,
                             ..Default::default()
                         })
-                        .expect("concurrent commit")
+                        .expect("")
                 })
             })
             .collect();
         handles
             .into_iter()
-            .map(|handle| handle.join().expect("writer"))
+            .map(|handle| handle.join().expect(""))
             .collect()
     });
     let history = vcs(&rt)
@@ -70,19 +70,15 @@ fn simultaneous_committers_do_not_lose_branch_heads() {
             connection_id: 0,
             range: LogRange::default(),
         })
-        .expect("history");
-    assert_eq!(
-        history.len(),
-        commits.len(),
-        "every successful commit is reachable"
-    );
+        .expect("");
+    assert_eq!(history.len(), commits.len());
     for commit in commits {
         assert!(history.iter().any(|entry| entry.hash == commit.hash));
     }
 }
 
 fn rt() -> Arc<RedDBRuntime> {
-    Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"))
+    Arc::new(RedDBRuntime::in_memory().expect(""))
 }
 
 fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
@@ -95,7 +91,7 @@ fn checkpoint_on(rt: &RedDBRuntime, conn: u64, msg: &str) -> String {
     let result = rt.exec("SELECT hash FROM red.commits ORDER BY height DESC LIMIT 1");
     match result.result.records.first().and_then(|r| r.get("hash")) {
         Some(Value::Text(hash)) => hash.to_string(),
-        other => panic!("expected text hash from red.commits, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -108,18 +104,14 @@ fn as_of_value(
     let sql =
         format!("SELECT value FROM {collection} AS OF COMMIT '{commit_hash}' WHERE key = '{key}'");
     let result = rt.exec(&sql);
-    assert!(
-        result.result.records.len() <= 1,
-        "AS OF must resolve at most one visible version per key, got {} for `{sql}`",
-        result.result.records.len()
-    );
+    assert!(result.result.records.len() <= 1);
     result
         .result
         .records
         .first()
         .map(|record| match record.get("value") {
             Some(Value::Text(value)) => value.to_string(),
-            other => panic!("expected text value, got {other:?}"),
+            other => panic!("{other:?}"),
         })
 }
 
@@ -135,16 +127,8 @@ fn commit_on_other_connection_captures_writer_head() {
     let c1 = checkpoint_on(&rt, COMMITTER, "c1");
     set_current_connection_id(WRITER);
     rt.exec("KV PUT spike.'k' = 'v2'");
-    assert_eq!(
-        as_of_live(&rt, "spike", "k"),
-        Some("v2".to_string()),
-        "live read must see the latest version"
-    );
-    assert_eq!(
-        as_of_value(&rt, "spike", "k", &c1),
-        Some("v1".to_string()),
-        "AS OF a commit made on another connection must resolve the writer's HEAD-at-commit value"
-    );
+    assert_eq!(as_of_live(&rt, "spike", "k"), Some("v2".to_string()));
+    assert_eq!(as_of_value(&rt, "spike", "k", &c1), Some("v1".to_string()));
 
     clear_current_connection_id();
 }
@@ -158,7 +142,7 @@ fn as_of_live(rt: &RedDBRuntime, collection: &str, key: &str) -> Option<String> 
         .first()
         .map(|record| match record.get("value") {
             Some(Value::Text(value)) => value.to_string(),
-            other => panic!("expected text value, got {other:?}"),
+            other => panic!("{other:?}"),
         })
 }
 

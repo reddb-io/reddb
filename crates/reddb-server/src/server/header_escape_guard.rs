@@ -244,16 +244,13 @@ mod tests {
             let got = HeaderEscapeGuard::header_value(input);
             match (expected, &got) {
                 (Ok(bytes), Ok(v)) => {
-                    assert_eq!(v.as_bytes(), *bytes, "input {input:?} produced wrong bytes")
+                    assert_eq!(v.as_bytes(), *bytes)
                 }
                 (Err(want), Err(got_err)) => {
-                    assert_eq!(want, got_err, "input {input:?} produced wrong error")
+                    assert_eq!(want, got_err)
                 }
-                (Ok(_), Err(e)) => panic!("input {input:?} unexpectedly rejected: {e:?}"),
-                (Err(want), Ok(v)) => panic!(
-                    "input {input:?} unexpectedly accepted (bytes={:?}); wanted {want:?}",
-                    v.as_bytes()
-                ),
+                (Ok(_), Err(e)) => panic!("{input:?} {e:?}"),
+                (Err(want), Ok(v)) => panic!("{input:?} {:?} {want:?}", v.as_bytes()),
             }
         }
     }
@@ -272,7 +269,7 @@ mod tests {
                     b'\t' => EscapeError::ContainsTab,
                     _ => EscapeError::ContainsNonPrintable(byte),
                 };
-                assert_eq!(got, Err(want), "byte 0x{byte:02X} at pos {pos}");
+                assert_eq!(got, Err(want));
             }
         }
         assert_eq!(
@@ -285,10 +282,7 @@ mod tests {
     fn fuzz_every_printable_ascii_accepted() {
         for byte in 0x20u8..0x7F {
             let s = format!("x{}y", byte as char);
-            assert!(
-                HeaderEscapeGuard::header_value(&s).is_ok(),
-                "byte 0x{byte:02X} should be accepted",
-            );
+            assert!(HeaderEscapeGuard::header_value(&s).is_ok());
         }
     }
 
@@ -326,8 +320,7 @@ mod tests {
             let payload = format!("application/json{trailer}");
             assert_eq!(
                 HeaderEscapeGuard::header_value(&payload),
-                Err(EscapeError::ContainsCrlf),
-                "payload {payload:?} must reject"
+                Err(EscapeError::ContainsCrlf)
             );
         }
     }

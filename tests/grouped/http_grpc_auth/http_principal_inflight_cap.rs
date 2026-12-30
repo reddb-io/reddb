@@ -9,7 +9,7 @@ use std::time::Duration;
 use reddb::server::RedDBServer;
 
 fn post_query(addr: &str, token: &str) -> String {
-    let mut tcp = TcpStream::connect(addr).expect("connect");
+    let mut tcp = TcpStream::connect(addr).expect("");
     tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(10)))
         .unwrap();
@@ -30,7 +30,7 @@ fn boot(cap: usize, slow_ms: u64) -> (support::TempDbFile, String, RedDBServer) 
     let (db, runtime) = support::persistent_runtime("principal-inflight-http");
     let server = RedDBServer::new(runtime).with_principal_inflight_cap(cap);
     server.set_test_slow_inject_ms(slow_ms);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().unwrap().to_string();
     let bg = server.clone();
     bg.serve_in_background_on(listener);
@@ -51,40 +51,18 @@ fn over_cap_principal_gets_structured_429_others_unaffected_then_recovers() {
         }
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(in_flight, "request A should be in flight holding its slot");
+    assert!(in_flight);
     let b = post_query(&addr, "alice-token");
-    assert!(
-        b.starts_with("HTTP/1.1 429"),
-        "over-cap same-principal request must be 429, got: {b:?}"
-    );
-    assert!(
-        b.to_ascii_lowercase().contains("retry-after:"),
-        "refusal must carry Retry-After, got: {b:?}"
-    );
-    assert!(
-        b.contains("principal_inflight_exhausted"),
-        "refusal must carry the structured code, got: {b:?}"
-    );
-    assert!(
-        b.contains("\"limit\":1"),
-        "refusal must report the principal's limit, got: {b:?}"
-    );
+    assert!(b.starts_with("HTTP/1.1 429"));
+    assert!(b.to_ascii_lowercase().contains("retry-after:"));
+    assert!(b.contains("principal_inflight_exhausted"));
+    assert!(b.contains("\"limit\":1"));
     let c = post_query(&addr, "bob-token");
-    assert!(
-        !c.starts_with("HTTP/1.1 429"),
-        "a different principal must not be throttled by alice's cap, got: {c:?}"
-    );
+    assert!(!c.starts_with("HTTP/1.1 429"));
     let _ = a.join().unwrap();
-    assert_eq!(
-        server.principal_limiter().rejected_total(),
-        1,
-        "exactly one over-cap refusal expected"
-    );
+    assert_eq!(server.principal_limiter().rejected_total(), 1);
     let d = post_query(&addr, "alice-token");
-    assert!(
-        !d.starts_with("HTTP/1.1 429"),
-        "alice should be admitted again after her slot drained, got: {d:?}"
-    );
+    assert!(!d.starts_with("HTTP/1.1 429"));
 }
 
 #[test]
@@ -98,9 +76,6 @@ fn disabled_cap_admits_unlimited_concurrency_per_principal() {
     }
     for h in handles {
         let resp = h.join().unwrap();
-        assert!(
-            !resp.starts_with("HTTP/1.1 429"),
-            "disabled per-principal cap must not throttle, got: {resp:?}"
-        );
+        assert!(!resp.starts_with("HTTP/1.1 429"));
     }
 }

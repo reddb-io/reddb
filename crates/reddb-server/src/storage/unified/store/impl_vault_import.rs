@@ -432,16 +432,15 @@ mod tests {
             let bytes =
                 UnifiedStore::serialize_entity_record(&entity, Some(&metadata), format_version);
             let (decoded, metadata) =
-                UnifiedStore::deserialize_vault_entity_record(&bytes, format_version)
-                    .expect("valid versioned native record");
+                UnifiedStore::deserialize_vault_entity_record(&bytes, format_version).expect("");
             assert_eq!(decoded.branch_version(), entity.branch_version());
             assert_eq!(
                 UnifiedStore::serialize_entity_record(&decoded, metadata.as_ref(), format_version),
                 bytes,
             );
             let frame = reddb_file::decode_native_entity_record_frame(&bytes)
-                .expect("frame")
-                .expect("native frame");
+                .expect("")
+                .expect("");
             for size in 0..frame.entity.len() {
                 let truncated = reddb_file::native_store::encode_native_record_with_names(
                     &frame.entity[..size],
@@ -450,8 +449,7 @@ mod tests {
                 );
                 assert!(
                     UnifiedStore::deserialize_vault_entity_record(&truncated, format_version)
-                        .is_err(),
-                    "format {format_version}, truncated at {size}",
+                        .is_err()
                 );
             }
         }

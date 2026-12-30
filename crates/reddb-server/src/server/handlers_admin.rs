@@ -910,7 +910,7 @@ mod tests {
     fn metrics_expose_result_blob_cache_label_set() {
         let runtime =
             crate::runtime::RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory())
-                .expect("runtime");
+                .expect("");
         runtime
             .db()
             .store()
@@ -922,7 +922,7 @@ mod tests {
 
         let server = RedDBServer::new(runtime);
         let response = server.handle_metrics();
-        let body = String::from_utf8(response.body.to_vec()).expect("utf8 metrics");
+        let body = String::from_utf8(response.body.to_vec()).expect("");
 
         for needle in [
             "reddb_cache_blob_get_total{namespace=\"__all__\",result=\"hit_l1\"}",
@@ -944,10 +944,7 @@ mod tests {
             "reddb_cache_blob_l2_full_rejections_total{namespace=\"__all__\"}",
             "reddb_cache_blob_version_mismatch_total{namespace=\"__all__\"}",
         ] {
-            assert!(
-                body.contains(needle),
-                "missing metric line for {needle}\n{body}"
-            );
+            assert!(body.contains(needle));
         }
     }
 
@@ -957,11 +954,11 @@ mod tests {
             crate::api::RedDBOptions::in_memory()
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
-        .expect("runtime");
+        .expect("");
 
         let server = RedDBServer::new(runtime);
         let response = server.handle_metrics();
-        let body = String::from_utf8(response.body.to_vec()).expect("utf8 metrics");
+        let body = String::from_utf8(response.body.to_vec()).expect("");
 
         for needle in [
             "# TYPE reddb_replication_full_resync_total counter",
@@ -969,23 +966,20 @@ mod tests {
             "# TYPE reddb_replication_partial_resync_total counter",
             "reddb_replication_partial_resync_total 0",
         ] {
-            assert!(
-                body.contains(needle),
-                "missing metric line for {needle}\n{body}"
-            );
+            assert!(body.contains(needle));
         }
     }
 
     fn test_server() -> RedDBServer {
         let runtime =
             crate::runtime::RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory())
-                .expect("runtime");
+                .expect("");
         RedDBServer::new(runtime)
     }
 
     fn parse_body(resp: &HttpResponse) -> JsonValue {
-        let s = std::str::from_utf8(&resp.body).expect("utf8 body");
-        crate::serde_json::from_str::<JsonValue>(s).expect("JSON body")
+        let s = std::str::from_utf8(&resp.body).expect("");
+        crate::serde_json::from_str::<JsonValue>(s).expect("")
     }
 
     fn cap_state<'a>(section: &'a JsonValue, key: &str) -> &'a str {
@@ -993,7 +987,7 @@ mod tests {
             .get(key)
             .and_then(|c| c.get("state"))
             .and_then(JsonValue::as_str)
-            .unwrap_or_else(|| panic!("missing capability state for `{key}`"))
+            .unwrap_or_else(|| panic!("{key}"))
     }
 
     #[test]
@@ -1007,7 +1001,7 @@ mod tests {
             .and_then(JsonValue::as_u64)
             .is_some());
         assert!(body.get("version").and_then(JsonValue::as_str).is_some());
-        let repl = body.get("replication").expect("replication");
+        let repl = body.get("replication").expect("");
         assert_eq!(
             repl.get("role").and_then(JsonValue::as_str),
             Some("standalone")
@@ -1016,22 +1010,19 @@ mod tests {
             .get("commit_policy")
             .and_then(JsonValue::as_str)
             .is_some());
-        let simd = body
-            .get("vector")
-            .and_then(|v| v.get("simd"))
-            .expect("simd");
+        let simd = body.get("vector").and_then(|v| v.get("simd")).expect("");
         assert_eq!(
             simd.get("state").and_then(JsonValue::as_str),
             Some("supported")
         );
         assert!(simd.get("level").and_then(JsonValue::as_str).is_some());
-        let auth = body.get("auth").expect("auth");
+        let auth = body.get("auth").expect("");
         assert_eq!(
             auth.get("enabled").and_then(JsonValue::as_bool),
             Some(false)
         );
         assert_eq!(
-            cap_state(auth.get("methods").expect("methods"), "bearer"),
+            cap_state(auth.get("methods").expect(""), "bearer"),
             "disabled"
         );
         for section in [
@@ -1043,12 +1034,9 @@ mod tests {
             "api_contracts",
             "preview_features",
         ] {
-            assert!(body.get(section).is_some(), "missing section `{section}`");
+            assert!(body.get(section).is_some());
         }
-        let providers = body
-            .get("ai")
-            .and_then(|a| a.get("providers"))
-            .expect("providers");
+        let providers = body.get("ai").and_then(|a| a.get("providers")).expect("");
         assert_eq!(cap_state(providers, "anthropic"), "supported");
     }
 
@@ -1056,7 +1044,7 @@ mod tests {
     fn capabilities_auth_enabled_marks_password_and_bearer_supported() {
         let runtime =
             crate::runtime::RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory())
-                .expect("runtime");
+                .expect("");
         let auth = std::sync::Arc::new(crate::auth::store::AuthStore::new(
             crate::auth::AuthConfig {
                 enabled: true,
@@ -1069,9 +1057,9 @@ mod tests {
         assert_eq!(resp.status, 200);
         let body = parse_body(&resp);
 
-        let auth = body.get("auth").expect("auth");
+        let auth = body.get("auth").expect("");
         assert_eq!(auth.get("enabled").and_then(JsonValue::as_bool), Some(true));
-        let methods = auth.get("methods").expect("methods");
+        let methods = auth.get("methods").expect("");
         assert_eq!(cap_state(methods, "password"), "supported");
         assert_eq!(cap_state(methods, "bearer"), "supported");
         assert_eq!(cap_state(methods, "mtls"), "disabled");
@@ -1081,7 +1069,7 @@ mod tests {
     fn capabilities_failed_transport_is_unavailable_with_reason() {
         let runtime =
             crate::runtime::RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory())
-                .expect("runtime");
+                .expect("");
         let mut options = crate::server::ServerOptions::default();
         options.transport_readiness = crate::service_cli::TransportReadiness {
             active: vec![crate::service_cli::TransportListenerState {
@@ -1102,9 +1090,9 @@ mod tests {
         assert_eq!(resp.status, 200);
         let body = parse_body(&resp);
 
-        let contracts = body.get("api_contracts").expect("api_contracts");
+        let contracts = body.get("api_contracts").expect("");
         assert_eq!(cap_state(contracts, "http"), "supported");
-        let grpc = contracts.get("grpc").expect("grpc contract");
+        let grpc = contracts.get("grpc").expect("");
         assert_eq!(
             grpc.get("state").and_then(JsonValue::as_str),
             Some("unavailable")
@@ -1131,7 +1119,7 @@ mod tests {
             body.get("authenticated").and_then(JsonValue::as_bool),
             Some(false)
         );
-        let eff = body.get("effective").expect("effective");
+        let eff = body.get("effective").expect("");
         assert_eq!(cap_state(eff, "read"), "supported");
         assert_eq!(cap_state(eff, "write"), "supported");
     }
@@ -1140,7 +1128,7 @@ mod tests {
     fn auth_capabilities_enabled_anonymous_is_unauthenticated() {
         let runtime =
             crate::runtime::RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory())
-                .expect("runtime");
+                .expect("");
         let auth = std::sync::Arc::new(crate::auth::store::AuthStore::new(
             crate::auth::AuthConfig {
                 enabled: true,
@@ -1162,7 +1150,7 @@ mod tests {
             body.get("authenticated").and_then(JsonValue::as_bool),
             Some(false)
         );
-        let eff = body.get("effective").expect("effective");
+        let eff = body.get("effective").expect("");
         assert_eq!(cap_state(eff, "read"), "supported");
         assert_eq!(cap_state(eff, "write"), "disabled");
         assert_eq!(cap_state(eff, "admin"), "disabled");
@@ -1183,10 +1171,7 @@ mod tests {
             "elapsed_ms",
             "truncated_due_to_limit",
         ] {
-            assert!(
-                parsed.get(field).is_some(),
-                "missing field {field} in response: {parsed:?}"
-            );
+            assert!(parsed.get(field).is_some());
         }
     }
 
@@ -1273,7 +1258,7 @@ mod tests {
             .get("error")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
-        assert!(msg.contains("CR/LF"), "unexpected error: {msg}");
+        assert!(msg.contains("CR/LF"));
     }
 
     #[test]
@@ -1287,7 +1272,7 @@ mod tests {
             .get("error")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
-        assert!(msg.contains("NUL"), "unexpected error: {msg}");
+        assert!(msg.contains("NUL"));
     }
 
     #[test]
@@ -1406,7 +1391,7 @@ mod tests {
         assert_eq!(resp.status, 400);
         let parsed = parse_body(&resp);
         let msg = parsed.get("error").and_then(|v| v.as_str()).unwrap_or("");
-        assert!(msg.contains("CR/LF"), "expected CR/LF error, got: {msg}");
+        assert!(msg.contains("CR/LF"));
     }
 
     #[test]
@@ -1417,7 +1402,7 @@ mod tests {
         assert_eq!(resp.status, 400);
         let parsed = parse_body(&resp);
         let msg = parsed.get("error").and_then(|v| v.as_str()).unwrap_or("");
-        assert!(msg.contains("NUL"), "expected NUL error, got: {msg}");
+        assert!(msg.contains("NUL"));
     }
 
     #[test]
@@ -1428,7 +1413,7 @@ mod tests {
         assert_eq!(resp.status, 400);
         let parsed = parse_body(&resp);
         let msg = parsed.get("error").and_then(|v| v.as_str()).unwrap_or("");
-        assert!(msg.contains("base64"), "expected base64 error, got: {msg}");
+        assert!(msg.contains("base64"));
     }
 
     #[test]
@@ -1517,21 +1502,17 @@ mod tests {
                     match resp.status {
                         200 => *committed.lock().unwrap() += 1,
                         409 => *conflicted.lock().unwrap() += 1,
-                        s => panic!("unexpected status {s}"),
+                        s => panic!("{s}"),
                     }
                 })
             })
             .collect();
 
         for h in handles {
-            h.join().expect("thread panicked");
+            h.join().expect("");
         }
 
-        assert_eq!(
-            *committed.lock().unwrap(),
-            1,
-            "exactly one CAS should commit (version 1 can only be written once)"
-        );
+        assert_eq!(*committed.lock().unwrap(), 1);
     }
 
     #[test]
@@ -1554,7 +1535,7 @@ mod tests {
             body: br#"{"limit_entries":1}"#.to_vec(),
         };
         let resp = server.route(req);
-        assert_eq!(resp.status, 401, "sweep without admin token must be 401");
+        assert_eq!(resp.status, 401);
         let req = crate::server::transport::HttpRequest {
             method: "POST".to_string(),
             path: "/admin/blob_cache/flush_namespace".to_string(),
@@ -1563,7 +1544,7 @@ mod tests {
             body: br#"{"namespace":"x"}"#.to_vec(),
         };
         let resp = server.route(req);
-        assert_eq!(resp.status, 401, "flush without admin token must be 401");
+        assert_eq!(resp.status, 401);
         let mut headers = std::collections::BTreeMap::new();
         headers.insert(
             "authorization".to_string(),
@@ -1577,7 +1558,7 @@ mod tests {
             body: br#"{"namespace":"ok"}"#.to_vec(),
         };
         let resp = server.route(req);
-        assert_eq!(resp.status, 200, "flush with admin token must be 200");
+        assert_eq!(resp.status, 200);
         unsafe {
             match prev {
                 Some(v) => std::env::set_var("RED_ADMIN_TOKEN", v),
@@ -1588,8 +1569,8 @@ mod tests {
 
     #[test]
     fn b08_replica_health_ready_distinguishes_lag_and_fails_503_when_halted() {
-        let runtime = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-            .expect("in-memory runtime");
+        let runtime =
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         runtime
             .write_gate()
             .set_role(crate::replication::ReplicationRole::Replica {
@@ -1606,10 +1587,10 @@ mod tests {
                     "last_seen_primary_lsn": 108
                 }),
             )
-            .expect("seed lagging replica config");
+            .expect("");
         let resp = server.handle_health_ready();
         assert_eq!(resp.status, 200);
-        let body: JsonValue = crate::json::from_slice(&resp.body).expect("json");
+        let body: JsonValue = crate::json::from_slice(&resp.body).expect("");
         assert_eq!(
             body["replication"]["state"],
             JsonValue::String("healthy".into())
@@ -1629,10 +1610,10 @@ mod tests {
                     "last_seen_primary_lsn": 108
                 }),
             )
-            .expect("seed caught-up replica config");
+            .expect("");
         let resp = server.handle_health_ready();
         assert_eq!(resp.status, 200);
-        let body: JsonValue = crate::json::from_slice(&resp.body).expect("json");
+        let body: JsonValue = crate::json::from_slice(&resp.body).expect("");
         assert_eq!(body["replication"]["lag_lsn"], JsonValue::Integer(0));
         assert_eq!(
             body["replication"]["consistent_reads_ready"],
@@ -1648,10 +1629,10 @@ mod tests {
                     "last_seen_primary_lsn": 120
                 }),
             )
-            .expect("seed diverged replica config");
+            .expect("");
         let resp = server.handle_health_ready();
         assert_eq!(resp.status, 503);
-        let body: JsonValue = crate::json::from_slice(&resp.body).expect("json");
+        let body: JsonValue = crate::json::from_slice(&resp.body).expect("");
         assert_eq!(body["status"], JsonValue::String("unready".into()));
         assert_eq!(
             body["reason"],
@@ -1673,10 +1654,10 @@ mod tests {
                     "last_seen_primary_lsn": 125
                 }),
             )
-            .expect("seed replica with a storage error");
+            .expect("");
         let resp = server.handle_health_ready();
         assert_eq!(resp.status, 200);
-        let body: JsonValue = crate::json::from_slice(&resp.body).expect("json");
+        let body: JsonValue = crate::json::from_slice(&resp.body).expect("");
         assert_eq!(
             body["replication"]["state"],
             JsonValue::String("relay_error".into())
@@ -1690,12 +1671,12 @@ mod tests {
 
     #[test]
     fn late_statements_take_the_server_out_only_when_no_place_is_free() {
-        let runtime = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-            .expect("in-memory runtime");
+        let runtime =
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         let server =
             crate::server::RedDBServer::new(runtime.clone()).with_http_execution_workers(3);
         let answer = |response: HttpResponse| {
-            let body: JsonValue = crate::json::from_slice(&response.body).expect("json");
+            let body: JsonValue = crate::json::from_slice(&response.body).expect("");
             (response.status, body)
         };
         let (status, body) = answer(server.handle_health_ready());
@@ -1708,13 +1689,12 @@ mod tests {
         for (late, ticket) in (1..).zip(&tickets) {
             assert!(ticket.mark_timed_out());
             let (status, body) = answer(server.handle_health_ready());
-            assert_eq!(status, if late < 3 { 200 } else { 503 }, "{late} late");
+            assert_eq!(status, if late < 3 { 200 } else { 503 });
             assert_eq!(
                 body["overdue_executions"]["count"],
-                JsonValue::Integer(late),
-                "{body:?}"
+                JsonValue::Integer(late)
             );
-            assert_eq!(server.handle_health_startup().status, 200, "{late} late");
+            assert_eq!(server.handle_health_startup().status, 200);
         }
         let (_, body) = answer(server.handle_health_ready());
         assert_eq!(

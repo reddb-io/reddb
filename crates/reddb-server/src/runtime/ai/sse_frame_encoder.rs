@@ -298,7 +298,7 @@ mod tests {
             },
         ] {
             let out = encode(&frame);
-            assert!(out.ends_with("\n\n"), "frame missing terminator: {:?}", out);
+            assert!(out.ends_with("\n\n"));
             assert!(!out.ends_with("\n\n\n"));
         }
     }

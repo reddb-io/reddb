@@ -56,23 +56,20 @@ fn seed_collection_inventory(rt: &RedDBRuntime) {
 
 fn assert_collection_columns(columns: &[String]) {
     let expected = COLLECTION_COLUMNS.map(str::to_string).to_vec();
-    assert_eq!(
-        columns, expected,
-        "red.collections should expose only the accepted system columns"
-    );
+    assert_eq!(columns, expected);
 }
 
 fn text_field<'a>(record: &'a UnifiedRecord, field: &str) -> &'a str {
     match record.get(field) {
         Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected {field} text field, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
 fn bool_field(record: &UnifiedRecord, field: &str) -> bool {
     match record.get(field) {
         Some(Value::Boolean(value)) => *value,
-        other => panic!("expected {field} bool field, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
@@ -94,51 +91,29 @@ fn select_star_from_red_collections_returns_collection_inventory() {
 
     assert_collection_columns(&result.result.columns);
     let names = names(&result.result.records);
-    assert!(
-        names.iter().any(|name| name == "acme_orders"),
-        "expected acme_orders in {names:?}"
-    );
-    assert!(
-        names.iter().any(|name| name == "globex_orders"),
-        "expected globex_orders in {names:?}"
-    );
+    assert!(names.iter().any(|name| name == "acme_orders"));
+    assert!(names.iter().any(|name| name == "globex_orders"));
 
     let acme = result
         .result
         .records
         .iter()
         .find(|record| text_field(record, "name") == "acme_orders")
-        .expect("acme_orders row");
+        .expect("");
     assert_eq!(text_field(acme, "tenant_id"), "acme");
-    assert!(
-        matches!(acme.get("model"), Some(Value::Text(_))),
-        "model should be present: {acme:?}"
-    );
-    assert!(
-        matches!(acme.get("schema_mode"), Some(Value::Text(_))),
-        "schema_mode should be present: {acme:?}"
-    );
+    assert!(matches!(acme.get("model"), Some(Value::Text(_))));
+    assert!(matches!(acme.get("schema_mode"), Some(Value::Text(_))));
     for numeric in ["entities", "segments", "indices", "in_memory_bytes"] {
-        assert!(
-            matches!(
-                acme.get(numeric),
-                Some(Value::Integer(_)) | Some(Value::UnsignedInteger(_))
-            ),
-            "{numeric} should be an integer metric: {acme:?}"
-        );
+        assert!(matches!(
+            acme.get(numeric),
+            Some(Value::Integer(_)) | Some(Value::UnsignedInteger(_))
+        ));
     }
-    assert_eq!(
-        acme.get("on_disk_bytes"),
-        Some(&Value::Null),
-        "in-memory collections should not fabricate on-disk bytes: {acme:?}"
-    );
-    assert!(
-        matches!(
-            acme.get("queue_mode"),
-            Some(Value::Null) | Some(Value::Text(_))
-        ),
-        "queue_mode should be null for non-queues or text for queues: {acme:?}"
-    );
+    assert_eq!(acme.get("on_disk_bytes"), Some(&Value::Null));
+    assert!(matches!(
+        acme.get("queue_mode"),
+        Some(Value::Null) | Some(Value::Text(_))
+    ));
     assert!(!bool_field(acme, "internal"));
 }
 
@@ -170,10 +145,7 @@ fn dlq_is_internal_and_show_collections_hides_it_by_default() {
     let shown = rt.exec("SHOW COLLECTIONS");
     let shown_names = names(&shown.result.records);
     assert!(shown_names.iter().any(|name| name == "foo"));
-    assert!(
-        !shown_names.iter().any(|name| name == "failed_foo"),
-        "default SHOW COLLECTIONS should hide DLQs: {shown_names:?}"
-    );
+    assert!(!shown_names.iter().any(|name| name == "failed_foo"));
 }
 
 #[test]
@@ -184,10 +156,7 @@ fn show_collections_including_internal_returns_dlq() {
     let shown = rt.exec("SHOW COLLECTIONS INCLUDING INTERNAL");
     let shown_names = names(&shown.result.records);
     assert!(shown_names.iter().any(|name| name == "foo"));
-    assert!(
-        shown_names.iter().any(|name| name == "failed_foo"),
-        "INCLUDING INTERNAL should reveal DLQs: {shown_names:?}"
-    );
+    assert!(shown_names.iter().any(|name| name == "failed_foo"));
 }
 
 #[test]
@@ -201,13 +170,10 @@ fn red_collections_respects_tenant_scope_and_cluster_admin_bypass() {
     };
     let acme_result = rt
         .execute_query_with_scope("SELECT * FROM red.collections", acme)
-        .expect("tenant-scoped red.collections query should execute");
+        .expect("");
     let acme_names = names(&acme_result.result.records);
     assert!(acme_names.iter().any(|name| name == "acme_orders"));
-    assert!(
-        !acme_names.iter().any(|name| name == "globex_orders"),
-        "acme tenant must not see globex collections: {acme_names:?}"
-    );
+    assert!(!acme_names.iter().any(|name| name == "globex_orders"));
 
     let cluster_admin = ScopeOverride {
         tenant: FieldOverride::Clear,
@@ -216,7 +182,7 @@ fn red_collections_respects_tenant_scope_and_cluster_admin_bypass() {
     };
     let admin_result = rt
         .execute_query_with_scope("SELECT * FROM red.collections", cluster_admin)
-        .expect("cluster admin red.collections query should execute");
+        .expect("");
     let admin_names = names(&admin_result.result.records);
     assert!(admin_names.iter().any(|name| name == "acme_orders"));
     assert!(admin_names.iter().any(|name| name == "globex_orders"));
@@ -233,20 +199,17 @@ fn red_system_schema_is_read_only_for_dml() {
         "DELETE FROM red.collections WHERE name = 'acme_orders'",
     ] {
         let err = match rt.execute_query(sql) {
-            Ok(result) => panic!("{sql} should fail, got {result:?}"),
+            Ok(result) => panic!("{sql} {result:?}"),
             Err(err) => err,
         };
         let message = err.to_string();
-        assert!(
-            message.contains("system schema is read-only"),
-            "{sql} should report read-only system schema, got {message:?}"
-        );
+        assert!(message.contains("system schema is read-only"));
     }
 }
 
 fn spawn_http(rt: RedDBRuntime) -> (String, thread::JoinHandle<std::io::Result<()>>) {
     let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || server.serve_one_on(listener));
     (addr.to_string(), handle)
@@ -254,7 +217,7 @@ fn spawn_http(rt: RedDBRuntime) -> (String, thread::JoinHandle<std::io::Result<(
 
 fn http_post_query(addr: &str, query: &str) -> (u16, serde_json::Value) {
     let body = serde_json::json!({ "query": query }).to_string();
-    let mut tcp = TcpStream::connect(addr).expect("connect");
+    let mut tcp = TcpStream::connect(addr).expect("");
     tcp.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
     let req = format!(
@@ -271,7 +234,7 @@ fn http_post_query(addr: &str, query: &str) -> (u16, serde_json::Value) {
     tcp.write_all(req.as_bytes()).unwrap();
     tcp.flush().unwrap();
     let mut buf = Vec::new();
-    tcp.read_to_end(&mut buf).expect("read full HTTP response");
+    tcp.read_to_end(&mut buf).expect("");
     let resp = String::from_utf8_lossy(&buf).to_string();
     let status = resp
         .split_whitespace()
@@ -279,13 +242,12 @@ fn http_post_query(addr: &str, query: &str) -> (u16, serde_json::Value) {
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
     let body_idx = resp.find("\r\n\r\n").map(|i| i + 4).unwrap_or(resp.len());
-    let json = serde_json::from_str(&resp[body_idx..])
-        .unwrap_or_else(|err| panic!("HTTP body should be JSON: {err}: {resp}"));
+    let json = serde_json::from_str(&resp[body_idx..]).unwrap_or_else(|err| panic!("{err} {resp}"));
     (status, json)
 }
 
 fn http_get(addr: &str, path: &str) -> (u16, serde_json::Value) {
-    let mut tcp = TcpStream::connect(addr).expect("connect");
+    let mut tcp = TcpStream::connect(addr).expect("");
     tcp.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
     let req = format!(
@@ -297,7 +259,7 @@ fn http_get(addr: &str, path: &str) -> (u16, serde_json::Value) {
     tcp.write_all(req.as_bytes()).unwrap();
     tcp.flush().unwrap();
     let mut buf = Vec::new();
-    tcp.read_to_end(&mut buf).expect("read full HTTP response");
+    tcp.read_to_end(&mut buf).expect("");
     let resp = String::from_utf8_lossy(&buf).to_string();
     let status = resp
         .split_whitespace()
@@ -305,8 +267,7 @@ fn http_get(addr: &str, path: &str) -> (u16, serde_json::Value) {
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
     let body_idx = resp.find("\r\n\r\n").map(|i| i + 4).unwrap_or(resp.len());
-    let json = serde_json::from_str(&resp[body_idx..])
-        .unwrap_or_else(|err| panic!("HTTP body should be JSON: {err}: {resp}"));
+    let json = serde_json::from_str(&resp[body_idx..]).unwrap_or_else(|err| panic!("{err} {resp}"));
     (status, json)
 }
 
@@ -317,22 +278,16 @@ fn http_query_endpoint_returns_red_collections_inventory() {
     let (addr, handle) = spawn_http(rt);
 
     let (status, body) = http_post_query(&addr, "SELECT * FROM red.collections");
-    handle
-        .join()
-        .expect("HTTP server thread should not panic")
-        .expect("HTTP server should serve one request");
+    handle.join().expect("").expect("");
 
-    assert_eq!(status, 200, "body = {body}");
+    assert_eq!(status, 200);
     assert_eq!(body["ok"], true);
     assert_eq!(
         body["result"]["columns"],
         serde_json::json!(COLLECTION_COLUMNS)
     );
     let encoded = body.to_string();
-    assert!(
-        encoded.contains("acme_orders") && encoded.contains("globex_orders"),
-        "HTTP /query should return collection rows, got {body}"
-    );
+    assert!(encoded.contains("acme_orders") && encoded.contains("globex_orders"));
 }
 
 #[test]
@@ -340,15 +295,15 @@ fn persistent_collection_disk_bytes_fit_cluster_status_db_size() {
     let dir = tempfile::Builder::new()
         .prefix("reddb-red-collections-cluster-size-")
         .tempdir()
-        .expect("temp db dir");
+        .expect("");
     let path = dir.path().join("data.rdb");
     let options = RedDBOptions::persistent(&path)
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
-        .expect("serverless storage profile should be valid");
-    let rt = RedDBRuntime::with_options(options).expect("persistent runtime should open");
+        .expect("");
+    let rt = RedDBRuntime::with_options(options).expect("");
     exec(&rt, "CREATE TABLE orders (id INT, tenant_id TEXT)");
     exec(&rt, "INSERT INTO orders (id, tenant_id) VALUES (1, 'acme')");
-    rt.checkpoint().expect("checkpoint should flush pages");
+    rt.checkpoint().expect("");
 
     let catalog = rt.exec("SELECT on_disk_bytes FROM red.collections WHERE name = 'orders'");
     let collection_bytes: u64 = catalog
@@ -357,37 +312,23 @@ fn persistent_collection_disk_bytes_fit_cluster_status_db_size() {
         .iter()
         .map(|row| match row.get("on_disk_bytes") {
             Some(Value::UnsignedInteger(bytes)) => *bytes,
-            other => panic!("expected measured on_disk_bytes, got {other:?}"),
+            other => panic!("{other:?}"),
         })
         .sum();
 
     let (addr, handle) = spawn_http(rt);
     let (status, body) = http_get(&addr, "/cluster/status");
-    handle
-        .join()
-        .expect("HTTP server thread should not panic")
-        .expect("HTTP server should serve one request");
+    handle.join().expect("").expect("");
 
-    assert_eq!(status, 200, "body = {body}");
+    assert_eq!(status, 200);
     let db_size_bytes = body["storage"]["db_size_bytes"]
         .as_u64()
-        .unwrap_or_else(|| panic!("cluster status should report db_size_bytes: {body}"));
-    let total = body["storage"]["volume_total_bytes"]
-        .as_u64()
-        .expect("local volume size");
+        .unwrap_or_else(|| panic!("{body}"));
+    let total = body["storage"]["volume_total_bytes"].as_u64().expect("");
     let available = body["storage"]["volume_available_bytes"]
         .as_u64()
-        .expect("local volume available space");
-    assert!(
-        total > 0 && available <= total,
-        "invalid disk sample: {body}"
-    );
-    assert!(
-        collection_bytes > 0,
-        "persistent collection should report measured bytes"
-    );
-    assert!(
-        collection_bytes <= db_size_bytes,
-        "collection bytes ({collection_bytes}) should fit within cluster db_size_bytes ({db_size_bytes})"
-    );
+        .expect("");
+    assert!(total > 0 && available <= total);
+    assert!(collection_bytes > 0);
+    assert!(collection_bytes <= db_size_bytes);
 }

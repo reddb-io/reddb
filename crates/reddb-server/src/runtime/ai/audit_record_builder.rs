@@ -242,7 +242,7 @@ mod tests {
             "retry_count",
             "errors",
         ] {
-            assert!(row.contains_key(key), "row missing required field `{key}`");
+            assert!(row.contains_key(key));
         }
     }
 

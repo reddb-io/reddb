@@ -388,11 +388,11 @@ mod tests {
 
     #[test]
     fn hybrid_top_k_keeps_the_full_ranking_prefix_and_applies_filters_first() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(
             directory.path().join("top-k.rdb"),
         ))
-        .expect("runtime");
+        .expect("");
         for sql in [
             "CREATE TABLE notes (id INTEGER, value TEXT)",
             "INSERT INTO notes (id, value) VALUES (1, 'needle thread')",
@@ -416,7 +416,7 @@ mod tests {
                     None,
                     Some(limit),
                 )
-                .expect("hybrid search")
+                .expect("")
         };
         for _ in 0..2 {
             let all = search(Some(vec![1.0, 0.0]), 100, None, None);
@@ -448,7 +448,7 @@ mod tests {
                     EntityKind::Vector { .. }
                 ));
             }
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
         }
     }
 
@@ -479,7 +479,7 @@ mod tests {
                 None,
                 None,
             )
-            .expect("hybrid search")
+            .expect("")
             .matches
             .len()
     }
@@ -487,11 +487,11 @@ mod tests {
     #[test]
     fn hybrid_search_filters_rows_and_documents() {
         use RuntimeFilterValue::{Bool, Float, Int, List, Range, String as Text};
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(
             directory.path().join("hybrid.rdb"),
         ))
-        .expect("runtime");
+        .expect("");
         for query in [
             "CREATE TABLE cells (id INTEGER, team TEXT, note TEXT, score FLOAT, open BOOLEAN)",
             "INSERT INTO cells (id, team, note, score, open) VALUES (1, 'red', 'zebra', 1.5, true), (2, 'blue', 'zebra', 2.5, false), (3, 'red', 'horse', 3.5, true)",
@@ -512,31 +512,27 @@ mod tests {
             for collection in ["cells", "papers", "texts"] {
                 let count = |field, op, value| found(&runtime, collection, &[(field, op, value)]);
                 let place = format!("{collection} {stage}");
-                assert_eq!(found(&runtime, collection, &[]), 2, "{place}");
-                assert_eq!(count("team", "eq", text("red")), 1, "{place}");
-                assert_eq!(count("team", "eq", text("green")), 0, "{place}");
-                assert_eq!(count("team", "ne", text("red")), 1, "{place}");
-                assert_eq!(count("team", "starts_with", text("bl")), 1, "{place}");
-                assert_eq!(count("id", "eq", Int(1)), 1, "{place}");
-                assert_eq!(count("id", "gte", Int(1)), 2, "{place}");
-                assert_eq!(count("id", "lt", Float(1.5)), 1, "{place}");
-                assert_eq!(count("score", "gt", Int(2)), 1, "{place}");
-                assert_eq!(count("open", "eq", Bool(true)), 1, "{place}");
-                assert_eq!(count("missing", "ne", Int(1)), 0, "{place}");
+                assert_eq!(found(&runtime, collection, &[]), 2);
+                assert_eq!(count("team", "eq", text("red")), 1);
+                assert_eq!(count("team", "eq", text("green")), 0);
+                assert_eq!(count("team", "ne", text("red")), 1);
+                assert_eq!(count("team", "starts_with", text("bl")), 1);
+                assert_eq!(count("id", "eq", Int(1)), 1);
+                assert_eq!(count("id", "gte", Int(1)), 2);
+                assert_eq!(count("id", "lt", Float(1.5)), 1);
+                assert_eq!(count("score", "gt", Int(2)), 1);
+                assert_eq!(count("open", "eq", Bool(true)), 1);
+                assert_eq!(count("missing", "ne", Int(1)), 0);
                 let both = List(vec![text("red"), text("blue")]);
-                assert_eq!(count("team", "in", both), 2, "{place}");
+                assert_eq!(count("team", "in", both), 2);
                 let range = Range(Box::new(Int(2)), Box::new(Int(9)));
-                assert_eq!(count("id", "between", range), 1, "{place}");
+                assert_eq!(count("id", "between", range), 1);
             }
             for collection in ["papers", "texts"] {
                 let city = [("at.city", "eq", text("Rio"))];
-                assert_eq!(
-                    found(&runtime, collection, &city),
-                    1,
-                    "{collection} {stage}"
-                );
+                assert_eq!(found(&runtime, collection, &city), 1);
             }
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
         }
     }
 }

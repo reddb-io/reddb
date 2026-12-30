@@ -116,13 +116,13 @@ mod tests {
         let _ = fs::remove_file(crate::layout::audit_log_rotated_plain_path(&active, 7));
         let _ = fs::remove_file(crate::layout::audit_log_rotated_compressed_path(&active, 7));
 
-        fs::write(&active, b"{\"event\":1}\n").expect("write active");
-        let rotated = rotate_audit_log(&active, 7).expect("rotate");
+        fs::write(&active, b"{\"event\":1}\n").expect("");
+        let rotated = rotate_audit_log(&active, 7).expect("");
         assert!(!active.exists());
         assert!(!rotated.plain_path.exists());
-        let compressed = rotated.compressed_path.expect("compressed path");
-        let bytes = fs::read(&compressed).expect("read compressed");
-        let plain = zstd::bulk::decompress(&bytes, 1024).expect("decompress");
+        let compressed = rotated.compressed_path.expect("");
+        let bytes = fs::read(&compressed).expect("");
+        let plain = zstd::bulk::decompress(&bytes, 1024).expect("");
         assert_eq!(plain, b"{\"event\":1}\n");
 
         let _ = fs::remove_file(compressed);
@@ -130,15 +130,15 @@ mod tests {
 
     #[test]
     fn prune_audit_log_archives_keeps_the_newest() {
-        let dir = tempfile::tempdir().expect("fixture");
+        let dir = tempfile::tempdir().expect("");
         let active = dir.path().join("audit.log");
-        fs::write(&active, b"live\n").expect("active");
+        fs::write(&active, b"live\n").expect("");
         for stamp in [30u128, 4, 1000] {
             fs::write(
                 crate::layout::audit_log_rotated_compressed_path(&active, stamp),
                 b"z",
             )
-            .expect("archive");
+            .expect("");
         }
         let anchored = format!(
             "{{\"action\":\"a\",\"prev_hash\":\"{}\"}}\n",
@@ -146,30 +146,22 @@ mod tests {
         );
         fs::write(
             crate::layout::audit_log_rotated_compressed_path(&active, 200),
-            zstd::bulk::compress(anchored.as_bytes(), 3).expect("compress"),
+            zstd::bulk::compress(anchored.as_bytes(), 3).expect(""),
         )
-        .expect("anchored archive");
+        .expect("");
         fs::write(
             crate::layout::audit_log_rotated_plain_path(&active, 7),
             b"p",
         )
-        .expect("plain");
-        fs::write(dir.path().join("audit.log.notes"), b"other").expect("unrelated");
+        .expect("");
+        fs::write(dir.path().join("audit.log.notes"), b"other").expect("");
 
-        let pruned = prune_audit_log_archives(&active, 2)
-            .expect("prune")
-            .expect("removed archives");
+        let pruned = prune_audit_log_archives(&active, 2).expect("").expect("");
         assert_eq!(pruned.removed.len(), 3);
         assert_eq!(pruned.last_removed_hash, Some("ab".repeat(32)));
         let mut left: Vec<_> = fs::read_dir(dir.path())
-            .expect("list")
-            .map(|entry| {
-                entry
-                    .expect("entry")
-                    .file_name()
-                    .into_string()
-                    .expect("utf8")
-            })
+            .expect("")
+            .map(|entry| entry.expect("").file_name().into_string().expect(""))
             .collect();
         left.sort();
         assert_eq!(
@@ -181,6 +173,6 @@ mod tests {
                 "audit.log.notes"
             ]
         );
-        assert_eq!(prune_audit_log_archives(&active, 2).expect("noop"), None);
+        assert_eq!(prune_audit_log_archives(&active, 2).expect(""), None);
     }
 }

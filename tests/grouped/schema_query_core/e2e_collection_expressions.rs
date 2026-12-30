@@ -12,18 +12,18 @@ fn value(runtime: &RedDBRuntime, field: &str) -> Value {
         .result
         .records
         .first()
-        .expect("record remains queryable by its key")
+        .expect("")
         .get(field)
-        .expect("field")
+        .expect("")
         .clone()
 }
 
 #[test]
 fn expressions_insert_update_index_and_reopen() {
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("database.rdb");
     {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         schema(&runtime);
         runtime.exec("INSERT INTO orders (id, quantity) VALUES (1, 3)");
         assert_eq!(value(&runtime, "total"), Value::Integer(15));
@@ -50,22 +50,19 @@ fn expressions_insert_update_index_and_reopen() {
             .is_err());
         assert_eq!(value(&runtime, "quantity"), Value::Integer(4));
     }
-    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
+    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     assert_eq!(value(&runtime, "total"), Value::Integer(20));
     assert!(runtime
         .execute_query("UPDATE orders SET quantity = -1 WHERE id = 1")
         .is_err());
     runtime.exec("UPDATE orders SET price = 6 WHERE id = 1");
     assert_eq!(value(&runtime, "final_total"), Value::Integer(25));
-    let contract = runtime
-        .db()
-        .collection_contract("orders")
-        .expect("persisted contract");
+    let contract = runtime.db().collection_contract("orders").expect("");
     assert_eq!(
         contract.declared_columns[4]
             .generated
             .as_ref()
-            .expect("expression")
+            .expect("")
             .source(),
         "price * quantity"
     );
@@ -73,7 +70,7 @@ fn expressions_insert_update_index_and_reopen() {
 
 #[test]
 fn expressions_reject_invalid_definitions_without_creating_collections() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for columns in [
         "a INTEGER GENERATED ALWAYS AS (b + 1) STORED, b INTEGER GENERATED ALWAYS AS (a + 1) STORED",
         "a INTEGER GENERATED ALWAYS AS (missing + 1) STORED",
@@ -81,15 +78,15 @@ fn expressions_reject_invalid_definitions_without_creating_collections() {
         "a INTEGER DEFAULT=1 GENERATED ALWAYS AS (2) STORED",
         "a INTEGER CHECK (random() > 0)",
     ] {
-        assert!(runtime.execute_query(&format!("CREATE TABLE invalid ({columns})")).is_err(), "{columns}");
-        assert!(runtime.db().collection_contract("invalid").is_none(), "{columns}");
-        assert!(runtime.db().store().get_collection("invalid").is_none(), "{columns}");
+        assert!(runtime.execute_query(&format!("CREATE TABLE invalid ({columns})")).is_err());
+        assert!(runtime.db().collection_contract("invalid").is_none());
+        assert!(runtime.db().store().get_collection("invalid").is_none());
     }
 }
 
 #[test]
 fn expressions_check_null_bulk_and_statement_rollback() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     schema(&runtime);
     assert!(runtime
         .execute_query("INSERT INTO orders (id, quantity) VALUES (1, 2), (2, -1)")
@@ -113,7 +110,7 @@ fn expressions_check_null_bulk_and_statement_rollback() {
 
 #[test]
 fn expressions_explicit_transaction_rollback_and_generated_uniqueness() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     schema(&runtime);
     runtime.exec("INSERT INTO orders (id, quantity) VALUES (1, 2)");
     runtime.exec("BEGIN");
@@ -138,7 +135,7 @@ fn expressions_explicit_transaction_rollback_and_generated_uniqueness() {
 
 #[test]
 fn expressions_fail_closed_for_alter_without_backfill() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     schema(&runtime);
     for operation in [
         "DROP COLUMN price",
@@ -162,7 +159,7 @@ fn expressions_fail_closed_for_alter_without_backfill() {
         runtime
             .db()
             .collection_contract("plain")
-            .expect("unchanged schema")
+            .expect("")
             .declared_columns
             .len(),
         1
@@ -175,7 +172,7 @@ fn expressions_native_insert_patch_and_bulk_share_contract() {
         CreateRowInput, CreateRowsBatchInput, EntityUseCases, PatchEntityInput,
     };
     use reddb::serde_json::json;
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     schema(&runtime);
     let input = |id, quantity| CreateRowInput {
         collection: "orders".into(),
@@ -186,7 +183,7 @@ fn expressions_native_insert_patch_and_bulk_share_contract() {
         ..Default::default()
     };
     let api = EntityUseCases::new(&runtime);
-    let created = api.create_row(input(1, 2)).expect("native insert");
+    let created = api.create_row(input(1, 2)).expect("");
     assert_eq!(value(&runtime, "total"), Value::Integer(10));
     api.patch(PatchEntityInput {
         collection: "orders".into(),
@@ -194,7 +191,7 @@ fn expressions_native_insert_patch_and_bulk_share_contract() {
         payload: json!({"fields": json!({"quantity": 3})}),
         operations: Vec::new(),
     })
-    .expect("native patch");
+    .expect("");
     assert_eq!(value(&runtime, "total"), Value::Integer(15));
     assert!(api
         .create_rows_batch(CreateRowsBatchInput {
@@ -208,7 +205,7 @@ fn expressions_native_insert_patch_and_bulk_share_contract() {
 
 #[test]
 fn expressions_upsert_recomputes_final_record() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     schema(&runtime);
     runtime.exec("INSERT INTO orders (id, quantity) VALUES (1, 2)");
     runtime.exec("INSERT INTO orders (id, quantity) VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET quantity = 4");
@@ -225,7 +222,7 @@ fn expressions_public_example_schemas_execute() {
         include_str!("../../../examples/collection-expressions/agent-knowledge.rql"),
     ];
     for source in examples {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         for statement in source
             .split(';')
             .map(str::trim)
@@ -238,10 +235,10 @@ fn expressions_public_example_schemas_execute() {
 
 #[test]
 fn expressions_generated_outputs_enforce_types_nullability_and_overflow() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     schema(&runtime);
     let given = runtime.exec_err("INSERT INTO orders (id, quantity, total) VALUES (1, 2, 999)");
-    assert!(given.to_string().contains("total"), "{given}");
+    assert!(given.to_string().contains("total"));
     runtime.exec("INSERT INTO orders (id, quantity) VALUES (1, 2)");
     assert_eq!(value(&runtime, "total"), Value::Integer(10));
     assert!(runtime
@@ -263,83 +260,76 @@ fn expressions_generated_outputs_enforce_types_nullability_and_overflow() {
 
 #[test]
 fn expressions_invalid_single_file_contract_refuses_reopen() {
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("invalid.rdb");
     {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
         )
-        .expect("open");
+        .expect("");
         schema(&runtime);
         runtime.exec("INSERT INTO orders (id, quantity) VALUES (1, 2)");
-        let source = String::from_utf8(runtime.db().store().aux_metadata()).expect("contract JSON");
+        let source = String::from_utf8(runtime.db().store().aux_metadata()).expect("");
         assert!(source.contains("price * quantity"));
         runtime.db().store().set_aux_metadata(
             source
                 .replace("price * quantity", "missing * quantity")
                 .into_bytes(),
         );
-        runtime.db().flush().expect("persist fault injection");
+        runtime.db().flush().expect("");
     }
     let error = RedDBRuntime::with_options(
         RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
     )
     .err()
-    .expect("invalid persisted contract must refuse reopen");
-    assert!(error.to_string().contains("column"), "{error}");
+    .expect("");
+    assert!(error.to_string().contains("column"));
 }
 
 #[test]
 fn expressions_invalid_operational_contract_cannot_fall_back_to_old_schema() {
     use reddb::StorageDeployPreset;
     use reddb_rql::schema_expression::SchemaExpression;
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("operational.rdb");
     let options = || {
         RedDBOptions::persistent(&path)
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
-            .expect("operational profile")
+            .expect("")
     };
     let mut metadata = {
-        let runtime = RedDBRuntime::with_options(options()).expect("open");
+        let runtime = RedDBRuntime::with_options(options()).expect("");
         schema(&runtime);
         runtime.exec("INSERT INTO orders (id, quantity) VALUES (1, 2)");
-        runtime.checkpoint().expect("checkpoint");
-        runtime.db().physical_metadata().expect("metadata")
+        runtime.checkpoint().expect("");
+        runtime.db().physical_metadata().expect("")
     };
     let contract = metadata
         .collection_contracts
         .iter_mut()
         .find(|contract| contract.name == "orders")
-        .expect("orders contract");
-    contract.declared_columns[4].generated = Some(
-        SchemaExpression::parse("missing * quantity".into()).expect("syntactically valid fault"),
-    );
+        .expect("");
+    contract.declared_columns[4].generated =
+        Some(SchemaExpression::parse("missing * quantity".into()).expect(""));
     let fixture = directory.path().join("invalid-contract.json");
-    metadata
-        .save_to_path(&fixture)
-        .expect("encode invalid contract fixture");
+    metadata.save_to_path(&fixture).expect("");
     {
-        let store = reddb::storage::UnifiedStore::open(&path).expect("fixture editor");
+        let store = reddb::storage::UnifiedStore::open(&path).expect("");
         store
             .try_set_storage_metadata(
                 "physical",
-                &reddb::serde_json::Value::String(
-                    std::fs::read_to_string(&fixture).expect("fixture document"),
-                ),
+                &reddb::serde_json::Value::String(std::fs::read_to_string(&fixture).expect("")),
             )
-            .expect("persist invalid semantic contract");
-        store.persist().expect("checkpoint invalid contract");
+            .expect("");
+        store.persist().expect("");
     }
-    let error = RedDBRuntime::with_options(options())
-        .err()
-        .expect("must not heal away invalid constraints");
-    assert!(error.to_string().contains("column"), "{error}");
+    let error = RedDBRuntime::with_options(options()).err().expect("");
+    assert!(error.to_string().contains("column"));
 }
 
 #[test]
 fn expressions_savepoint_restores_repeated_versions_and_index_candidates() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     schema(&runtime);
     runtime.exec("INSERT INTO orders (id, quantity) VALUES (1, 2)");
     runtime.exec("CREATE INDEX rollback_total ON orders (total) USING HASH");
@@ -369,15 +359,15 @@ fn expressions_savepoint_restores_repeated_versions_and_index_candidates() {
 
 #[test]
 fn expressions_show_create_roundtrips_the_enforced_contract() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     schema(&runtime);
     let shown = runtime.exec("SHOW CREATE TABLE orders");
-    let Value::Text(ddl) = shown.result.records[0].get("ddl").expect("DDL column") else {
-        panic!("DDL must be text");
+    let Value::Text(ddl) = shown.result.records[0].get("ddl").expect("") else {
+        panic!();
     };
     assert!(ddl.contains("GENERATED ALWAYS AS (price * quantity) STORED"));
     assert!(ddl.contains("CHECK (quantity > 0)"));
-    let imported = RedDBRuntime::in_memory().expect("destination");
+    let imported = RedDBRuntime::in_memory().expect("");
     for statement in ddl
         .split(';')
         .map(str::trim)

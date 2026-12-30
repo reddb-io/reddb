@@ -66,9 +66,7 @@ fn prom_query(rt: &RedDBRuntime, tenant: &str, promql: &str, time: &str) -> (u16
         &path,
         &[("X-RedDB-Tenant", tenant), ("X-RedDB-Namespace", "prod")],
     );
-    let json = serde_json::from_str(&body).unwrap_or_else(|err| {
-        panic!("Prometheus response should be JSON, status={status}, err={err}, body={body}")
-    });
+    let json = serde_json::from_str(&body).unwrap_or_else(|err| panic!("{status} {err} {body}"));
     (status, json)
 }
 
@@ -92,21 +90,19 @@ fn query_range(
         &path,
         &[("X-RedDB-Tenant", tenant), ("X-RedDB-Namespace", "prod")],
     );
-    let json = serde_json::from_str(&body).unwrap_or_else(|err| {
-        panic!("Prometheus range response should be JSON, status={status}, err={err}, body={body}")
-    });
+    let json = serde_json::from_str(&body).unwrap_or_else(|err| panic!("{status} {err} {body}"));
     (status, json)
 }
 
 fn first_value(response: &JsonValue) -> &str {
     response["data"]["result"][0]["value"][1]
         .as_str()
-        .expect("value string")
+        .expect("")
 }
 
 #[test]
 fn grafana_discovers_scoped_label_names_and_values() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     exec(&rt, "CREATE METRICS sre RETENTION 30 d");
     for (tenant, namespace, metric, service, time) in [
         ("a", "prod", "cpu", "worker", 1_704_067_200_000),
@@ -124,7 +120,7 @@ fn grafana_discovers_scoped_label_names_and_values() {
             &request,
             &[("X-RedDB-Tenant", tenant), ("X-RedDB-Namespace", namespace)],
         );
-        assert_eq!(code, 204, "{body}");
+        assert_eq!(code, 204);
     }
     let query = |path: &str, expected| {
         let (code, body) = get_with_headers(
@@ -132,8 +128,8 @@ fn grafana_discovers_scoped_label_names_and_values() {
             path,
             &[("X-RedDB-Tenant", "a"), ("X-RedDB-Namespace", "prod")],
         );
-        assert_eq!(code, expected, "{path}: {body}");
-        let response: JsonValue = serde_json::from_str(&body).expect("JSON");
+        assert_eq!(code, expected);
+        let response: JsonValue = serde_json::from_str(&body).expect("");
         assert_eq!(
             response["status"],
             if code == 200 { "success" } else { "error" }
@@ -204,7 +200,7 @@ fn grafana_discovers_scoped_label_names_and_values() {
 
 #[test]
 fn grafana_prometheus_datasource_panels_render_representative_metrics() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     exec(
         &rt,
         "CREATE METRICS sre RETENTION 30 d DOWNSAMPLE 60s:raw:avg",
@@ -257,7 +253,7 @@ fn grafana_prometheus_datasource_panels_render_representative_metrics() {
         &request,
         &[("X-RedDB-Tenant", "acme"), ("X-RedDB-Namespace", "prod")],
     );
-    assert_eq!(status, 204, "remote_write fixture should ingest: {body}");
+    assert_eq!(status, 204);
 
     let globex = WriteRequest {
         timeseries: vec![gauge_series(
@@ -272,7 +268,7 @@ fn grafana_prometheus_datasource_panels_render_representative_metrics() {
         &globex,
         &[("X-RedDB-Tenant", "globex"), ("X-RedDB-Namespace", "prod")],
     );
-    assert_eq!(status, 204, "second tenant fixture should ingest: {body}");
+    assert_eq!(status, 204);
 
     let (status, response) = prom_query(
         &rt,
@@ -280,7 +276,7 @@ fn grafana_prometheus_datasource_panels_render_representative_metrics() {
         r#"process_resident_memory_bytes{service="checkout"}"#,
         "1704067220",
     );
-    assert_eq!(status, 200, "selector panel failed: {response}");
+    assert_eq!(status, 200);
     assert_eq!(first_value(&response), "2048");
 
     let (status, response) = query_range(
@@ -291,7 +287,7 @@ fn grafana_prometheus_datasource_panels_render_representative_metrics() {
         "1704067220",
         "10s",
     );
-    assert_eq!(status, 200, "range panel failed: {response}");
+    assert_eq!(status, 200);
     assert_eq!(
         response["data"]["result"][0]["values"],
         serde_json::json!([[1704067200, "0"], [1704067210, "100"], [1704067220, "180"]])
@@ -303,15 +299,15 @@ fn grafana_prometheus_datasource_panels_render_representative_metrics() {
         "sum by (service) (rate(http_requests_total[20s]))",
         "1704067220",
     );
-    assert_eq!(status, 200, "counter/aggregation panel failed: {response}");
+    assert_eq!(status, 200);
     let services = response["data"]["result"]
         .as_array()
-        .expect("vector result")
+        .expect("")
         .iter()
         .map(|sample| sample["metric"]["service"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert!(services.contains(&"billing"), "response={response}");
-    assert!(services.contains(&"checkout"), "response={response}");
+    assert!(services.contains(&"billing"));
+    assert!(services.contains(&"checkout"));
 
     let (status, response) = prom_query(
         &rt,
@@ -319,9 +315,9 @@ fn grafana_prometheus_datasource_panels_render_representative_metrics() {
         "histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[10s]))",
         "1704067210",
     );
-    assert_eq!(status, 200, "histogram panel failed: {response}");
-    let p95 = first_value(&response).parse::<f64>().expect("p95");
-    assert!((p95 - 1.75).abs() < 0.000_001, "response={response}");
+    assert_eq!(status, 200);
+    let p95 = first_value(&response).parse::<f64>().expect("");
+    assert!((p95 - 1.75).abs() < 0.000_001);
 
     let (status, response) = query_range(
         &rt,
@@ -331,7 +327,7 @@ fn grafana_prometheus_datasource_panels_render_representative_metrics() {
         "1704067200",
         "60s",
     );
-    assert_eq!(status, 200, "rollup-backed long range failed: {response}");
+    assert_eq!(status, 200);
     assert_eq!(response["data"]["result"][0]["values"][0][1], "20");
 
     let (status, response) = prom_query(
@@ -340,7 +336,7 @@ fn grafana_prometheus_datasource_panels_render_representative_metrics() {
         r#"process_resident_memory_bytes{service="checkout"}"#,
         "1704067220",
     );
-    assert_eq!(status, 200, "tenant panel failed: {response}");
+    assert_eq!(status, 200);
     assert_eq!(first_value(&response), "999");
 
     let (status, response) = prom_query(
@@ -349,16 +345,10 @@ fn grafana_prometheus_datasource_panels_render_representative_metrics() {
         "rate(http_requests_total[20s]) / rate(http_requests_total[20s])",
         "1704067220",
     );
-    assert_eq!(
-        status, 422,
-        "unsupported vector matching should fail: {response}"
-    );
-    assert!(
-        response["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("vector matching")),
-        "failure should point to the aggregation/arithmetic slice: {response}"
-    );
+    assert_eq!(status, 422);
+    assert!(response["error"]
+        .as_str()
+        .is_some_and(|error| error.contains("vector matching")));
 }
 
 #[test]
@@ -367,7 +357,7 @@ fn grafana_smoke_surfaces_cardinality_rejection_visibility() {
 }
 
 fn check_cardinality_rejection() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     exec(&rt, "CREATE METRICS sre RETENTION 30 d");
 
     let request = WriteRequest {
@@ -386,17 +376,12 @@ fn check_cardinality_rejection() {
         ],
     };
     let (status, body) = post_remote_write(rt.clone(), "sre", &request);
-    assert_eq!(
-        status, 204,
-        "partial cardinality accept should not fail batch: {body}"
-    );
+    assert_eq!(status, 204);
 
     let (status, metrics) = get(rt.clone(), "/metrics");
-    assert_eq!(status, 200, "metrics endpoint should respond");
+    assert_eq!(status, 200);
     assert!(
         metrics.contains(
             "reddb_metrics_remote_write_series_rejected_by_reason_total{reason=\"cardinality_budget\"} 1"
-        ),
-        "cardinality rejection visibility belongs to issue #490:\n{metrics}"
-    );
+        ));
 }

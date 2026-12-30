@@ -1800,9 +1800,9 @@ mod catalog_observation_tests {
                 RedDBOptions::persistent(directory.join("data.rdb"))
                     .with_memory_budget(64 * 1024 * 1024)
                     .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
-                    .expect("paged profile"),
+                    .expect(""),
             )
-            .expect("the database opens")
+            .expect("")
         };
         let rows = |runtime: &crate::RedDBRuntime| {
             let result = runtime.exec("SELECT id FROM kept");
@@ -1811,9 +1811,9 @@ mod catalog_observation_tests {
         let runtime = open(live.path());
         runtime.exec("CREATE TABLE kept (id INTEGER)");
         runtime.exec("INSERT INTO kept (id) VALUES (1), (2), (3)");
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         let store = runtime.db().store();
-        let mut header = store.physical_file_header().expect("header");
+        let mut header = store.physical_file_header().expect("");
         header.sequence -= 1;
         store.update_physical_file_header(header).unwrap();
         store.pager().unwrap().sync().unwrap();
@@ -1826,23 +1826,19 @@ mod catalog_observation_tests {
 
         FAIL_HEADER_AT_START.set(true);
         let degraded = open(killed.path());
-        assert!(!FAIL_HEADER_AT_START.get(), "the header was not behind");
+        assert!(!FAIL_HEADER_AT_START.get());
         let health = degraded.db().health();
         assert!(!health.is_healthy());
-        assert!(
-            health
-                .issues
-                .iter()
-                .any(|issue| issue.component == "native_header"),
-            "{:?}",
-            health.issues
-        );
+        assert!(health
+            .issues
+            .iter()
+            .any(|issue| issue.component == "native_header"));
         assert_eq!(rows(&degraded), 3);
         drop(degraded);
 
         let repaired = open(killed.path());
         let health = repaired.db().health();
-        assert!(health.is_healthy(), "{:?}", health.issues);
+        assert!(health.is_healthy());
         assert_eq!(rows(&repaired), 3);
     }
 
@@ -1853,7 +1849,7 @@ mod catalog_observation_tests {
             RedDBOptions::persistent(path)
                 .with_memory_budget(64 * 1024 * 1024)
                 .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
-                .expect("paged profile")
+                .expect("")
         };
         let files = |directory: &Path| {
             std::fs::read_dir(directory)
@@ -1875,14 +1871,14 @@ mod catalog_observation_tests {
             let live = tempfile::tempdir().unwrap();
             let killed = tempfile::tempdir().unwrap();
             let runtime = crate::RedDBRuntime::with_options(options(&live.path().join("data.rdb")))
-                .expect("runtime");
+                .expect("");
             runtime.exec("CREATE TABLE odd (id INTEGER)");
             let store = runtime.db().store();
             let Some(Value::Text(document)) = store
                 .try_get_storage_metadata(PHYSICAL_METADATA_KEY)
                 .unwrap()
             else {
-                panic!("no metadata record");
+                panic!();
             };
             let changed = document.replace(
                 "\"declared_model\":\"table\"",
@@ -1908,23 +1904,23 @@ mod catalog_observation_tests {
             let before = files(killed.path());
             let error = crate::RedDBRuntime::with_options(options(&killed.path().join("data.rdb")))
                 .err()
-                .expect("unreadable model")
+                .expect("")
                 .to_string();
-            assert!(error.contains(model), "{error}");
-            assert!(model != "mixed" || error.contains("odd"), "{error}");
+            assert!(error.contains(model));
+            assert!(model != "mixed" || error.contains("odd"));
             let after = files(killed.path());
             for (name, bytes) in &before {
                 if name.to_string_lossy().ends_with(".warmup") {
                     continue;
                 }
-                let after = after.get(name).expect("a file is gone");
+                let after = after.get(name).expect("");
                 let same = if name.to_string_lossy().contains("wal") {
                     use crate::storage::wal::reader::log_up_to_its_last_record;
                     log_up_to_its_last_record(after) == log_up_to_its_last_record(bytes)
                 } else {
                     after == bytes
                 };
-                assert!(same, "{model}: {name:?} changed");
+                assert!(same);
             }
         }
     }
@@ -1994,12 +1990,12 @@ mod catalog_observation_tests {
                 assert_eq!(store.get_collection("retained").unwrap().count(), 1);
                 for id in pages {
                     let page = store.pager().unwrap().read_page(id).unwrap();
-                    assert_eq!(page.as_bytes().as_slice(), &current[range(id)], "page {id}");
+                    assert_eq!(page.as_bytes().as_slice(), &current[range(id)]);
                 }
                 let disk = disk_image(&store);
                 for id in pages {
                     let expected = if read_only { &image } else { &current };
-                    assert_eq!(&disk[range(id)], &expected[range(id)], "page {id}");
+                    assert_eq!(&disk[range(id)], &expected[range(id)]);
                 }
             }
         }
@@ -2017,34 +2013,28 @@ mod catalog_observation_tests {
         let store = db.db().store();
         for id in pages {
             let page = store.pager().unwrap().read_page(id).unwrap();
-            assert_eq!(page.as_bytes().as_slice(), &old[range(id)], "page {id}");
+            assert_eq!(page.as_bytes().as_slice(), &old[range(id)]);
         }
     }
 
     #[test]
     fn summary_free_legacy_native_state_rebuilds_a_missing_sidecar_after_catalog_publication() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("legacy-summary-free.rdb");
         let options = RedDBOptions::persistent(&path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
-            .expect("paged profile");
-        let runtime = crate::RedDBRuntime::with_options(options).expect("paged runtime");
+            .expect("");
+        let runtime = crate::RedDBRuntime::with_options(options).expect("");
         runtime.exec("CREATE TABLE retained (value INTEGER)");
         runtime.exec("INSERT INTO retained (value) VALUES (17)");
-        runtime.checkpoint().expect("publish retained row");
+        runtime.checkpoint().expect("");
 
         let db = runtime.db();
         let store = db.store();
-        let mut header = store.physical_file_header().expect("physical header");
-        assert_ne!(
-            header.collection_roots_page, 0,
-            "fixture retains native roots"
-        );
-        header.sequence = header
-            .sequence
-            .checked_add(1)
-            .expect("next catalog sequence");
+        let mut header = store.physical_file_header().expect("");
+        assert_ne!(header.collection_roots_page, 0);
+        header.sequence = header.sequence.checked_add(1).expect("");
         header.manifest_page = 0;
         header.manifest_checksum = 0;
         header.registry_page = 0;
@@ -2057,38 +2047,31 @@ mod catalog_observation_tests {
         header.metadata_state_checksum = 0;
         header.vector_artifact_page = 0;
         header.vector_artifact_checksum = 0;
-        store
-            .update_physical_file_header(header)
-            .expect("publish legacy catalog sequence");
+        store.update_physical_file_header(header).expect("");
 
-        let legacy = db.native_physical_state().expect("legacy native state");
+        let legacy = db.native_physical_state().expect("");
         assert!(RedDB::native_state_is_summary_free_legacy(&legacy));
         let mut unreadable_publication = legacy.clone();
         unreadable_publication.header.registry_page = u32::MAX;
-        assert!(
-            !RedDB::native_state_is_summary_free_legacy(&unreadable_publication),
-            "a non-zero unreadable summary pointer must still fail closed"
-        );
+        assert!(!RedDB::native_state_is_summary_free_legacy(
+            &unreadable_publication
+        ));
 
         let binary = PhysicalMetadataFile::metadata_binary_path_for(&path);
         let json = PhysicalMetadataFile::metadata_path_for(&path);
         db.delete_kv("red.storage.metadata", PHYSICAL_METADATA_KEY)
-            .expect("legacy fixture");
+            .expect("");
         if binary.exists() {
-            std::fs::remove_file(binary).expect("remove binary sidecar");
+            std::fs::remove_file(binary).expect("");
         }
         if json.exists() {
-            std::fs::remove_file(json).expect("remove JSON sidecar");
+            std::fs::remove_file(json).expect("");
         }
-        for journal in PhysicalMetadataFile::journal_paths_for_data_path(&path)
-            .expect("list metadata journals")
-        {
-            std::fs::remove_file(journal).expect("remove metadata journal");
+        for journal in PhysicalMetadataFile::journal_paths_for_data_path(&path).expect("") {
+            std::fs::remove_file(journal).expect("");
         }
 
-        let metadata = db
-            .load_or_bootstrap_physical_metadata(true)
-            .expect("summary-free legacy state must bootstrap internal metadata");
+        let metadata = db.load_or_bootstrap_physical_metadata(true).expect("");
         assert_eq!(
             metadata.superblock.collection_roots.get("retained"),
             db.physical_collection_roots().get("retained")
@@ -2101,22 +2084,21 @@ mod catalog_observation_tests {
 
     #[test]
     fn legacy_paged_drop_does_not_resurrect_derived_index_descriptors() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("drop-descriptors.rdb");
         let options = RedDBOptions::persistent(&path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
-            .expect("paged profile");
+            .expect("");
         {
-            let runtime = crate::RedDBRuntime::with_options(options).expect("paged runtime");
+            let runtime = crate::RedDBRuntime::with_options(options).expect("");
             runtime.exec("CREATE TABLE retained_source (value INTEGER)");
             runtime.exec("INSERT INTO retained_source (value) VALUES (17)");
-            runtime.checkpoint().expect("initial checkpoint");
+            runtime.checkpoint().expect("");
         }
         let options = RedDBOptions::persistent(&path).with_memory_budget(64 * 1024 * 1024);
         {
-            let runtime =
-                crate::RedDBRuntime::with_options(options.clone()).expect("legacy reopen");
+            let runtime = crate::RedDBRuntime::with_options(options.clone()).expect("");
             assert!(runtime.db().is_paged());
             assert_eq!(
                 runtime.db().options().storage_profile.deploy_profile,
@@ -2125,27 +2107,21 @@ mod catalog_observation_tests {
             for cycle in 0..6 {
                 let table = format!("discarded_source_{}", cycle % 4);
                 runtime.exec(&format!("CREATE TABLE {table} (value INTEGER)"));
-                runtime.checkpoint().expect("publish derived descriptors");
-                let before = runtime.db().physical_metadata().expect("physical metadata");
+                runtime.checkpoint().expect("");
+                let before = runtime.db().physical_metadata().expect("");
                 assert!(before
                     .indexes
                     .iter()
                     .any(|index| index.collection.as_deref() == Some(table.as_str())));
                 runtime.exec(&format!("DROP TABLE {table}"));
                 for _ in 0..2 {
-                    runtime.checkpoint().expect("checkpoint after drop");
-                    let metadata = runtime.db().physical_metadata().expect("physical metadata");
-                    assert!(
-                        !metadata.indexes.iter().any(|index| index
-                            .collection
-                            .as_deref()
-                            .is_some_and(|name| name.starts_with("discarded_source_"))),
-                        "a dropped collection's derived descriptors were resurrected"
-                    );
-                    let native = runtime
-                        .db()
-                        .native_registry_summary()
-                        .expect("native registry");
+                    runtime.checkpoint().expect("");
+                    let metadata = runtime.db().physical_metadata().expect("");
+                    assert!(!metadata.indexes.iter().any(|index| index
+                        .collection
+                        .as_deref()
+                        .is_some_and(|name| name.starts_with("discarded_source_"))));
+                    let native = runtime.db().native_registry_summary().expect("");
                     assert!(!native.indexes.iter().any(|index| {
                         index
                             .collection
@@ -2158,7 +2134,7 @@ mod catalog_observation_tests {
                         .indexes
                         .iter()
                         .find(|index| index.collection.as_deref() == Some(table.as_str()))
-                        .expect("old derived descriptor")
+                        .expect("")
                         .clone();
                     runtime
                         .db()
@@ -2181,12 +2157,10 @@ mod catalog_observation_tests {
                             orphan.collection = None;
                             metadata.indexes.push(orphan);
                         })
-                        .expect("simulate old metadata without deleting any rows");
-                    runtime
-                        .checkpoint()
-                        .expect("repair a confirmed old removal");
+                        .expect("");
+                    runtime.checkpoint().expect("");
                 }
-                let metadata = runtime.db().physical_metadata().expect("physical metadata");
+                let metadata = runtime.db().physical_metadata().expect("");
                 assert!(metadata
                     .indexes
                     .iter()
@@ -2197,17 +2171,17 @@ mod catalog_observation_tests {
                     .any(|index| index.name == "global_descriptor"));
             }
         }
-        let runtime = crate::RedDBRuntime::with_options(options).expect("second legacy reopen");
+        let runtime = crate::RedDBRuntime::with_options(options).expect("");
         assert_eq!(
             runtime
                 .db()
                 .store()
                 .get_collection("retained_source")
-                .expect("retained source")
+                .expect("")
                 .count(),
             1
         );
-        let metadata = runtime.db().physical_metadata().expect("physical metadata");
+        let metadata = runtime.db().physical_metadata().expect("");
         assert!(!metadata.indexes.iter().any(|index| {
             index
                 .collection
@@ -2230,32 +2204,32 @@ mod catalog_observation_tests {
 
     #[test]
     fn index_reconciliation_reads_one_native_observation() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let runtime = crate::RedDBRuntime::with_options(
             RedDBOptions::persistent(directory.path().join("catalog.rdb"))
                 .with_storage_profile(crate::StorageDeployPreset::Serverless.selection())
-                .expect("paged profile")
+                .expect("")
                 .with_capability(Capability::FullText),
         )
-        .expect("runtime");
+        .expect("");
         for number in 0..4 {
             runtime.exec(&format!("CREATE TABLE source_{number} (payload TEXT)"));
             runtime.exec(&format!(
                 "INSERT INTO source_{number} (payload) VALUES ('searchable payload')"
             ));
         }
-        runtime.checkpoint().expect("published artifacts");
+        runtime.checkpoint().expect("");
         let db = runtime.db();
-        let pager = db.store.pager().expect("paged store");
+        let pager = db.store.pager().expect("");
         let reads = || {
             let stats = pager.cache_stats();
             stats.hits + stats.misses
         };
         let before = reads();
-        let native = db.native_physical_state().expect("native state");
+        let native = db.native_physical_state().expect("");
         let observation_reads = reads() - before;
-        let artifacts = native.registry.expect("registry").vector_artifacts;
-        let pages = native.vector_artifact_pages.expect("artifact pages");
+        let artifacts = native.registry.expect("").vector_artifacts;
+        let pages = native.vector_artifact_pages.expect("");
         let indexes: Vec<_> = artifacts
             .iter()
             .filter(|artifact| artifact.artifact_kind == "text.fulltext")
@@ -2274,7 +2248,7 @@ mod catalog_observation_tests {
                 build_state: "catalog-derived".into(),
             })
             .collect();
-        assert!(indexes.len() >= 4, "fixture must publish all four indexes");
+        assert!(indexes.len() >= 4);
         let declarations = indexes.clone();
         let before = reads();
         let indexes = db.reconcile_index_states_with_native_artifacts(indexes);
@@ -2286,37 +2260,29 @@ mod catalog_observation_tests {
                     Some(&artifact.collection) == index.collection.as_ref()
                         && artifact.artifact_kind == "text.fulltext"
                 })
-                .expect("published artifact");
+                .expect("");
             let page = pages
                 .iter()
                 .find(|page| {
                     page.collection == artifact.collection
                         && page.artifact_kind == artifact.artifact_kind
                 })
-                .expect("artifact root");
+                .expect("");
             assert_eq!(index.artifact_root_page, Some(page.root_page));
             assert_eq!(index.artifact_checksum, Some(artifact.checksum));
             assert_eq!(index.entries, artifact.vector_count as usize);
             assert_eq!(index.build_state, "artifact-published");
         }
-        assert_eq!(
-            reconciliation_reads, observation_reads,
-            "catalog reconciliation must not reread artifact pages per index"
-        );
+        assert_eq!(reconciliation_reads, observation_reads);
         let page_id = native.header.vector_artifact_page;
-        let mut page = pager.read_page(page_id).expect("artifact directory");
+        let mut page = pager.read_page(page_id).expect("");
         page.as_bytes_mut()[crate::storage::engine::HEADER_SIZE..].fill(0);
-        pager
-            .write_page(page_id, page)
-            .expect("corrupt artifact directory");
+        pager.write_page(page_id, page).expect("");
         assert!(db.native_vector_artifact_pages().is_none());
         let indexes = db.reconcile_index_states_with_native_artifacts(declarations);
         for index in indexes {
             assert_eq!(index.artifact_root_page, None);
-            assert!(
-                index.artifact_checksum.is_some(),
-                "registry remains available"
-            );
+            assert!(index.artifact_checksum.is_some());
             assert_eq!(index.build_state, "artifact-published");
         }
     }

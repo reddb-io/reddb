@@ -426,11 +426,7 @@ mod tests {
                 continue;
             };
             for right in &values {
-                assert_eq!(
-                    borrowed.compare(right),
-                    left.compare(right),
-                    "{left:?} {right:?}"
-                );
+                assert_eq!(borrowed.compare(right), left.compare(right));
             }
         }
     }
@@ -564,8 +560,8 @@ mod tests {
             let evaluate = |value: Option<&MetadataValue>| {
                 filter.evaluate_with(&|_| value.and_then(MetadataValue::borrowed))
             };
-            assert_eq!(evaluate(Some(&five)), with, "{filter:?}");
-            assert_eq!(evaluate(None), without, "{filter:?} without the field");
+            assert_eq!(evaluate(Some(&five)), with);
+            assert_eq!(evaluate(None), without);
         }
     }
 

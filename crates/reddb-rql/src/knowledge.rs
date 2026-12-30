@@ -411,12 +411,8 @@ mod tests {
             let mut lexer = Lexer::new(keyword);
             let spanned = lexer
                 .next_token()
-                .unwrap_or_else(|err| panic!("keyword {keyword:?} failed to lex: {err:?}"));
-            assert!(
-                !matches!(spanned.token, Token::Ident(_)),
-                "{keyword:?} is in the knowledge catalog but the lexer treats it as a \
-plain identifier — it is not a real RQL keyword"
-            );
+                .unwrap_or_else(|err| panic!("{keyword:?} {err:?}"));
+            assert!(!matches!(spanned.token, Token::Ident(_)));
         }
     }
 
@@ -424,19 +420,15 @@ plain identifier — it is not a real RQL keyword"
     fn keyword_list_is_sorted_and_unique() {
         let mut sorted = KEYWORDS.to_vec();
         sorted.sort_unstable();
-        assert_eq!(KEYWORDS.to_vec(), sorted, "KEYWORDS must be sorted");
+        assert_eq!(KEYWORDS.to_vec(), sorted);
         sorted.dedup();
-        assert_eq!(
-            sorted.len(),
-            KEYWORDS.len(),
-            "KEYWORDS must not contain duplicates"
-        );
+        assert_eq!(sorted.len(), KEYWORDS.len());
     }
 
     #[test]
     fn non_keyword_lexes_as_identifier() {
         let mut lexer = Lexer::new("not_a_keyword_xyzzy");
-        let spanned = lexer.next_token().expect("lex");
+        let spanned = lexer.next_token().expect("");
         assert!(matches!(spanned.token, Token::Ident(_)));
     }
 
@@ -444,11 +436,7 @@ plain identifier — it is not a real RQL keyword"
     fn reference_lists_every_function() {
         let reference = rql_reference_markdown();
         for name in function_names() {
-            assert!(
-                reference.contains(&format!("`{name}`")),
-                "function {name:?} from FUNCTION_CATALOG is missing from the generated \
-RQL reference"
-            );
+            assert!(reference.contains(&format!("`{name}`")));
         }
     }
 
@@ -456,10 +444,7 @@ RQL reference"
     fn reference_lists_every_keyword() {
         let reference = rql_reference_markdown();
         for &keyword in KEYWORDS {
-            assert!(
-                reference.contains(&format!("`{keyword}`")),
-                "keyword {keyword:?} is missing from the generated RQL reference"
-            );
+            assert!(reference.contains(&format!("`{keyword}`")));
         }
     }
 
@@ -471,7 +456,7 @@ RQL reference"
     #[test]
     fn validate_accepts_valid_select() {
         let verdict = validate_rql("SELECT * FROM users");
-        assert!(verdict.valid, "expected valid: {verdict:?}");
+        assert!(verdict.valid);
         assert_eq!(verdict.statement.as_deref(), Some("Table"));
         assert!(verdict.error.is_none());
     }
@@ -479,30 +464,27 @@ RQL reference"
     #[test]
     fn validate_reports_with_clause() {
         let verdict = validate_rql("WITH t AS (SELECT * FROM users) SELECT * FROM t");
-        assert!(verdict.valid, "expected valid: {verdict:?}");
-        assert!(
-            verdict.has_with_clause,
-            "expected has_with_clause: {verdict:?}"
-        );
+        assert!(verdict.valid);
+        assert!(verdict.has_with_clause);
     }
 
     #[test]
     fn validate_rejects_invalid_with_structured_error() {
         let verdict = validate_rql("SELECT * FROM");
-        assert!(!verdict.valid, "expected invalid: {verdict:?}");
+        assert!(!verdict.valid);
         assert!(verdict.statement.is_none());
-        let err = verdict.error.expect("structured error");
-        assert!(!err.message.is_empty(), "message should be populated");
-        assert!(err.line >= 1, "line is 1-indexed: {err:?}");
-        assert!(!err.kind.is_empty(), "kind label should be populated");
+        let err = verdict.error.expect("");
+        assert!(!err.message.is_empty());
+        assert!(err.line >= 1);
+        assert!(!err.kind.is_empty());
     }
 
     #[test]
     fn explain_returns_ast_and_plan() {
         let explanation = explain_rql("SELECT * FROM users WHERE id = 1");
         assert!(explanation.validation.valid);
-        let ast = explanation.ast.expect("ast present");
-        assert!(ast.contains("Table"), "ast should render the query: {ast}");
+        let ast = explanation.ast.expect("");
+        assert!(ast.contains("Table"));
         assert!(explanation.optimized_ast.is_some());
     }
 

@@ -13,7 +13,7 @@ const KEY_LOW: [u8; 1] = [0x10];
 const KEY_HIGH: [u8; 1] = [0x90];
 
 fn ident(subject: &str) -> NodeIdentity {
-    NodeIdentity::from_certificate_subject(subject).expect("valid node identity")
+    NodeIdentity::from_certificate_subject(subject).expect("")
 }
 
 fn range(
@@ -35,41 +35,40 @@ fn range(
 }
 
 fn cluster_catalog() -> (ShardOwnershipCatalog, CollectionId) {
-    let collection = CollectionId::new("cluster_writes").expect("valid collection");
+    let collection = CollectionId::new("cluster_writes").expect("");
     let mut catalog = ShardOwnershipCatalog::new();
     catalog
         .declare_collection(collection.clone(), ShardKeyMode::Ordered)
-        .expect("declare ordered collection");
+        .expect("");
     catalog
         .apply_update(range(
             &collection,
             1,
-            RangeBounds::new(RangeBound::Min, RangeBound::key([0x80])).expect("lower range"),
+            RangeBounds::new(RangeBound::Min, RangeBound::key([0x80])).expect(""),
             NODE_A,
             NODE_B,
         ))
-        .expect("install lower range");
+        .expect("");
     catalog
         .apply_update(range(
             &collection,
             2,
-            RangeBounds::new(RangeBound::key([0x80]), RangeBound::Max).expect("upper range"),
+            RangeBounds::new(RangeBound::key([0x80]), RangeBound::Max).expect(""),
             NODE_B,
             NODE_A,
         ))
-        .expect("install upper range");
+        .expect("");
     (catalog, collection)
 }
 
 fn open(path: &Path) -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::persistent(path))
-        .expect("cluster member runtime boots")
+    RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("")
 }
 
 fn rows(runtime: &RedDBRuntime) -> usize {
     runtime
         .execute_query("SELECT * FROM cluster_writes")
-        .expect("cluster shard rows are readable")
+        .expect("")
         .result
         .records
         .len()
@@ -109,7 +108,7 @@ fn spawn_routed_write(
 
 #[test]
 fn disjoint_range_writers_commit_concurrently_and_stale_owner_is_fenced() {
-    let root = tempfile::tempdir().expect("private cluster drill directory");
+    let root = tempfile::tempdir().expect("");
     let path_a = root.path().join("node-a").join("data.rdb");
     let path_b = root.path().join("node-b").join("data.rdb");
     let runtime_a = open(&path_a);
@@ -138,32 +137,23 @@ fn disjoint_range_writers_commit_concurrently_and_stale_owner_is_fenced() {
         "INSERT INTO cluster_writes (id, owner) VALUES (144, 'cluster-b')",
         start,
     );
-    for result in [
-        lower.join().expect("lower writer does not panic"),
-        upper.join().expect("upper writer does not panic"),
-    ] {
-        assert!(
-            result.admission.is_ok(),
-            "owner admission failed: {result:?}"
-        );
-        assert!(
-            matches!(result.write, Some(Ok(()))),
-            "admitted runtime write failed: {result:?}"
-        );
+    for result in [lower.join().expect(""), upper.join().expect("")] {
+        assert!(result.admission.is_ok());
+        assert!(matches!(result.write, Some(Ok(()))));
     }
 
     let mut transferred = (*catalog).clone();
     let before = transferred
         .range(&collection, RangeId::new(1))
-        .expect("lower range exists")
+        .expect("")
         .clone();
     let old_epoch = before.epoch();
     transferred
         .apply_update(before.transfer_to(ident(NODE_B), [ident(NODE_A)]))
-        .expect("transfer lower range to node B");
+        .expect("");
     let new_epoch = transferred
         .range(&collection, RangeId::new(1))
-        .expect("transferred lower range exists")
+        .expect("")
         .epoch();
     let transferred = Arc::new(transferred);
 
@@ -188,40 +178,20 @@ fn disjoint_range_writers_commit_concurrently_and_stale_owner_is_fenced() {
         "INSERT INTO cluster_writes (id, owner) VALUES (17, 'cluster-b-after-transfer')",
         start,
     );
-    let stale = stale.join().expect("stale writer does not panic");
-    let current = current.join().expect("current writer does not panic");
-    assert!(
-        stale.admission.is_err(),
-        "old owner was not fenced: {stale:?}"
-    );
-    assert!(
-        stale.write.is_none(),
-        "a fenced owner must never reach the storage engine: {stale:?}"
-    );
-    assert!(
-        current.admission.is_ok(),
-        "new owner was not admitted: {current:?}"
-    );
-    assert!(
-        matches!(current.write, Some(Ok(()))),
-        "new owner write failed: {current:?}"
-    );
+    let stale = stale.join().expect("");
+    let current = current.join().expect("");
+    assert!(stale.admission.is_err());
+    assert!(stale.write.is_none());
+    assert!(current.admission.is_ok());
+    assert!(matches!(current.write, Some(Ok(()))));
 
-    runtime_a.checkpoint().expect("checkpoint node A shard");
-    runtime_b.checkpoint().expect("checkpoint node B shards");
+    runtime_a.checkpoint().expect("");
+    runtime_b.checkpoint().expect("");
     drop(runtime_a);
     drop(runtime_b);
 
     let reopened_a = open(&path_a);
     let reopened_b = open(&path_b);
-    assert_eq!(
-        rows(&reopened_a),
-        1,
-        "node A keeps its pre-transfer commit only"
-    );
-    assert_eq!(
-        rows(&reopened_b),
-        2,
-        "node B keeps its original range commit and post-transfer commit"
-    );
+    assert_eq!(rows(&reopened_a), 1);
+    assert_eq!(rows(&reopened_b), 2);
 }

@@ -13,8 +13,8 @@ use reddb::RedDBRuntime;
 
 fn spawn_http_server(rt: RedDBRuntime) -> String {
     let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("local addr");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("");
     server.serve_in_background_on(listener);
     addr.to_string()
 }
@@ -37,19 +37,19 @@ fn send(addr: &str, method: &str, path: &str, body: &str) -> (u16, String) {
         body.len(),
         body,
     );
-    let mut stream = TcpStream::connect(addr).expect("connect");
+    let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("set read timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.flush().expect("flush request");
+        .expect("");
+    stream.write_all(request.as_bytes()).expect("");
+    stream.flush().expect("");
     let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read response");
+    stream.read_to_string(&mut response).expect("");
     let status = response
         .split_whitespace()
         .nth(1)
         .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or_else(|| panic!("missing status in response: {response}"));
+        .unwrap_or_else(|| panic!("{response}"));
     let body = response
         .split_once("\r\n\r\n")
         .map(|(_, body)| body.to_string())
@@ -79,17 +79,17 @@ fn make_fixture(label: &str) -> support::TempDataDir {
 
 fn register(addr: &str) {
     let (status, body) = send(addr, "POST", "/ai/models", MINIMAL_VALID);
-    assert_eq!(status, 201, "register failed: {body}");
+    assert_eq!(status, 201);
 }
 
 fn cache_path(db: &support::TempDbFile) -> std::path::PathBuf {
-    db.path().parent().expect("data directory").join("cache")
+    db.path().parent().expect("").join("cache")
 }
 
 fn configure_cache_dir(addr: &str, path: &Path) {
-    let body = serde_json::json!({"value": path.to_str().expect("UTF-8 fixture path")}).to_string();
+    let body = serde_json::json!({"value": path.to_str().expect("")}).to_string();
     let (status, response) = send(addr, "PUT", "/config/ai.local.cache_dir", &body);
-    assert_eq!(status, 200, "{response}");
+    assert_eq!(status, 200);
 }
 
 #[test]
@@ -99,39 +99,34 @@ fn pull_installs_artifact_from_fixture_and_writes_manifest() {
     configure_cache_dir(&addr, &cache_dir);
     register(&addr);
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2/cache", "");
-    assert_eq!(status, 200, "{body}");
-    assert!(body.contains("\"status\":\"missing\""), "{body}");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"status\":\"missing\""));
 
     let fixture = make_fixture("pull");
-    let body_json =
-        serde_json::json!({"fixture_dir": fixture.to_str().expect("UTF-8 fixture path")})
-            .to_string();
+    let body_json = serde_json::json!({"fixture_dir": fixture.to_str().expect("")}).to_string();
     let (status, body) = send(&addr, "POST", "/ai/models/minilm-l6-v2/pull", &body_json);
-    assert_eq!(status, 200, "pull failed: {body}");
-    assert!(body.contains("\"status\":\"installed\""), "{body}");
-    assert!(body.contains("\"task\":\"embedding\""), "{body}");
-    assert!(body.contains("\"engine\":\"candle\""), "{body}");
-    assert!(body.contains("\"dimensions\":384"), "{body}");
-    assert!(
-        body.contains("\"revision\":\"fa97f6e7cb1a59073dff9e6b13e2715cf7475ac9\""),
-        "{body}"
-    );
-    assert!(body.contains("\"sha256\""), "{body}");
-    assert!(body.contains("\"installed_at_unix_ms\""), "{body}");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"status\":\"installed\""));
+    assert!(body.contains("\"task\":\"embedding\""));
+    assert!(body.contains("\"engine\":\"candle\""));
+    assert!(body.contains("\"dimensions\":384"));
+    assert!(body.contains("\"revision\":\"fa97f6e7cb1a59073dff9e6b13e2715cf7475ac9\""));
+    assert!(body.contains("\"sha256\""));
+    assert!(body.contains("\"installed_at_unix_ms\""));
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2/cache", "");
-    assert_eq!(status, 200, "{body}");
-    assert!(body.contains("\"status\":\"installed\""), "{body}");
-    assert!(body.contains("\"footprint_bytes\""), "{body}");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"status\":\"installed\""));
+    assert!(body.contains("\"footprint_bytes\""));
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2", "");
-    assert_eq!(status, 200, "{body}");
-    assert!(body.contains("\"status\":\"installed\""), "{body}");
-    assert!(body.contains("\"installed_at_unix_ms\""), "{body}");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"status\":\"installed\""));
+    assert!(body.contains("\"installed_at_unix_ms\""));
 
     let manifest = cache_dir.join("minilm-l6-v2").join("manifest.json");
-    assert!(manifest.exists(), "manifest must exist at {manifest:?}");
+    assert!(manifest.exists());
     let manifest_text = fs::read_to_string(&manifest).unwrap();
-    assert!(manifest_text.contains("\"source\""), "{manifest_text}");
-    assert!(manifest_text.contains("\"sha256\""), "{manifest_text}");
+    assert!(manifest_text.contains("\"source\""));
+    assert!(manifest_text.contains("\"sha256\""));
 }
 
 #[test]
@@ -141,12 +136,9 @@ fn pull_without_fixture_returns_actionable_error() {
     configure_cache_dir(&addr, &cache_dir);
     register(&addr);
     let (status, body) = send(&addr, "POST", "/ai/models/minilm-l6-v2/pull", "{}");
-    assert_eq!(status, 400, "{body}");
+    assert_eq!(status, 400);
     let lower = body.to_ascii_lowercase();
-    assert!(
-        lower.contains("fixture_dir") || lower.contains("huggingface"),
-        "should mention fixture_dir or huggingface: {body}"
-    );
+    assert!(lower.contains("fixture_dir") || lower.contains("huggingface"));
 }
 
 #[test]
@@ -156,17 +148,13 @@ fn pull_with_missing_fixture_dir_returns_400() {
     configure_cache_dir(&addr, &cache_dir);
     register(&addr);
     let bogus = support::temp_data_dir("ai-bogus").join("does_not_exist");
-    let body_json =
-        serde_json::json!({"fixture_dir": bogus.to_str().expect("UTF-8 fixture path")}).to_string();
+    let body_json = serde_json::json!({"fixture_dir": bogus.to_str().expect("")}).to_string();
     let (status, body) = send(&addr, "POST", "/ai/models/minilm-l6-v2/pull", &body_json);
-    assert_eq!(status, 400, "{body}");
-    assert!(
-        body.contains("does not exist") || body.contains("not a directory"),
-        "{body}"
-    );
+    assert_eq!(status, 400);
+    assert!(body.contains("does not exist") || body.contains("not a directory"));
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2/cache", "");
-    assert_eq!(status, 200, "{body}");
-    assert!(body.contains("\"status\":\"missing\""), "{body}");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"status\":\"missing\""));
 }
 
 #[test]
@@ -175,11 +163,9 @@ fn pull_against_unregistered_model_returns_404() {
     let cache_dir = cache_path(&db);
     configure_cache_dir(&addr, &cache_dir);
     let fixture = make_fixture("unreg");
-    let body_json =
-        serde_json::json!({"fixture_dir": fixture.to_str().expect("UTF-8 fixture path")})
-            .to_string();
+    let body_json = serde_json::json!({"fixture_dir": fixture.to_str().expect("")}).to_string();
     let (status, body) = send(&addr, "POST", "/ai/models/ghost/pull", &body_json);
-    assert_eq!(status, 404, "{body}");
+    assert_eq!(status, 404);
 }
 
 #[test]
@@ -190,31 +176,29 @@ fn cache_drop_removes_artifacts_but_keeps_registration() {
     register(&addr);
 
     let fixture = make_fixture("drop");
-    let body_json =
-        serde_json::json!({"fixture_dir": fixture.to_str().expect("UTF-8 fixture path")})
-            .to_string();
+    let body_json = serde_json::json!({"fixture_dir": fixture.to_str().expect("")}).to_string();
     let (status, _) = send(&addr, "POST", "/ai/models/minilm-l6-v2/pull", &body_json);
     assert_eq!(status, 200);
 
     let model_dir = cache_dir.join("minilm-l6-v2");
-    assert!(model_dir.is_dir(), "{model_dir:?}");
+    assert!(model_dir.is_dir());
 
     let (status, body) = send(&addr, "DELETE", "/ai/models/minilm-l6-v2/cache", "");
-    assert_eq!(status, 200, "{body}");
-    assert!(body.contains("\"removed\":true"), "{body}");
-    assert!(body.contains("\"status\":\"registered\""), "{body}");
-    assert!(!model_dir.exists(), "model dir must be gone: {model_dir:?}");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"removed\":true"));
+    assert!(body.contains("\"status\":\"registered\""));
+    assert!(!model_dir.exists());
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2", "");
-    assert_eq!(status, 200, "{body}");
-    assert!(body.contains("\"name\":\"minilm-l6-v2\""), "{body}");
-    assert!(body.contains("\"status\":\"registered\""), "{body}");
-    assert!(!body.contains("\"installed_at_unix_ms\""), "{body}");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"name\":\"minilm-l6-v2\""));
+    assert!(body.contains("\"status\":\"registered\""));
+    assert!(!body.contains("\"installed_at_unix_ms\""));
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2/cache", "");
-    assert_eq!(status, 200, "{body}");
-    assert!(body.contains("\"status\":\"missing\""), "{body}");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"status\":\"missing\""));
     let (status, body) = send(&addr, "DELETE", "/ai/models/minilm-l6-v2/cache", "");
-    assert_eq!(status, 200, "{body}");
-    assert!(body.contains("\"removed\":false"), "{body}");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"removed\":false"));
 }
 
 #[test]
@@ -225,18 +209,16 @@ fn corrupt_manifest_makes_cache_unhealthy() {
     register(&addr);
 
     let fixture = make_fixture("corrupt");
-    let body_json =
-        serde_json::json!({"fixture_dir": fixture.to_str().expect("UTF-8 fixture path")})
-            .to_string();
+    let body_json = serde_json::json!({"fixture_dir": fixture.to_str().expect("")}).to_string();
     let (status, _) = send(&addr, "POST", "/ai/models/minilm-l6-v2/pull", &body_json);
     assert_eq!(status, 200);
     let manifest = cache_dir.join("minilm-l6-v2").join("manifest.json");
     fs::write(&manifest, b"not json at all").unwrap();
 
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2/cache", "");
-    assert_eq!(status, 200, "{body}");
-    assert!(body.contains("\"status\":\"unhealthy\""), "{body}");
-    assert!(body.contains("manifest"), "{body}");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"status\":\"unhealthy\""));
+    assert!(body.contains("manifest"));
 }
 
 #[test]
@@ -247,17 +229,15 @@ fn missing_artifact_file_makes_cache_unhealthy() {
     register(&addr);
 
     let fixture = make_fixture("missing_file");
-    let body_json =
-        serde_json::json!({"fixture_dir": fixture.to_str().expect("UTF-8 fixture path")})
-            .to_string();
+    let body_json = serde_json::json!({"fixture_dir": fixture.to_str().expect("")}).to_string();
     let (status, _) = send(&addr, "POST", "/ai/models/minilm-l6-v2/pull", &body_json);
     assert_eq!(status, 200);
 
     let _ = fs::remove_file(cache_dir.join("minilm-l6-v2").join("model.safetensors"));
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2/cache", "");
-    assert_eq!(status, 200, "{body}");
-    assert!(body.contains("\"status\":\"unhealthy\""), "{body}");
-    assert!(body.contains("model.safetensors"), "{body}");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"status\":\"unhealthy\""));
+    assert!(body.contains("model.safetensors"));
 }
 
 #[test]
@@ -268,26 +248,20 @@ fn pull_is_idempotent_and_overwrites_existing_install() {
     register(&addr);
 
     let first = make_fixture("idem_one");
-    let body_json =
-        serde_json::json!({"fixture_dir": first.to_str().expect("UTF-8 fixture path")}).to_string();
+    let body_json = serde_json::json!({"fixture_dir": first.to_str().expect("")}).to_string();
     let (status, _) = send(&addr, "POST", "/ai/models/minilm-l6-v2/pull", &body_json);
     assert_eq!(status, 200);
 
     let second = unique_temp_dir("idem_two");
     fs::write(second.join("config.json"), b"{\"different\":true}").unwrap();
     fs::write(second.join("model.safetensors"), b"different-weights").unwrap();
-    let body_json =
-        serde_json::json!({"fixture_dir": second.to_str().expect("UTF-8 fixture path")})
-            .to_string();
+    let body_json = serde_json::json!({"fixture_dir": second.to_str().expect("")}).to_string();
     let (status, body) = send(&addr, "POST", "/ai/models/minilm-l6-v2/pull", &body_json);
-    assert_eq!(status, 200, "{body}");
-    assert!(body.contains("\"status\":\"installed\""), "{body}");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"status\":\"installed\""));
 
     let config = fs::read_to_string(cache_dir.join("minilm-l6-v2").join("config.json")).unwrap();
-    assert!(
-        config.contains("different"),
-        "second pull must replace files: {config}"
-    );
+    assert!(config.contains("different"));
     assert!(!cache_dir
         .join("minilm-l6-v2")
         .join("tokenizer.json")
@@ -302,19 +276,18 @@ fn fixture_dir_via_config_works_when_request_omits_it() {
     register(&addr);
 
     let fixture = make_fixture("config_fixture");
-    let body =
-        serde_json::json!({"value": fixture.to_str().expect("UTF-8 fixture path")}).to_string();
+    let body = serde_json::json!({"value": fixture.to_str().expect("")}).to_string();
     let (status, _) = send(&addr, "PUT", "/config/ai.local.fixture_dir", &body);
     assert_eq!(status, 200);
 
     let (status, body) = send(&addr, "POST", "/ai/models/minilm-l6-v2/pull", "{}");
-    assert_eq!(status, 200, "{body}");
-    assert!(body.contains("\"status\":\"installed\""), "{body}");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"status\":\"installed\""));
 }
 
 #[test]
 fn cache_status_404_for_unregistered_model() {
     let (_db, addr) = spawn_persistent_http_server("ai-cache-status-404");
     let (status, body) = send(&addr, "GET", "/ai/models/does-not-exist/cache", "");
-    assert_eq!(status, 404, "{body}");
+    assert_eq!(status, 404);
 }

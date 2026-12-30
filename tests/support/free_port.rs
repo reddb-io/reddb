@@ -19,5 +19,5 @@ pub fn free_port() -> u16 {
             return port;
         }
     }
-    panic!("no free port from {FIRST} on");
+    panic!("{FIRST}");
 }

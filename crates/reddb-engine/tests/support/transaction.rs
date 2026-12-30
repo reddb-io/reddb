@@ -81,21 +81,17 @@ fn fallible_version_reads_and_retry() {
         store.failure_at.set(None);
         store.reads.set(0);
         let selected = try_resolve_logical_id(&store, "versions", EntityId::new(7), true, |_| true)
-            .expect("version retry")
-            .expect("visible version");
+            .expect("")
+            .expect("");
         assert_eq!(selected.id, EntityId::new(2));
         assert_eq!(store.reads.get(), 3);
     }
     let old = try_resolve_logical_id(&store, "versions", EntityId::new(7), true, |row| {
         row.xmin < 2
     })
-    .expect("older snapshot")
-    .expect("older visible version");
-    assert_eq!(
-        old.id,
-        EntityId::new(3),
-        "equal xmin keeps the last visible candidate"
-    );
+    .expect("")
+    .expect("");
+    assert_eq!(old.id, EntityId::new(3));
     store.point_failure.set(true);
     store.reads.set(0);
     assert_eq!(
@@ -104,8 +100,8 @@ fn fallible_version_reads_and_retry() {
     );
     store.point_failure.set(false);
     let current = try_resolve_logical_id(&store, "versions", EntityId::new(7), false, |_| true)
-        .expect("point retry")
-        .expect("current version");
+        .expect("")
+        .expect("");
     assert_eq!(current.id, EntityId::new(2));
     assert_eq!(store.reads.get(), 0);
     assert_eq!(store.points.get(), 2);
@@ -173,7 +169,7 @@ fn live_head_skips_the_version_walk_only_when_visible() {
             true,
             visible_at(snapshot),
         )
-        .expect("resolve")
+        .expect("")
         .map(|row| row.id)
     };
     let hinted = HeadStore {
@@ -207,12 +203,10 @@ fn snapshot_isolation_and_read_committed() {
     state.begin(3, IsolationLevel::ReadCommitted);
     for reader in [2, 3] {
         let snapshot = state.current_snapshot(reader);
-        assert!(!snapshot.sees(writer, 0), "active creator stays hidden");
-        assert!(snapshot.sees(old, writer), "active delete stays hidden");
+        assert!(!snapshot.sees(writer, 0));
+        assert!(snapshot.sees(old, writer));
     }
-    state
-        .commit(1, |_| Ok::<_, ()>(()))
-        .expect("prepare succeeds");
+    state.commit(1, |_| Ok::<_, ()>(())).expect("");
     assert!(!state.current_snapshot(2).sees(writer, 0));
     assert!(state.current_snapshot(2).sees(old, writer));
     assert!(state.current_snapshot(3).sees(writer, 0));
@@ -236,21 +230,16 @@ fn snapshot_isolation_and_read_committed() {
         &snapshot.in_progress,
         &outcomes
     ));
-    state.rollback(2).expect("snapshot reader exists");
-    state.rollback(3).expect("read committed reader exists");
+    state.rollback(2).expect("");
+    state.rollback(3).expect("");
 }
 
 fn failed_prepare_aborts_all_writers() {
     let state = TransactionState::new();
     let parent = state.begin(1, IsolationLevel::SnapshotIsolation);
-    let released = state.savepoint(1, "released").expect("active transaction");
-    assert_eq!(
-        state
-            .release_savepoint(1, "released")
-            .expect("savepoint exists"),
-        Some(1)
-    );
-    let open = state.savepoint(1, "open").expect("active transaction");
+    let released = state.savepoint(1, "released").expect("");
+    assert_eq!(state.release_savepoint(1, "released").expect(""), Some(1));
+    let open = state.savepoint(1, "open").expect("");
     state.set_local_tenant(1, Some("tenant-a".into()));
     let manager = state.snapshot_manager();
     let (revision, excluded) = manager.checkpoint_excluded_state();
@@ -289,10 +278,7 @@ fn publication_guard_covers_visibility() {
     impl Drop for Publication {
         fn drop(&mut self) {
             for xid in &self.xids {
-                assert!(
-                    !self.manager.is_active(*xid),
-                    "guard outlives child and parent visibility"
-                );
+                assert!(!self.manager.is_active(*xid));
                 assert!(!self.manager.is_aborted(*xid));
             }
             self.released
@@ -301,11 +287,9 @@ fn publication_guard_covers_visibility() {
     }
     let state = TransactionState::new();
     let parent = state.begin(1, IsolationLevel::SnapshotIsolation);
-    let released_child = state.savepoint(1, "released").expect("active transaction");
-    state
-        .release_savepoint(1, "released")
-        .expect("savepoint exists");
-    let child = state.savepoint(1, "open").expect("active transaction");
+    let released_child = state.savepoint(1, "released").expect("");
+    state.release_savepoint(1, "released").expect("");
+    let child = state.savepoint(1, "open").expect("");
     let xids = HashSet::from([parent, released_child, child]);
     assert_eq!(state.own_xids(1), xids);
     let manager = state.snapshot_manager();
@@ -314,7 +298,7 @@ fn publication_guard_covers_visibility() {
         .commit(1, |context| {
             assert_eq!(context.xid, parent);
             for xid in &xids {
-                assert!(manager.is_active(*xid), "prepare precedes visibility");
+                assert!(manager.is_active(*xid));
             }
             Ok::<_, ()>(Publication {
                 manager,
@@ -322,8 +306,8 @@ fn publication_guard_covers_visibility() {
                 released: Arc::clone(&released),
             })
         })
-        .expect("prepare succeeds")
-        .expect("transaction exists");
+        .expect("")
+        .expect("");
     assert!(released.load(std::sync::atomic::Ordering::Acquire));
 }
 
@@ -333,8 +317,8 @@ fn savepoints_and_connection_isolation() {
     let sibling = state.begin(2, IsolationLevel::ReadCommitted);
     state.set_local_tenant(1, Some("tenant-a".into()));
     state.set_local_tenant(2, Some("tenant-b".into()));
-    let outer = state.savepoint(1, "outer").expect("active transaction");
-    let inner = state.savepoint(1, "inner").expect("active transaction");
+    let outer = state.savepoint(1, "outer").expect("");
+    let inner = state.savepoint(1, "inner").expect("");
     assert_eq!(state.writer_xid(1), Some(inner));
     assert_eq!(state.writer_xid(2), Some(sibling));
     assert!(state.has_savepoint(1, "outer"));
@@ -342,38 +326,27 @@ fn savepoints_and_connection_isolation() {
         .release_savepoint(1, "missing")
         .expect_err("missing savepoint");
     assert_eq!(error.to_string(), "savepoint missing does not exist");
-    assert_eq!(
-        state.writer_xid(1),
-        Some(inner),
-        "failed release preserves stack"
-    );
+    assert_eq!(state.writer_xid(1), Some(inner));
     let undo = state
         .rollback_to_savepoint(1, "outer")
-        .expect("savepoint exists")
-        .expect("active transaction");
+        .expect("")
+        .expect("");
     assert_eq!(undo.savepoint_xid, outer);
     assert_eq!(undo.aborted_xids, vec![outer, inner]);
     assert_eq!(state.writer_xid(1), Some(parent));
     assert_eq!(state.own_xids(1), HashSet::from([parent]));
-    state
-        .commit(1, |_| Ok::<_, ()>(()))
-        .expect("prepare succeeds");
+    state.commit(1, |_| Ok::<_, ()>(())).expect("");
     assert!(state.snapshot_manager().is_aborted(outer));
     assert!(state.snapshot_manager().is_aborted(inner));
     assert_eq!(state.local_tenant(1), None);
     assert_eq!(state.local_tenant(2).flatten().as_deref(), Some("tenant-b"));
     assert!(state.in_transaction(2));
-    state.rollback(2).expect("sibling exists");
+    state.rollback(2).expect("");
     assert_eq!(state.local_tenant(2), None);
-    assert_eq!(
-        state
-            .release_savepoint(1, "absent")
-            .expect("outside transaction is a no-op"),
-        None
-    );
+    assert_eq!(state.release_savepoint(1, "absent").expect(""), None);
     assert!(state
         .rollback_to_savepoint(1, "absent")
-        .expect("outside transaction is a no-op")
+        .expect("")
         .is_none());
 }
 
@@ -385,18 +358,12 @@ fn retention_and_checkpoint_outcomes() {
     let (snapshot, guard) = state.retained_current_snapshot(2);
     let (_, nested) = manager.retain_snapshot(snapshot.clone());
     assert!(snapshot.in_progress.contains(&writer));
-    state
-        .commit(1, |_| Ok::<_, ()>(()))
-        .expect("writer commits");
-    state.rollback(2).expect("reader exits");
+    state.commit(1, |_| Ok::<_, ()>(())).expect("");
+    state.rollback(2).expect("");
     assert_eq!(manager.oldest_active_xid(), None);
     assert_eq!(manager.oldest_required_xid(), Some(writer));
     drop(guard);
-    assert_eq!(
-        manager.oldest_required_xid(),
-        Some(writer),
-        "nested frame retains history"
-    );
+    assert_eq!(manager.oldest_required_xid(), Some(writer));
     drop(nested);
     assert_eq!(manager.oldest_required_xid(), None);
     let (_, excluded, untracked) = manager.checkpoint_projection_state();
@@ -427,7 +394,7 @@ fn a_checkpoint_counts_a_logged_writer_as_committed() {
     manager.note_logged(logged);
     let excluded = |manager: &SnapshotManager| manager.checkpoint_excluded_state().1;
     assert_eq!(excluded(&manager), HashSet::from([open]));
-    assert!(manager.is_active(logged), "readers do not see it yet");
+    assert!(manager.is_active(logged));
     manager.commit(logged);
     assert_eq!(excluded(&manager), HashSet::from([open]));
     let failed = manager.begin();
@@ -468,12 +435,12 @@ fn serializable_write_skew() {
         first,
         &HashSet::from([("doctors".into(), row_a)])
     ));
-    state.commit(1, |_| Ok::<_, ()>(())).expect("first commits");
+    state.commit(1, |_| Ok::<_, ()>(())).expect("");
     assert!(manager.serializable_commit_would_be_dangerous(
         second,
         &HashSet::from([("doctors".into(), row_b)])
     ));
-    state.rollback(2).expect("second must abort");
+    state.rollback(2).expect("");
     assert!(manager.is_aborted(second));
 }
 
@@ -489,19 +456,16 @@ fn serializable_vault_predicates() {
             first,
             &HashSet::from([("settings".into(), Some("tenant-a".into()), "a".into())])
         ));
-        state.commit(1, |_| Ok::<_, ()>(())).expect("first commits");
-        assert!(
-            !manager.serializable_vault_commit_would_be_dangerous(
-                second,
-                &HashSet::from([("settings".into(), Some("tenant-b".into()), "b".into())])
-            ),
-            "another tenant is not the predicate read"
-        );
+        state.commit(1, |_| Ok::<_, ()>(())).expect("");
+        assert!(!manager.serializable_vault_commit_would_be_dangerous(
+            second,
+            &HashSet::from([("settings".into(), Some("tenant-b".into()), "b".into())])
+        ));
         assert!(manager.serializable_vault_commit_would_be_dangerous(
             second,
             &HashSet::from([("settings".into(), Some("tenant-a".into()), "b".into())])
         ));
-        state.rollback(2).expect("second aborts");
+        state.rollback(2).expect("");
     }
 }
 
@@ -511,16 +475,10 @@ fn autocommit_reservations_and_replay() {
     let reader = manager.begin();
     let captured = manager.snapshot(reader);
     let later = manager.allocate_committed_xid();
-    assert!(
-        later > reader,
-        "begin must retire older unused slots before a later autocommit insert"
-    );
+    assert!(later > reader);
     assert!(captured.sees(first, 0));
     assert!(!captured.sees(later, 0));
-    assert!(
-        captured.sees(first, later),
-        "a later delete cannot hide the reader's preimage"
-    );
+    assert!(captured.sees(first, later));
     assert!(manager.fresh_read_snapshot().sees(later, 0));
     let recovered = later + 1;
     manager.observe_committed_xid(recovered);

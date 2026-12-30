@@ -158,14 +158,14 @@ cat '{at}/answer'
         let (output, seen) = with_stand_in("fine", || {
             run(&["-sS", "-X", "POST"], address, &headers, Some(&body))
         });
-        assert_eq!(output.expect("output").stdout, b"fine");
+        assert_eq!(output.expect("").stdout, b"fine");
         assert!(seen.body == body);
         let input = r#"url = "https://user:made-up@store.example/files"
 header = "Authorization: Bearer to\"k\\en"
 "#;
         assert_eq!(seen.input, input);
         for secret in ["made-up", "Bearer", "private"] {
-            assert!(!seen.args.contains(secret), "{}", seen.args);
+            assert!(!seen.args.contains(secret));
         }
     }
 
@@ -187,35 +187,35 @@ header = "Authorization: Bearer to\"k\\en"
     fn a_server_gets_the_headers_and_the_body_unchanged() {
         use std::io::{BufRead, BufReader, Read};
         const BODY: &str = "{\"a\":\r\n\"b\\\"\"}";
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
-        let server = listener.local_addr().expect("address");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let server = listener.local_addr().expect("");
         let address = format!("http://{server}/a%20b?x=1");
         let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept");
+            let (stream, _) = listener.accept().expect("");
             let mut stream = BufReader::new(stream);
             let mut head = String::new();
             while !head.ends_with("\r\n\r\n") {
-                assert!(stream.read_line(&mut head).expect("head") > 0);
+                assert!(stream.read_line(&mut head).expect("") > 0);
             }
             let mut body = vec![0; BODY.len()];
-            stream.read_exact(&mut body).expect("body");
+            stream.read_exact(&mut body).expect("");
             let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfine";
-            stream.get_mut().write_all(answer).expect("answer");
+            stream.get_mut().write_all(answer).expect("");
             (head, body)
         });
         let token = r#"Bearer a "b" \n \\  c#d"#;
         let headers = [("Authorization", token), ("If-Match", r#""v1""#)];
         let args = ["-sS", "--noproxy", "*"];
-        let output = run(&args, &address, &headers, Some(BODY)).expect("curl");
-        assert_eq!(output.stdout, b"fine", "{output:?}");
-        let (head, body) = server.join().expect("server");
-        assert!(head.starts_with("POST /a%20b?x=1 HTTP/1.1\r\n"), "{head}");
+        let output = run(&args, &address, &headers, Some(BODY)).expect("");
+        assert_eq!(output.stdout, b"fine");
+        let (head, body) = server.join().expect("");
+        assert!(head.starts_with("POST /a%20b?x=1 HTTP/1.1\r\n"));
         for header in [
             format!("Authorization: {token}"),
             "If-Match: \"v1\"".to_string(),
             format!("Content-Length: {}", BODY.len()),
         ] {
-            assert!(head.contains(&format!("\r\n{header}\r\n")), "{head}");
+            assert!(head.contains(&format!("\r\n{header}\r\n")));
         }
         assert_eq!(body, BODY.as_bytes());
     }

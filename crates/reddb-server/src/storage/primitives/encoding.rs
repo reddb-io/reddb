@@ -286,12 +286,7 @@ mod tests {
             let mut buf = Vec::new();
             write_varu32(&mut buf, val);
             let mut pos = 0;
-            assert_eq!(
-                read_varu32(&buf, &mut pos).unwrap(),
-                val,
-                "Failed for {}",
-                val
-            );
+            assert_eq!(read_varu32(&buf, &mut pos).unwrap(), val);
         }
     }
 
@@ -302,12 +297,7 @@ mod tests {
             let mut buf = Vec::new();
             write_varu64(&mut buf, val);
             let mut pos = 0;
-            assert_eq!(
-                read_varu64(&buf, &mut pos).unwrap(),
-                val,
-                "Failed for {}",
-                val
-            );
+            assert_eq!(read_varu64(&buf, &mut pos).unwrap(), val);
         }
     }
 
@@ -318,12 +308,7 @@ mod tests {
             let mut buf = Vec::new();
             write_vari32(&mut buf, val);
             let mut pos = 0;
-            assert_eq!(
-                read_vari32(&buf, &mut pos).unwrap(),
-                val,
-                "Failed for {}",
-                val
-            );
+            assert_eq!(read_vari32(&buf, &mut pos).unwrap(), val);
         }
     }
 
@@ -334,12 +319,7 @@ mod tests {
             let mut buf = Vec::new();
             write_vari64(&mut buf, val);
             let mut pos = 0;
-            assert_eq!(
-                read_vari64(&buf, &mut pos).unwrap(),
-                val,
-                "Failed for {}",
-                val
-            );
+            assert_eq!(read_vari64(&buf, &mut pos).unwrap(), val);
         }
     }
 

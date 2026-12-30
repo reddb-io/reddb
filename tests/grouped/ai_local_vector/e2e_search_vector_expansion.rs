@@ -38,7 +38,7 @@ fn search(runtime: &RedDBRuntime) -> ContextSearchResult {
             reindex: Some(false),
             min_score: Some(0.0),
         })
-        .expect("context vector expansion")
+        .expect("")
 }
 
 fn assert_content(result: &ContextSearchResult, expected: &str) {
@@ -48,7 +48,7 @@ fn assert_content(result: &ContextSearchResult, expected: &str) {
     assert!(matches!(&result.vectors[0].entity.data,
         EntityData::Vector(data) if data.content.as_deref() == Some(expected)));
     let DiscoveryMethod::VectorQuery { similarity } = result.vectors[0].discovery else {
-        panic!("vector provenance required");
+        panic!();
     };
     assert_eq!(result.vectors[0].score, similarity * 0.9);
 }
@@ -56,7 +56,7 @@ fn assert_content(result: &ContextSearchResult, expected: &str) {
 #[test]
 fn context_vectors_keep_policy_before_topk_and_collection_scope() {
     let _scope = ReadScope;
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for collection in ["embeddings", "outside"] {
         execute(
             &runtime,
@@ -83,23 +83,20 @@ fn context_vectors_keep_policy_before_topk_and_collection_scope() {
     clear_current_auth_identity();
     execute(&runtime, "DROP POLICY own_vectors ON embeddings");
     set_current_auth_identity("alice".into(), Role::Read);
-    assert!(
-        search(&runtime).vectors.is_empty(),
-        "RLS without policies denies by default"
-    );
+    assert!(search(&runtime).vectors.is_empty());
 }
 
 #[test]
 fn context_vectors_keep_snapshot_savepoint_and_reopen_visibility() {
     let _scope = ReadScope;
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("vectors.rdb");
     {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         execute(&runtime, "CREATE VECTOR embeddings DIM 2 METRIC cosine");
         VcsUseCases::new(&runtime)
             .set_versioned("embeddings", true)
-            .expect("versioned");
+            .expect("");
         execute(
             &runtime,
             "INSERT INTO embeddings VECTOR (dense,content) VALUES ([1,0],'old')",
@@ -146,6 +143,6 @@ fn context_vectors_keep_snapshot_savepoint_and_reopen_visibility() {
         assert_content(&search(&runtime), "new");
     }
     clear_current_connection_id();
-    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("reopen");
+    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("");
     assert_content(&search(&runtime), "new");
 }

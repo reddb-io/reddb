@@ -816,17 +816,17 @@ mod pruning_tests {
 
     #[test]
     fn materialized_graph_reads_nodes_from_the_paged_checkpoint() {
-        let directory = tempfile::tempdir().expect("temporary graph database");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("graph.rdb");
         let open = || {
             RedDBRuntime::with_options(
                 crate::RedDBOptions::persistent(&path)
                     .with_storage_profile(crate::StorageDeployPreset::Embedded.selection())
-                    .expect("paged storage profile")
+                    .expect("")
                     .with_bounded_disk_residency(true)
                     .with_memory_budget(1 << 30),
             )
-            .expect("persistent graph runtime")
+            .expect("")
         };
         let read = |runtime: &RedDBRuntime| {
             let reply = runtime.exec("MATCH (n:person) RETURN n.title AS title");
@@ -855,7 +855,7 @@ mod pruning_tests {
                          RETURN v.content AS name, n.title AS title"
                 ));
                 let rows = &reply.result.records;
-                assert_eq!(rows.len(), expected, "{join}: {rows:?}");
+                assert_eq!(rows.len(), expected);
                 let alice = Value::text("Alice");
                 assert_eq!(
                     rows.iter()
@@ -867,7 +867,7 @@ mod pruning_tests {
         };
         read(&runtime);
         check_join(&runtime);
-        runtime.checkpoint().expect("publish graph");
+        runtime.checkpoint().expect("");
         read(&runtime);
         drop(runtime);
         let reopened = open();
@@ -887,7 +887,7 @@ mod pruning_tests {
                     "node",
                     HashMap::from([("payload".to_string(), Value::Blob(vec![7; 16 * 1024]))]),
                 ))
-                .expect("node");
+                .expect("");
         }
         let (_, baseline) = measure_allocations(|| {
             for entity in manager.scan_graph_kind(None, GraphEntityKind::Node) {
@@ -902,20 +902,14 @@ mod pruning_tests {
                 GraphEntityKind::Node,
                 |entity| {
                     count += 1;
-                    assert!(
-                        manager.get(entity.id).is_some(),
-                        "callback may re-enter storage"
-                    );
+                    assert!(manager.get(entity.id).is_some());
                     Ok(())
                 },
             )
         });
-        result.expect("materialization");
+        result.expect("");
         assert_eq!(count, 1024);
-        assert!(
-            allocations.peak_live_bytes < 8 * 1024 * 1024,
-            "{allocations:?}"
-        );
+        assert!(allocations.peak_live_bytes < 8 * 1024 * 1024);
         assert!(allocations.peak_live_bytes * 2 < baseline.peak_live_bytes);
         eprintln!(
             "graph materialization temporary peak: {} -> {} bytes",
@@ -941,26 +935,26 @@ mod pruning_tests {
 
     #[test]
     fn historical_endpoint_probes_consume_call_work() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let store = runtime.db().store();
         let manager = store.get_or_create_collection("history");
         for id in 1..=3 {
             manager
                 .insert(UnifiedEntity::vector(EntityId::new(id), "history", vec![]))
-                .expect("vector");
-            manager.force_seal().expect("seal");
+                .expect("");
+            manager.force_seal().expect("");
         }
         let mut historical =
             UnifiedEntity::graph_node(EntityId::new(100), "history", "node", Default::default());
         historical.set_logical_id(EntityId::new(99));
         historical.set_xmax(5);
-        manager.insert(historical).expect("historical node");
-        manager.force_seal().expect("seal node");
+        manager.insert(historical).expect("");
+        manager.force_seal().expect("");
         let allowed = std::collections::HashSet::from(["99".to_string()]);
         let collections = vec!["history".to_string()];
         let mut aliases = std::collections::HashMap::new();
         {
-            let _budget = super::super::function_budget::Scope::enter(2, 60_000).expect("budget");
+            let _budget = super::super::function_budget::Scope::enter(2, 60_000).expect("");
             let error = resolve_materialized_graph_endpoint(
                 "100",
                 &allowed,
@@ -969,14 +963,8 @@ mod pruning_tests {
                 &collections,
             )
             .expect_err("collection and segment probes exhaust budget");
-            assert!(
-                error.to_string().contains("execution work_max exceeded"),
-                "{error}"
-            );
-            assert!(
-                aliases.is_empty(),
-                "failed lookup cannot cache partial resolution"
-            );
+            assert!(error.to_string().contains("execution work_max exceeded"));
+            assert!(aliases.is_empty());
         }
         assert_eq!(
             resolve_materialized_graph_endpoint(
@@ -986,7 +974,7 @@ mod pruning_tests {
                 &store,
                 &collections,
             )
-            .expect("retained identity"),
+            .expect(""),
             Some("99")
         );
         for invalid in ["1", "missing", "101"] {
@@ -998,7 +986,7 @@ mod pruning_tests {
                     &store,
                     &collections,
                 )
-                .expect("absent node"),
+                .expect(""),
                 None
             );
         }
@@ -1014,20 +1002,17 @@ mod pruning_tests {
                     "vectors",
                     vec![],
                 )])
-                .expect("vector segment");
-            manager.force_seal().expect("seal vectors");
+                .expect("");
+            manager.force_seal().expect("");
         }
-        let _budget = super::super::function_budget::Scope::enter(2, 60_000).expect("budget");
+        let _budget = super::super::function_budget::Scope::enter(2, 60_000).expect("");
         let error = visit_resident_graph_materialization_entities(
             &manager,
             None,
             GraphEntityKind::Node,
-            |_| panic!("vector payload must not be visited"),
+            |_| panic!(),
         )
         .expect_err("three segments exceed two work units");
-        assert!(
-            error.to_string().contains("execution work_max exceeded"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("execution work_max exceeded"));
     }
 }

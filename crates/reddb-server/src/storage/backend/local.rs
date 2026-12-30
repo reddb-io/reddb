@@ -682,7 +682,7 @@ mod tests {
         let slice = backend
             .download_range(remote.to_str().unwrap(), 10, 6)
             .unwrap()
-            .expect("slice present");
+            .expect("");
         assert_eq!(slice, b"abcdef");
         let err = backend
             .upload_conditional(&src, remote.to_str().unwrap(), ConditionalPut::IfAbsent)
@@ -724,7 +724,7 @@ mod key_confinement_tests {
             "/var/backups/../x",
         ] {
             let err = confine(key, None).expect_err(key);
-            assert!(err.to_string().contains("parent-directory"), "{key}: {err}");
+            assert!(err.to_string().contains("parent-directory"));
         }
         assert!(confine("", None).is_err());
     }

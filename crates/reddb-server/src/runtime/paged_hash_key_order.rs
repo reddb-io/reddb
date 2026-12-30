@@ -132,7 +132,7 @@ mod tests {
             .cloned()
             .zip(values.iter().cloned())
             .collect();
-        let raw = hash_index_key(&columns, &fields).expect("key");
+        let raw = hash_index_key(&columns, &fields).expect("");
         let mut key = Sha256::digest(&raw).into();
         put_in_front(order, values.len() > 1, &raw, &mut key);
         key
@@ -175,7 +175,7 @@ mod tests {
             let keys: Vec<_> = (values.iter())
                 .map(|value| stored(&[order], std::slice::from_ref(value)))
                 .collect();
-            assert!(keys.is_sorted_by(|a, b| a < b), "{order:?}: {values:?}");
+            assert!(keys.is_sorted_by(|a, b| a < b));
         }
 
         let pairs: Vec<_> = [(-1, "z"), (7, "a"), (7, "b"), (7, "b1"), (8, "")]
@@ -206,13 +206,9 @@ mod tests {
             (KeyOrder::Uuid, Value::text("not an id")),
         ] {
             let fields = [("c0".to_string(), value.clone())];
-            let raw = hash_index_key(&["c0".into()], &fields).expect("key");
+            let raw = hash_index_key(&["c0".into()], &fields).expect("");
             let hash: [u8; 32] = Sha256::digest(&raw).into();
-            assert_eq!(
-                stored(&[order], std::slice::from_ref(&value)),
-                hash,
-                "{value:?}"
-            );
+            assert_eq!(stored(&[order], std::slice::from_ref(&value)), hash);
         }
     }
 
@@ -234,10 +230,7 @@ mod tests {
         );
         for name in ["SECRET", "PASSWORD", "secret", " Password "] {
             let ty = DataType::from_sql_name(name);
-            assert!(
-                matches!(ty, Some(DataType::Secret | DataType::Password)),
-                "{name}: {ty:?}"
-            );
+            assert!(matches!(ty, Some(DataType::Secret | DataType::Password)));
         }
     }
 }

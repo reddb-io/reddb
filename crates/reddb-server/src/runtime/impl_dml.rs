@@ -4851,9 +4851,7 @@ mod tests {
         let (staged, done) = mpsc::channel();
         let peer = runtime.clone();
         let writer = std::thread::spawn(move || {
-            ready
-                .recv_timeout(Duration::from_secs(60))
-                .expect("prepared tail row");
+            ready.recv_timeout(Duration::from_secs(60)).expect("");
             set_current_connection_id(875_100);
             peer.exec("BEGIN");
             let write = peer.exec(&format!(
@@ -4876,34 +4874,26 @@ mod tests {
                     done.lock()
                         .unwrap()
                         .recv_timeout(Duration::from_secs(30))
-                        .expect("writer staged before publication");
+                        .expect("");
                 }
             })));
         let update = "UPDATE bulk_conflict SET rev = rev + 1";
         for sql in [update, "DELETE FROM bulk_conflict"] {
             let before = runtime.cdc_current_lsn();
             let error = runtime.exec_err(sql);
-            assert!(
-                error.to_string().contains("serialization conflict"),
-                "{sql}: {error}"
-            );
-            assert!(
-                runtime
-                    .cdc_poll(before, rows + 1)
-                    .iter()
-                    .all(|event| event.collection != "bulk_conflict"
-                        || event.operation != crate::replication::cdc::ChangeOperation::Delete),
-                "aborted statement emitted a deletion"
-            );
+            assert!(error.to_string().contains("serialization conflict"));
+            assert!(runtime
+                .cdc_poll(before, rows + 1)
+                .iter()
+                .all(|event| event.collection != "bulk_conflict"
+                    || event.operation != crate::replication::cdc::ChangeOperation::Delete));
             let scan = runtime.exec("SELECT rev FROM bulk_conflict");
-            assert_eq!(scan.result.records.len(), rows, "{sql}");
-            assert!(
-                scan.result
-                    .records
-                    .iter()
-                    .all(|row| row.get("rev") == Some(&Value::Integer(0))),
-                "{sql} changed a prefix"
-            );
+            assert_eq!(scan.result.records.len(), rows);
+            assert!(scan
+                .result
+                .records
+                .iter()
+                .all(|row| row.get("rev") == Some(&Value::Integer(0))));
         }
         writer.join().unwrap();
         runtime.index_store_ref().set_mutation_test_hook(None);
@@ -4930,7 +4920,7 @@ mod tests {
             RedDBRuntime::with_options(
                 RedDBOptions::in_memory().with_memory_budget(128 * 1024 * 1024),
             )
-            .expect("bulk lock fixture"),
+            .expect(""),
         );
         runtime.exec("CREATE TABLE bulk_lock_order (id INTEGER)");
         let count = super::UPDATE_APPLY_CHUNK_SIZE + 16;
@@ -4946,16 +4936,14 @@ mod tests {
             .db()
             .store()
             .get_collection("bulk_lock_order")
-            .expect("rows");
+            .expect("");
         let mut rows = manager.query_all(|_| true);
         rows.sort_unstable_by_key(|entity| entity.id);
         for (position, mut entity) in rows.into_iter().enumerate() {
             entity.set_logical_id(crate::storage::EntityId::new(
-                u64::try_from(position + 1).expect("small identity"),
+                u64::try_from(position + 1).expect(""),
             ));
-            manager
-                .update(entity)
-                .expect("independent logical identity");
+            manager.update(entity).expect("");
         }
         let mut expected: Vec<_> = manager
             .query_all(|_| true)
@@ -4971,7 +4959,7 @@ mod tests {
                 if collection == "bulk_lock_order"
                     && phase == super::super::index_store::MutationTestPhase::BeforeEvents
                 {
-                    let runtime = weak_runtime.upgrade().expect("writer still alive");
+                    let runtime = weak_runtime.upgrade().expect("");
                     let held =
                         super::super::delete_publication::pending_lock_keys(&runtime, collection);
                     assert_eq!(held.len(), expected.len());
@@ -4979,10 +4967,7 @@ mod tests {
                         .iter()
                         .zip(&expected)
                         .position(|(actual, expected)| actual != expected);
-                    assert!(
-                        mismatch.is_none(),
-                        "captured DELETE violated global lock order at position {mismatch:?}"
-                    );
+                    assert!(mismatch.is_none());
                     hook_calls.fetch_add(1, Ordering::SeqCst);
                 }
             }));
@@ -4990,11 +4975,8 @@ mod tests {
             .with_deferred_store_wal_for_dml(true, || {
                 runtime.execute_query("DELETE FROM bulk_lock_order")
             })
-            .expect("captured bulk delete");
-        assert_eq!(
-            result.affected_rows,
-            u64::try_from(count).expect("small fixture")
-        );
+            .expect("");
+        assert_eq!(result.affected_rows, u64::try_from(count).expect(""));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(runtime
             .exec("SELECT id FROM bulk_lock_order")
@@ -5010,14 +4992,14 @@ mod tests {
         use reddb_engine::storage::collection_read::PagedCollection;
         use std::sync::Arc;
 
-        let directory = tempfile::tempdir().expect("locked update fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("locked-update.rdb"))
             .with_memory_budget(128 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("locked update profile");
-        let runtime = RedDBRuntime::with_options(options).expect("locked update runtime");
+            .expect("");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         for sql in [
             "CREATE TABLE recheck_probe (id INTEGER)",
             "INSERT INTO recheck_probe (id) VALUES (1), (2)",
@@ -5026,12 +5008,11 @@ mod tests {
             runtime.execute_query(sql).expect(sql);
         }
         let sql = "UPDATE recheck_probe SET id = id + 10 WHERE id = 1 OR CONFIG('fixture.flag') = 'ready'";
-        let reddb_rql::ast::QueryExpr::Update(query) =
-            reddb_rql::parse(sql).expect("parse update").query
+        let reddb_rql::ast::QueryExpr::Update(query) = reddb_rql::parse(sql).expect("").query
         else {
-            panic!("expected UPDATE");
+            panic!();
         };
-        let compiled = runtime.compile_update_plan(&query).expect("compile update");
+        let compiled = runtime.compile_update_plan(&query).expect("");
         let filter = reddb_rql::sql_lowering::effective_update_filter(&query);
         let ids = super::super::dml_target_scan::DmlTargetScan::new(
             &runtime,
@@ -5040,18 +5021,14 @@ mod tests {
             None,
         )
         .find_target_ids()
-        .expect("discover targets before failure");
+        .expect("");
         assert_eq!(ids.len(), 2);
         let store = runtime.db().store();
-        store.persist().expect("publish recheck configuration");
-        let root = store
-            .collection_root_page("red.config")
-            .expect("configuration root");
-        let manager = store
-            .get_collection("red.config")
-            .expect("configuration collection");
+        store.persist().expect("");
+        let root = store.collection_root_page("red.config").expect("");
+        let manager = store.get_collection("red.config").expect("");
         let install = |limit| {
-            let tree = BTree::with_root(Arc::clone(store.pager().expect("pager")), root);
+            let tree = BTree::with_root(Arc::clone(store.pager().expect("")), root);
             manager.install_backing(
                 Arc::new(PagedCollection::new(Arc::new(tree))),
                 root,
@@ -5067,7 +5044,7 @@ mod tests {
                 .result
                 .records
                 .iter()
-                .map(|row| row.get("id").cloned().expect("row value"))
+                .map(|row| row.get("id").cloned().expect(""))
                 .collect();
             assert_eq!(actual, expected.map(Value::Integer));
         };
@@ -5085,8 +5062,8 @@ mod tests {
                 topology.read(),
             )
             .err()
-            .expect("locked recheck must propagate its read failure");
-        assert!(error.to_string().contains("read memory limit"), "{error}");
+            .expect("");
+        assert!(error.to_string().contains("read memory limit"));
         install(4096);
         assert_ids([1, 2]);
         let retried = runtime
@@ -5098,7 +5075,7 @@ mod tests {
                 filter.as_ref(),
                 topology.read(),
             )
-            .expect("retry locked recheck");
+            .expect("");
         assert_eq!(retried.0.affected_rows, 2);
         assert_ids([11, 12]);
     }
@@ -5131,11 +5108,7 @@ mod tests {
             handle.join().unwrap();
         }
         let selected = rt.exec("SELECT id, observed_at FROM capabilities WHERE id = 'A'");
-        assert_eq!(
-            selected.result.records.len(),
-            1,
-            "concurrent updates published multiple visible versions"
-        );
+        assert_eq!(selected.result.records.len(), 1);
     }
 
     #[test]
@@ -5170,10 +5143,7 @@ mod tests {
         rt.exec("COMMIT");
         set_current_connection_id(42);
         if competing.is_ok() {
-            assert!(
-                rt.execute_query("COMMIT").is_err(),
-                "both writers committed"
-            );
+            assert!(rt.execute_query("COMMIT").is_err());
         } else {
             rt.exec("ROLLBACK");
         }
@@ -5198,10 +5168,7 @@ mod tests {
         set_current_connection_id(41);
         let commit = rt.execute_query("COMMIT");
         clear_current_connection_id();
-        assert!(
-            autocommit.is_err() || commit.is_err(),
-            "conflicting writers both committed"
-        );
+        assert!(autocommit.is_err() || commit.is_err());
         let selected = rt.exec("SELECT id FROM capabilities WHERE id = 'A'");
         assert_eq!(selected.result.records.len(), 1);
     }
@@ -5219,10 +5186,7 @@ mod tests {
         rt.exec("INSERT INTO capabilities (id, observed_at) VALUES ('A', 'after')");
         set_current_connection_id(41);
         let updated = rt.exec("UPDATE capabilities SET observed_at = 'changed' WHERE id = 'A'");
-        assert_eq!(
-            updated.affected_rows, 0,
-            "updated a row outside the transaction snapshot"
-        );
+        assert_eq!(updated.affected_rows, 0);
         rt.exec("COMMIT");
         clear_current_connection_id();
         let selected = rt.exec("SELECT observed_at FROM capabilities WHERE id = 'A'");
@@ -5247,10 +5211,7 @@ mod tests {
         let autocommit =
             rt.execute_query("UPDATE capabilities SET payload = 'new' WHERE status = 'ready'");
         if let Ok(result) = &autocommit {
-            assert_eq!(
-                result.affected_rows, 1,
-                "uncommitted status hid the committed target"
-            );
+            assert_eq!(result.affected_rows, 1);
         }
         set_current_connection_id(41);
         rt.exec("ROLLBACK");
@@ -5313,9 +5274,9 @@ mod tests {
 
     fn store_commit_batches(wal_path: &Path) -> Vec<Vec<Vec<u8>>> {
         WalReader::open(wal_path)
-            .expect("wal opens")
+            .expect("")
             .iter()
-            .map(|record| record.expect("wal record decodes").1)
+            .map(|record| record.expect("").1)
             .filter_map(|record| match record {
                 WalRecord::TxCommitBatch { actions, .. } => Some(actions),
                 _ => None,
@@ -5340,7 +5301,7 @@ mod tests {
             "successful" => &snapshot.successful,
             "misses" => &snapshot.misses,
             "skipped_locked" => &snapshot.skipped_locked,
-            other => panic!("unknown claim metric {other}"),
+            other => panic!("{other}"),
         };
         rows.iter()
             .find(|((actual_collection, actual_model), _)| {
@@ -5371,7 +5332,7 @@ mod tests {
                         && !action_contains_text(action, event_queue)
                 })
             })
-            .expect("source collection write batch is present");
+            .expect("");
         let event_batch = statement_batches
             .iter()
             .position(|actions| {
@@ -5379,12 +5340,9 @@ mod tests {
                     .iter()
                     .any(|action| action_contains_text(action, event_queue))
             })
-            .expect("event queue write batch is present");
+            .expect("");
 
-        assert_eq!(
-            source_batch, event_batch,
-            "WITH EVENTS must persist the source write and queue event in the same WAL batch"
-        );
+        assert_eq!(source_batch, event_batch);
     }
 
     #[test]
@@ -5462,11 +5420,11 @@ mod tests {
             .map(|record| {
                 let id = match record.get("id").unwrap() {
                     Value::Integer(value) => *value,
-                    other => panic!("expected integer id, got {other:?}"),
+                    other => panic!("{other:?}"),
                 };
                 let score = match record.get("score").unwrap() {
                     Value::Integer(value) => *value,
-                    other => panic!("expected integer score, got {other:?}"),
+                    other => panic!("{other:?}"),
                 };
                 (id, score)
             })
@@ -5498,11 +5456,11 @@ mod tests {
             .map(|record| {
                 let id = match record.get("id").unwrap() {
                     Value::Integer(value) => *value,
-                    other => panic!("expected integer id, got {other:?}"),
+                    other => panic!("{other:?}"),
                 };
                 let score = match record.get("score").unwrap() {
                     Value::Integer(value) => *value,
-                    other => panic!("expected integer score, got {other:?}"),
+                    other => panic!("{other:?}"),
                 };
                 (id, score)
             })
@@ -5517,7 +5475,7 @@ mod tests {
             .iter()
             .map(|record| match record.get("score").unwrap() {
                 Value::Integer(value) => *value,
-                other => panic!("expected integer score, got {other:?}"),
+                other => panic!("{other:?}"),
             })
             .collect();
         assert_eq!(scores, vec![1, 1, 1, 1, 1]);
@@ -5546,7 +5504,7 @@ mod tests {
             .iter()
             .map(|record| match record.get("id").unwrap() {
                 Value::Integer(value) => *value,
-                other => panic!("expected integer id, got {other:?}"),
+                other => panic!("{other:?}"),
             })
             .collect();
         assert_eq!(ids, vec![0, 1]);
@@ -5564,16 +5522,10 @@ mod tests {
         assert_eq!(inserted.affected_rows, 1);
         let update_err = rt.exec_err("UPDATE events SET payload = 'mut' WHERE id = 1");
         let msg = format!("{update_err}");
-        assert!(
-            msg.contains("APPEND ONLY") && msg.contains("UPDATE is rejected"),
-            "expected UPDATE rejection message, got: {msg}"
-        );
+        assert!(msg.contains("APPEND ONLY") && msg.contains("UPDATE is rejected"));
         let delete_err = rt.exec_err("DELETE FROM events WHERE id = 1");
         let msg = format!("{delete_err}");
-        assert!(
-            msg.contains("APPEND ONLY") && msg.contains("DELETE is rejected"),
-            "expected DELETE rejection message, got: {msg}"
-        );
+        assert!(msg.contains("APPEND ONLY") && msg.contains("DELETE is rejected"));
         let surviving = rt.exec("SELECT id FROM events");
         assert_eq!(surviving.result.records.len(), 1);
     }
@@ -5599,7 +5551,7 @@ mod tests {
 
         let events = queue_payloads(&rt, "audit_log");
         assert_eq!(events.len(), 1);
-        let event = events[0].as_object().expect("event payload object");
+        let event = events[0].as_object().expect("");
         assert!(event
             .get("event_id")
             .and_then(crate::json::Value::as_str)
@@ -5635,7 +5587,7 @@ mod tests {
         let after = event
             .get("after")
             .and_then(crate::json::Value::as_object)
-            .expect("after object");
+            .expect("");
         assert_eq!(
             after.get("id").and_then(crate::json::Value::as_u64),
             Some(7)
@@ -5657,7 +5609,7 @@ mod tests {
         assert_eq!(events.len(), 2);
         let mut previous_lsn = 0;
         for (event, expected_id) in events.iter().zip([1_u64, 2]) {
-            let object = event.as_object().expect("event payload object");
+            let object = event.as_object().expect("");
             assert_eq!(
                 object.get("op").and_then(crate::json::Value::as_str),
                 Some("insert")
@@ -5669,16 +5621,13 @@ mod tests {
             let lsn = object
                 .get("lsn")
                 .and_then(crate::json::Value::as_u64)
-                .expect("event lsn");
-            assert!(
-                lsn > previous_lsn,
-                "event LSNs should increase in row order"
-            );
+                .expect("");
+            assert!(lsn > previous_lsn);
             previous_lsn = lsn;
             let after = object
                 .get("after")
                 .and_then(crate::json::Value::as_object)
-                .expect("after object");
+                .expect("");
             assert_eq!(
                 after.get("id").and_then(crate::json::Value::as_u64),
                 Some(expected_id)
@@ -5688,7 +5637,7 @@ mod tests {
 
     #[test]
     fn claim_metrics_increment_skipped_locked_without_counting_miss() {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         rt.exec("CREATE TABLE claim_metric_locked (id INT, rank INT, status TEXT)");
         rt.exec("CREATE INDEX idx_claim_metric_locked_rank ON claim_metric_locked (rank)");
         rt.exec(
@@ -5720,11 +5669,7 @@ mod tests {
             claim_metric_count(&snapshot, "misses", "claim_metric_locked", "table"),
             0
         );
-        assert_eq!(
-            snapshot.skipped_locked.len(),
-            1,
-            "skipped-lock labels stay bounded to collection/model"
-        );
+        assert_eq!(snapshot.skipped_locked.len(), 1);
     }
 
     fn queue_payloads(rt: &RedDBRuntime, queue: &str) -> Vec<crate::json::Value> {
@@ -5733,12 +5678,10 @@ mod tests {
             .result
             .records
             .iter()
-            .map(
-                |record| match record.get("payload").expect("payload column") {
-                    Value::Json(bytes) => crate::json::from_slice(bytes).expect("json payload"),
-                    other => panic!("expected JSON queue payload, got {other:?}"),
-                },
-            )
+            .map(|record| match record.get("payload").expect("") {
+                Value::Json(bytes) => crate::json::from_slice(bytes).expect(""),
+                other => panic!("{other:?}"),
+            })
             .collect()
     }
 
@@ -5746,17 +5689,15 @@ mod tests {
     fn auto_index_id_fires_on_first_insert() {
         let rt = RedDBRuntime::in_memory().unwrap();
         rt.exec("CREATE TABLE bench_users (id INT, score INT)");
-        assert!(
-            rt.index_store_ref()
-                .find_index_for_column("bench_users", "id")
-                .is_none(),
-            "freshly created collection should not have an `id` index"
-        );
+        assert!(rt
+            .index_store_ref()
+            .find_index_for_column("bench_users", "id")
+            .is_none());
         rt.exec("INSERT INTO bench_users (id, score) VALUES (1, 10)");
         let registered = rt
             .index_store_ref()
             .find_index_for_column("bench_users", "id")
-            .expect("auto-index hook should have registered idx_id on first insert");
+            .expect("");
         assert_eq!(registered.name, "idx_id");
         assert_eq!(registered.collection, "bench_users");
         assert_eq!(registered.columns, vec!["id".to_string()]);
@@ -5772,11 +5713,7 @@ mod tests {
         }
         for id in 1..=5 {
             let result = rt.exec(&format!("SELECT score FROM bench_users WHERE id = {id}"));
-            assert_eq!(
-                result.result.records.len(),
-                1,
-                "id={id} should match one row"
-            );
+            assert_eq!(result.result.records.len(), 1);
         }
         let deleted = rt.exec("DELETE FROM bench_users WHERE id = 3");
         assert_eq!(deleted.affected_rows, 1);
@@ -5791,7 +5728,7 @@ mod tests {
         let registered = rt
             .index_store_ref()
             .find_index_for_column("bench_bulk", "id")
-            .expect("auto-index hook should fire on first bulk insert");
+            .expect("");
         assert_eq!(registered.name, "idx_id");
         for id in 1..=3 {
             let result = rt.exec(&format!("SELECT score FROM bench_bulk WHERE id = {id}"));
@@ -5824,11 +5761,8 @@ mod tests {
         let registered = rt
             .index_store_ref()
             .find_index_for_column("pre", "id")
-            .expect("user index should still be there");
-        assert_eq!(
-            registered.name, "user_idx",
-            "auto-index hook must not overwrite an existing index"
-        );
+            .expect("");
+        assert_eq!(registered.name, "user_idx");
     }
 
     #[test]
@@ -5843,12 +5777,10 @@ mod tests {
 
         rt.exec("DROP TABLE ephemeral");
 
-        assert!(
-            rt.index_store_ref()
-                .find_index_for_column("ephemeral", "id")
-                .is_none(),
-            "implicit `idx_id` must be reaped when its collection drops"
-        );
+        assert!(rt
+            .index_store_ref()
+            .find_index_for_column("ephemeral", "id")
+            .is_none());
     }
 
     #[test]
@@ -5858,12 +5790,10 @@ mod tests {
 
         rt.exec("CREATE TABLE off (id INT, score INT)");
         rt.exec("INSERT INTO off (id, score) VALUES (1, 10)");
-        assert!(
-            rt.index_store_ref()
-                .find_index_for_column("off", "id")
-                .is_none(),
-            "with auto_index_id=false, no implicit index should be created"
-        );
+        assert!(rt
+            .index_store_ref()
+            .find_index_for_column("off", "id")
+            .is_none());
     }
 
     #[test]
@@ -5875,8 +5805,8 @@ mod tests {
         rt.exec("UPDATE users SET name = 'Bob' WHERE id = 1");
 
         let events = queue_payloads(&rt, "audit_log");
-        assert_eq!(events.len(), 1, "expected exactly 1 update event");
-        let event = events[0].as_object().expect("event payload object");
+        assert_eq!(events.len(), 1);
+        let event = events[0].as_object().expect("");
         assert_eq!(
             event.get("op").and_then(crate::json::Value::as_str),
             Some("update")
@@ -5892,20 +5822,18 @@ mod tests {
         let before = event
             .get("before")
             .and_then(crate::json::Value::as_object)
-            .expect("before must be an object");
+            .expect("");
         let after = event
             .get("after")
             .and_then(crate::json::Value::as_object)
-            .expect("after must be an object");
+            .expect("");
         assert_eq!(
             before.get("name").and_then(crate::json::Value::as_str),
-            Some("Alice"),
-            "before.name should be the old value"
+            Some("Alice")
         );
         assert_eq!(
             after.get("name").and_then(crate::json::Value::as_str),
-            Some("Bob"),
-            "after.name should be the new value"
+            Some("Bob")
         );
     }
 
@@ -5928,22 +5856,10 @@ mod tests {
             .get("after")
             .and_then(crate::json::Value::as_object)
             .unwrap();
-        assert!(
-            before.contains_key("name"),
-            "before must include changed field"
-        );
-        assert!(
-            after.contains_key("name"),
-            "after must include changed field"
-        );
-        assert!(
-            !before.contains_key("email"),
-            "before must not include unchanged email"
-        );
-        assert!(
-            !after.contains_key("email"),
-            "after must not include unchanged email"
-        );
+        assert!(before.contains_key("name"));
+        assert!(after.contains_key("name"));
+        assert!(!before.contains_key("email"));
+        assert!(!after.contains_key("email"));
     }
 
     #[test]
@@ -5955,7 +5871,7 @@ mod tests {
         rt.exec("UPDATE items SET status = 'done'");
 
         let events = queue_payloads(&rt, "evts");
-        assert_eq!(events.len(), 3, "expected one update event per row");
+        assert_eq!(events.len(), 3);
         for event in &events {
             let obj = event.as_object().unwrap();
             assert_eq!(
@@ -5975,7 +5891,7 @@ mod tests {
 
         let events = queue_payloads(&rt, "del_log");
         assert_eq!(events.len(), 1);
-        let event = events[0].as_object().expect("event payload object");
+        let event = events[0].as_object().expect("");
         assert_eq!(
             event.get("op").and_then(crate::json::Value::as_str),
             Some("delete")
@@ -5991,7 +5907,7 @@ mod tests {
         let before = event
             .get("before")
             .and_then(crate::json::Value::as_object)
-            .expect("before must be an object for delete");
+            .expect("");
         assert_eq!(
             before.get("id").and_then(crate::json::Value::as_u64),
             Some(42)
@@ -6012,7 +5928,7 @@ mod tests {
         rt.exec("DELETE FROM items");
 
         let events = queue_payloads(&rt, "del_log");
-        assert_eq!(events.len(), 3, "expected one delete event per deleted row");
+        assert_eq!(events.len(), 3);
         for event in &events {
             let obj = event.as_object().unwrap();
             assert_eq!(
@@ -6032,10 +5948,7 @@ mod tests {
         rt.exec("DELETE FROM users WHERE id = 1");
 
         let events = queue_payloads(&rt, "evts");
-        assert!(
-            events.is_empty(),
-            "UPDATE-only filter must not emit INSERT or DELETE events"
-        );
+        assert!(events.is_empty());
     }
 
     #[test]
@@ -6046,10 +5959,7 @@ mod tests {
         rt.exec("INSERT INTO users (id, name) VALUES (1, 'Alice') SUPPRESS EVENTS");
 
         let events = queue_payloads(&rt, "evts");
-        assert!(
-            events.is_empty(),
-            "SUPPRESS EVENTS must prevent INSERT events"
-        );
+        assert!(events.is_empty());
     }
 
     #[test]
@@ -6063,10 +5973,7 @@ mod tests {
         rt.exec("UPDATE users SET name = 'Bob' WHERE id = 1 SUPPRESS EVENTS");
 
         let events = queue_payloads(&rt, "evts");
-        assert!(
-            events.is_empty(),
-            "SUPPRESS EVENTS must prevent UPDATE events"
-        );
+        assert!(events.is_empty());
     }
 
     #[test]
@@ -6078,10 +5985,7 @@ mod tests {
         rt.exec("DELETE FROM users WHERE id = 1 SUPPRESS EVENTS");
 
         let events = queue_payloads(&rt, "evts");
-        assert!(
-            events.is_empty(),
-            "SUPPRESS EVENTS must prevent DELETE events"
-        );
+        assert!(events.is_empty());
     }
 
     #[test]
@@ -6093,11 +5997,7 @@ mod tests {
         rt.exec("INSERT INTO users (id, name) VALUES (2, 'Bob')");
 
         let events = queue_payloads(&rt, "evts");
-        assert_eq!(
-            events.len(),
-            1,
-            "only the non-suppressed INSERT should emit"
-        );
+        assert_eq!(events.len(), 1);
         assert_eq!(
             events[0].get("id").and_then(crate::json::Value::as_u64),
             Some(2)
@@ -6109,35 +6009,32 @@ mod tests {
         replica: &RedDBRuntime,
         applied_lsn: &mut u64,
     ) {
-        let sent = primary.primary_replication().expect("primary");
-        sent.sync_durable_projections().expect("write the file");
-        let plan = primary.primary_replica_file_plan().expect("file plan");
+        let sent = primary.primary_replication().expect("");
+        sent.sync_durable_projections().expect("");
+        let plan = primary.primary_replica_file_plan().expect("");
         let wal_path = plan.wal_segment_path(1);
         if !wal_path.exists() {
             return;
         }
         let records = reddb_file::PrimaryReplicaWalSegment::read_from_path(wal_path)
-            .expect("read primary logical WAL")
+            .expect("")
             .records;
         let applier = crate::replication::logical::LogicalChangeApplier::new(*applied_lsn);
         for rec in records {
             if rec.lsn <= *applied_lsn {
                 continue;
             }
-            let decoded = crate::replication::cdc::ChangeRecord::decode(&rec.payload)
-                .expect("decode change record");
+            let decoded = crate::replication::cdc::ChangeRecord::decode(&rec.payload).expect("");
             applier
                 .apply(
                     replica.db().as_ref(),
                     &decoded,
                     crate::replication::logical::ApplyMode::Replica,
                 )
-                .expect("apply record to replica");
+                .expect("");
             *applied_lsn = rec.lsn;
         }
-        replica
-            .load_probabilistic_state()
-            .expect("sync replicated probabilistic state");
+        replica.load_probabilistic_state().expect("");
     }
 
     fn b92_assert_tx_fails_closed_no_head_advance(
@@ -6163,20 +6060,13 @@ mod tests {
         };
         rt.exec("ROLLBACK");
         clear_current_connection_id();
-        assert!(
-            matches!(outcome, Err(crate::api::RedDBError::InvalidOperation(_))),
-            "{sql}: expected InvalidOperation inside explicit tx, got {outcome:?}"
-        );
+        assert!(matches!(
+            outcome,
+            Err(crate::api::RedDBError::InvalidOperation(_))
+        ));
         if primary_mode {
-            assert_eq!(
-                head_during, head_before,
-                "{sql}: must not advance replication head inside BEGIN"
-            );
-            assert_eq!(
-                rt.primary_logical_head_lsn(),
-                head_before,
-                "{sql}: must not advance replication head after ROLLBACK"
-            );
+            assert_eq!(head_during, head_before);
+            assert_eq!(rt.primary_logical_head_lsn(), head_before);
         }
     }
 
@@ -6192,20 +6082,16 @@ mod tests {
         let during = head();
         rt.execute_query(end).expect(end);
         clear_current_connection_id();
-        assert_eq!(changed, 1, "{sql}");
-        assert_eq!(during, before, "{sql}: sent before {end}");
-        assert_eq!(
-            head() != before,
-            is_primary && end == "COMMIT",
-            "{sql}: {end}"
-        );
+        assert_eq!(changed, 1);
+        assert_eq!(during, before);
+        assert_eq!(head() != before, is_primary && end == "COMMIT");
     }
 
     #[test]
     fn b92_non_mvcc_mutators_fail_closed_in_explicit_tx_standalone_and_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b92_standalone.rdb");
-        let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open");
+        let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
 
         {
             let rt = open();
@@ -6245,7 +6131,7 @@ mod tests {
             }
             let delete = "DELETE FROM b92_g WHERE label = 'n2'";
             b629_one_row_in_a_transaction(&rt, 92_150, delete, "ROLLBACK");
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().expect("");
         }
         let rt = open();
         assert_eq!(
@@ -6283,8 +6169,7 @@ mod tests {
                 .result
                 .records
                 .len(),
-            1,
-            "graph node n2 must survive aborted DELETE"
+            1
         );
         assert_eq!(
             rt.exec("SELECT content FROM b92_vec").result.records.len(),
@@ -6325,7 +6210,7 @@ mod tests {
 
     #[test]
     fn b92_1p1r_non_mvcc_mutators_fail_closed_no_replica_leak_across_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let primary_path = dir.path().join("b92_primary.rdb");
         let replica_path = dir.path().join("b92_replica.rdb");
         let open_primary = || {
@@ -6333,12 +6218,10 @@ mod tests {
                 RedDBOptions::persistent(&primary_path)
                     .with_replication(crate::replication::ReplicationConfig::primary()),
             )
-            .expect("open primary")
+            .expect("")
         };
-        let open_replica = || {
-            RedDBRuntime::with_options(RedDBOptions::persistent(&replica_path))
-                .expect("open replica")
-        };
+        let open_replica =
+            || RedDBRuntime::with_options(RedDBOptions::persistent(&replica_path)).expect("");
 
         let mut applied_lsn = 0u64;
         {
@@ -6396,66 +6279,53 @@ mod tests {
             let delete = "DELETE FROM r_g WHERE label = 'n3'";
             b629_one_row_in_a_transaction(&primary, 92_251, delete, "COMMIT");
             b92_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
-            primary.checkpoint().expect("primary checkpoint");
-            replica.checkpoint().expect("replica checkpoint");
+            primary.checkpoint().expect("");
+            replica.checkpoint().expect("");
         }
         for (label, rt) in [("primary", open_primary()), ("replica", open_replica())] {
             assert_eq!(
                 rt.exec("HLL COUNT r_hll").result.records[0].get("count"),
-                Some(&Value::UnsignedInteger(1)),
-                "{label}: HLL count must stay 1"
+                Some(&Value::UnsignedInteger(1))
             );
             assert_eq!(
                 rt.exec("FILTER CHECK r_cf 'keep'").result.records[0].get("exists"),
-                Some(&Value::Boolean(true)),
-                "{label}: FILTER keep must survive"
+                Some(&Value::Boolean(true))
             );
             assert_eq!(
                 rt.exec("FILTER CHECK r_cf 'leak_item'").result.records[0].get("exists"),
-                Some(&Value::Boolean(false)),
-                "{label}: FILTER aborted add must not leak"
+                Some(&Value::Boolean(false))
             );
             assert_eq!(
                 rt.exec("GET CONFIG r_cfg k").result.records[0].get("value"),
-                Some(&Value::text("v1")),
-                "{label}: CONFIG must remain 'v1'"
+                Some(&Value::text("v1"))
             );
             assert_eq!(
                 rt.exec("SELECT mark FROM r_g WHERE label = 'n1'")
                     .result
                     .records[0]
                     .get("mark"),
-                Some(&Value::Integer(1)),
-                "{label}: graph node mark must remain 1"
+                Some(&Value::Integer(1))
             );
             assert_eq!(
                 rt.exec("SELECT mark FROM r_g WHERE label = 'e1'")
                     .result
                     .records[0]
                     .get("mark"),
-                Some(&Value::Integer(1)),
-                "{label}: graph edge mark must remain 1"
+                Some(&Value::Integer(1))
             );
             assert_eq!(
                 rt.exec("SELECT mark FROM r_g WHERE label = 'n2'")
                     .result
                     .records
                     .len(),
-                1,
-                "{label}: graph node n2 must survive aborted DELETE"
+                1
             );
-            assert!(
-                rt.exec("SELECT mark FROM r_g WHERE label = 'n3'")
-                    .result
-                    .records
-                    .is_empty(),
-                "{label}: graph node n3 must stay deleted after COMMIT"
-            );
-            assert_eq!(
-                rt.exec("SELECT content FROM r_vec").result.records.len(),
-                1,
-                "{label}: vector row must survive aborted DELETE"
-            );
+            assert!(rt
+                .exec("SELECT mark FROM r_g WHERE label = 'n3'")
+                .result
+                .records
+                .is_empty());
+            assert_eq!(rt.exec("SELECT content FROM r_vec").result.records.len(), 1);
         }
     }
 
@@ -6516,7 +6386,7 @@ mod tests {
         let all = query("SELECT * FROM docs ORDER BY title");
         assert_eq!(all[0].get("title"), Some(&Value::text("alpha")));
         let Some(Value::Json(body)) = all[0].get("body") else {
-            panic!("missing document body")
+            panic!()
         };
         let body = crate::json::from_slice::<crate::json::Value>(body).unwrap();
         assert_eq!(body.get("title").and_then(|v| v.as_str()), Some("alpha"));
@@ -6644,11 +6514,11 @@ mod tests {
                     returned.sort_by_key(|row| format!("{row:?}"));
                     answers.push((returned, read(&rt, all)));
                 }
-                assert_eq!(answers[0], answers[1], "{index} {statement}");
+                assert_eq!(answers[0], answers[1]);
                 hits += answers[1].0.len() + 5 - answers[1].1.len();
             }
         }
-        assert!(hits > 100, "the statements have to find documents: {hits}");
+        assert!(hits > 100);
     }
 
     #[test]
@@ -6680,7 +6550,7 @@ mod tests {
                 let err = rt.exec_err(
                     r#"INSERT INTO docs DOCUMENT VALUES ({"title":"prefix"}),({"rid":3})"#,
                 );
-                assert!(err.to_string().contains("reserved system field"), "{err}");
+                assert!(err.to_string().contains("reserved system field"));
                 let result = rt.exec(r#"INSERT INTO docs DOCUMENT VALUES ({"title":"first","info":{"tag":"a"}}),({"title":"second","info":{"tag":"b"}}) RETURNING *"#);
                 assert_eq!(result.affected_rows, 2);
                 assert_eq!(result.result.records.len(), 2);
@@ -6688,7 +6558,7 @@ mod tests {
                     ids.push(match row.get("rid") {
                         Some(Value::UnsignedInteger(id)) => *id,
                         Some(Value::Integer(id)) => *id as u64,
-                        other => panic!("expected a returned document id, got {other:?}"),
+                        other => panic!("{other:?}"),
                     });
                 }
                 rt.checkpoint().unwrap();
@@ -6705,10 +6575,10 @@ mod tests {
                     .get("docs", crate::storage::EntityId::new(id))
                     .unwrap();
                 let crate::storage::EntityData::Row(row) = entity.data else {
-                    panic!("expected a row")
+                    panic!()
                 };
                 let Some(Value::Json(bytes)) = row.get_field("body") else {
-                    panic!("expected a document body")
+                    panic!()
                 };
                 assert_eq!(crate::document_body::is_binary_container(bytes), binary);
                 let body = if binary {
@@ -6762,10 +6632,10 @@ mod tests {
             );
             let entity = inserted.unwrap().entity.unwrap();
             let crate::storage::EntityData::Row(row) = entity.data else {
-                panic!("expected a row")
+                panic!()
             };
             let Some(Value::Json(bytes)) = row.get_field("body") else {
-                panic!("expected a body")
+                panic!()
             };
             assert_eq!(crate::document_body::is_binary_container(bytes), binary);
             let body: crate::json::Value = crate::document_body::decode_container_to_json(bytes)
@@ -6816,7 +6686,7 @@ mod tests {
         for _ in 0..4 {
             finished
                 .recv_timeout(std::time::Duration::from_secs(120))
-                .expect("a writer failed or the writers block each other");
+                .expect("");
         }
         let rows = rt.exec("SELECT k FROM docs");
         assert_eq!(rows.result.records.len(), 4 * ROWS);
@@ -6888,11 +6758,11 @@ mod tests {
             );
         }
         let hits = rt.exec(B143_SEARCH).result.records;
-        assert_eq!(hits.len(), expected, "metadata-filtered exact search");
+        assert_eq!(hits.len(), expected);
         if rt.db().turbo_state("emb").is_some() {
             let approximate = B143_SEARCH.replace("MODE EXACT", "MODE APPROXIMATE");
             let hits = rt.exec(&approximate).result.records;
-            assert_eq!(hits.len(), expected, "metadata-filtered approximate search");
+            assert_eq!(hits.len(), expected);
         }
     }
 
@@ -6941,12 +6811,9 @@ mod tests {
         {
             let rt = open();
             rt.exec(B143_CREATE);
-            pause_insert_batch(1, || panic!("dimension validation must precede every save"));
+            pause_insert_batch(1, || panic!());
             let err = rt.exec_err(&vector_batch_sql(true));
-            assert!(
-                err.to_string().contains("vector dimension mismatch"),
-                "{err}"
-            );
+            assert!(err.to_string().contains("vector dimension mismatch"));
             INSERT_PAUSE.with(|slot| assert!(slot.take().is_some()));
             assert_vector_batch(&rt, 0);
             rt.db()
@@ -6954,11 +6821,9 @@ mod tests {
                 .test_fail_deferred_wal_append
                 .store(true, std::sync::atomic::Ordering::Release);
             let err = rt.exec_err(&vector_batch_sql(false));
-            assert!(
-                err.to_string()
-                    .contains("injected deferred WAL append failure"),
-                "{err}"
-            );
+            assert!(err
+                .to_string()
+                .contains("injected deferred WAL append failure"));
             assert_eq!(rt.snapshot_manager().oldest_active_xid(), None);
             assert_vector_batch(&rt, 0);
             assert_turbo_count(&rt, 0);
@@ -7008,7 +6873,7 @@ mod tests {
                 let rid = match record.get("rid") {
                     Some(Value::UnsignedInteger(id)) => *id,
                     Some(Value::Integer(id)) => *id as u64,
-                    other => panic!("missing vector rid {other:?}"),
+                    other => panic!("{other:?}"),
                 };
                 let row = rt
                     .db()
@@ -7052,12 +6917,7 @@ mod tests {
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "runtime::impl_dml::tests::b143_vector_process_exit_recovers_only_committed_batches", "--test-threads=1"])
                 .env(CHILD, dir.path()).output().unwrap();
-            assert_eq!(
-                child.status.code(),
-                Some(if at == 0 { 74 } else { 73 }),
-                "after row {at}: {}",
-                String::from_utf8_lossy(&child.stderr)
-            );
+            assert_eq!(child.status.code(), Some(if at == 0 { 74 } else { 73 }));
             let rt =
                 RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("crash.rdb")))
                     .unwrap();
@@ -7080,10 +6940,7 @@ mod tests {
         let primary = rt.primary_replication().unwrap();
         let start = primary.current_logical_lsn();
         let err = rt.exec_err(&vector_batch_sql(true));
-        assert!(
-            err.to_string().contains("vector dimension mismatch"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("vector dimension mismatch"));
         assert_eq!(primary.current_logical_lsn(), start);
         assert!(rt.current_xid().is_none());
         assert_vector_batch(&rt, 0);
@@ -7092,12 +6949,9 @@ mod tests {
             .test_fail_deferred_wal_append
             .store(true, std::sync::atomic::Ordering::Release);
         let error = rt.exec_err(&vector_batch_sql(false));
-        assert!(
-            error
-                .to_string()
-                .contains("injected deferred WAL append failure"),
-            "{error}"
-        );
+        assert!(error
+            .to_string()
+            .contains("injected deferred WAL append failure"));
         assert_eq!(primary.current_logical_lsn(), start);
         assert!(rt.current_xid().is_none());
         assert_turbo_count(&rt, 0);
@@ -7225,8 +7079,8 @@ mod tests {
                 }
                 store.wal_fsync_count() - before
             };
-            assert_eq!(waits(&[insert(0..1)]), 1, "one vector");
-            assert_eq!(waits(&[insert(1..4)]), 1, "one statement");
+            assert_eq!(waits(&[insert(0..1)]), 1);
+            assert_eq!(waits(&[insert(1..4)]), 1);
             let transaction = [
                 "BEGIN".to_string(),
                 insert(4..8),
@@ -7234,7 +7088,7 @@ mod tests {
                 insert(9..16),
                 "COMMIT".to_string(),
             ];
-            assert_eq!(waits(&transaction), 1, "one transaction");
+            assert_eq!(waits(&transaction), 1);
             assert_vector_batch(&rt, 16);
             assert_turbo_count(&rt, 16);
 
@@ -7298,7 +7152,7 @@ mod tests {
         let metric = crate::storage::engine::distance::DistanceMetric::Cosine;
         let nearest = state.index.read().search(&[1.0, 0.0], 1, metric);
         assert_eq!(nearest[0].entity_id.raw(), id);
-        assert!(nearest[0].score > 0.5, "{}", nearest[0].score);
+        assert!(nearest[0].score > 0.5);
     }
 
     #[test]
@@ -7329,27 +7183,17 @@ mod tests {
             ] {
                 let err = rt.exec_err(bad_sql);
                 assert!(
-                    matches!(err, crate::RedDBError::InvalidOperation(_)),
-                    "expected InvalidOperation for `{bad_sql}`, got {err:?}"
-                );
+                    matches!(err, crate::RedDBError::InvalidOperation(_)));
             }
 
             let count_live = rt.exec("SELECT rid FROM v");
-            assert_eq!(
-                count_live.result.records.len(),
-                0,
-                "rejected vector inserts must leave 0 rows before reopen"
-            );
+            assert_eq!(count_live.result.records.len(), 0);
             rt.checkpoint().unwrap();
         }
 
         let reopened = open();
         let count_reopened = reopened.exec("SELECT rid FROM v");
-        assert_eq!(
-            count_reopened.result.records.len(),
-            0,
-            "rejected vector inserts must leave 0 rows after checkpoint + reopen"
-        );
+        assert_eq!(count_reopened.result.records.len(), 0);
     }
 
     #[test]
@@ -7378,18 +7222,12 @@ mod tests {
             assert_eq!(r1.result.records.len(), 1);
             let rec1 = &r1.result.records[0];
             assert_eq!(rec1.get("content"), Some(&Value::text("alpha")));
-            assert!(
-                rec1.get("id").is_none(),
-                "RETURNING * must not fabricate unpersisted id"
-            );
-            assert!(
-                rec1.get("region").is_none(),
-                "RETURNING * must not fabricate unpersisted top-level region"
-            );
+            assert!(rec1.get("id").is_none());
+            assert!(rec1.get("region").is_none());
             let rid1 = match rec1.get("rid") {
                 Some(Value::UnsignedInteger(n)) => *n,
                 Some(Value::Integer(n)) => *n as u64,
-                other => panic!("expected rid, got {other:?}"),
+                other => panic!("{other:?}"),
             };
 
             let r2 = rt
@@ -7402,7 +7240,7 @@ mod tests {
             let rid2 = match rec2.get("rid") {
                 Some(Value::UnsignedInteger(n)) => *n,
                 Some(Value::Integer(n)) => *n as u64,
-                other => panic!("expected rid, got {other:?}"),
+                other => panic!("{other:?}"),
             };
             assert_ne!(rid1, rid2);
 

@@ -984,7 +984,7 @@ mod tests {
         assert_eq!(key_stream.next().await.unwrap().unwrap(), 1);
 
         let ended = |item: Option<Result<u8, Status>>| {
-            let status = item.expect("status").expect_err("ended");
+            let status = item.expect("").expect_err("ended");
             assert_eq!(status.code(), tonic::Code::Unauthenticated);
         };
         store.revoke_api_key(&key).unwrap();
@@ -1205,32 +1205,28 @@ mod tests {
     impl Harness {
         fn new() -> Self {
             let runtime =
-                RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
+                RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("");
             let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
                 enabled: true,
                 require_auth: true,
                 ..crate::auth::AuthConfig::default()
             }));
-            auth_store
-                .create_user("reader", "p", Role::Read)
-                .expect("reader");
+            auth_store.create_user("reader", "p", Role::Read).expect("");
             auth_store
                 .create_user("writer", "p", Role::Write)
-                .expect("writer");
-            auth_store
-                .create_user("root", "p", Role::Admin)
-                .expect("root");
+                .expect("");
+            auth_store.create_user("root", "p", Role::Admin).expect("");
             let read_key = auth_store
                 .create_api_key("reader", "read", Role::Read)
-                .expect("read key")
+                .expect("")
                 .key;
             let write_key = auth_store
                 .create_api_key("writer", "write", Role::Write)
-                .expect("write key")
+                .expect("")
                 .key;
             let admin_key = auth_store
                 .create_api_key("root", "admin", Role::Admin)
-                .expect("admin key")
+                .expect("")
                 .key;
             Self {
                 grpc: GrpcRuntime {
@@ -1253,10 +1249,7 @@ mod tests {
                 Principal::Write => &self.write_key,
                 Principal::Admin => &self.admin_key,
             };
-            metadata.insert(
-                "authorization",
-                format!("Bearer {key}").parse().expect("metadata value"),
-            );
+            metadata.insert("authorization", format!("Bearer {key}").parse().expect(""));
             metadata
         }
 
@@ -1277,21 +1270,18 @@ mod tests {
             .grpc
             .auth_store
             .create_user_in_tenant(Some("acme"), "alice", "p", Role::Read)
-            .expect("tenant user");
+            .expect("");
         let key = harness
             .grpc
             .auth_store
             .create_api_key_in_tenant(Some("acme"), "alice", "grpc", Role::Read)
-            .expect("tenant key")
+            .expect("")
             .key;
         let mut metadata = MetadataMap::new();
-        metadata.insert(
-            "authorization",
-            format!("Bearer {key}").parse().expect("metadata value"),
-        );
+        metadata.insert("authorization", format!("Bearer {key}").parse().expect(""));
 
-        let context = authorize_binding(&harness.grpc, binding("Query"), &metadata, None)
-            .expect("tenant query authorization");
+        let context =
+            authorize_binding(&harness.grpc, binding("Query"), &metadata, None).expect("");
         assert_eq!(
             context.identity,
             Some((crate::auth::UserId::scoped("acme", "alice"), Role::Read))
@@ -1308,16 +1298,16 @@ mod tests {
                 crate::auth::policies::Policy::from_json_str(
                     r#"{"id":"all","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
                 )
-                .expect("policy"),
+                .expect(""),
             )
-            .expect("save policy");
+            .expect("");
         for user in ["reader", "writer"] {
             store
                 .attach_policy(
                     PrincipalRef::User(crate::auth::UserId::platform(user)),
                     "all",
                 )
-                .expect("attach");
+                .expect("");
         }
         let mut writing = 0;
         for rpc in GRPC_COMMAND_BINDINGS {
@@ -1342,10 +1332,10 @@ mod tests {
                     continue;
                 }
                 let decided = harness.decide(rpc, principal);
-                assert_eq!(decided, expected, "{} as {principal:?}", rpc.rpc);
+                assert_eq!(decided, expected);
             }
         }
-        assert!(writing >= 48, "{writing}");
+        assert!(writing >= 48);
         assert_eq!(
             harness.decide(binding("AnalyticsJobs"), Principal::Read),
             Outcome::Allow
@@ -1360,23 +1350,18 @@ mod tests {
             let name = role.as_str();
             store
                 .create_user_in_tenant(Some("acme"), name, "p", role)
-                .expect("tenant user");
+                .expect("");
             let key = store
                 .create_api_key_in_tenant(Some("acme"), name, "grpc", role)
-                .expect("tenant key")
+                .expect("")
                 .key;
             let mut metadata = MetadataMap::new();
-            metadata.insert(
-                "authorization",
-                format!("Bearer {key}").parse().expect("metadata value"),
-            );
+            metadata.insert("authorization", format!("Bearer {key}").parse().expect(""));
             for rpc in ["Checkpoint", "ApplyRetention", "CreateSnapshot"] {
                 let rpc = binding(rpc);
                 assert_eq!(
                     outcome(authorize_binding(&harness.grpc, rpc, &metadata, None)),
-                    Outcome::PermissionDenied,
-                    "{name}: {}",
-                    rpc.rpc
+                    Outcome::PermissionDenied
                 );
                 assert_eq!(harness.decide(rpc, Principal::Write), Outcome::Allow);
                 assert_eq!(
@@ -1429,7 +1414,7 @@ mod tests {
                 );
                 metadata.insert(
                     "authorization",
-                    format!("Bearer {token}").parse().expect("metadata value"),
+                    format!("Bearer {token}").parse().expect(""),
                 );
             }
             outcome(authorize_binding(
@@ -1442,15 +1427,11 @@ mod tests {
         for rpc in ["Checkpoint", "ApplyRetention", "CreateSnapshot"] {
             for role in ["write", "admin"] {
                 let user = format!(r#""role":"{role}""#);
-                assert_eq!(ask(rpc, Some(&user)), Outcome::Allow, "{role}: {rpc}");
+                assert_eq!(ask(rpc, Some(&user)), Outcome::Allow);
                 let user = format!(r#""role":"{role}","tenant":"acme""#);
-                assert_eq!(
-                    ask(rpc, Some(&user)),
-                    Outcome::PermissionDenied,
-                    "{role}: {rpc}"
-                );
+                assert_eq!(ask(rpc, Some(&user)), Outcome::PermissionDenied);
             }
-            assert_eq!(ask(rpc, None), Outcome::Unauthenticated, "{rpc}");
+            assert_eq!(ask(rpc, None), Outcome::Unauthenticated);
         }
     }
 
@@ -1469,7 +1450,7 @@ mod tests {
         GRPC_COMMAND_BINDINGS
             .iter()
             .find(|binding| binding.rpc == rpc)
-            .unwrap_or_else(|| panic!("no binding for {rpc}"))
+            .unwrap_or_else(|| panic!("{rpc}"))
     }
 
     fn install_replication_policy(store: &AuthStore, username: &str, id: &str, action: &str) {
@@ -1477,14 +1458,14 @@ mod tests {
             r#"{{"id":"{id}","version":1,"statements":[{{"effect":"allow","actions":["{action}"],"resources":["cluster:replication"]}}]}}"#
         );
         store
-            .put_policy(crate::auth::policies::Policy::from_json_str(&policy_json).expect("policy"))
-            .expect("put policy");
+            .put_policy(crate::auth::policies::Policy::from_json_str(&policy_json).expect(""))
+            .expect("");
         store
             .attach_policy(
                 crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform(username)),
                 id,
             )
-            .expect("attach policy");
+            .expect("");
     }
 
     fn exposed_rpc_names() -> Vec<&'static str> {
@@ -1505,14 +1486,9 @@ mod tests {
 
         assert_eq!(bound, exposed);
         for binding in GRPC_COMMAND_BINDINGS {
-            assert!(
-                crate::server::command_catalog()
-                    .command(binding.command_id)
-                    .is_some(),
-                "gRPC method {} maps to unknown command {}",
-                binding.rpc,
-                binding.command_id
-            );
+            assert!(crate::server::command_catalog()
+                .command(binding.command_id)
+                .is_some());
         }
     }
 
@@ -1546,7 +1522,7 @@ mod tests {
             }
         }
 
-        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        assert!(mismatches.is_empty());
         assert_eq!(checked, GRPC_COMMAND_BINDINGS.len() * PRINCIPALS.len());
     }
 
@@ -1557,22 +1533,19 @@ mod tests {
             .grpc
             .auth_store
             .create_user_in_tenant(Some("acme"), "tenant-admin", "p", Role::Admin)
-            .expect("tenant admin");
+            .expect("");
         let key = harness
             .grpc
             .auth_store
             .create_api_key_in_tenant(Some("acme"), "tenant-admin", "admin", Role::Admin)
-            .expect("tenant admin key")
+            .expect("")
             .key;
         let mut metadata = MetadataMap::new();
-        metadata.insert(
-            "authorization",
-            format!("Bearer {key}").parse().expect("metadata value"),
-        );
+        metadata.insert("authorization", format!("Bearer {key}").parse().expect(""));
 
-        let context = authorize_binding(&harness.grpc, binding("AuthCreateUser"), &metadata, None)
-            .expect("tenant admin authorization");
-        let (identity, role) = context.identity.expect("typed identity");
+        let context =
+            authorize_binding(&harness.grpc, binding("AuthCreateUser"), &metadata, None).expect("");
+        let (identity, role) = context.identity.expect("");
         assert_eq!(identity.username, "tenant-admin");
         assert_eq!(identity.tenant.as_deref(), Some("acme"));
         assert_eq!(role, Role::Admin);
@@ -1604,13 +1577,11 @@ mod tests {
         ] {
             assert_eq!(
                 harness.decide(binding(rpc), Principal::Read),
-                Outcome::Allow,
-                "{rpc} with the stream capability"
+                Outcome::Allow
             );
             assert_eq!(
                 harness.decide(binding(rpc), Principal::Write),
-                Outcome::PermissionDenied,
-                "{rpc} with only the ack capability"
+                Outcome::PermissionDenied
             );
         }
         assert_eq!(
@@ -1637,35 +1608,29 @@ mod tests {
             "ExplainQuery",
         ] {
             for user in [Principal::Read, Principal::Write] {
-                assert_eq!(
-                    harness.decide(binding(rpc), user),
-                    Outcome::Allow,
-                    "{rpc}: {user:?}"
-                );
+                assert_eq!(harness.decide(binding(rpc), user), Outcome::Allow);
             }
             assert_eq!(
                 harness.decide(binding(rpc), Principal::Anonymous),
-                Outcome::Unauthenticated,
-                "{rpc}"
+                Outcome::Unauthenticated
             );
         }
         for rpc in ["Scan", "Stats", "CreateRow", "BulkInsertBinary"] {
             assert_eq!(
                 harness.decide(binding(rpc), Principal::Write),
-                Outcome::Unauthenticated,
-                "{rpc}"
+                Outcome::Unauthenticated
             );
         }
         let policy = r#"{"id":"no_queries","version":1,"statements":[{"effect":"deny","actions":["select"],"resources":["command:client:query.execute"]}]}"#;
         store
-            .put_policy(crate::auth::policies::Policy::from_json_str(policy).expect("policy"))
-            .expect("put policy");
+            .put_policy(crate::auth::policies::Policy::from_json_str(policy).expect(""))
+            .expect("");
         store
             .attach_policy(
                 crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform("writer")),
                 "no_queries",
             )
-            .expect("attach policy");
+            .expect("");
         assert_eq!(
             harness.decide(binding("Query"), Principal::Write),
             Outcome::Unauthenticated,
@@ -1678,8 +1643,7 @@ mod tests {
 
     #[test]
     fn replication_bindings_follow_explicit_no_auth_mode() {
-        let runtime =
-            RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("");
         let grpc = GrpcRuntime {
             runtime,
             auth_store: Arc::new(AuthStore::new(crate::auth::AuthConfig {
@@ -1701,8 +1665,8 @@ mod tests {
             "AckReplicaLsn",
         ] {
             let context = authorize_binding(&grpc, binding(rpc), &MetadataMap::new(), None)
-                .unwrap_or_else(|error| panic!("{rpc} rejected in --no-auth mode: {error}"));
-            assert_eq!(context.identity, None, "{rpc} must stay anonymous");
+                .unwrap_or_else(|error| panic!("{rpc} {error}"));
+            assert_eq!(context.identity, None);
         }
     }
 

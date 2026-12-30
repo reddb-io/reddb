@@ -571,16 +571,13 @@ mod tests {
     }
 
     fn drain(logger: &AuditLogger) {
-        assert!(
-            logger.wait_idle(Duration::from_secs(2)),
-            "audit logger drain timed out"
-        );
+        assert!(logger.wait_idle(Duration::from_secs(2)));
     }
 
     fn read_last_line(path: &std::path::Path) -> crate::json::Value {
         let body = std::fs::read_to_string(path).unwrap();
-        let line = body.lines().last().expect("at least one audit line");
-        crate::json::from_str(line).expect("valid JSON")
+        let line = body.lines().last().expect("");
+        crate::json::from_str(line).expect("")
     }
 
     #[test]
@@ -908,7 +905,7 @@ mod tests {
             v.get("action").and_then(|x| x.as_str()),
             Some("operator/ownership_fenced")
         );
-        let detail = v.get("detail").expect("event detail");
+        let detail = v.get("detail").expect("");
         assert_eq!(
             detail.get("reason").and_then(|x| x.as_str()),
             Some("stale_ownership")
@@ -942,7 +939,7 @@ mod tests {
             v.get("action").and_then(|x| x.as_str()),
             Some("operator/cooperative_lease_handoff")
         );
-        let detail = v.get("detail").expect("event detail");
+        let detail = v.get("detail").expect("");
         assert_eq!(
             detail.get("range_identity").and_then(|x| x.as_str()),
             Some("system.global/0")
@@ -985,7 +982,7 @@ mod tests {
             v.get("action").and_then(|x| x.as_str()),
             Some("operator/replica_authority_divergence")
         );
-        let detail = v.get("detail").expect("event detail");
+        let detail = v.get("detail").expect("");
         assert_eq!(
             detail.get("range_identity").and_then(|x| x.as_str()),
             Some("system.global/0")
@@ -1036,19 +1033,16 @@ mod tests {
 
             let body = std::fs::read_to_string(&path).unwrap();
             let line = body.lines().last().unwrap_or("");
-            assert!(
-                !line.contains('\n'),
-                "{label}: embedded newline in JSONL row"
-            );
+            assert!(!line.contains('\n'));
 
-            let v: crate::json::Value = crate::json::from_str(line)
-                .unwrap_or_else(|e| panic!("{label}: audit line not valid JSON: {e}\n{line:?}"));
+            let v: crate::json::Value =
+                crate::json::from_str(line).unwrap_or_else(|e| panic!("{label} {e} {line:?}"));
             let recovered = v
                 .get("detail")
                 .and_then(|d| d.get("collection"))
                 .and_then(|x| x.as_str())
                 .unwrap_or("");
-            assert_eq!(recovered, *payload, "{label}: round-trip mismatch");
+            assert_eq!(recovered, *payload);
         }
     }
 

@@ -953,7 +953,7 @@ mod tests {
             ..Default::default()
         };
 
-        let decoded = ChangeRecord::decode(&record.encode()).expect("decode");
+        let decoded = ChangeRecord::decode(&record.encode()).expect("");
 
         assert_eq!(decoded.term, record.term);
         assert_eq!(decoded.lsn, record.lsn);
@@ -970,9 +970,9 @@ mod tests {
         member.refresh_records = None;
         member.entity_bytes = Some(vec![7; 2 * 1024 * 1024]);
         let transaction = ChangeRecord::for_transaction(7, 1234, vec![member.clone()]);
-        let members = transaction.refresh_records.expect("members");
+        let members = transaction.refresh_records.expect("");
         assert!(members[0].len() < 2 * 1024 * 1024 + 1024);
-        let decoded = ChangeRecord::decode(&members[0]).expect("decode");
+        let decoded = ChangeRecord::decode(&members[0]).expect("");
         assert_eq!(decoded.entity_bytes, member.entity_bytes);
         assert_eq!(decoded.collection, member.collection);
     }
@@ -992,7 +992,7 @@ mod tests {
         }
         .with_range_authority(7, 3);
 
-        let decoded = ChangeRecord::decode(&record.encode()).expect("decode");
+        let decoded = ChangeRecord::decode(&record.encode()).expect("");
 
         assert_eq!(decoded.range_id, Some(7));
         assert_eq!(decoded.ownership_epoch, Some(3));
@@ -1022,17 +1022,17 @@ mod tests {
                     _ => public_item_kind(kind),
                 };
                 let batch = encode_change_batch_binary(std::slice::from_ref(&record));
-                let batch = decode_change_batch_binary(&batch).expect("batch").remove(0);
+                let batch = decode_change_batch_binary(&batch).expect("").remove(0);
                 let transaction = ChangeRecord::for_transaction(7, 1234, vec![record.clone()]);
-                let member = &transaction.refresh_records.expect("members")[0];
+                let member = &transaction.refresh_records.expect("")[0];
                 for received in [
                     batch,
-                    ChangeRecord::decode(member).expect("member"),
-                    ChangeRecord::decode(&record.encode()).expect("JSON"),
-                    ChangeRecord::decode(&record.encode_compact()).expect("binary"),
+                    ChangeRecord::decode(member).expect(""),
+                    ChangeRecord::decode(&record.encode()).expect(""),
+                    ChangeRecord::decode(&record.encode_compact()).expect(""),
                 ] {
                     assert_eq!(received.operation, operation);
-                    assert_eq!(received.entity_kind, expected, "{operation:?}");
+                    assert_eq!(received.entity_kind, expected);
                 }
             }
         }
@@ -1041,7 +1041,7 @@ mod tests {
     #[test]
     fn an_unknown_operation_is_an_error() {
         let record = ChangeRecord::for_refresh(7, 1234, "notes", Vec::new());
-        let json = String::from_utf8(record.encode()).expect("JSON");
+        let json = String::from_utf8(record.encode()).expect("");
         let json = json.replace(r#""operation":"refresh""#, r#""operation":"a_later_one""#);
         assert!(json.contains("a_later_one"));
         assert!(ChangeRecord::decode(json.as_bytes()).is_err());
@@ -1057,7 +1057,7 @@ mod tests {
         let legacy =
             br#"{"term":2,"lsn":4,"timestamp":1,"operation":"insert","collection":"users","rid":1,"kind":"row"}"#;
 
-        let decoded = ChangeRecord::decode(legacy).expect("decode legacy");
+        let decoded = ChangeRecord::decode(legacy).expect("");
 
         assert_eq!(decoded.range_id, None);
         assert_eq!(decoded.ownership_epoch, None);
@@ -1066,9 +1066,9 @@ mod tests {
     #[test]
     fn unstamped_record_omits_range_keys_from_the_wire() {
         let record = ChangeRecord::for_refresh(1, 1, "mv", Vec::new());
-        let text = String::from_utf8(record.encode()).expect("utf8");
-        assert!(!text.contains("range_id"), "got {text}");
-        assert!(!text.contains("ownership_epoch"), "got {text}");
+        let text = String::from_utf8(record.encode()).expect("");
+        assert!(!text.contains("range_id"));
+        assert!(!text.contains("ownership_epoch"));
     }
 
     #[test]
@@ -1161,7 +1161,7 @@ mod tests {
         let record =
             ChangeRecord::for_refresh(11, 99, "mv_orders_summary", records.clone()).with_term(4);
 
-        let decoded = ChangeRecord::decode(&record.encode()).expect("decode");
+        let decoded = ChangeRecord::decode(&record.encode()).expect("");
 
         assert_eq!(decoded.term, 4);
         assert_eq!(decoded.operation, ChangeOperation::Refresh);
@@ -1174,7 +1174,7 @@ mod tests {
         let legacy =
             br#"{"lsn":9,"timestamp":1,"operation":"delete","collection":"users","rid":5,"kind":"row"}"#;
 
-        let decoded = ChangeRecord::decode(legacy).expect("decode legacy record");
+        let decoded = ChangeRecord::decode(legacy).expect("");
 
         assert_eq!(decoded.term, DEFAULT_REPLICATION_TERM);
         assert_eq!(decoded.lsn, 9);
@@ -1205,7 +1205,7 @@ mod tests {
             ownership_epoch: Some(3),
         };
         let single_raw = full.encode_binary();
-        let single_dec = ChangeRecord::decode_binary(&single_raw).expect("decode full binary");
+        let single_dec = ChangeRecord::decode_binary(&single_raw).expect("");
         assert_eq!(single_dec.term, full.term);
         assert_eq!(single_dec.lsn, full.lsn);
         assert_eq!(single_dec.timestamp, full.timestamp);
@@ -1219,7 +1219,7 @@ mod tests {
         assert_eq!(single_dec.refresh_records, full.refresh_records);
         assert_eq!(single_dec.range_id, full.range_id);
         assert_eq!(single_dec.ownership_epoch, full.ownership_epoch);
-        let pub_dec = single_dec.publication.expect("publication preserved");
+        let pub_dec = single_dec.publication.expect("");
         assert_eq!(pub_dec.names, vec!["pub_a".to_string()]);
         assert_eq!(pub_dec.columns.len(), 2);
         let mut batch_a = Vec::new();
@@ -1251,22 +1251,14 @@ mod tests {
             &[frag_a.as_slice(), frag_b.as_slice()],
             DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
         );
-        assert_eq!(
-            framed[5], CHANGE_BATCH_CODEC_ZSTD,
-            "repetitive telemetry batch must compress"
-        );
+        assert_eq!(framed[5], CHANGE_BATCH_CODEC_ZSTD);
         let json_size: usize = batch_a
             .iter()
             .chain(batch_b.iter())
             .map(|r| r.encode().len())
             .sum();
-        assert!(
-            framed.len() * 4 < json_size,
-            "compressed binary batch ({}) should be >4x smaller than JSON ({})",
-            framed.len(),
-            json_size
-        );
-        let decoded = decode_change_batch_binary(&framed).expect("decode compressed batch");
+        assert!(framed.len() * 4 < json_size);
+        let decoded = decode_change_batch_binary(&framed).expect("");
         assert_eq!(decoded.len(), 100);
         assert_eq!(decoded[0].lsn, 1);
         assert_eq!(decoded[99].lsn, 100);
@@ -1341,12 +1333,7 @@ mod tests {
         let compact = rec.encode_compact();
         let json = rec.encode();
         assert!(compact.starts_with(&CHANGE_RECORD_BINARY_MAGIC));
-        assert!(
-            compact.len() * 3 < json.len() * 2,
-            "compact binary ({}) should be dramatically smaller than JSON+hex ({})",
-            compact.len(),
-            json.len()
-        );
+        assert!(compact.len() * 3 < json.len() * 2);
         let plain = ChangeRecord {
             metadata: None,
             old_key: None,
@@ -1356,8 +1343,8 @@ mod tests {
             ..rec.clone()
         };
         assert!(plain.encode_compact().len() * 2 < plain.encode().len());
-        let decoded_compact = ChangeRecord::decode(&compact).expect("decode compact");
-        let decoded_json = ChangeRecord::decode(&json).expect("decode json");
+        let decoded_compact = ChangeRecord::decode(&compact).expect("");
+        let decoded_json = ChangeRecord::decode(&json).expect("");
         assert_eq!(decoded_compact.term, decoded_json.term);
         assert_eq!(decoded_compact.lsn, decoded_json.lsn);
         assert_eq!(decoded_compact.timestamp, decoded_json.timestamp);
@@ -1368,8 +1355,8 @@ mod tests {
         assert_eq!(decoded_compact.entity_bytes, decoded_json.entity_bytes);
         assert_eq!(decoded_compact.metadata, decoded_json.metadata);
         assert_eq!(decoded_compact.old_key, decoded_json.old_key);
-        let pub_c = decoded_compact.publication.as_ref().expect("compact pub");
-        let pub_j = decoded_json.publication.as_ref().expect("json pub");
+        let pub_c = decoded_compact.publication.as_ref().expect("");
+        let pub_j = decoded_json.publication.as_ref().expect("");
         assert_eq!(pub_c.names, pub_j.names);
         assert_eq!(pub_c.columns, pub_j.columns);
         assert_eq!(decoded_compact.range_id, decoded_json.range_id);
@@ -1401,18 +1388,16 @@ mod tests {
         assert!(!ChangeRecord::lacks_row(&record.encode()));
         assert!(!ChangeRecord::lacks_row(&record.encode_compact()));
 
-        let json_decoded = ChangeRecord::decode(&record.encode()).expect("decode json");
-        let compact_decoded =
-            ChangeRecord::decode(&record.encode_compact()).expect("decode compact");
-        let binary_decoded =
-            ChangeRecord::decode_binary(&record.encode_binary()).expect("decode binary");
+        let json_decoded = ChangeRecord::decode(&record.encode()).expect("");
+        let compact_decoded = ChangeRecord::decode(&record.encode_compact()).expect("");
+        let binary_decoded = ChangeRecord::decode_binary(&record.encode_binary()).expect("");
         let batch_bytes = encode_change_batch_binary(std::slice::from_ref(&record));
         let batch_decoded = decode_change_batch_binary(&batch_bytes)
-            .expect("decode batch")
+            .expect("")
             .remove(0);
         let tx = ChangeRecord::for_transaction(12, 1_700_000_000, vec![record.clone()]);
-        let tx_member_bytes = &tx.refresh_records.expect("tx members")[0];
-        let tx_decoded = ChangeRecord::decode(tx_member_bytes).expect("decode tx member");
+        let tx_member_bytes = &tx.refresh_records.expect("")[0];
+        let tx_decoded = ChangeRecord::decode(tx_member_bytes).expect("");
 
         for decoded in [
             json_decoded,
@@ -1481,11 +1466,7 @@ mod tests {
         ] {
             let mut bad = valid.clone();
             bad.metadata = Some(JsonValue::String(bad_key.to_string()));
-            assert_eq!(
-                bad.op_dedup_payload(),
-                None,
-                "malformed op-dedup key {bad_key:?} must fail closed"
-            );
+            assert_eq!(bad.op_dedup_payload(), None);
         }
 
         let mut mismatched_range = valid.clone();

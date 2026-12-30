@@ -93,7 +93,7 @@ mod tests {
             ("ack_n=3", CommitPolicy::AckN(3)),
             ("ack_n=0", CommitPolicy::AckN(0)),
         ] {
-            assert_eq!(CommitPolicy::parse_strict(raw), Some(policy), "{raw}");
+            assert_eq!(CommitPolicy::parse_strict(raw), Some(policy));
         }
     }
 

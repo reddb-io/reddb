@@ -1329,10 +1329,7 @@ mod tests {
 
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].entity_id, EntityId::new(1));
-        assert!(
-            results[0].score > results[1].score,
-            "shorter exact document should outrank broader match: {results:?}"
-        );
+        assert!(results[0].score > results[1].score);
     }
 
     #[test]

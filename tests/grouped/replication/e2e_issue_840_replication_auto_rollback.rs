@@ -113,8 +113,8 @@ fn make_audit() -> (support::TempDataDir, AuditLogger, PathBuf) {
 
 fn last_audit_line(path: &std::path::Path) -> reddb::json::Value {
     let body = std::fs::read_to_string(path).unwrap();
-    let line = body.lines().last().expect("at least one audit line");
-    reddb::json::from_str(line).expect("valid JSON")
+    let line = body.lines().last().expect("");
+    reddb::json::from_str(line).expect("")
 }
 
 #[test]
@@ -135,7 +135,7 @@ fn deposed_primary_auto_rolls_back_divergent_tail_and_rejoins() {
         new_term: 8,
     };
 
-    let outcome = RollbackCoordinator::run(&req, &mut node).expect("auto-rollback succeeds");
+    let outcome = RollbackCoordinator::run(&req, &mut node).expect("");
     assert_eq!(outcome.recovered_to_lsn, 200);
     assert_eq!(
         node.role,
@@ -144,33 +144,23 @@ fn deposed_primary_auto_rolls_back_divergent_tail_and_rejoins() {
             term: 8,
         }),
     );
-    assert_eq!(
-        node.timeline,
-        vec![180, 200],
-        "tail above 200 removed, history kept"
-    );
+    assert_eq!(node.timeline, vec![180, 200]);
     assert_eq!(node.frontier(), 200);
     assert_eq!(outcome.tail_lsns, 30);
-    let file = outcome.rollback_file.expect("rollback file written");
-    let saved = std::fs::read_to_string(&file).expect("rollback file readable");
+    let file = outcome.rollback_file.expect("");
+    let saved = std::fs::read_to_string(&file).expect("");
     assert!(saved.contains("lsn=210"));
     assert!(saved.contains("lsn=220"));
     assert!(saved.contains("lsn=230"));
-    assert!(
-        !saved.contains("lsn=200"),
-        "committed LSN must not be in the rollback file"
-    );
+    assert!(!saved.contains("lsn=200"));
     assert!(outcome.event_fired);
-    assert!(
-        node.audit.wait_idle(Duration::from_secs(2)),
-        "audit drain timed out"
-    );
+    assert!(node.audit.wait_idle(Duration::from_secs(2)));
     let ev = last_audit_line(&audit_path);
     assert_eq!(
         ev.get("action").and_then(|x| x.as_str()),
         Some("operator/deposed_primary_rollback"),
     );
-    let detail = ev.get("detail").expect("event detail");
+    let detail = ev.get("detail").expect("");
     assert_eq!(
         detail.get("common_point_lsn").and_then(|x| x.as_i64()),
         Some(200)
@@ -222,10 +212,10 @@ fn caught_up_ex_primary_rejoins_without_a_rollback() {
         new_term: 8,
     };
 
-    let outcome = RollbackCoordinator::run(&req, &mut node).expect("clean rejoin");
+    let outcome = RollbackCoordinator::run(&req, &mut node).expect("");
     assert_eq!(outcome.tail_lsns, 0);
     assert!(!outcome.event_fired);
     assert!(outcome.rollback_file.is_none());
-    assert_eq!(node.timeline, vec![180, 200], "timeline untouched");
+    assert_eq!(node.timeline, vec![180, 200]);
     assert!(matches!(node.role, Some(NodeRole::Replica { .. })));
 }

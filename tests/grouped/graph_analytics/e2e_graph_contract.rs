@@ -107,8 +107,8 @@ fn optional_contract_validates_existing_data_and_rejects_invalid_batches() {
         "INSERT INTO people NODE (label,node_type,age) VALUES ('wrong','Person','thirty')",
         "INSERT INTO people NODE (label,node_type,age) VALUES ('Person',['Person','Company'],30)",
     ] {
-        assert!(runtime.execute_query(sql).is_err(), "{sql}");
-        assert!(runtime.scan_collection("people", None, 20).unwrap().items.is_empty(), "atomic rejection: {sql}");
+        assert!(runtime.execute_query(sql).is_err());
+        assert!(runtime.scan_collection("people", None, 20).unwrap().items.is_empty());
     }
     runtime.set_graph_contract("people", None).unwrap();
     runtime.exec("INSERT INTO people NODE (label,node_type) VALUES ('legacy','Unknown')");
@@ -230,7 +230,7 @@ fn graph_contract_definition_checks_types_endpoints_and_json_shape() {
         r#"{"vertex_types":{"Person":{}},"inheritance":true}"#,
         r#"{"vertex_types":{"Person":{"properties":{"age":{"data_type":"INT","required":"yes"}}}}}"#,
     ] {
-        assert!(GraphContract::from_json(json).is_err(), "{json}");
+        assert!(GraphContract::from_json(json).is_err());
     }
 }
 
@@ -247,7 +247,7 @@ fn endpoints_and_native_mutations_enforce_one_concrete_type() {
             "UPDATE people NODES SET age='invalid' WHERE label='alice'",
             "DELETE FROM people WHERE label='acme'",
         ] {
-            assert!(runtime.execute_query(sql).is_err(), "{sql}");
+            assert!(runtime.execute_query(sql).is_err());
         }
         let alice = runtime.scan_collection("people", None, 20).unwrap().items.into_iter().find(|entity| matches!(&entity.kind, reddb::storage::EntityKind::GraphNode(node) if node.label == "alice")).unwrap();
         assert!(runtime
@@ -334,10 +334,7 @@ fn graph_contract_rejects_commit_write_skew() {
             runtime.exec("COMMIT");
             set_current_connection_id(CONNECTION);
         }
-        assert!(
-            runtime.execute_query("COMMIT").is_err(),
-            "second commit must reject a dangling edge"
-        );
+        assert!(runtime.execute_query("COMMIT").is_err());
         assert_eq!(
             runtime
                 .scan_collection("people", None, 20)
@@ -363,10 +360,10 @@ fn the_second_commit_is_refused(runtime: &RedDBRuntime) {
     runtime.exec("COMMIT");
     set_current_connection_id(CONNECTION + 1);
     let error = match runtime.execute_query("COMMIT") {
-        Ok(_) => panic!("this COMMIT leaves an edge without its company"),
+        Ok(_) => panic!(),
         Err(error) => error.to_string(),
     };
-    assert!(error.contains("missing endpoint"), "{error}");
+    assert!(error.contains("missing endpoint"));
     set_current_connection_id(CONNECTION);
 }
 
@@ -589,15 +586,9 @@ fn http_contract_round_trip_enforces_writes_and_single_type_payloads() {
         "/hybrid/search",
         r#"{"collections":["people"],"query":"database","graph":{"edge_labels":["WORKS_AT"],"node_type":"Person"},"limit":10}"#,
     );
-    assert_eq!(status, 200, "{result}");
-    assert!(
-        result.to_string().contains("alice"),
-        "relation-only match: {result}"
-    );
-    assert!(
-        result.to_string().contains("hop_distance"),
-        "relation explanation: {result}"
-    );
+    assert_eq!(status, 200);
+    assert!(result.to_string().contains("alice"));
+    assert!(result.to_string().contains("hop_distance"));
     assert_eq!(http(&runtime, "PUT", route, "null").0, 200);
     assert!(runtime.graph_contract("people").unwrap().is_none());
     clear_current_connection_id();

@@ -87,10 +87,7 @@ mod grant_identity_tests {
     fn grant_policy_ids_remain_distinct_with_frozen_clock() {
         let mut ids = std::collections::HashSet::new();
         for _ in 0..128 {
-            assert!(
-                ids.insert(super::grant_policy_id(1_000)),
-                "independent GRANT policies must not overwrite each other within one millisecond"
-            );
+            assert!(ids.insert(super::grant_policy_id(1_000)));
         }
     }
 }

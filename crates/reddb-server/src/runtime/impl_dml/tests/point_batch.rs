@@ -38,7 +38,7 @@ fn seed(root: &Path) -> RedDBRuntime {
 }
 
 fn metrics(rt: &RedDBRuntime) -> String {
-    let rows = rt.execute_query("SELECT metric FROM k_points").unwrap();
+    let rows = rt.exec("SELECT metric FROM k_points");
     let mut names = rows
         .result
         .records
@@ -58,7 +58,7 @@ fn check_recovery(root: &Path, visible: String, expected: &str) {
     let reopened = primary(root);
     let recovered = metrics(&reopened);
     let replica = RedDBRuntime::in_memory().unwrap();
-    replica.execute_query(CREATE).unwrap();
+    replica.exec(CREATE);
     let sender = reopened.primary_replication().unwrap();
     sender.sync_durable_projections().unwrap();
     let cursor = std::fs::read_to_string(root.join("cursor"))
@@ -98,8 +98,8 @@ fn b1245_bad_third_point_leaves_no_prefix() {
     let error = rt
         .execute_query(&BATCH.replace("'c', 1.5", "'c', 'bad'"))
         .unwrap_err();
-    assert!(error.to_string().contains("metric 'c'"), "{error}");
-    INSERT_PAUSE.with(|slot| assert!(slot.take().is_none(), "did not reach point two"));
+    assert!(error.to_string().contains("metric 'c'"));
+    INSERT_PAUSE.with(|slot| assert!(slot.take().is_none()));
     let visible = metrics(&rt);
     shutdown(&rt);
     drop(rt);
@@ -146,12 +146,7 @@ fn b1245_shutdown_between_points_leaves_no_prefix() {
         .env(CHILD, dir.path())
         .output()
         .unwrap();
-    assert_eq!(
-        child.status.code(),
-        Some(73),
-        "{}",
-        String::from_utf8_lossy(&child.stderr)
-    );
+    assert_eq!(child.status.code(), Some(73));
     let visible = std::fs::read_to_string(dir.path().join("visible")).unwrap();
     check_recovery(dir.path(), visible, "prior");
 }
@@ -176,7 +171,7 @@ fn b1245_failed_batch_keeps_the_series_limit() {
         VALUES ('load', 3, {"host":"c"}, 3000)"#;
     let check_limit = |rt: &RedDBRuntime| {
         let error = rt.execute_query(third).unwrap_err();
-        assert!(error.to_string().contains("ceiling of 2"), "{error}");
+        assert!(error.to_string().contains("ceiling of 2"));
     };
     check_limit(&rt);
     shutdown(&rt);

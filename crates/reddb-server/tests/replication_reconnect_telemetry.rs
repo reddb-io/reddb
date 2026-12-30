@@ -12,25 +12,22 @@ struct HttpReply {
 
 fn http_get(addr: SocketAddr, path: &str) -> HttpReply {
     let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    let mut stream = TcpStream::connect(addr).expect("connect");
+    let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.shutdown(Shutdown::Write).expect("shutdown write");
+    stream.write_all(request.as_bytes()).expect("");
+    stream.shutdown(Shutdown::Write).expect("");
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).expect("read response");
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("http framing");
+    stream.read_to_end(&mut raw).expect("");
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("");
     let head = String::from_utf8_lossy(&raw[..split]);
     let status: u16 = head
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
-        .expect("status");
+        .expect("");
     let body = String::from_utf8_lossy(&raw[split + 4..]).to_string();
     HttpReply { status, body }
 }
@@ -41,56 +38,40 @@ fn reconnects_total(body: &str) -> u64 {
             continue;
         }
         if let Some(rest) = line.strip_prefix("reddb_replication_reconnects_total") {
-            let value = rest.rsplit(' ').next().expect("metric value");
-            return value.trim().parse().expect("counter value parses");
+            let value = rest.rsplit(' ').next().expect("");
+            return value.trim().parse().expect("");
         }
     }
-    panic!("reddb_replication_reconnects_total not found in /metrics body:\n{body}");
+    panic!("{body}");
 }
 
 fn scrape_reconnects(addr: SocketAddr) -> u64 {
     let reply = http_get(addr, "/metrics");
-    assert_eq!(reply.status, 200, "/metrics must answer 200");
+    assert_eq!(reply.status, 200);
     reconnects_total(&reply.body)
 }
 
 #[test]
 fn reconnect_counter_increments_once_per_link_drop_and_restore() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime boots");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let handle = runtime.clone();
     let server = RedDBServer::new(runtime);
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback");
-    let addr = listener.local_addr().expect("server addr");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("");
     let _join = server.serve_in_background_on(listener);
     let metrics = poll_metrics(addr);
-    assert_eq!(
-        reconnects_total(&metrics),
-        0,
-        "counter starts at zero before any link activity"
-    );
+    assert_eq!(reconnects_total(&metrics), 0);
     handle.observe_replica_link_state("connecting");
     handle.observe_replica_link_state("healthy");
-    assert_eq!(
-        scrape_reconnects(addr),
-        0,
-        "the initial connect is not a reconnect"
-    );
+    assert_eq!(scrape_reconnects(addr), 0);
     handle.observe_replica_link_state("connecting");
     handle.observe_replica_link_state("healthy");
-    assert_eq!(
-        scrape_reconnects(addr),
-        1,
-        "one drop+restore increments the counter exactly once"
-    );
+    assert_eq!(scrape_reconnects(addr), 1);
     handle.observe_replica_link_state("connecting");
     handle.observe_replica_link_state("connecting");
     handle.observe_replica_link_state("healthy");
-    assert_eq!(
-        scrape_reconnects(addr),
-        2,
-        "a multi-poll outage counts once, not once per failed poll"
-    );
+    assert_eq!(scrape_reconnects(addr), 2);
     assert_eq!(handle.replication_reconnects_count(), 2);
 }
 
@@ -111,5 +92,5 @@ fn poll_metrics(addr: SocketAddr) -> String {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    panic!("server did not serve /metrics within the poll window");
+    panic!();
 }

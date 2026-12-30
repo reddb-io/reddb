@@ -125,7 +125,7 @@ fn plan(rt: &RedDBRuntime, sql: &str) -> String {
     let record = &result.records[0];
     println!("plan {record:?}");
     let Some(Value::Text(scan)) = record.get("table_scan") else {
-        panic!("missing plan")
+        panic!()
     };
     scan.to_string()
 }
@@ -246,13 +246,9 @@ fn independent_frames_on_a_wide_table() {
         let sql = format!("SELECT {sums} FROM wide");
         let explain = rt.exec(&format!("EXPLAIN ANALYZE {sql}")).result;
         let record = &explain.records[0];
-        assert_eq!(
-            record.get("table_scan"),
-            Some(&Value::text("columnar")),
-            "{record:?}"
-        );
+        assert_eq!(record.get("table_scan"), Some(&Value::text("columnar")));
         let Some(Value::Text(io)) = record.get("column_pages_bytes") else {
-            panic!("missing IO")
+            panic!()
         };
         let io: std::collections::BTreeMap<String, (usize, usize)> =
             serde_json::from_str(io).unwrap();
@@ -286,7 +282,7 @@ fn damaged_frame_discards_the_partial_sum() {
     let store = rt.db().store();
     let key = format!("table.rdcc.v1.{}", blake3::hash(b"vendas").to_hex());
     let Some(Value::Text(record)) = store.try_get_storage_metadata(&key).unwrap() else {
-        panic!("missing manifest")
+        panic!()
     };
     let json: serde_json::Value = serde_json::from_str(record.split_once(':').unwrap().1).unwrap();
     let col = json["columns"]
@@ -510,7 +506,7 @@ fn insert_delete_and_schema_changes_invalidate_the_directory() {
         rt.checkpoint().unwrap();
         assert_eq!(plan(&rt, sql), "columnar");
         rt.exec(change);
-        assert_eq!(plan(&rt, sql), "rows", "{change}");
+        assert_eq!(plan(&rt, sql), "rows");
         let result = rt.exec(sql).result;
         assert_eq!(result.records[0].get("s"), Some(&Value::Integer(expected)));
     }
@@ -754,7 +750,7 @@ fn blocks_written_in_groups_into_freed_pages_answer_and_scrub_clean() {
         rt.checkpoint().unwrap();
         rt.checkpoint().unwrap();
         let free = rt.db().store().pager().unwrap().free_page_count().unwrap();
-        assert!(free > 80, "only {free} free pages");
+        assert!(free > 80);
         seed(&rt, ROWS);
         rt.checkpoint().unwrap();
         let pages = frame_pages(&rt);
@@ -767,17 +763,13 @@ fn blocks_written_in_groups_into_freed_pages_answer_and_scrub_clean() {
         let blocks = all.len();
         all.sort_unstable();
         all.dedup();
-        assert_eq!(all.len(), blocks, "two blocks share a page");
+        assert_eq!(all.len(), blocks);
         assert_eq!(plan(&rt, query), "columnar");
         assert_eq!(rt.exec(query).result.records[0].get("s"), Some(&sum));
         rt.graceful_shutdown(false).unwrap();
     }
     let report = scrub_paged(&path).unwrap();
-    assert!(
-        report.trees.findings.is_empty(),
-        "{:?}",
-        report.trees.findings
-    );
+    assert!(report.trees.findings.is_empty());
     assert!(report.assets_verified);
     assert_eq!(report.unclassified_pages, 0);
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
@@ -799,7 +791,7 @@ fn offline_scrub_rejects_invalid_or_overlapping_projection_ownership() {
             let store = rt.db().store();
             let key = format!("table.rdcc.v1.{}", blake3::hash(b"vendas").to_hex());
             let Some(Value::Text(record)) = store.try_get_storage_metadata(&key).unwrap() else {
-                panic!("missing manifest")
+                panic!()
             };
             let json = record.split_once(':').unwrap().1;
             let replacement = match case {
@@ -837,7 +829,7 @@ fn offline_scrub_rejects_invalid_or_overlapping_projection_ownership() {
                 "digest" => "invalid SQL projection frame",
                 _ => unreachable!(),
             };
-            assert!(error.contains(expected), "{case}: {error}");
+            assert!(error.contains(expected));
         }
     }
 }

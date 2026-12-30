@@ -20,24 +20,15 @@ fn persistent_path(prefix: &str) -> support::TempDbFile {
 fn physical_metadata_options(path: &Path) -> RedDBOptions {
     RedDBOptions::persistent(path)
         .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
-        .expect("operational profile should persist physical metadata")
+        .expect("")
 }
 
 fn assert_reserved_error(message: &str, field: &str, context: &str) {
-    assert!(
-        message.contains("reserved system field"),
-        "unexpected error: {message}"
-    );
-    assert!(message.contains(field), "unexpected error: {message}");
-    assert!(message.contains(context), "unexpected error: {message}");
-    assert!(
-        message.contains("rid, rcollection, rkind, rtenant, rcreated_at, rupdated_at"),
-        "unexpected error: {message}"
-    );
-    assert!(
-        message.contains("Rename the field in the payload before insert or patch"),
-        "unexpected error: {message}"
-    );
+    assert!(message.contains("reserved system field"));
+    assert!(message.contains(field));
+    assert!(message.contains(context));
+    assert!(message.contains("rid, rcollection, rkind, rtenant, rcreated_at, rupdated_at"));
+    assert!(message.contains("Rename the field in the payload before insert or patch"));
 }
 
 #[test]
@@ -69,7 +60,7 @@ fn create_document_rejects_reserved_top_level_body_fields() {
             body: json!({"tenant": "acme", "kind": "runbook", "collection": "ops", "title": "ok"}),
             ..Default::default()
         })
-        .expect("unprefixed user fields should succeed in documents");
+        .expect("");
 }
 
 #[test]
@@ -96,7 +87,7 @@ fn document_patch_rejects_reserved_top_level_body_fields() {
             body: json!({"title": "runbook"}),
             ..Default::default()
         })
-        .expect("document should be created");
+        .expect("");
 
     let err = EntityUseCases::new(&rt)
         .patch(PatchEntityInput {
@@ -143,17 +134,16 @@ fn startup_rejects_persisted_table_contract_reserved_columns() {
     let path = persistent_path("reserved_startup");
 
     let mut metadata = {
-        let rt = RedDBRuntime::with_options(physical_metadata_options(path.path()))
-            .expect("persistent runtime should open");
+        let rt = RedDBRuntime::with_options(physical_metadata_options(path.path())).expect("");
         rt.exec("CREATE TABLE persisted_rows (name TEXT)");
-        rt.checkpoint().expect("runtime should flush metadata");
-        rt.db().physical_metadata().expect("internal metadata")
+        rt.checkpoint().expect("");
+        rt.db().physical_metadata().expect("")
     };
     let contract = metadata
         .collection_contracts
         .iter_mut()
         .find(|contract| contract.name == "persisted_rows")
-        .expect("contract should exist");
+        .expect("");
     contract
         .declared_columns
         .push(reddb::physical::DeclaredColumnContract {
@@ -162,26 +152,22 @@ fn startup_rejects_persisted_table_contract_reserved_columns() {
             sql_type: Some(reddb_types::SqlTypeName::simple("TEXT")),
             ..Default::default()
         });
-    let fixture_dir = tempfile::tempdir().expect("contract fixture");
+    let fixture_dir = tempfile::tempdir().expect("");
     let fixture = fixture_dir.path().join("invalid.json");
-    metadata
-        .save_to_path(&fixture)
-        .expect("encode invalid contract");
+    metadata.save_to_path(&fixture).expect("");
     {
-        let store = reddb::storage::UnifiedStore::open(path.path()).expect("fixture editor");
+        let store = reddb::storage::UnifiedStore::open(path.path()).expect("");
         store
             .try_set_storage_metadata(
                 "physical",
-                &reddb::serde_json::Value::String(
-                    std::fs::read_to_string(&fixture).expect("fixture document"),
-                ),
+                &reddb::serde_json::Value::String(std::fs::read_to_string(&fixture).expect("")),
             )
-            .expect("persist invalid semantic contract");
-        store.persist().expect("checkpoint invalid contract");
+            .expect("");
+        store.persist().expect("");
     }
 
     let err = match RedDBRuntime::with_options(physical_metadata_options(path.path())) {
-        Ok(_) => panic!("reserved persisted contract should fail startup"),
+        Ok(_) => panic!(),
         Err(err) => err,
     };
 
@@ -192,7 +178,7 @@ fn startup_rejects_persisted_table_contract_reserved_columns() {
 fn declared_sql_timestamps_survive_reopen_independently_of_the_envelope() {
     let path = persistent_path("sql_timestamp_columns");
     {
-        let rt = RedDBRuntime::with_options(physical_metadata_options(path.path())).expect("open");
+        let rt = RedDBRuntime::with_options(physical_metadata_options(path.path())).expect("");
         rt.exec("CREATE TABLE recorded (id INT PRIMARY KEY, created_at BIGINT, updated_at BIGINT)");
         rt.exec("INSERT INTO recorded (id, created_at) VALUES (1, 11)");
         let row = rt.exec("SELECT updated_at FROM recorded WHERE id = 1");
@@ -201,30 +187,20 @@ fn declared_sql_timestamps_survive_reopen_independently_of_the_envelope() {
             Some(&reddb_types::Value::Null)
         );
         rt.exec("UPDATE recorded SET updated_at = 22 WHERE id = 1");
-        rt.checkpoint().expect("flush");
+        rt.checkpoint().expect("");
     }
-    let rt = RedDBRuntime::with_options(physical_metadata_options(path.path())).expect("reopen");
+    let rt = RedDBRuntime::with_options(physical_metadata_options(path.path())).expect("");
     let rows = rt.exec("SELECT created_at, updated_at FROM recorded WHERE updated_at = 22");
     assert_eq!(rows.result.records.len(), 1);
     let row = &rows.result.records[0];
-    assert_eq!(
-        row.get("created_at").expect("creation time").to_string(),
-        "11"
-    );
-    assert_eq!(
-        row.get("updated_at").expect("update time").to_string(),
-        "22"
-    );
+    assert_eq!(row.get("created_at").expect("").to_string(), "11");
+    assert_eq!(row.get("updated_at").expect("").to_string(), "22");
     let wildcard = rt.exec("SELECT * FROM recorded WHERE id = 1 LIMIT 1");
     assert_eq!(wildcard.result.records.len(), 1);
     let wildcard_row = &wildcard.result.records[0];
     assert_eq!(wildcard_row.get("created_at"), row.get("created_at"));
     assert_eq!(wildcard_row.get("updated_at"), row.get("updated_at"));
-    let manager = rt
-        .db()
-        .store()
-        .get_collection("recorded")
-        .expect("collection");
+    let manager = rt.db().store().get_collection("recorded").expect("");
     let mut found = false;
     manager.scan_for_each(None, |entity| {
         if entity
@@ -238,10 +214,7 @@ fn declared_sql_timestamps_survive_reopen_independently_of_the_envelope() {
         }
         true
     });
-    assert!(
-        found,
-        "application timestamps must be retained in the native row"
-    );
+    assert!(found);
 }
 
 #[test]

@@ -21,20 +21,20 @@ mod tests {
                 )
             })
             .collect();
-        let ids = manager.bulk_insert(entities).expect("bulk insert");
-        manager.force_seal().expect("seal");
+        let ids = manager.bulk_insert(entities).expect("");
+        manager.force_seal().expect("");
         ids
     }
 
     fn drain_maintenance(manager: &SegmentManager) {
         for _ in 0..1_000 {
-            manager.run_maintenance().expect("maintenance");
+            manager.run_maintenance().expect("");
             let stats = manager.stats().consolidation;
             if stats.runs_completed > 0 && stats.runs_started == stats.runs_completed {
                 return;
             }
         }
-        panic!("consolidation failed to converge");
+        panic!();
     }
 
     #[test]
@@ -78,14 +78,9 @@ mod tests {
             dml_targets
                 .matches("self.candidate_visible(snapshot.as_ref(), entity)")
                 .count(),
-            2,
-            "both raw DML iterations must route through candidate_visible"
+            2
         );
-        assert_eq!(
-            events.matches("manager.query_all(").count(),
-            1,
-            "only the visibility-free backfill dedup may use query_all"
-        );
+        assert_eq!(events.matches("manager.query_all(").count(), 1);
         assert!(!graph_commands.contains("TableRowMvccReadResolver"));
         assert!(!graph_dsl.contains("entity_visible_with_context(snap_ctx.as_ref(), e)"));
         assert!(!graph_tvf.contains("entity_visible_with_context(snap_ctx.as_ref(), &entity)"));
@@ -145,7 +140,7 @@ mod tests {
             "manager.try_paged_key_physical_cursor(key)",
             "manager.scan_physical_batches(before_work, consume)",
         ] {
-            assert_eq!(raw_iteration_sites(source), 1, "{source}");
+            assert_eq!(raw_iteration_sites(source), 1);
         }
         assert_eq!(
             raw_iteration_sites("manager.try_paged_entity_cursor(snapshot)"),
@@ -315,14 +310,7 @@ mod tests {
 
         for (path, src, allowed, reason) in allowlist {
             let found = raw_iteration_sites(&production_source(src));
-            assert_eq!(
-                found, *allowed,
-                "{path}: {found} raw-iteration sites, allowlist permits {allowed} \
-                 ({reason}). Raw iteration bypasses MVCC visibility — use \
-                 SegmentManager::scan / scan_for_each / scan_fold_parallel / \
-                 scan_zoned_with_stats, or extend the allowlist with a maintenance \
-                 justification."
-            );
+            assert_eq!(found, *allowed);
         }
     }
 
@@ -433,20 +421,13 @@ mod tests {
         .join()
         .unwrap();
 
-        assert_eq!(
-            on_installing_thread, on_fresh_thread,
-            "an explicit snapshot must produce the same visible set on any thread"
-        );
+        assert_eq!(on_installing_thread, on_fresh_thread);
         assert_eq!(on_installing_thread, HashSet::from([1, 2, 6, 7]));
         let raw_manager = Arc::clone(&manager);
         let raw_count = std::thread::spawn(move || raw_manager.query_all(|_| true).len())
             .join()
             .unwrap();
-        assert_eq!(
-            raw_count,
-            versions.len(),
-            "raw iteration must expose every physical version"
-        );
+        assert_eq!(raw_count, versions.len());
     }
 
     #[test]
@@ -457,20 +438,12 @@ mod tests {
         let budget = 128 * 1024;
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(budget))
-                .expect("runtime");
-        runtime
-            .db()
-            .store()
-            .create_collection("test")
-            .expect("collection");
-        let manager = runtime
-            .db()
-            .store()
-            .get_collection("test")
-            .expect("manager");
+                .expect("");
+        runtime.db().store().create_collection("test").expect("");
+        let manager = runtime.db().store().get_collection("test").expect("");
         let ids = seal_bulk_segment(&manager, 100);
         for id in ids.iter().take(40) {
-            manager.delete(*id).expect("delete before scan");
+            manager.delete(*id).expect("");
         }
         let source_bytes = manager.resident_bytes();
         let mut growth = 0;
@@ -482,21 +455,15 @@ mod tests {
                 drain_maintenance(&manager);
                 runtime.refresh_memory_accounting();
                 held_used = runtime.memory_accounting().total_used_bytes();
-                growth = budget
-                    .checked_sub(held_used)
-                    .expect("fixture fits while the cursor is open")
-                    + source_bytes / 2;
+                growth = budget.checked_sub(held_used).expect("") + source_bytes / 2;
                 assert!(growth > 0);
-                assert!(
-                    runtime
-                        .admit_non_evictable_growth(
-                            MemoryPool::SegmentArena,
-                            "growth with pinned source",
-                            growth,
-                        )
-                        .is_err(),
-                    "retained source must participate in runtime admission"
-                );
+                assert!(runtime
+                    .admit_non_evictable_growth(
+                        MemoryPool::SegmentArena,
+                        "growth with pinned source",
+                        growth,
+                    )
+                    .is_err());
                 false
             }
         ));
@@ -511,6 +478,6 @@ mod tests {
                 "growth after cursor cancellation",
                 growth,
             )
-            .expect("the same growth fits once the cursor releases its source");
+            .expect("");
     }
 }

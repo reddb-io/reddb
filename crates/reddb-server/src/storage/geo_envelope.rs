@@ -432,18 +432,13 @@ mod tests {
         env.add_degrees(-23.40, -46.80);
         env.add_degrees(-23.70, -46.45);
 
-        let query_ne =
-            GeoQueryRegion::from_bbox(-23.44, -46.49, -23.41, -46.46).expect("valid NE query box");
+        let query_ne = GeoQueryRegion::from_bbox(-23.44, -46.49, -23.41, -46.46).expect("");
         assert!(unpack_min(env.0[0]) <= query_ne.max_biased[0]);
         assert!(unpack_max(env.0[0]) >= query_ne.min_biased[0]);
         assert!(unpack_min(env.0[1]) <= query_ne.max_biased[1]);
         assert!(unpack_max(env.0[1]) >= query_ne.min_biased[1]);
-        assert!(
-            !env.intersects(&query_ne),
-            "8-sided convex envelope must prune diagonal off-corridor leaf"
-        );
-        let query_nw =
-            GeoQueryRegion::from_bbox(-23.42, -46.82, -23.38, -46.78).expect("valid NW query box");
+        assert!(!env.intersects(&query_ne));
+        let query_nw = GeoQueryRegion::from_bbox(-23.42, -46.82, -23.38, -46.78).expect("");
         assert!(env.intersects(&query_nw));
     }
 
@@ -454,7 +449,7 @@ mod tests {
         env.add_degrees(-23.40, -46.45);
         env.add_degrees(-23.70, -46.80);
         env.add_degrees(-23.70, -46.45);
-        let center = GeoQueryRegion::from_bbox(-23.56, -46.64, -23.54, -46.62).expect("center");
+        let center = GeoQueryRegion::from_bbox(-23.56, -46.64, -23.54, -46.62).expect("");
         assert!(env.intersects(&center));
     }
 
@@ -475,7 +470,7 @@ mod tests {
             (-23.550, -46.630),
             (-23.562, -46.620),
         ];
-        let poly_region = GeoQueryRegion::from_polygon(&poly).expect("polygon region");
+        let poly_region = GeoQueryRegion::from_polygon(&poly).expect("");
 
         let radius_cases = [
             (-23.5505, -46.6333, 5.0),
@@ -485,7 +480,7 @@ mod tests {
         ];
         let radius_regions: Vec<_> = radius_cases
             .iter()
-            .map(|&(lat, lon, r)| GeoQueryRegion::from_radius_km(lat, lon, r).expect("radius"))
+            .map(|&(lat, lon, r)| GeoQueryRegion::from_radius_km(lat, lon, r).expect(""))
             .collect();
 
         for i in 0..100_000usize {
@@ -507,17 +502,11 @@ mod tests {
             env.add_degrees(lat, lon);
 
             if point_in_polygon_even_odd(lat, lon, &poly) {
-                assert!(
-                    env.intersects(&poly_region),
-                    "FALSE NEGATIVE on polygon for ({lat}, {lon})"
-                );
+                assert!(env.intersects(&poly_region));
             }
             for ((clat, clon, r_km), region) in radius_cases.iter().zip(radius_regions.iter()) {
                 if haversine_km(*clat, *clon, lat, lon) <= *r_km {
-                    assert!(
-                        env.intersects(region),
-                        "FALSE NEGATIVE on radius ({clat},{clon},{r_km}km) for ({lat},{lon})"
-                    );
+                    assert!(env.intersects(region));
                 }
             }
         }

@@ -99,8 +99,7 @@ mod tests {
     use crate::storage::wal::record::WalRecord;
     use crate::storage::wal::writer::WalWriter;
     use std::path::PathBuf;
-    use std::sync::mpsc;
-    use std::sync::Arc;
+    use std::sync::{mpsc, Arc};
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -258,7 +257,7 @@ mod tests {
 
         done_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("waiter should retry as the next leader")
+            .expect("")
             .unwrap();
         waiter.join().unwrap();
 
@@ -301,7 +300,7 @@ mod tests {
 
         let current = wal.lock().unwrap().current_lsn();
         let durable = wal.lock().unwrap().durable_lsn();
-        assert_eq!(durable, current, "every appended byte must be durable");
+        assert_eq!(durable, current);
         assert!(gc.flushed_lsn() >= current);
     }
 
@@ -314,7 +313,7 @@ mod tests {
         let gc_c = Arc::clone(&gc);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _state = gc_c.state.lock().unwrap();
-            panic!("intentional poison");
+            panic!();
         }));
         let target = {
             let mut w = wal.lock().unwrap();

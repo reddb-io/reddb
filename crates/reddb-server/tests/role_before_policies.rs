@@ -60,16 +60,16 @@ enum Way {
 }
 
 fn records(answer: &[u8]) -> String {
-    let answer: serde_json::Value = serde_json::from_slice(answer).expect("JSON");
+    let answer: serde_json::Value = serde_json::from_slice(answer).expect("");
     let records = answer["result"]["records"].as_array();
-    serde_json::to_string(records.expect("records")).expect("JSON")
+    serde_json::to_string(records.expect("")).expect("")
 }
 
 async fn receive(stream: &mut TcpStream) -> (u8, Vec<u8>) {
-    let tag = stream.read_u8().await.expect("answer");
-    let length = stream.read_u32().await.expect("answer") as usize;
+    let tag = stream.read_u8().await.expect("");
+    let length = stream.read_u32().await.expect("") as usize;
     let mut body = vec![0; length - 4];
-    stream.read_exact(&mut body).await.expect("answer");
+    stream.read_exact(&mut body).await.expect("");
     (tag, body)
 }
 
@@ -77,22 +77,22 @@ async fn send(stream: &mut TcpStream, tag: u8, body: &str) {
     let mut frame = vec![tag];
     frame.extend_from_slice(&(body.len() as u32 + 4).to_be_bytes());
     frame.extend_from_slice(body.as_bytes());
-    stream.write_all(&frame).await.expect("send");
+    stream.write_all(&frame).await.expect("");
 }
 
 async fn exchange(stream: &mut TcpStream, frame: Frame) -> Frame {
-    write_frame_async(stream, &frame).await.expect("send");
-    read_frame_async(stream).await.expect("answer")
+    write_frame_async(stream, &frame).await.expect("");
+    read_frame_async(stream).await.expect("")
 }
 
 impl Way {
     async fn postgres(address: SocketAddr, user: &str) -> Self {
-        let mut stream = TcpStream::connect(address).await.expect("connect");
+        let mut stream = TcpStream::connect(address).await.expect("");
         let mut startup = (3u32 << 16).to_be_bytes().to_vec();
         startup.extend_from_slice(format!("user\0{user}\0database\0reddb\0\0").as_bytes());
         let length = (startup.len() as u32 + 4).to_be_bytes();
-        stream.write_all(&length).await.expect("startup");
-        stream.write_all(&startup).await.expect("startup");
+        stream.write_all(&length).await.expect("");
+        stream.write_all(&startup).await.expect("");
         loop {
             match receive(&mut stream).await {
                 (b'R', body) if body == 3u32.to_be_bytes() => send(&mut stream, b'p', "p\0").await,
@@ -104,15 +104,15 @@ impl Way {
     }
 
     async fn redwire(address: SocketAddr, token: &str) -> Self {
-        let mut stream = TcpStream::connect(address).await.expect("connect");
+        let mut stream = TcpStream::connect(address).await.expect("");
         let version = [REDWIRE_MAGIC, MAX_KNOWN_MINOR_VERSION];
-        stream.write_all(&version).await.expect("version");
+        stream.write_all(&version).await.expect("");
         let hello =
-            build_client_hello_frame(1, ["bearer"], FEATURE_PARAMS, Some("role")).expect("hello");
+            build_client_hello_frame(1, ["bearer"], FEATURE_PARAMS, Some("role")).expect("");
         let answer = exchange(&mut stream, hello).await;
         assert_eq!(answer.kind, MessageKind::HelloAck);
         let login = build_auth_response_bearer_payload(token);
-        let login = build_auth_response_frame(2, login).expect("login");
+        let login = build_auth_response_frame(2, login).expect("");
         let answer = exchange(&mut stream, login).await;
         assert_eq!(answer.kind, MessageKind::AuthOk);
         Self::RedWire(stream)
@@ -150,11 +150,11 @@ impl Way {
                      Content-Length: {}\r\n\r\n{body}",
                     body.len()
                 );
-                let mut stream = TcpStream::connect(*address).await.expect("connect");
-                stream.write_all(request.as_bytes()).await.expect("send");
+                let mut stream = TcpStream::connect(*address).await.expect("");
+                stream.write_all(request.as_bytes()).await.expect("");
                 let mut answer = String::new();
-                stream.read_to_string(&mut answer).await.expect("answer");
-                let (head, body) = answer.split_once("\r\n\r\n").expect("head");
+                stream.read_to_string(&mut answer).await.expect("");
+                let (head, body) = answer.split_once("\r\n\r\n").expect("");
                 if head.starts_with("HTTP/1.1 200") {
                     Ok(records(body.as_bytes()))
                 } else {
@@ -168,14 +168,14 @@ impl Way {
                     capabilities: vec![],
                     params: vec![],
                 });
-                let token = format!("Bearer {token}").parse().expect("header");
+                let token = format!("Bearer {token}").parse().expect("");
                 request.metadata_mut().insert("authorization", token);
                 let answer = client.query(request).await;
                 let answer = answer.map_err(|status| status.message().to_string())?;
                 let answer: serde_json::Value =
-                    serde_json::from_str(&answer.into_inner().result_json).expect("JSON");
-                let records = answer["records"].as_array().expect("records");
-                Ok(serde_json::to_string(records).expect("JSON"))
+                    serde_json::from_str(&answer.into_inner().result_json).expect("");
+                let records = answer["records"].as_array().expect("");
+                Ok(serde_json::to_string(records).expect(""))
             }
             Self::Postgres(stream) => {
                 send(stream, b'Q', &format!("{sql}\0")).await;
@@ -194,8 +194,8 @@ impl Way {
                 }
             }
             Self::RedWire(stream) => {
-                let query = encode_query_with_params(sql, &[]).expect("query");
-                let query = build_query_with_params_frame(3, query).expect("query");
+                let query = encode_query_with_params(sql, &[]).expect("");
+                let query = build_query_with_params_frame(3, query).expect("");
                 let answer = exchange(stream, query).await;
                 match answer.kind {
                     MessageKind::Error => Err(String::from_utf8_lossy(&answer.payload).to_string()),
@@ -215,7 +215,7 @@ struct Server {
 
 impl Server {
     fn new() -> Self {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         for sql in SETUP {
             runtime.execute_query(sql).expect(sql);
         }
@@ -224,7 +224,7 @@ impl Server {
             require_auth: true,
             ..AuthConfig::default()
         }));
-        users.bootstrap("root", "p").expect("bootstrap");
+        users.bootstrap("root", "p").expect("");
         for (user, role) in [
             ("reader", Role::Read),
             ("writer", Role::Write),
@@ -244,23 +244,23 @@ impl Server {
     fn policy(&self, statements: &str) {
         let policy = format!(r#"{{"id":"all","version":1,"statements":[{statements}]}}"#);
         self.users
-            .put_policy(Policy::from_json_str(&policy).expect("policy"))
-            .expect("store the policy");
+            .put_policy(Policy::from_json_str(&policy).expect(""))
+            .expect("");
         for (user, _) in PEOPLE {
             self.users
                 .attach_policy(PrincipalRef::User(UserId::platform(user)), "all")
-                .expect("attach the policy");
+                .expect("");
         }
     }
 
     async fn ways(&self) -> Ways {
-        let http = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
-        let http_address = http.local_addr().expect("address");
+        let http = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let http_address = http.local_addr().expect("");
         RedDBServer::new(self.runtime.clone())
             .with_auth(Arc::clone(&self.users))
             .serve_in_background_on(http);
-        let grpc = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
-        let grpc_address = grpc.local_addr().expect("address");
+        let grpc = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let grpc_address = grpc.local_addr().expect("");
         let options = GrpcServerOptions {
             bind_addr: grpc_address.to_string(),
             tls: None,
@@ -270,14 +270,14 @@ impl Server {
         tokio::spawn(async move {
             let _ = served.serve_on(grpc).await;
         });
-        let postgres = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-        let postgres_address = postgres.local_addr().expect("address");
+        let postgres = TcpListener::bind("127.0.0.1:0").await.expect("");
+        let postgres_address = postgres.local_addr().expect("");
         let served = Arc::new(self.runtime.clone());
         tokio::spawn(async move {
             let _ = start_pg_wire_listener_on(postgres, PgWireConfig::default(), served).await;
         });
-        let redwire = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-        let redwire_address = redwire.local_addr().expect("address");
+        let redwire = TcpListener::bind("127.0.0.1:0").await.expect("");
+        let redwire_address = redwire.local_addr().expect("");
         let served = Arc::new(self.runtime.clone());
         tokio::spawn(async move {
             let _ = start_redwire_listener_on(redwire, served).await;
@@ -285,14 +285,14 @@ impl Server {
 
         let mut ways = Vec::new();
         for (user, role) in PEOPLE {
-            let token = self.users.authenticate(user, "p").expect("login").token;
+            let token = self.users.authenticate(user, "p").expect("").token;
             ways.push((user, role, Way::Inside(self.runtime.clone(), user, role)));
             let way = Way::postgres(postgres_address, user).await;
             ways.push((user, role, way));
             let way = Way::redwire(redwire_address, &token).await;
             ways.push((user, role, way));
             let client = RedDbClient::connect(format!("http://{grpc_address}")).await;
-            let way = Way::Grpc(client.expect("connect"), token.clone());
+            let way = Way::Grpc(client.expect(""), token.clone());
             ways.push((user, role, way));
             ways.push((user, role, Way::Http(http_address, token)));
         }
@@ -302,7 +302,7 @@ impl Server {
 
 fn assert_nothing_hidden(answer: &str, label: &str) {
     for value in HIDDEN {
-        assert!(!answer.contains(value), "{label}: {answer}");
+        assert!(!answer.contains(value));
     }
 }
 
@@ -318,17 +318,17 @@ async fn check(
         for (statements, open) in [(TABLE, table_open(role)), (COLUMN, column_open(role))] {
             for sql in statements {
                 match way.ask(sql).await {
-                    Ok(rows) => assert!(open, "{label}: {sql}: {rows}"),
+                    Ok(rows) => assert!(open),
                     Err(error) => {
-                        assert!(!open, "{label}: {sql}: {error}");
+                        assert!(!open);
                         assert_nothing_hidden(&error, &format!("{label}: {sql}"));
                     }
                 }
             }
         }
         if column_open(role) {
-            let sum = way.ask(COLUMN[4]).await.expect("sum");
-            assert!(sum.contains("18134"), "{label}: {sum}");
+            let sum = way.ask(COLUMN[4]).await.expect("");
+            assert!(sum.contains("18134"));
         }
         check_masks(way, role, &label).await;
     }
@@ -343,8 +343,8 @@ fn names(answer: &str) -> Vec<&'static str> {
 async fn check_masks(way: &mut Way, role: Role, label: &str) {
     let values = way.ask("SELECT pin, cap FROM cards").await;
     if role == Role::Admin {
-        let values = values.expect("cards");
-        assert!(values.contains("4711"), "{label}: {values}");
+        let values = values.expect("");
+        assert!(values.contains("4711"));
         return;
     }
     for sql in [
@@ -360,16 +360,16 @@ async fn check_masks(way: &mut Way, role: Role, label: &str) {
     for filter in ["pin = '4711'", "pin LIKE '47%'", "cap = 5021"] {
         let sql = format!("SELECT name FROM cards WHERE {filter}");
         if let Ok(rows) = way.ask(&sql).await {
-            assert!(!rows.contains("first"), "{label}: {sql}: {rows}");
+            assert!(!rows.contains("first"));
         }
     }
     let by_pin = way.ask("SELECT name FROM cards ORDER BY pin").await;
     let by_cap = way.ask("SELECT name FROM cards ORDER BY cap").await;
     match (by_pin, by_cap) {
         (Ok(by_pin), Ok(by_cap)) => {
-            assert_eq!(names(&by_pin), names(&by_cap), "{label}: ORDER BY");
+            assert_eq!(names(&by_pin), names(&by_cap));
         }
-        (by_pin, by_cap) => assert!(by_pin.is_err() && by_cap.is_err(), "{label}: ORDER BY"),
+        (by_pin, by_cap) => assert!(by_pin.is_err() && by_cap.is_err()),
     }
 }
 

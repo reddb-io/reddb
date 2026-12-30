@@ -53,14 +53,8 @@ mod tests {
         ] {
             let err = parse(uri).expect_err(uri);
             let rendered = err.to_string();
-            assert!(
-                rendered.contains("anonymously"),
-                "{uri} did not name the downgrade: {rendered}"
-            );
-            assert!(
-                !rendered.contains("secret-token") && !rendered.contains("sk-abc"),
-                "{uri} leaked the credential: {rendered}"
-            );
+            assert!(rendered.contains("anonymously"));
+            assert!(!rendered.contains("secret-token") && !rendered.contains("sk-abc"));
         }
     }
 
@@ -91,7 +85,7 @@ mod tests {
             ConnectionTarget::File { path } => {
                 assert_eq!(path, PathBuf::from("/var/lib/reddb/data.rdb"))
             }
-            _ => panic!("expected File"),
+            _ => panic!(),
         }
     }
 
@@ -102,7 +96,7 @@ mod tests {
             ConnectionTarget::Grpc { endpoint } => {
                 assert_eq!(endpoint, "http://primary.svc.cluster.local:55055")
             }
-            _ => panic!("expected Grpc"),
+            _ => panic!(),
         }
     }
 
@@ -113,7 +107,7 @@ mod tests {
             ConnectionTarget::Grpc { endpoint } => {
                 assert_eq!(endpoint, "https://primary.svc.cluster.local:55555")
             }
-            _ => panic!("expected Grpc"),
+            _ => panic!(),
         }
     }
 
@@ -126,7 +120,7 @@ mod tests {
                 assert_eq!(port, 5050);
                 assert!(!tls);
             }
-            other => panic!("expected RedWire, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -147,7 +141,7 @@ mod tests {
         let target = parse("grpc://primary:6000").unwrap();
         match target {
             ConnectionTarget::Grpc { endpoint } => assert_eq!(endpoint, "http://primary:6000"),
-            _ => panic!("expected Grpc"),
+            _ => panic!(),
         }
     }
 
@@ -183,7 +177,7 @@ mod tests {
                 );
                 assert!(!force_primary);
             }
-            other => panic!("expected GrpcCluster, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -196,7 +190,7 @@ mod tests {
                 assert_eq!(primary, "http://a:55055");
                 assert_eq!(replicas, vec!["http://b:55055"]);
             }
-            other => panic!("expected GrpcCluster, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -214,7 +208,7 @@ mod tests {
                 assert_eq!(primary, "http://a:7000");
                 assert_eq!(replicas, vec!["http://b:7001", "http://c:55055"]);
             }
-            other => panic!("expected GrpcCluster, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -228,9 +222,9 @@ mod tests {
             } => {
                 assert_eq!(primary, "http://primary:55055");
                 assert_eq!(replicas, vec!["http://replica:55055"]);
-                assert!(force_primary, "?route=primary must set force_primary");
+                assert!(force_primary);
             }
-            other => panic!("expected GrpcCluster, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -255,7 +249,7 @@ mod tests {
     fn single_host_grpc_still_routes_to_grpc_target_not_cluster() {
         match parse("grpc://primary:55055").unwrap() {
             ConnectionTarget::Grpc { endpoint } => assert_eq!(endpoint, "http://primary:55055"),
-            other => panic!("expected Grpc (single host), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 }

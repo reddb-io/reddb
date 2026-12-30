@@ -111,7 +111,7 @@ mod tests {
         for input in [
             "!AAA", "A!AA", "AA!A", "AAA!", "!A", "A!", "!AA", "A!A", "AA!",
         ] {
-            assert!(decode_base64(input).is_err(), "{input}");
+            assert!(decode_base64(input).is_err());
         }
     }
 

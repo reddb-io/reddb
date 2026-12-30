@@ -5,7 +5,7 @@ use reddb_types::Value;
 use runtime_ext::RuntimeTestExt;
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime boots")
+    RedDBRuntime::in_memory().expect("")
 }
 
 #[test]
@@ -16,9 +16,7 @@ fn json_position_array_round_trips_with_exact_integers() {
 
     let read = rt.exec("SELECT key, value FROM settings WHERE key = 'nums'");
 
-    let value = read.result.records[0]
-        .get("value")
-        .expect("value column present");
+    let value = read.result.records[0].get("value").expect("");
 
     assert_eq!(
         value,
@@ -26,8 +24,7 @@ fn json_position_array_round_trips_with_exact_integers() {
             Value::Integer(1),
             Value::Integer(2),
             Value::Integer(9_007_199_254_740_993),
-        ]),
-        "large integers must survive the round-trip intact, not collapse to f32/f64"
+        ])
     );
 }
 
@@ -39,9 +36,7 @@ fn json_position_mixed_type_array_round_trips() {
 
     let read = rt.exec("SELECT key, value FROM settings WHERE key = 'mixed'");
 
-    let value = read.result.records[0]
-        .get("value")
-        .expect("value column present");
+    let value = read.result.records[0].get("value").expect("");
 
     assert_eq!(
         value,
@@ -64,8 +59,6 @@ fn vector_position_array_still_resolves_to_a_vector() {
 
     let result = rt.exec("VECTOR SEARCH v SIMILAR TO [1, 0] LIMIT 1");
 
-    let content = result.result.records[0]
-        .get("content")
-        .expect("content column present");
+    let content = result.result.records[0].get("content").expect("");
     assert_eq!(content, &Value::text("near"));
 }

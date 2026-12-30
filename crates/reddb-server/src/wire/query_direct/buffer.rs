@@ -256,7 +256,7 @@ mod tests {
         let runtime = RedDBRuntime::in_memory().unwrap();
         let query = reddb_rql::modes::parse_multi("SELECT * FROM sparse LIMIT 1").unwrap();
         let QueryExpr::Table(query) = query else {
-            panic!("table query")
+            panic!()
         };
         let row = RowData {
             columns: vec![Value::Integer(7)],

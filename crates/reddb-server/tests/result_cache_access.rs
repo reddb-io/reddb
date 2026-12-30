@@ -37,7 +37,7 @@ fn run(runtime: &RedDBRuntime, caller: Option<Caller>, sql: &str) -> Result<Stri
 }
 
 fn runtime(setup: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in setup {
         run(&runtime, None, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
     }
@@ -104,16 +104,10 @@ fn a_cached_answer_stays_with_its_user_and_tenant() {
                 (first, "FIRST-ROW", "SECOND-ROW"),
             ] {
                 let seen = run(&runtime, Some(caller), sql).expect(sql);
-                assert!(
-                    seen.contains(own) && !seen.contains(other),
-                    "{using}: {caller:?}: {sql}: {seen}"
-                );
+                assert!(seen.contains(own) && !seen.contains(other));
             }
         }
-        assert!(
-            runtime.result_cache_metrics().0 > hits,
-            "{using}: no answer came from the cache, so this test proves nothing"
-        );
+        assert!(runtime.result_cache_metrics().0 > hits);
     }
 }
 
@@ -147,16 +141,10 @@ fn a_cached_answer_stays_with_the_user_and_role_named_by_within() {
             ] {
                 let sql = format!("WITHIN TENANT 'acme' {named} {sql}");
                 let seen = run(&runtime, Some(ROOT), &sql).expect(&sql);
-                assert!(
-                    seen.contains(own) && !seen.contains(other),
-                    "{using}: {sql}: {seen}"
-                );
+                assert!(seen.contains(own) && !seen.contains(other));
             }
         }
-        assert!(
-            runtime.result_cache_metrics().0 > hits,
-            "{using}: no answer came from the cache, so this test proves nothing"
-        );
+        assert!(runtime.result_cache_metrics().0 > hits);
     }
 }
 
@@ -178,10 +166,7 @@ fn every_caller_has_its_own_cached_answers() {
             for _ in 0..2 {
                 run(&runtime, caller, sql).expect(sql);
             }
-            assert!(
-                runtime.result_cache_metrics().0 > hits,
-                "{caller:?}: control"
-            );
+            assert!(runtime.result_cache_metrics().0 > hits);
             let principal = Some(UserId::platform(user));
             let today = format!("\u{1e}{:?}", (principal, tenant, Some((user, role))));
             let tenant = tenant.unwrap_or_default();
@@ -195,10 +180,7 @@ fn every_caller_has_its_own_cached_answers() {
                 for head in [String::new(), format!("{}\u{1e}", sql.len())] {
                     let imitation = format!("{head}{sql}{tail}");
                     let answer = run(&runtime, None, &imitation);
-                    assert!(
-                        !answer.as_ref().is_ok_and(|rows| rows.contains("-ROW")),
-                        "{caller:?}: {imitation:?}: {answer:?}"
-                    );
+                    assert!(!answer.as_ref().is_ok_and(|rows| rows.contains("-ROW")));
                 }
             }
         }
@@ -215,15 +197,15 @@ fn with_rights(mode: PolicyEnforcementMode, grants: &[&str]) -> RedDBRuntime {
     ]);
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     for (_, user, role) in [ROOT, ANA] {
-        store.create_user(user, "p", role).expect("user");
+        store.create_user(user, "p", role).expect("");
     }
     store.set_enforcement_mode(mode);
     if mode == PolicyEnforcementMode::PolicyOnly {
         let all = r#"{"id":"root","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#;
-        let all = Policy::from_json_str(all).expect("policy");
-        store.put_policy(all).expect("put");
+        let all = Policy::from_json_str(all).expect("");
+        store.put_policy(all).expect("");
         let root = PrincipalRef::User(UserId::platform("root"));
-        store.attach_policy(root, "root").expect("attach");
+        store.attach_policy(root, "root").expect("");
     }
     runtime.set_auth_store(store);
     for sql in grants {
@@ -320,18 +302,12 @@ fn a_change_of_rights_counts_on_the_next_read() {
         let runtime = with_rights(*mode, grants);
         for _ in 0..3 {
             let seen = run(&runtime, Some(ANA), read);
-            assert!(
-                seen.as_ref().is_ok_and(|rows| rows.contains(SECRET)),
-                "before {changes:?}: {seen:?}"
-            );
+            assert!(seen.as_ref().is_ok_and(|rows| rows.contains(SECRET)));
         }
         for sql in *changes {
             change(&runtime, sql);
         }
         let seen = run(&runtime, Some(ANA), read);
-        assert!(
-            !format!("{seen:?}").contains(SECRET),
-            "after {changes:?}: {seen:?}"
-        );
+        assert!(!format!("{seen:?}").contains(SECRET));
     }
 }

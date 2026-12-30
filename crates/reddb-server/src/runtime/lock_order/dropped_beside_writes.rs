@@ -73,14 +73,14 @@ fn a_message_does_not_bring_a_dropped_queue_back() {
             }
             in_the_middle(&runtime, "DROP QUEUE q");
             let reason = error(&runtime, push);
-            assert!(reason.contains("queue 'q' not found"), "{push}: {reason}");
+            assert!(reason.contains("queue 'q' not found"));
             if in_transaction {
                 run(&runtime, "ROLLBACK");
             }
-            assert!(!exists(&runtime, "q"), "{push}, {in_transaction}");
-            assert_eq!(messages(&runtime, "waiting"), 1, "{push}, {in_transaction}");
+            assert!(!exists(&runtime, "q"));
+            assert_eq!(messages(&runtime, "waiting"), 1);
             run(&runtime, "CREATE QUEUE q;QUEUE PUSH q 'new'");
-            assert_eq!(messages(&runtime, "q"), 1, "{push}, {in_transaction}");
+            assert_eq!(messages(&runtime, "q"), 1);
         }
     }
 }
@@ -126,7 +126,7 @@ const TABLE: &str = "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)";
 fn copy_does_not_bring_a_dropped_table_back() {
     let runtime = runtime(TABLE);
     let reason = copy(&runtime, "DROP TABLE t").expect_err("no table");
-    assert!(reason.contains("the table was dropped"), "{reason}");
+    assert!(reason.contains("the table was dropped"));
     assert!(!exists(&runtime, "t"));
     run(&runtime, TABLE);
     assert_eq!(rows(&runtime, "t"), 0);
@@ -148,10 +148,7 @@ fn copy_does_not_go_on_in_another_table_with_the_same_name() {
 fn copy_stops_when_truncate_removes_its_first_rows() {
     let runtime = runtime(TABLE);
     let reason = copy(&runtime, "TRUNCATE TABLE t").expect_err("half of the file");
-    assert!(
-        reason.contains("TRUNCATE removed the first 2000 rows"),
-        "{reason}"
-    );
+    assert!(reason.contains("TRUNCATE removed the first 2000 rows"));
     assert_eq!(rows(&runtime, "t"), 0);
 }
 
@@ -169,9 +166,9 @@ fn copy_goes_on_beside_changes_of_other_tables() {
 #[test]
 fn copy_gives_later_rows_the_default_of_a_new_column() {
     let runtime = runtime(TABLE);
-    copy(&runtime, "ALTER TABLE t ADD COLUMN w TEXT DEFAULT 'd'").expect("all rows");
+    copy(&runtime, "ALTER TABLE t ADD COLUMN w TEXT DEFAULT 'd'").expect("");
     let filled = runtime
         .execute_query("SELECT id FROM t WHERE w = 'd'")
-        .expect("rows");
+        .expect("");
     assert_eq!(filled.result.records.len(), ROWS);
 }

@@ -267,7 +267,7 @@ mod tests {
                 managed_policy_draft("p-baseline-readonly"),
                 1_000,
             )
-            .expect("register");
+            .expect("");
         assert!(entry.managed);
         assert_eq!(entry.resource_type, RESOURCE_TYPE_POLICY);
         let other = reg
@@ -320,8 +320,7 @@ mod tests {
         ] {
             let decision = gate.check_mutation(&store, &alice, &ctx, "p-baseline-readonly", op);
             assert!(
-                matches!(decision, ManagedPolicyDecision::Allow { op: got_op, .. } if got_op == op),
-                "op={op:?} got {decision:?}"
+                matches!(decision, ManagedPolicyDecision::Allow { op: got_op, .. } if got_op == op)
             );
         }
     }
@@ -357,9 +356,9 @@ mod tests {
             ..Default::default()
         };
         let d1 = gate.check_mutation(&store, &alice, &ctx, "p-baseline-readonly", PolicyOp::Put);
-        assert!(matches!(d1, ManagedPolicyDecision::Allow { .. }), "{d1:?}");
+        assert!(matches!(d1, ManagedPolicyDecision::Allow { .. }));
         let d2 = gate.check_mutation(&store, &alice, &ctx, "p-baseline-readonly", PolicyOp::Put);
-        assert!(matches!(d2, ManagedPolicyDecision::Allow { .. }), "{d2:?}");
+        assert!(matches!(d2, ManagedPolicyDecision::Allow { .. }));
 
         assert_eq!(reg.get_active("p-baseline-readonly").unwrap().version, 1);
         assert!(reg.get_active("p-baseline-readonly").unwrap().managed);
@@ -371,7 +370,7 @@ mod tests {
         let seeder = seed_registry_admin(&store);
         store
             .create_admin_user("ops", "p", Role::Admin, None)
-            .expect("create user");
+            .expect("");
         let ops = UserId::platform("ops");
         store
             .put_policy(allow_policy_action(
@@ -408,10 +407,7 @@ mod tests {
             PolicyOp::Detach,
         ] {
             let decision = gate.check_mutation(&store, &ops, &ctx, "p-baseline-readonly", op);
-            assert!(
-                matches!(decision, ManagedPolicyDecision::Allow { .. }),
-                "op={op:?} got {decision:?}"
-            );
+            assert!(matches!(decision, ManagedPolicyDecision::Allow { .. }));
             assert!(decision.permitted());
         }
     }
@@ -456,9 +452,9 @@ mod tests {
             gate.check_mutation(&store, &ops, &ctx, "p-baseline-readonly", PolicyOp::Put);
         match decision {
             ManagedPolicyDecision::Deny { reason, .. } => {
-                assert!(matches!(reason, DenyReason::PolicyDenied), "got {reason:?}");
+                assert!(matches!(reason, DenyReason::PolicyDenied));
             }
-            other => panic!("expected Deny(PolicyDenied), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -506,16 +502,13 @@ mod tests {
             gate.check_mutation(&store, &ops, &ctx, "p-baseline-readonly", PolicyOp::Put);
         match decision {
             ManagedPolicyDecision::Deny { reason, .. } => {
-                assert!(matches!(reason, DenyReason::PolicyDenied), "got {reason:?}");
+                assert!(matches!(reason, DenyReason::PolicyDenied));
             }
-            other => panic!("expected Deny(PolicyDenied), got {other:?}"),
+            other => panic!("{other:?}"),
         }
         let drop_decision =
             gate.check_mutation(&store, &ops, &ctx, "p-baseline-readonly", PolicyOp::Drop);
-        assert!(
-            matches!(drop_decision, ManagedPolicyDecision::Allow { .. }),
-            "got {drop_decision:?}"
-        );
+        assert!(matches!(drop_decision, ManagedPolicyDecision::Allow { .. }));
     }
 
     #[test]
@@ -555,12 +548,9 @@ mod tests {
                 assert_eq!(matched_action, "policy:attach");
                 assert_eq!(matched_resource, "policy:p-tenant-isolation");
                 let rendered = reason.to_string();
-                assert!(
-                    rendered.contains("IAM permission"),
-                    "reason should be audit-renderable: {rendered}"
-                );
+                assert!(rendered.contains("IAM permission"));
             }
-            other => panic!("expected Deny, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -627,10 +617,7 @@ mod tests {
             "p-baseline-readonly",
             PolicyOp::Put,
         );
-        assert!(
-            matches!(dec, ManagedPolicyDecision::PassThrough { .. }),
-            "got {dec:?}"
-        );
+        assert!(matches!(dec, ManagedPolicyDecision::PassThrough { .. }));
     }
 
     #[test]
@@ -639,7 +626,7 @@ mod tests {
         let seeder = seed_registry_admin(&store);
         store
             .create_admin_user("ops", "p", Role::Admin, Some("acme"))
-            .expect("create tenant-scoped user");
+            .expect("");
         let ops_acme = UserId::scoped("acme", "ops");
         store
             .put_policy(allow_all_policies("p-ops-acme-allow"))
@@ -675,8 +662,7 @@ mod tests {
         ] {
             let decision = gate.check_mutation(&store, &ops_acme, &ctx, "p-baseline-readonly", op);
             assert!(
-                matches!(decision, ManagedPolicyDecision::Allow { op: got_op, .. } if got_op == op),
-                "op={op:?} got {decision:?}"
+                matches!(decision, ManagedPolicyDecision::Allow { op: got_op, .. } if got_op == op)
             );
         }
     }

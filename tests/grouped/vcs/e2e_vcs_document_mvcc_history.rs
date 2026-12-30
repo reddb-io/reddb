@@ -1,5 +1,4 @@
-use crate::runtime_ext::commit;
-use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{commit, RuntimeTestExt};
 use std::sync::Arc;
 
 use reddb::application::{
@@ -13,7 +12,7 @@ use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn rt() -> Arc<RedDBRuntime> {
-    Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"))
+    Arc::new(RedDBRuntime::in_memory().expect(""))
 }
 
 fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
@@ -23,12 +22,12 @@ fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
 fn insert_doc(rt: &RedDBRuntime, collection: &str, a: i64) -> u64 {
     let sql = format!("INSERT INTO {collection} DOCUMENT VALUES ({{\"a\":{a}}}) RETURNING *");
     let result = rt.exec(&sql);
-    assert_eq!(result.result.records.len(), 1, "{sql}");
+    assert_eq!(result.result.records.len(), 1);
     match result.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(rid)) => *rid,
         Some(Value::Integer(rid)) => *rid as u64,
-        Some(Value::Text(rid)) => rid.parse().expect("rid text -> u64"),
-        other => panic!("expected rid, got {other:?}"),
+        Some(Value::Text(rid)) => rid.parse().expect(""),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -43,7 +42,7 @@ fn patch_doc_a(rt: &RedDBRuntime, collection: &str, rid: u64, value: i64) {
             value: Some(RedJsonValue::Number(value as f64)),
         }],
     })
-    .unwrap_or_else(|err| panic!("patch a={value}: {err:?}"));
+    .unwrap_or_else(|err| panic!("{value} {err:?}"));
 }
 
 fn as_of_a(rt: &RedDBRuntime, collection: &str, rid: u64, commit_hash: &str) -> Option<i64> {
@@ -59,11 +58,7 @@ fn live_a(rt: &RedDBRuntime, collection: &str, rid: u64) -> Option<i64> {
 
 fn read_single_a(rt: &RedDBRuntime, sql: &str) -> Option<i64> {
     let result = rt.exec(sql);
-    assert!(
-        result.result.records.len() <= 1,
-        "read must resolve at most one visible version, got {} for `{sql}`",
-        result.result.records.len()
-    );
+    assert!(result.result.records.len() <= 1);
     result.result.records.first().map(|record| {
         let value = record
             .get("body.A")
@@ -75,23 +70,20 @@ fn read_single_a(rt: &RedDBRuntime, sql: &str) -> Option<i64> {
             Some(Value::UnsignedInteger(v)) => *v as i64,
             Some(Value::Float(v)) => *v as i64,
             Some(Value::Json(bytes)) => {
-                let parsed: serde_json::Value = serde_json::from_slice(bytes)
-                    .unwrap_or_else(|err| panic!("decode json a: {err} for `{sql}`"));
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(bytes).unwrap_or_else(|err| panic!("{err} {sql}"));
                 parsed
                     .as_i64()
-                    .unwrap_or_else(|| panic!("json a not int: {parsed:?} for `{sql}`"))
+                    .unwrap_or_else(|| panic!("{parsed:?} {sql}"))
             }
-            other => panic!("expected int a, got {other:?} in {record:?} for `{sql}`"),
+            other => panic!("{other:?} {record:?} {sql}"),
         }
     })
 }
 
 fn assert_conflict(err: &reddb::RedDBError) {
     let msg = format!("{err:?}");
-    assert!(
-        msg.contains("serialization conflict"),
-        "expected serialization conflict, got: {msg}"
-    );
+    assert!(msg.contains("serialization conflict"));
 }
 
 #[test]
@@ -107,12 +99,8 @@ fn versioned_document_patch_retains_prior_version_for_as_of() {
     patch_doc_a(&rt, "vdoc_hist", rid, 2);
     let _p2 = commit(&rt, 60001, "p2");
 
-    assert_eq!(live_a(&rt, "vdoc_hist", rid), Some(2), "live is newest");
-    assert_eq!(
-        as_of_a(&rt, "vdoc_hist", rid, &p1),
-        Some(1),
-        "AS OF P1 must resolve the prior document version"
-    );
+    assert_eq!(live_a(&rt, "vdoc_hist", rid), Some(2));
+    assert_eq!(as_of_a(&rt, "vdoc_hist", rid, &p1), Some(1));
     clear_current_connection_id();
 }
 
@@ -129,16 +117,8 @@ fn versioned_document_delete_keeps_history_for_as_of() {
     rt.exec(&format!("DELETE FROM vdoc_del WHERE rid = {rid}"));
     let _p2 = commit(&rt, 60002, "p2");
 
-    assert_eq!(
-        live_a(&rt, "vdoc_del", rid),
-        None,
-        "deleted document must be absent from the live snapshot"
-    );
-    assert_eq!(
-        as_of_a(&rt, "vdoc_del", rid, &p1),
-        Some(1),
-        "AS OF P1 must still resolve the pre-delete document version"
-    );
+    assert_eq!(live_a(&rt, "vdoc_del", rid), None);
+    assert_eq!(as_of_a(&rt, "vdoc_del", rid, &p1), Some(1));
     clear_current_connection_id();
 }
 
@@ -164,11 +144,7 @@ fn concurrent_versioned_document_patch_conflicts_on_second_commit() {
     let err = rt.exec_err("COMMIT");
     assert_conflict(&err);
     set_current_connection_id(60006);
-    assert_eq!(
-        live_a(&rt, "vdoc_wc", rid),
-        Some(2),
-        "winner's value survives"
-    );
+    assert_eq!(live_a(&rt, "vdoc_wc", rid), Some(2));
     clear_current_connection_id();
 }
 
@@ -185,15 +161,12 @@ fn non_versioned_document_is_last_writer_wins() {
     patch_doc_a(&rt, "plain_doc", rid, 3);
     commit(&rt, 60007, "p2");
 
-    assert_eq!(live_a(&rt, "plain_doc", rid), Some(3), "last writer wins");
+    assert_eq!(live_a(&rt, "plain_doc", rid), Some(3));
     let count = rt
         .exec(&format!("SELECT body.a FROM plain_doc WHERE rid = {rid}"))
         .result
         .records
         .len();
-    assert_eq!(
-        count, 1,
-        "non-versioned document must keep no history; got {count} live rows"
-    );
+    assert_eq!(count, 1);
     clear_current_connection_id();
 }

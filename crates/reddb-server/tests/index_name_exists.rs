@@ -8,10 +8,10 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
 
 fn refused(runtime: &RedDBRuntime, sql: &str, reason: &str) {
     let error = match runtime.execute_query(sql) {
-        Ok(_) => panic!("{sql}: accepted"),
+        Ok(_) => panic!("{sql}"),
         Err(error) => error.to_string(),
     };
-    assert!(error.contains(reason), "{sql}: {error}");
+    assert!(error.contains(reason));
 }
 
 const INDEXES: [&str; 6] = [
@@ -29,9 +29,9 @@ fn an_index_name_can_be_used_once_in_a_table() {
         "CREATE UNIQUE INDEX one ON users (email)",
         "CREATE UNIQUE INDEX one ON users (email) USING HASH",
     ] {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let options = || RedDBOptions::persistent(dir.path().join("data.rdb"));
-        let runtime = RedDBRuntime::with_options(options()).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options()).expect("");
         run(
             &runtime,
             "CREATE TABLE users (id INTEGER, email TEXT, n INTEGER)",
@@ -57,7 +57,7 @@ fn an_index_name_can_be_used_once_in_a_table() {
         };
         check(&runtime);
         drop(runtime);
-        let runtime = RedDBRuntime::with_options(options()).expect("restart");
+        let runtime = RedDBRuntime::with_options(options()).expect("");
         check(&runtime);
         run(&runtime, "CREATE TABLE others (email TEXT)");
         run(&runtime, "CREATE INDEX one ON others (email)");
@@ -73,7 +73,7 @@ fn an_index_name_can_be_used_once_in_a_table() {
         );
         run(&runtime, "CREATE INDEX one ON users (n)");
         drop(runtime);
-        let runtime = RedDBRuntime::with_options(options()).expect("restart");
+        let runtime = RedDBRuntime::with_options(options()).expect("");
         refused(
             &runtime,
             "CREATE INDEX one ON users (id)",
@@ -81,14 +81,14 @@ fn an_index_name_can_be_used_once_in_a_table() {
         );
         let found = runtime
             .execute_query("SELECT id FROM users WHERE n = 1")
-            .expect("query");
+            .expect("");
         assert_eq!(found.result.records.len(), 2);
     }
 }
 
 #[test]
 fn documents_keep_a_unique_index_too() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     run(&runtime, "CREATE DOCUMENT users");
     run(&runtime, "CREATE UNIQUE INDEX one ON users (email)");
     let insert = "INSERT INTO users DOCUMENT VALUES ({\"email\":\"a\",\"n\":1})";
@@ -103,9 +103,9 @@ fn documents_keep_a_unique_index_too() {
 
 #[test]
 fn the_index_of_the_primary_key_keeps_its_name() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(dir.path().join("data.rdb"));
-    let runtime = RedDBRuntime::with_options(options).expect("runtime");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     run(
         &runtime,
         "CREATE TABLE users (id INTEGER PRIMARY KEY, n INTEGER)",
@@ -125,7 +125,7 @@ fn the_index_of_the_primary_key_keeps_its_name() {
 
 #[test]
 fn the_automatic_index_on_id_gives_way() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     run(&runtime, "CREATE TABLE users (id INTEGER, n INTEGER)");
     run(&runtime, "INSERT INTO users (id, n) VALUES (1, 1)");
     refused(

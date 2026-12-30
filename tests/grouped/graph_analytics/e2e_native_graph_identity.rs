@@ -20,7 +20,7 @@ fn fixture(runtime: &RedDBRuntime) -> String {
     }
     VcsUseCases::new(runtime)
         .set_versioned("links", true)
-        .expect("versioning");
+        .expect("");
     node_id(runtime, "bob")
 }
 
@@ -28,9 +28,9 @@ fn node_id(runtime: &RedDBRuntime, label: &str) -> String {
     let result = runtime.exec(&format!("GRAPH PROPERTIES '{label}'"));
     result.result.records[0]
         .get("node_id")
-        .expect("node id")
+        .expect("")
         .as_text()
-        .expect("text id")
+        .expect("")
         .to_string()
 }
 
@@ -40,13 +40,7 @@ fn labels(runtime: &RedDBRuntime, query: &str) -> Vec<String> {
         .result
         .records
         .iter()
-        .map(|row| {
-            row.get("label")
-                .expect("label")
-                .as_text()
-                .expect("text label")
-                .to_string()
-        })
+        .map(|row| row.get("label").expect("").as_text().expect("").to_string())
         .collect();
     labels.sort();
     labels
@@ -57,7 +51,7 @@ fn assert_native(runtime: &RedDBRuntime, rid: &str, score: i64, node_type: &str)
         "GRAPH NEIGHBORHOOD 'alice' DEPTH 2",
         "GRAPH TRAVERSE FROM 'alice' STRATEGY bfs DIRECTION outgoing MAX_DEPTH 2",
     ] {
-        assert_eq!(labels(runtime, query), ["alice", "bob"], "{query}");
+        assert_eq!(labels(runtime, query), ["alice", "bob"]);
     }
     let path = runtime.exec(&format!(
         "GRAPH SHORTEST_PATH 'alice' TO '{rid}' ALGORITHM dijkstra"
@@ -79,9 +73,9 @@ fn assert_native(runtime: &RedDBRuntime, rid: &str, score: i64, node_type: &str)
             None,
             None,
         )
-        .expect("indexed shortest path")
+        .expect("")
         .path
-        .expect("visible version");
+        .expect("");
     assert_eq!(indexed_path.nodes[1].id, rid);
     assert_eq!(
         indexed_path.nodes[1].node_type,
@@ -117,19 +111,19 @@ fn assert_native(runtime: &RedDBRuntime, rid: &str, score: i64, node_type: &str)
 
 #[test]
 fn native_graph_paths_and_properties_survive_versioning_and_reopen() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("graph.rdb");
     let rid;
     {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         rid = fixture(&runtime);
         runtime
             .db()
             .store()
             .get_collection("links")
-            .expect("links")
+            .expect("")
             .force_seal()
-            .expect("seal");
+            .expect("");
         execute(&runtime, "BEGIN");
         execute(
             &runtime,
@@ -144,7 +138,7 @@ fn native_graph_paths_and_properties_survive_versioning_and_reopen() {
         execute(&runtime, "COMMIT");
         assert_native(&runtime, &rid, 2, "UpdatedPerson");
     }
-    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
+    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     execute(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
     assert_native(&runtime, &rid, 2, "UpdatedPerson");
     execute(&runtime, "BEGIN");
@@ -160,7 +154,7 @@ fn native_graph_paths_and_properties_survive_versioning_and_reopen() {
 
 #[test]
 fn native_graph_rls_matches_pattern_visibility() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let rid = fixture(&runtime);
     execute(&runtime, "UPDATE links NODES SET score=2 WHERE label='bob'");
     for query in [
@@ -174,10 +168,7 @@ fn native_graph_rls_matches_pattern_visibility() {
         labels(&runtime, "GRAPH NEIGHBORHOOD 'alice' DEPTH 2"),
         ["alice"]
     );
-    assert!(
-        runtime.execute_query("GRAPH PROPERTIES 'bob'").is_err(),
-        "denied properties"
-    );
+    assert!(runtime.execute_query("GRAPH PROPERTIES 'bob'").is_err());
     assert_eq!(
         runtime
             .exec("SELECT * FROM components(links)")
@@ -188,7 +179,7 @@ fn native_graph_rls_matches_pattern_visibility() {
     );
     let source = node_id(&runtime, "alice");
     let query = format!("GRAPH SHORTEST_PATH '{source}' TO '{rid}' ALGORITHM bidirectional_bfs");
-    assert!(runtime.execute_query(&query).is_err(), "denied endpoint");
+    assert!(runtime.execute_query(&query).is_err());
     execute(&runtime, "DROP POLICY nodes ON links");
     execute(
         &runtime,
@@ -213,7 +204,7 @@ fn native_graph_rls_matches_pattern_visibility() {
 
 #[test]
 fn native_graph_api_installs_snapshot_and_preserves_projection() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let rid = fixture(&runtime);
     execute(
         &runtime,
@@ -221,8 +212,8 @@ fn native_graph_api_installs_snapshot_and_preserves_projection() {
     );
     let neighborhood = runtime
         .graph_neighborhood("alice", RuntimeGraphDirection::Outgoing, 2, None, None)
-        .expect("native API");
-    assert_eq!(neighborhood.nodes.len(), 2, "one visible version per node");
+        .expect("");
+    assert_eq!(neighborhood.nodes.len(), 2);
     assert!(neighborhood.nodes.iter().any(|node| node.node.id == rid));
     let projection = RuntimeGraphProjection {
         node_labels: Some(vec!["alice".into(), "bob".into()]),
@@ -237,12 +228,8 @@ fn native_graph_api_installs_snapshot_and_preserves_projection() {
             None,
             Some(projection),
         )
-        .expect("projection");
-    assert_eq!(
-        projected.nodes.len(),
-        1,
-        "updated node no longer matches type projection"
-    );
+        .expect("");
+    assert_eq!(projected.nodes.len(), 1);
     assert!(projected.edges.is_empty());
     let projection = RuntimeGraphProjection {
         edge_labels: Some(vec!["other".into()]),
@@ -256,7 +243,7 @@ fn native_graph_api_installs_snapshot_and_preserves_projection() {
             None,
             Some(projection),
         )
-        .expect("edge projection");
+        .expect("");
     assert_eq!(projected.nodes.len(), 1);
 }
 
@@ -269,7 +256,7 @@ fn native_graph_uses_transaction_snapshot_for_properties_and_paths() {
         }
     }
     let _scope = ConnectionScope;
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     set_current_connection_id(74001);
     let rid = fixture(&runtime);
     let source = node_id(&runtime, "alice");
@@ -282,7 +269,7 @@ fn native_graph_uses_transaction_snapshot_for_properties_and_paths() {
                 None,
                 None,
             )
-            .expect("return path lookup")
+            .expect("")
             .path
     };
     execute(&runtime, "BEGIN");
@@ -297,17 +284,11 @@ fn native_graph_uses_transaction_snapshot_for_properties_and_paths() {
         &runtime,
         "INSERT INTO links EDGE (label, from, to) VALUES ('return_step', 'bob', 'alice')",
     );
-    assert!(
-        reverse_path().is_some(),
-        "transaction sees its inserted edge"
-    );
+    assert!(reverse_path().is_some());
     execute(&runtime, "COMMIT");
     set_current_connection_id(74001);
     assert_native(&runtime, &rid, 1, "Person");
-    assert!(
-        reverse_path().is_none(),
-        "older snapshot excludes the inserted edge"
-    );
+    assert!(reverse_path().is_none());
     let projection = RuntimeGraphProjection {
         node_types: Some(vec!["Person".into()]),
         ..Default::default()
@@ -320,19 +301,16 @@ fn native_graph_uses_transaction_snapshot_for_properties_and_paths() {
             None,
             Some(projection),
         )
-        .expect("direct API transaction snapshot");
+        .expect("");
     assert_eq!(direct.nodes.len(), 2);
     execute(&runtime, "COMMIT");
     assert_native(&runtime, &rid, 2, "UpdatedPerson");
-    assert!(
-        reverse_path().is_some(),
-        "fresh snapshot sees the committed edge"
-    );
+    assert!(reverse_path().is_some());
 }
 
 #[test]
 fn native_properties_preserve_id_precedence_and_label_ambiguity() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let rid = fixture(&runtime);
     execute(
         &runtime,
@@ -352,17 +330,14 @@ fn native_properties_preserve_id_precedence_and_label_ambiguity() {
         "INSERT INTO links NODE (label,node_type,score) VALUES ('bob','Person',8)",
     );
     let error = runtime.exec_err("GRAPH PROPERTIES 'bob'");
-    assert!(
-        error.to_string().contains("ambiguous graph node reference"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("ambiguous graph node reference"));
 }
 
 #[test]
 fn bidirectional_bfs_preserves_hops_filters_and_edge_orientation() {
     use RuntimeGraphDirection::{Both, Incoming, Outgoing};
 
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for label in ["a", "b", "c", "d", "isolated"] {
         execute(
             &runtime,
@@ -405,17 +380,17 @@ fn bidirectional_bfs_preserves_hops_filters_and_edge_orientation() {
         let search = |algorithm| {
             runtime
                 .graph_shortest_path(source, target, direction, algorithm, filters.clone(), None)
-                .expect("shortest path lookup")
+                .expect("")
         };
         let indexed = runtime
             .graph_bidirectional_shortest_path(source, target, direction, filters.clone(), None)
-            .expect("bidirectional shortest path lookup");
+            .expect("");
         let baseline = search(RuntimeGraphPathAlgorithm::Bfs);
         match indexed.algorithm {
             RuntimeGraphPathAlgorithm::Bfs => {}
             RuntimeGraphPathAlgorithm::Dijkstra
             | RuntimeGraphPathAlgorithm::AStar
-            | RuntimeGraphPathAlgorithm::BellmanFord => panic!("expected a BFS result"),
+            | RuntimeGraphPathAlgorithm::BellmanFord => panic!(),
         }
         if direction == Outgoing && hops == Some(3) {
             assert_eq!(indexed.nodes_visited, 3);
@@ -443,9 +418,9 @@ fn bidirectional_bfs_preserves_hops_filters_and_edge_orientation() {
                 ..Default::default()
             }),
         )
-        .expect("label lookup with projection")
+        .expect("")
         .path
-        .expect("projected route");
+        .expect("");
     assert_eq!(projected.hop_count, 3);
     assert_eq!(projected.total_weight, 10.0);
 
@@ -458,7 +433,7 @@ fn bidirectional_bfs_preserves_hops_filters_and_edge_orientation() {
     }
     let without_middle_node = runtime
         .graph_bidirectional_shortest_path(&a, &d, Outgoing, Some(vec!["step".into()]), None)
-        .expect("indexed path lookup with a hidden intermediate vertex");
+        .expect("");
     assert!(without_middle_node.path.is_none());
 }
 
@@ -467,7 +442,7 @@ fn http_shortest_path_accepts_bidirectional_bfs() {
     use reddb::server::RedDBServer;
     use std::net::TcpListener;
 
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let target = fixture(&runtime);
     let body = serde_json::json!({
         "source": node_id(&runtime, "alice"),
@@ -475,20 +450,18 @@ fn http_shortest_path_accepts_bidirectional_bfs() {
         "algorithm": "bidirectional_bfs",
     });
     let server = RedDBServer::new(runtime);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind HTTP listener");
-    let address = listener.local_addr().expect("HTTP address");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let address = listener.local_addr().expect("");
     let result: serde_json::Value = std::thread::scope(|scope| {
         let edge = scope.spawn(|| server.serve_one_on(listener));
         let mut response = ureq::post(format!("http://{address}/graph/shortest-path"))
             .header("content-type", "application/json")
             .header("connection", "close")
             .send(body.to_string())
-            .expect("shortest-path response");
-        let body = response.body_mut().read_to_string().expect("response body");
-        edge.join()
-            .expect("HTTP thread")
-            .expect("serve HTTP request");
-        serde_json::from_str(&body).expect("JSON response")
+            .expect("");
+        let body = response.body_mut().read_to_string().expect("");
+        edge.join().expect("").expect("");
+        serde_json::from_str(&body).expect("")
     });
     assert_eq!(result["algorithm"], "bidirectional_bfs");
     assert_eq!(result["path"]["hop_count"], 1);

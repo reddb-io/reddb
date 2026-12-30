@@ -4,7 +4,7 @@ use reddb_types::Value;
 const ROW_NUMBER: &str = "ROW_NUMBER() OVER (ORDER BY n DESC)";
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE t (id INT PRIMARY KEY, g TEXT, n INT)",
         "INSERT INTO t (id, g, n) VALUES (1, 'a', 5), (2, 'b', 9), (3, 'c', 1), (4, 'a', 7), (5, 'b', 3)",
@@ -25,23 +25,17 @@ fn ids(runtime: &RedDBRuntime, sql: &str) -> Vec<i64> {
         .iter()
         .map(|row| match row.get("id") {
             Some(Value::Integer(id) | Value::BigInt(id)) => *id,
-            other => panic!("{sql}: expected an integer id, found {other:?}"),
+            other => panic!("{sql} {other:?}"),
         })
         .collect()
 }
 
 fn assert_refused(runtime: &RedDBRuntime, sql: &str, reason: &str) {
     match runtime.execute_query(sql) {
-        Ok(result) => panic!(
-            "{sql}: must be refused, returned {:?}",
-            result.result.records
-        ),
+        Ok(result) => panic!("{sql} {:?}", result.result.records),
         Err(error) => {
             let error = error.to_string();
-            assert!(
-                error.contains("NOT_YET_SUPPORTED") && error.contains(reason),
-                "{sql}: {error}"
-            );
+            assert!(error.contains("NOT_YET_SUPPORTED") && error.contains(reason));
         }
     }
 }
@@ -125,7 +119,7 @@ fn the_ways_around_and_the_other_sort_keys_stay_right() {
         format!("SELECT id FROM (SELECT id, {ROW_NUMBER} AS r FROM t) s ORDER BY r + 0"),
         "SELECT t.id AS id FROM t JOIN o ON o.oid = t.id ORDER BY 0 - t.n".to_string(),
     ] {
-        assert_eq!(ids(&runtime, &sql), by_number, "{sql}");
+        assert_eq!(ids(&runtime, &sql), by_number);
     }
     let by_distance = [1, 4, 2, 5, 3];
     for sql in [
@@ -133,7 +127,7 @@ fn the_ways_around_and_the_other_sort_keys_stay_right() {
         "SELECT id FROM (SELECT id, n - 6 AS m FROM t) s ORDER BY ABS(m), id",
         "SELECT id, n - 100 AS n FROM t ORDER BY ABS(n - 6), id",
     ] {
-        assert_eq!(ids(&runtime, sql), by_distance, "{sql}");
+        assert_eq!(ids(&runtime, sql), by_distance);
     }
     assert_eq!(
         ids(&runtime, "SELECT id, n - 6 AS m FROM t ORDER BY m"),
@@ -141,7 +135,7 @@ fn the_ways_around_and_the_other_sort_keys_stay_right() {
     );
     let groups: Vec<_> = runtime
         .execute_query("SELECT g, SUM(n) AS s FROM t GROUP BY g ORDER BY ABS(s), g")
-        .expect("grouped")
+        .expect("")
         .result
         .records
         .iter()

@@ -173,17 +173,15 @@ mod tests {
 
     #[test]
     fn preserves_source_and_dependencies_and_rejects_external_effects() {
-        let expression =
-            SchemaExpression::parse("price * quantity + tax".into()).expect("valid scalar");
+        let expression = SchemaExpression::parse("price * quantity + tax".into()).expect("");
         assert_eq!(expression.dependencies(), ["price", "quantity", "tax"]);
         assert!(!expression.is_virtual());
 
-        let pure_fn = SchemaExpression::parse_virtual("LOWER(SPLIT_PART(email, '@', 2))".into())
-            .expect("pure scalar functions allowed");
+        let pure_fn =
+            SchemaExpression::parse_virtual("LOWER(SPLIT_PART(email, '@', 2))".into()).expect("");
         assert_eq!(pure_fn.dependencies(), ["email"]);
         assert!(pure_fn.is_virtual());
-        let rt = SchemaExpression::parse_persisted(pure_fn.to_persisted())
-            .expect("persisted virtual roundtrip");
+        let rt = SchemaExpression::parse_persisted(pure_fn.to_persisted()).expect("");
         assert!(rt.is_virtual());
         assert_eq!(rt.source(), "LOWER(SPLIT_PART(email, '@', 2))");
 
@@ -196,7 +194,7 @@ mod tests {
             "price; DELETE FROM orders",
             "(SELECT price FROM orders)",
         ] {
-            assert!(SchemaExpression::parse(source.into()).is_err(), "{source}");
+            assert!(SchemaExpression::parse(source.into()).is_err());
         }
     }
 
@@ -219,7 +217,7 @@ mod tests {
         for sql in
             ["CREATE TABLE orders (quantity INTEGER CHECK (quantity > 0) CHECK (quantity < 9))"]
         {
-            assert!(crate::parser::parse(sql).is_err(), "{sql}");
+            assert!(crate::parser::parse(sql).is_err());
         }
     }
 }

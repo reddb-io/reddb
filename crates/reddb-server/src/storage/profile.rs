@@ -258,11 +258,11 @@ mod tests {
         StorageDeployPreset::PrimaryReplicaDev
             .selection()
             .validate()
-            .expect("dev primary-replica preset should allow single-file packaging");
+            .expect("");
         StorageDeployPreset::PrimaryReplicaSmall
             .selection()
             .validate()
-            .expect("small primary-replica preset should allow single-file packaging");
+            .expect("");
     }
 
     #[test]

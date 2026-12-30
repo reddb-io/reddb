@@ -101,12 +101,7 @@ impl EcWorker {
 
     #[cfg(test)]
     pub(crate) fn wake_for_test(&self) {
-        self.handle
-            .lock()
-            .as_ref()
-            .expect("worker")
-            .thread()
-            .unpark();
+        self.handle.lock().as_ref().expect("").thread().unpark();
     }
 }
 

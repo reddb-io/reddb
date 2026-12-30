@@ -218,18 +218,18 @@ mod tests {
     use super::*;
 
     fn obj(v: &JsonValue) -> &Map<String, JsonValue> {
-        v.as_object().expect("expected JSON object")
+        v.as_object().expect("")
     }
     fn s<'a>(v: &'a JsonValue, key: &str) -> &'a str {
         obj(v)
             .get(key)
             .and_then(JsonValue::as_str)
             .unwrap_or_else(|| {
-                panic!("expected string at `{key}`");
+                panic!("{key}");
             })
     }
     fn state_of<'a>(section: &'a JsonValue, key: &str) -> &'a str {
-        s(obj(section).get(key).expect("missing capability"), "state")
+        s(obj(section).get(key).expect(""), "state")
     }
 
     fn baseline_inputs() -> SystemCapabilitiesInputs {
@@ -272,7 +272,7 @@ mod tests {
             CapabilityState::Preview.as_str(),
         ];
         let unique: std::collections::BTreeSet<_> = all.iter().collect();
-        assert_eq!(unique.len(), 4, "states must be distinct tokens");
+        assert_eq!(unique.len(), 4);
     }
 
     #[test]
@@ -286,42 +286,42 @@ mod tests {
                 .and_then(JsonValue::as_u64),
             Some(DISCOVERY_VERSION)
         );
-        let build = obj(&json).get("build").expect("build");
+        let build = obj(&json).get("build").expect("");
         assert_eq!(state_of(build, "table"), "supported");
         assert_eq!(state_of(build, "graph"), "supported");
         assert_eq!(state_of(build, "security"), "disabled");
-        let simd = obj(obj(&json).get("vector").expect("vector"))
+        let simd = obj(obj(&json).get("vector").expect(""))
             .get("simd")
-            .expect("simd");
+            .expect("");
         assert_eq!(s(simd, "state"), "supported");
         assert_eq!(s(simd, "level"), "avx_fma");
-        let repl = obj(&json).get("replication").expect("replication");
+        let repl = obj(&json).get("replication").expect("");
         assert_eq!(s(repl, "role"), "standalone");
         assert_eq!(s(repl, "commit_policy"), "local");
         assert_eq!(
             obj(repl).get("read_only").and_then(JsonValue::as_bool),
             Some(false)
         );
-        let auth = obj(&json).get("auth").expect("auth");
+        let auth = obj(&json).get("auth").expect("");
         assert_eq!(
             obj(auth).get("enabled").and_then(JsonValue::as_bool),
             Some(false)
         );
         assert_eq!(
-            state_of(obj(auth).get("methods").expect("methods"), "bearer"),
+            state_of(obj(auth).get("methods").expect(""), "bearer"),
             "disabled"
         );
-        let contracts = obj(&json).get("api_contracts").expect("api_contracts");
+        let contracts = obj(&json).get("api_contracts").expect("");
         assert_eq!(state_of(contracts, "http"), "supported");
-        let ai = obj(&json).get("ai").expect("ai");
+        let ai = obj(&json).get("ai").expect("");
         assert_eq!(
-            obj(obj(ai).get("models").expect("models"))
+            obj(obj(ai).get("models").expect(""))
                 .get("count")
                 .and_then(JsonValue::as_u64),
             Some(0)
         );
         assert_eq!(
-            state_of(obj(ai).get("providers").expect("providers"), "openai"),
+            state_of(obj(ai).get("providers").expect(""), "openai"),
             "supported"
         );
         assert!(matches!(
@@ -341,12 +341,12 @@ mod tests {
         ];
         let json = system_capabilities_json(&inputs);
 
-        let auth = obj(&json).get("auth").expect("auth");
+        let auth = obj(&json).get("auth").expect("");
         assert_eq!(
             obj(auth).get("enabled").and_then(JsonValue::as_bool),
             Some(true)
         );
-        let methods = obj(auth).get("methods").expect("methods");
+        let methods = obj(auth).get("methods").expect("");
         assert_eq!(state_of(methods, "bearer"), "supported");
         assert_eq!(state_of(methods, "oauth_jwt"), "supported");
         assert_eq!(state_of(methods, "mtls"), "disabled");
@@ -358,8 +358,8 @@ mod tests {
         inputs.transports_failed = vec![("grpc".to_string(), "address in use".to_string())];
         let json = system_capabilities_json(&inputs);
 
-        let contracts = obj(&json).get("api_contracts").expect("api_contracts");
-        let grpc = obj(contracts).get("grpc").expect("grpc contract");
+        let contracts = obj(&json).get("api_contracts").expect("");
+        let grpc = obj(contracts).get("grpc").expect("");
         assert_eq!(s(grpc, "state"), "unavailable");
         assert_eq!(s(grpc, "reason"), "address in use");
     }
@@ -369,9 +369,9 @@ mod tests {
         let mut inputs = baseline_inputs();
         inputs.simd_level = None;
         let json = system_capabilities_json(&inputs);
-        let simd = obj(obj(&json).get("vector").expect("vector"))
+        let simd = obj(obj(&json).get("vector").expect(""))
             .get("simd")
-            .expect("simd");
+            .expect("");
         assert_eq!(s(simd, "state"), "unavailable");
         assert_eq!(s(simd, "reason"), "simd_probe_unavailable");
     }
@@ -382,9 +382,7 @@ mod tests {
         inputs.preview_features =
             vec![("binary_quantization".to_string(), CapabilityState::Preview)];
         let json = system_capabilities_json(&inputs);
-        let preview = obj(&json)
-            .get("preview_features")
-            .expect("preview_features");
+        let preview = obj(&json).get("preview_features").expect("");
         assert_eq!(state_of(preview, "binary_quantization"), "preview");
     }
 
@@ -405,7 +403,7 @@ mod tests {
         assert_eq!(s(&json, "principal"), "anon");
         assert!(matches!(obj(&json).get("tenant"), Some(JsonValue::Null)));
         assert!(matches!(obj(&json).get("role"), Some(JsonValue::Null)));
-        let eff = obj(&json).get("effective").expect("effective");
+        let eff = obj(&json).get("effective").expect("");
         assert_eq!(state_of(eff, "read"), "supported");
         assert_eq!(state_of(eff, "write"), "disabled");
         assert_eq!(state_of(eff, "admin"), "disabled");
@@ -428,9 +426,9 @@ mod tests {
         assert_eq!(s(&json, "principal"), "acme/alice");
         assert_eq!(s(&json, "tenant"), "acme");
         assert_eq!(s(&json, "role"), "write");
-        let eff = obj(&json).get("effective").expect("effective");
+        let eff = obj(&json).get("effective").expect("");
         assert_eq!(state_of(eff, "read"), "supported");
-        let write = obj(eff).get("write").expect("write");
+        let write = obj(eff).get("write").expect("");
         assert_eq!(s(write, "state"), "unavailable");
         assert_eq!(s(write, "reason"), "node_read_only");
         assert_eq!(state_of(eff, "admin"), "disabled");
@@ -450,7 +448,7 @@ mod tests {
             can_write: true,
             can_admin: true,
         });
-        let eff = obj(&json).get("effective").expect("effective");
+        let eff = obj(&json).get("effective").expect("");
         assert_eq!(state_of(eff, "read"), "supported");
         assert_eq!(state_of(eff, "write"), "supported");
         assert_eq!(state_of(eff, "admin"), "supported");

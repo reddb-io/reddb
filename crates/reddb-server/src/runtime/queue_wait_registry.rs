@@ -255,7 +255,7 @@ mod tests {
         let outcome = reg.wait_until(&snap, start + Duration::from_millis(120));
         assert_eq!(outcome, WaitOutcome::Timeout);
         let elapsed = start.elapsed();
-        assert!(elapsed >= Duration::from_millis(100), "elapsed={elapsed:?}");
+        assert!(elapsed >= Duration::from_millis(100));
     }
 
     #[test]
@@ -301,8 +301,7 @@ mod tests {
             snap.parked = Some(tx);
             sync_reg.wait_until(&snap, Instant::now() + Duration::from_secs(5))
         });
-        rx.recv_timeout(Duration::from_secs(2))
-            .expect("sync waiter parked");
+        rx.recv_timeout(Duration::from_secs(2)).expect("");
         let waiter = reg.async_waiter("t", "q");
         let (outcome, ()) = tokio::join!(
             biased;
@@ -364,18 +363,14 @@ mod tests {
                 .wait_until_async(&waiter, Instant::now() + Duration::from_secs(30))
                 .await
         });
-        registered.await.expect("async waiter registered");
-        assert_eq!(reg.live_waiters("t", "q"), 1, "waiter should be parked");
+        registered.await.expect("");
+        assert_eq!(reg.live_waiters("t", "q"), 1);
         park.abort();
         let result = tokio::time::timeout(Duration::from_secs(2), park)
             .await
-            .expect("aborted waiter stopped");
+            .expect("");
         assert!(result.unwrap_err().is_cancelled());
-        assert_eq!(
-            reg.live_waiters("t", "q"),
-            0,
-            "aborted waiter must release its slot"
-        );
+        assert_eq!(reg.live_waiters("t", "q"), 0);
     }
 
     #[test]
@@ -394,8 +389,7 @@ mod tests {
             }));
         }
         for _ in 0..WAITERS {
-            rx.recv_timeout(Duration::from_secs(2))
-                .expect("waiter parked");
+            rx.recv_timeout(Duration::from_secs(2)).expect("");
         }
         reg.notify("default", "q");
         for h in handles {
@@ -407,10 +401,7 @@ mod tests {
     async fn notify_queue_all_scopes_wakes_matching_scopes_without_allocating_unwatched() {
         let reg = Arc::new(QueueWaitRegistry::new());
         reg.notify_queue_all_scopes("unwatched_q");
-        assert!(
-            reg.slots.lock().is_empty(),
-            "unwatched queue notify must not allocate a slot"
-        );
+        assert!(reg.slots.lock().is_empty());
 
         let w_default = reg.async_waiter("", "orders");
         let w_tenant = reg.async_waiter("tenant-a", "orders");

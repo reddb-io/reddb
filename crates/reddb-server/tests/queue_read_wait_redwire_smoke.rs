@@ -105,39 +105,31 @@ fn attach_policy(store: &AuthStore, principal: UserId, id: &str, statements: &st
 async fn read_frame(stream: &mut TcpStream) -> Frame {
     timeout(EXCHANGE_TIMEOUT, read_frame_async(stream))
         .await
-        .expect("frame within budget")
-        .expect("read frame")
+        .expect("")
+        .expect("")
 }
 
 async fn write_frame(stream: &mut TcpStream, frame: &Frame) {
-    write_frame_async(stream, frame).await.expect("write frame");
+    write_frame_async(stream, frame).await.expect("");
 }
 
 fn scrape_metrics(runtime: &RedDBRuntime) -> String {
     let server = RedDBServer::new(runtime.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind metrics listener");
-    let addr = listener.local_addr().expect("metrics addr");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("");
     let handle = thread::spawn(move || server.serve_one_on(listener));
 
-    let mut stream = StdTcpStream::connect(addr).expect("connect metrics");
+    let mut stream = StdTcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set metrics read timeout");
+        .expect("");
     stream
         .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .expect("write metrics request");
+        .expect("");
     let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .expect("read metrics response");
-    handle
-        .join()
-        .expect("metrics server thread joined")
-        .expect("metrics request served");
-    assert!(
-        response.starts_with("HTTP/1.1 200"),
-        "metrics scrape should return 200, got {response:?}"
-    );
+    stream.read_to_string(&mut response).expect("");
+    handle.join().expect("").expect("");
+    assert!(response.starts_with("HTTP/1.1 200"));
     response
         .split_once("\r\n\r\n")
         .map(|(_, body)| body.to_string())
@@ -145,24 +137,19 @@ fn scrape_metrics(runtime: &RedDBRuntime) -> String {
 }
 
 fn assert_metric_line(body: &str, line: &str) {
-    assert!(
-        body.lines().any(|candidate| candidate == line),
-        "missing metric line {line:?}. body:\n{body}"
-    );
+    assert!(body.lines().any(|candidate| candidate == line));
 }
 
 fn read_redwire_wait_function_source() -> String {
-    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set under cargo");
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("");
     let path = std::path::Path::new(&manifest).join("src/runtime/impl_queue.rs");
     let source =
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {}", path.display(), e));
 
     let needle = "async fn redwire_queue_wait_json";
-    let start = source
-        .find(needle)
-        .unwrap_or_else(|| panic!("could not find {needle} in impl_queue.rs"));
+    let start = source.find(needle).unwrap_or_else(|| panic!("{needle}"));
     let after_sig = &source[start..];
-    let open = after_sig.find('{').expect("open brace after fn signature");
+    let open = after_sig.find('{').expect("");
     let mut depth = 0i32;
     let mut end = open;
     for (i, ch) in after_sig[open..].char_indices() {
@@ -182,46 +169,44 @@ fn read_redwire_wait_function_source() -> String {
 }
 
 async fn connect_and_handshake(addr: SocketAddr) -> TcpStream {
-    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let mut stream = TcpStream::connect(addr).await.expect("");
     stream.write_all(&[REDWIRE_MAGIC]).await.unwrap();
     stream.write_all(&[MAX_KNOWN_MINOR_VERSION]).await.unwrap();
     write_frame(
         &mut stream,
-        &build_client_hello_frame(1, ["anonymous"], 0, Some("redwire-smoke")).expect("hello frame"),
+        &build_client_hello_frame(1, ["anonymous"], 0, Some("redwire-smoke")).expect(""),
     )
     .await;
     let ack = read_frame(&mut stream).await;
-    assert_eq!(ack.kind, MessageKind::HelloAck, "expected HelloAck");
+    assert_eq!(ack.kind, MessageKind::HelloAck);
     write_frame(
         &mut stream,
-        &build_auth_response_frame(2, build_auth_response_anonymous_payload())
-            .expect("auth response frame"),
+        &build_auth_response_frame(2, build_auth_response_anonymous_payload()).expect(""),
     )
     .await;
     let ok = read_frame(&mut stream).await;
-    assert_eq!(ok.kind, MessageKind::AuthOk, "expected AuthOk");
+    assert_eq!(ok.kind, MessageKind::AuthOk);
     stream
 }
 
 async fn connect_and_handshake_bearer(addr: SocketAddr, token: &str) -> TcpStream {
-    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let mut stream = TcpStream::connect(addr).await.expect("");
     stream.write_all(&[REDWIRE_MAGIC]).await.unwrap();
     stream.write_all(&[MAX_KNOWN_MINOR_VERSION]).await.unwrap();
     write_frame(
         &mut stream,
-        &build_client_hello_frame(1, ["bearer"], 0, Some("redwire-smoke")).expect("hello frame"),
+        &build_client_hello_frame(1, ["bearer"], 0, Some("redwire-smoke")).expect(""),
     )
     .await;
     let ack = read_frame(&mut stream).await;
-    assert_eq!(ack.kind, MessageKind::HelloAck, "expected HelloAck");
+    assert_eq!(ack.kind, MessageKind::HelloAck);
     write_frame(
         &mut stream,
-        &build_auth_response_frame(2, build_auth_response_bearer_payload(token))
-            .expect("auth response frame"),
+        &build_auth_response_frame(2, build_auth_response_bearer_payload(token)).expect(""),
     )
     .await;
     let ok = read_frame(&mut stream).await;
-    assert_eq!(ok.kind, MessageKind::AuthOk, "expected AuthOk");
+    assert_eq!(ok.kind, MessageKind::AuthOk);
     stream
 }
 
@@ -248,13 +233,13 @@ fn queue_wait_open_with(
             wait_ms,
         },
     )
-    .expect("queue wait open frame")
+    .expect("")
 }
 
 fn text(row: &UnifiedRecord, key: &str) -> String {
     match row.get(key) {
         Some(Value::Text(s)) => s.to_string(),
-        other => panic!("expected text field {key}, got {other:?}"),
+        other => panic!("{key} {other:?}"),
     }
 }
 
@@ -262,7 +247,7 @@ fn uint(row: &UnifiedRecord, key: &str) -> u64 {
     match row.get(key) {
         Some(Value::UnsignedInteger(u)) => *u,
         Some(Value::Integer(i)) => *i as u64,
-        other => panic!("expected uint field {key}, got {other:?}"),
+        other => panic!("{key} {other:?}"),
     }
 }
 
@@ -294,7 +279,7 @@ async fn wait_for_waiters_within(
     }
     let snap = runtime.queue_telemetry_snapshot();
     panic!(
-        "waiters never registered for ({scope}, {queue}); got {}",
+        "{scope} {queue} {}",
         wait_count(&snap.wait_started, scope, queue)
     );
 }
@@ -311,23 +296,13 @@ async fn wait_opened_then_post_open_push_is_delivered() {
     wait_for_waiters(&server.runtime, "", "jobs", 1).await;
     server.runtime.exec("QUEUE PUSH jobs 'hello-live'");
     let push = read_frame(&mut client).await;
-    assert_eq!(
-        push.kind,
-        MessageKind::QueueEventPush,
-        "expected a QueueEventPush"
-    );
-    assert_eq!(push.stream_id, 3, "push echoes the wait's stream_id");
-    assert_eq!(push.correlation_id, 77, "push echoes the open correlation");
+    assert_eq!(push.kind, MessageKind::QueueEventPush);
+    assert_eq!(push.stream_id, 3);
+    assert_eq!(push.correlation_id, 77);
 
-    let body = String::from_utf8(push.payload.clone()).expect("utf8 payload");
-    assert!(
-        body.contains("hello-live"),
-        "push must carry the delivered payload, got {body}"
-    );
-    assert!(
-        body.contains("\"message_id\""),
-        "push must carry the message_id, got {body}"
-    );
+    let body = String::from_utf8(push.payload.clone()).expect("");
+    assert!(body.contains("hello-live"));
+    assert!(body.contains("\"message_id\""));
 
     let metrics = scrape_metrics(&server.runtime);
     assert_metric_line(
@@ -373,18 +348,18 @@ async fn native_waiters_do_not_consume_execution_workers() {
         }
     })
     .await
-    .expect("a waiting client must not hold an execution worker");
+    .expect("");
 
     let mut query_client = connect_and_handshake(server.addr).await;
     write_frame(
         &mut query_client,
-        &build_query_frame(103, "QUEUE LEN jobs").expect("query frame"),
+        &build_query_frame(103, "QUEUE LEN jobs").expect(""),
     )
     .await;
     let response = timeout(Duration::from_secs(1), read_frame_async(&mut query_client))
         .await
-        .expect("normal query must not wait behind live queue waiters")
-        .expect("read query response");
+        .expect("")
+        .expect("");
     assert_eq!(response.kind, MessageKind::Result);
     assert_eq!(response.correlation_id, 103);
 
@@ -397,18 +372,9 @@ async fn native_waiters_do_not_consume_execution_workers() {
 #[test]
 fn redwire_wait_outcomes_do_not_emit_audit_or_operator_events() {
     let wait_fn_source = read_redwire_wait_function_source();
-    assert!(
-        !wait_fn_source.contains("OperatorEvent"),
-        "redwire_queue_wait_json must not emit operator events"
-    );
-    assert!(
-        !wait_fn_source.contains("emit_global"),
-        "redwire_queue_wait_json must not call operator emit_global"
-    );
-    assert!(
-        !wait_fn_source.contains("AuditValue"),
-        "redwire_queue_wait_json must not construct audit payloads"
-    );
+    assert!(!wait_fn_source.contains("OperatorEvent"));
+    assert!(!wait_fn_source.contains("emit_global"));
+    assert!(!wait_fn_source.contains("AuditValue"));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -441,29 +407,20 @@ async fn multiple_waiters_single_delivery_uses_normal_arbitration() {
     let mut timed_out = 0usize;
     for _ in 0..5 {
         let frame = read_frame(&mut client).await;
-        assert!(
-            pending.remove(&(frame.correlation_id, frame.stream_id)),
-            "duplicate or unexpected waiter response: {frame:?}"
-        );
+        assert!(pending.remove(&(frame.correlation_id, frame.stream_id)));
         match frame.kind {
             MessageKind::QueueEventPush => {
                 pushed += 1;
-                let body = String::from_utf8(frame.payload.clone()).expect("utf8 payload");
-                assert!(body.contains("one"), "delivery body was {body}");
+                let body = String::from_utf8(frame.payload.clone()).expect("");
+                assert!(body.contains("one"));
             }
             MessageKind::QueueWaitTimeout => timed_out += 1,
-            other => panic!("unexpected wait outcome frame: {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
-    assert_eq!(
-        pushed, 1,
-        "one deliverable message must produce one RedWire delivery"
-    );
-    assert_eq!(
-        timed_out, 4,
-        "losing waiters must re-park and time out after arbitration"
-    );
+    assert_eq!(pushed, 1);
+    assert_eq!(timed_out, 4);
     let snap = server.runtime.queue_telemetry_snapshot();
     assert_eq!(wait_count(&snap.wait_started, "", "jobs"), 5);
     assert_eq!(wait_count(&snap.wait_woken, "", "jobs"), 1);
@@ -486,17 +443,14 @@ async fn redwire_delivery_preserves_ack_nack_and_dlq_lifecycle() {
     let ack_delivery = read_frame(&mut client).await;
     assert_eq!(ack_delivery.kind, MessageKind::QueueEventPush);
     let ack_body: serde_json::Value = serde_json::from_slice(&ack_delivery.payload).unwrap();
-    let ack_id = ack_body["message_id"].as_str().expect("message_id");
+    let ack_id = ack_body["message_id"].as_str().expect("");
     server
         .runtime
         .exec(&format!("QUEUE ACK jobs GROUP workers '{ack_id}'"));
     let empty = server
         .runtime
         .exec("QUEUE READ jobs GROUP workers CONSUMER verifier COUNT 1");
-    assert!(
-        empty.result.records.is_empty(),
-        "ACK must retire the RedWire-delivered message"
-    );
+    assert!(empty.result.records.is_empty());
 
     write_frame(
         &mut client,
@@ -508,7 +462,7 @@ async fn redwire_delivery_preserves_ack_nack_and_dlq_lifecycle() {
     let first = read_frame(&mut client).await;
     assert_eq!(first.kind, MessageKind::QueueEventPush);
     let first_body: serde_json::Value = serde_json::from_slice(&first.payload).unwrap();
-    let retry_id = first_body["message_id"].as_str().expect("message_id");
+    let retry_id = first_body["message_id"].as_str().expect("");
     server
         .runtime
         .exec(&format!("QUEUE NACK jobs GROUP workers '{retry_id}'"));
@@ -525,13 +479,13 @@ async fn redwire_delivery_preserves_ack_nack_and_dlq_lifecycle() {
 #[tokio::test(flavor = "current_thread")]
 async fn authz_denial_and_tenant_scope_apply_to_redwire_wait() {
     let server = start_auth_server().await;
-    let store = server.auth_store.as_ref().expect("auth store");
+    let store = server.auth_store.as_ref().expect("");
     as_user("admin", Role::Admin, || {
         server.runtime.exec("CREATE QUEUE jobs");
         server.runtime.exec("QUEUE GROUP CREATE jobs workers");
     });
 
-    let session = store.authenticate("alice", "p").expect("login");
+    let session = store.authenticate("alice", "p").expect("");
     attach_policy(
         store,
         UserId::platform("alice"),
@@ -542,10 +496,10 @@ async fn authz_denial_and_tenant_scope_apply_to_redwire_wait() {
     write_frame(&mut denied, &queue_wait_open(300, 30, "jobs", "alice")).await;
     let err = read_frame(&mut denied).await;
     assert_eq!(err.kind, MessageKind::StreamError);
-    let body = String::from_utf8(err.payload.clone()).expect("utf8 payload");
-    assert!(body.contains("queue_wait_failed"), "got {body}");
-    assert!(body.contains("action=`queue:read`"), "got {body}");
-    assert!(body.contains("denied by IAM policy"), "got {body}");
+    let body = String::from_utf8(err.payload.clone()).expect("");
+    assert!(body.contains("queue_wait_failed"));
+    assert!(body.contains("action=`queue:read`"));
+    assert!(body.contains("denied by IAM policy"));
 
     store
         .create_user_in_tenant(Some("acme"), "tenant_alice", "p", Role::Write)
@@ -558,7 +512,7 @@ async fn authz_denial_and_tenant_scope_apply_to_redwire_wait() {
     );
     let tenant_session = store
         .authenticate_in_tenant(Some("acme"), "tenant_alice", "p")
-        .expect("tenant login");
+        .expect("");
     let mut scoped = connect_and_handshake_bearer(server.addr, &tenant_session.token).await;
     write_frame(
         &mut scoped,
@@ -569,16 +523,8 @@ async fn authz_denial_and_tenant_scope_apply_to_redwire_wait() {
     assert_eq!(timeout.kind, MessageKind::QueueWaitTimeout);
 
     let snap = server.runtime.queue_telemetry_snapshot();
-    assert_eq!(
-        wait_count(&snap.wait_started, "acme", "jobs"),
-        1,
-        "tenant-authenticated RedWire waits must use the tenant wait scope"
-    );
-    assert_eq!(
-        wait_count(&snap.wait_started, "", "jobs"),
-        0,
-        "tenant wait must not register in the platform queue scope"
-    );
+    assert_eq!(wait_count(&snap.wait_started, "acme", "jobs"), 1);
+    assert_eq!(wait_count(&snap.wait_started, "", "jobs"), 0);
     clear_current_tenant();
 }
 
@@ -595,53 +541,23 @@ async fn wait_times_out_with_distinct_frame() {
 
     let timeout_frame = read_frame(&mut client).await;
     let elapsed = started.elapsed();
-    assert_eq!(
-        timeout_frame.kind,
-        MessageKind::QueueWaitTimeout,
-        "elapsed wait must surface a distinct QueueWaitTimeout frame, got {:?}",
-        timeout_frame.kind
-    );
-    assert_ne!(
-        timeout_frame.kind,
-        MessageKind::QueueEventPush,
-        "timeout must not alias a delivery"
-    );
-    assert_ne!(
-        timeout_frame.kind,
-        MessageKind::StreamError,
-        "timeout must not alias an error/cancellation"
-    );
-    assert_eq!(
-        timeout_frame.stream_id, 9,
-        "timeout echoes the open stream_id"
-    );
-    assert_eq!(
-        timeout_frame.correlation_id, 42,
-        "timeout echoes the open correlation"
-    );
-    let body = String::from_utf8(timeout_frame.payload.clone()).expect("utf8 payload");
-    assert!(
-        body.contains("\"outcome\":\"timeout\""),
-        "timeout body should mark the outcome, got {body}"
-    );
-    assert!(
-        elapsed >= Duration::from_millis(250),
-        "should park ~the budget before timing out, elapsed={elapsed:?}"
-    );
-    write_frame(&mut client, &build_ping_frame(43).expect("ping frame")).await;
+    assert_eq!(timeout_frame.kind, MessageKind::QueueWaitTimeout);
+    assert_ne!(timeout_frame.kind, MessageKind::QueueEventPush);
+    assert_ne!(timeout_frame.kind, MessageKind::StreamError);
+    assert_eq!(timeout_frame.stream_id, 9);
+    assert_eq!(timeout_frame.correlation_id, 42);
+    let body = String::from_utf8(timeout_frame.payload.clone()).expect("");
+    assert!(body.contains("\"outcome\":\"timeout\""));
+    assert!(elapsed >= Duration::from_millis(250));
+    write_frame(&mut client, &build_ping_frame(43).expect("")).await;
     let pong = read_frame(&mut client).await;
-    assert_eq!(
-        pong.kind,
-        MessageKind::Pong,
-        "session must stay responsive after a timed-out wait"
-    );
+    assert_eq!(pong.kind, MessageKind::Pong);
     assert_eq!(
         server
             .runtime
             .queue_wait_registry()
             .live_waiters("", "jobs"),
-        0,
-        "expired wait must release its registry slot reference"
+        0
     );
 
     let metrics = scrape_metrics(&server.runtime);
@@ -672,18 +588,11 @@ async fn wait_cancelled_records_prometheus_counter() {
     server.runtime.queue_wait_registry().cancel_all();
 
     let err = read_frame(&mut client).await;
-    assert_eq!(
-        err.kind,
-        MessageKind::StreamError,
-        "cancelled wait must surface as StreamError"
-    );
-    assert_eq!(err.stream_id, 13, "error echoes the open stream_id");
-    assert_eq!(err.correlation_id, 66, "error echoes the open correlation");
-    let body = String::from_utf8(err.payload.clone()).expect("utf8 payload");
-    assert!(
-        body.contains("queue_wait_cancelled"),
-        "cancellation must carry the cancellation code, got {body}"
-    );
+    assert_eq!(err.kind, MessageKind::StreamError);
+    assert_eq!(err.stream_id, 13);
+    assert_eq!(err.correlation_id, 66);
+    let body = String::from_utf8(err.payload.clone()).expect("");
+    assert!(body.contains("queue_wait_cancelled"));
 
     let metrics = scrape_metrics(&server.runtime);
     assert_metric_line(
@@ -730,12 +639,7 @@ async fn wake_all_waiters_record_prometheus_counters() {
     let f2 = read_frame(&mut c2);
     let (first, second) = tokio::join!(f1, f2);
     for frame in [&first, &second] {
-        assert_eq!(
-            frame.kind,
-            MessageKind::QueueEventPush,
-            "each waiter should receive a delivery, got {:?}",
-            frame.kind
-        );
+        assert_eq!(frame.kind, MessageKind::QueueEventPush);
     }
 
     let metrics = scrape_metrics(&server.runtime);
@@ -766,31 +670,14 @@ async fn wait_above_server_cap_is_rejected() {
 
     let err = read_frame(&mut client).await;
     let elapsed = started.elapsed();
-    assert_eq!(
-        err.kind,
-        MessageKind::StreamError,
-        "over-cap wait must be rejected with a StreamError, got {:?}",
-        err.kind
-    );
-    assert_eq!(err.stream_id, 11, "error echoes the open stream_id");
-    assert_eq!(err.correlation_id, 55, "error echoes the open correlation");
-    let body = String::from_utf8(err.payload.clone()).expect("utf8 payload");
-    assert!(
-        body.contains("queue_wait_exceeds_cap"),
-        "rejection must carry the cap code, got {body}"
-    );
-    assert!(
-        body.contains("queue.max_wait_ms"),
-        "rejection should name the cap config key for operators, got {body}"
-    );
-    assert!(
-        body.contains("60000"),
-        "rejection should name the active cap value, got {body}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "cap rejection must not park, elapsed={elapsed:?}"
-    );
+    assert_eq!(err.kind, MessageKind::StreamError);
+    assert_eq!(err.stream_id, 11);
+    assert_eq!(err.correlation_id, 55);
+    let body = String::from_utf8(err.payload.clone()).expect("");
+    assert!(body.contains("queue_wait_exceeds_cap"));
+    assert!(body.contains("queue.max_wait_ms"));
+    assert!(body.contains("60000"));
+    assert!(elapsed < Duration::from_secs(2));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -806,26 +693,12 @@ async fn server_shutdown_mid_wait_emits_distinct_cancellation_error() {
     server.runtime.queue_wait_registry().cancel_all();
 
     let frame = read_frame(&mut client).await;
-    assert_eq!(
-        frame.kind,
-        MessageKind::StreamError,
-        "cancellation must surface as a StreamError, not a QueueEventPush"
-    );
-    assert_ne!(
-        frame.kind,
-        MessageKind::QueueEventPush,
-        "a cancelled wait delivered no message"
-    );
-    assert_eq!(frame.stream_id, 4, "error echoes the wait's stream_id");
-    assert_eq!(
-        frame.correlation_id, 91,
-        "error echoes the open correlation"
-    );
-    let body = String::from_utf8(frame.payload.clone()).expect("utf8 payload");
-    assert!(
-        body.contains("queue_wait_cancelled"),
-        "cancellation code must be distinct from queue_wait_failed, got {body}"
-    );
+    assert_eq!(frame.kind, MessageKind::StreamError);
+    assert_ne!(frame.kind, MessageKind::QueueEventPush);
+    assert_eq!(frame.stream_id, 4);
+    assert_eq!(frame.correlation_id, 91);
+    let body = String::from_utf8(frame.payload.clone()).expect("");
+    assert!(body.contains("queue_wait_cancelled"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -847,7 +720,7 @@ async fn connection_close_mid_wait_releases_registry_slot() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(parked, "waiter should be parked before we close the socket");
+    assert!(parked);
     drop(client);
     let mut released = false;
     for _ in 0..300 {
@@ -857,16 +730,13 @@ async fn connection_close_mid_wait_releases_registry_slot() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(
-        released,
-        "closing the connection must abort the parked wait and release its slot promptly"
-    );
+    assert!(released);
 }
 
 async fn subscribe(stream: &mut TcpStream, consumer: &str, credits: u16) {
     write_frame(stream, &queue_subscribe(consumer, credits)).await;
     let ack = read_frame(stream).await;
-    assert_eq!(ack.kind, MessageKind::OpenAck, "{ack:?}");
+    assert_eq!(ack.kind, MessageKind::OpenAck);
 }
 
 fn queue_subscribe(consumer: &str, credits: u16) -> Frame {
@@ -881,16 +751,16 @@ fn queue_subscribe(consumer: &str, credits: u16) -> Frame {
         900,
         90,
         MessageKind::QueueSubscribe,
-        encode_queue_subscribe(&request).expect("subscription"),
+        encode_queue_subscribe(&request).expect(""),
     )
-    .expect("subscription frame")
+    .expect("")
 }
 
 async fn assert_ends_with(stream: &mut TcpStream, kind: MessageKind, reason: &str) {
     let frame = read_frame(stream).await;
     let body = String::from_utf8_lossy(&frame.payload).into_owned();
-    assert_eq!(frame.kind, kind, "{body}");
-    assert!(body.contains(reason), "{body}");
+    assert_eq!(frame.kind, kind);
+    assert!(body.contains(reason));
 }
 
 fn assert_left_for_others(runtime: &RedDBRuntime, expected: &[&str]) {
@@ -913,14 +783,14 @@ async fn start_server_with_reader() -> (ServerHandle, String) {
     ] {
         server.runtime.execute_query(sql).expect(sql);
     }
-    let store = server.auth_store.as_ref().expect("auth store");
+    let store = server.auth_store.as_ref().expect("");
     attach_policy(
         store,
         UserId::platform("alice"),
         "read-jobs",
         r#"[{"effect":"allow","actions":["queue:read"],"resources":["queue:jobs"]}]"#,
     );
-    let token = store.authenticate("alice", "p").expect("login").token;
+    let token = store.authenticate("alice", "p").expect("").token;
     (server, token)
 }
 
@@ -946,7 +816,7 @@ async fn sql_wait_of_alice(server: &ServerHandle) -> thread::JoinHandle<Result<u
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_waits_end_when_the_right_to_read_is_revoked() {
     let (server, token) = start_server_with_reader().await;
-    let store = server.auth_store.as_ref().expect("auth store");
+    let store = server.auth_store.as_ref().expect("");
     let push = |text: &str| {
         let sql = format!("QUEUE PUSH jobs '{text}'");
         server.runtime.exec(&sql);
@@ -967,26 +837,26 @@ async fn open_waits_end_when_the_right_to_read_is_revoked() {
 
     store
         .detach_policy(PrincipalRef::User(UserId::platform("alice")), "read-jobs")
-        .expect("take the right away");
+        .expect("");
     push("after");
 
     let denied = "denied by IAM policy";
     for stream in [&mut subscribed, &mut waiting, &mut without_credit] {
         assert_ends_with(stream, MessageKind::StreamError, denied).await;
     }
-    let error = sql.join().expect("SQL wait").expect_err("no message");
-    assert!(error.contains(denied), "{error}");
+    let error = sql.join().expect("").expect_err("no message");
+    assert!(error.contains(denied));
     assert_left_for_others(&server.runtime, &["after"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_waits_end_when_the_user_is_deleted() {
     let (server, token) = start_server_with_reader().await;
-    let store = server.auth_store.as_ref().expect("auth store");
+    let store = server.auth_store.as_ref().expect("");
     let mut subscribed = connect_and_handshake_bearer(server.addr, &token).await;
     subscribe(&mut subscribed, "idle", 8).await;
     let sql = sql_wait_of_alice(&server).await;
-    store.delete_user("alice").expect("delete alice");
+    store.delete_user("alice").expect("");
     store.create_user("alice", "new", Role::Write).unwrap();
     store
         .attach_policy(PrincipalRef::User(UserId::platform("alice")), "read-jobs")
@@ -995,8 +865,8 @@ async fn open_waits_end_when_the_user_is_deleted() {
 
     let changed = "the user was removed or changed";
     assert_ends_with(&mut subscribed, MessageKind::Error, changed).await;
-    let error = sql.join().expect("SQL wait").expect_err("no message");
-    assert!(error.contains(changed), "{error}");
+    let error = sql.join().expect("").expect_err("no message");
+    assert!(error.contains(changed));
     assert_left_for_others(&server.runtime, &["after"]);
 }
 
@@ -1015,17 +885,17 @@ async fn a_new_row_policy_hides_messages_from_an_open_subscription() {
     }
 
     let delivery = read_frame(&mut subscribed).await;
-    assert_eq!(delivery.kind, MessageKind::QueueEventPush, "{delivery:?}");
-    let messages = decode_queue_push_batch_event(&delivery.payload).expect("messages");
+    assert_eq!(delivery.kind, MessageKind::QueueEventPush);
+    let messages = decode_queue_push_batch_event(&delivery.payload).expect("");
     let payloads: Vec<String> = messages
         .iter()
         .map(|message| format!("{:?}", message.payload))
         .collect();
-    assert_eq!(payloads.len(), 1, "{payloads:?}");
+    assert_eq!(payloads.len(), 1);
     let BinaryQueuePayload::Json(json) = &messages[0].payload else {
         panic!("{payloads:?}");
     };
-    assert!(json.contains("acme"), "{json}");
+    assert!(json.contains("acme"));
 
     let left = server
         .runtime

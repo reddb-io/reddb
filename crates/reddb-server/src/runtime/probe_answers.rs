@@ -290,12 +290,12 @@ mod tests {
         let (begun, began) = mpsc::channel();
         assert_eq!(kept.get(LONG, || 1).last.as_deref(), Some(&1));
         let held = kept.get(Duration::ZERO, move || {
-            begun.send(()).expect("test waits");
-            gate.recv().expect("opened");
+            begun.send(()).expect("");
+            gate.recv().expect("");
             2
         });
         assert_eq!(held.last.as_deref(), Some(&1));
-        began.recv_timeout(LONG).expect("the second attempt runs");
+        began.recv_timeout(LONG).expect("");
         for n in 0..20 {
             assert_eq!(
                 kept.get(Duration::ZERO, move || 10 + n).last.as_deref(),
@@ -304,7 +304,7 @@ mod tests {
         }
         assert!(kept.state.lock().running);
         assert_eq!(kept.state.lock().begun, 2);
-        open.send(()).expect("held attempt");
+        open.send(()).expect("");
         assert_eq!(kept.get(LONG, || 99).last.as_deref(), Some(&99));
         assert!(kept.state.lock().last_attempt >= 3);
     }
@@ -314,11 +314,11 @@ mod tests {
         let kept = Arc::new(Kept::<u8>::default());
         let (open, gate) = mpsc::channel::<()>();
         let first = kept.get(SOON, move || {
-            gate.recv().expect("opened");
+            gate.recv().expect("");
             7
         });
         assert!(first.last.is_none());
-        open.send(()).expect("held attempt");
+        open.send(()).expect("");
         assert_eq!(kept.get(LONG, || 8).last.as_deref(), Some(&8));
     }
 
@@ -326,18 +326,15 @@ mod tests {
     fn a_failed_attempt_does_not_stop_the_next_one() {
         let kept = Arc::new(Kept::default());
         assert_eq!(kept.get(LONG, || 1).last.as_deref(), Some(&1));
-        assert_eq!(
-            kept.get(LONG, || panic!("on purpose")).last.as_deref(),
-            Some(&1)
-        );
+        assert_eq!(kept.get(LONG, || panic!()).last.as_deref(), Some(&1));
         assert_eq!(kept.get(LONG, || 3).last.as_deref(), Some(&3));
     }
 
     fn on_disk() -> (tempfile::TempDir, RedDBRuntime) {
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::persistent(folder.path().join("data.rdb")))
-                .expect("runtime");
+                .expect("");
         runtime.exec("CREATE TABLE t (id INTEGER PRIMARY KEY)");
         (folder, runtime)
     }
@@ -363,13 +360,10 @@ mod tests {
             let asked = Instant::now();
             let status = runtime.probe_status_within(SHORT);
             assert!(asked.elapsed() < Duration::from_secs(2));
-            assert!(status.is_ready(), "{:?}", status.health.issues);
+            assert!(status.is_ready());
             assert!(status.readiness.query && status.readiness.write);
         }
-        assert!(
-            !whole.is_finished(),
-            "this test needs the lock that the whole report waits for"
-        );
+        assert!(!whole.is_finished());
         let kept = &runtime.inner.probe_answers.status;
         let earlier = |minutes: u64| Instant::now().checked_sub(Duration::from_secs(minutes * 60));
         kept.state.lock().waiting_since = earlier(4);
@@ -380,9 +374,9 @@ mod tests {
         assert!(!status.readiness.query && !status.readiness.write);
         assert!(issue(&status, "blocked").is_some_and(|text| text.contains("360 seconds")));
         drop(held);
-        whole.join().expect("whole report");
+        whole.join().expect("");
         let status = runtime.probe_status_within(LONG);
-        assert!(status.is_ready(), "{:?}", status.health.issues);
+        assert!(status.is_ready());
         let held = store.vault_publication_lock.lock();
         store.fail_writes_for_test("bad sector, on purpose");
         let status = runtime.probe_status_within(SHORT);
@@ -397,26 +391,18 @@ mod tests {
     fn health_refuses_traffic_while_the_header_is_behind() {
         let (_folder, mut runtime) = on_disk();
         runtime.stop_background_tasks_for_test();
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         assert!(runtime.probe_status_within(LONG).is_ready());
         let store = runtime.db().store();
-        let current = store.physical_file_header().expect("header");
+        let current = store.physical_file_header().expect("");
         let mut stale = current;
         stale.sequence -= 1;
-        store
-            .update_physical_file_header(stale)
-            .expect("stale header");
+        store.update_physical_file_header(stale).expect("");
         let status = runtime.probe_status_within(LONG);
-        assert!(
-            issue(&status, "native_header").is_some(),
-            "{:?}",
-            status.health.issues
-        );
+        assert!(issue(&status, "native_header").is_some());
         assert!(!status.health.allows_serving_traffic());
         assert!(!status.readiness.query && !status.readiness.query_serverless);
-        store
-            .update_physical_file_header(current)
-            .expect("restore header");
+        store.update_physical_file_header(current).expect("");
         assert!(runtime.probe_status_within(LONG).is_ready());
     }
 
@@ -452,10 +438,10 @@ mod tests {
                 first.get_or_insert_with(|| status.health.issues.clone());
             }
         }
-        writer.join().expect("tables");
+        writer.join().expect("");
         println!("{answers} answers, {wrong} wrong");
-        assert!(answers > 0, "the probe never ran");
-        assert_eq!(wrong, 0, "{wrong} of {answers}: {first:?}");
+        assert!(answers > 0);
+        assert_eq!(wrong, 0);
     }
 
     #[test]
@@ -492,10 +478,7 @@ mod tests {
         }
         let full = failed(Some(DISK_FULL_BELOW - 1));
         assert_eq!(full.health.state, HealthState::Degraded);
-        assert!(
-            full.health.allows_serving_traffic(),
-            "a restart doesn't help"
-        );
+        assert!(full.health.allows_serving_traffic());
         assert!(!full.is_ready());
         assert!(full.readiness.query && full.readiness.query_serverless);
         assert!(!full.readiness.write && !full.readiness.write_serverless);
@@ -531,7 +514,7 @@ mod tests {
                 }
             })
             .last
-            .expect("report");
+            .expect("");
         let store = runtime.db().store();
         let _held = store.vault_publication_lock.lock();
         assert!(named(&runtime.probe_status_within(Duration::ZERO).health));

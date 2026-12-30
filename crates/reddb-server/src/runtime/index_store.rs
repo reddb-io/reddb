@@ -6579,18 +6579,10 @@ mod tests {
                 &columns,
                 &row(&[("a", Value::text(a)), ("b", Value::text(b))]),
             )
-            .expect("both columns present")
+            .expect("")
         };
-        assert_ne!(
-            key("x", "1"),
-            key("x", "2"),
-            "the second column is part of the key"
-        );
-        assert_ne!(
-            key("ab", "c"),
-            key("a", "bc"),
-            "length prefixes keep tuples apart"
-        );
+        assert_ne!(key("x", "1"), key("x", "2"));
+        assert_ne!(key("ab", "c"), key("a", "bc"));
         assert_eq!(key("x", "1"), key("x", "1"));
     }
 
@@ -6610,13 +6602,11 @@ mod tests {
         let single = vec!["id".to_string()];
         assert_eq!(
             unique_index_key(&single, &row(&[("id", Value::Null)])),
-            None,
-            "a NULL never equals another NULL"
+            None
         );
         assert_eq!(
             unique_index_key(&single, &row(&[("id", Value::Integer(7))])),
-            hash_index_key(&single, &row(&[("id", Value::Integer(7))])),
-            "non-NULL keys keep the physical encoding"
+            hash_index_key(&single, &row(&[("id", Value::Integer(7))]))
         );
         let composite = vec!["a".to_string(), "b".to_string()];
         let full = row(&[("a", Value::text("x")), ("b", Value::text("1"))]);
@@ -6675,13 +6665,10 @@ mod tests {
             ];
             store
                 .create_index("dup", "rows", &columns, IndexMethodKind::BTree, true, &rows)
-                .expect("rebuild keeps the duplicates instead of refusing");
-            let key = hash_index_key(&columns, &rows[0].1).expect("key");
+                .expect("");
+            let key = hash_index_key(&columns, &rows[0].1).expect("");
             assert_eq!(
-                store
-                    .hash_lookup("rows", "dup_hash", &key)
-                    .expect("pocket")
-                    .len(),
+                store.hash_lookup("rows", "dup_hash", &key).expect("").len(),
                 2
             );
         }
@@ -6693,7 +6680,7 @@ mod tests {
         let columns = vec!["a".to_string(), "b".to_string()];
         store
             .create_index("ab", "rows", &columns, IndexMethodKind::BTree, true, &[])
-            .expect("composite unique btree index");
+            .expect("");
         store.register(RegisteredIndex {
             name: "ab".to_string(),
             collection: "rows".to_string(),
@@ -6703,28 +6690,23 @@ mod tests {
         });
         let old = row(&[("a", Value::text("x")), ("b", Value::text("1"))]);
         let new = row(&[("a", Value::text("x")), ("b", Value::text("2"))]);
-        let old_key = hash_index_key(&columns, &old).expect("old key");
-        let new_key = hash_index_key(&columns, &new).expect("new key");
+        let old_key = hash_index_key(&columns, &old).expect("");
+        let new_key = hash_index_key(&columns, &new).expect("");
         let id = EntityId::new(7);
-        let lookup = |key: &[u8]| store.hash_lookup("rows", "ab_hash", key).expect("pocket");
+        let lookup = |key: &[u8]| store.hash_lookup("rows", "ab_hash", key).expect("");
 
-        store.index_entity_insert("rows", id, &old).expect("insert");
+        store.index_entity_insert("rows", id, &old).expect("");
         assert_eq!(lookup(&old_key), vec![id]);
 
-        store
-            .index_entity_update("rows", id, &old, &new)
-            .expect("update");
-        assert!(lookup(&old_key).is_empty(), "the old tuple is released");
+        store.index_entity_update("rows", id, &old, &new).expect("");
+        assert!(lookup(&old_key).is_empty());
         assert_eq!(lookup(&new_key), vec![id]);
 
-        store.index_entity_delete("rows", id, &new).expect("delete");
+        store.index_entity_delete("rows", id, &new).expect("");
         assert!(lookup(&new_key).is_empty());
 
         assert!(store.drop_index("ab", "rows"));
-        assert!(
-            store.hash_lookup("rows", "ab_hash", &new_key).is_err(),
-            "dropping the index drops its pocket so the name can be reused"
-        );
+        assert!(store.hash_lookup("rows", "ab_hash", &new_key).is_err());
     }
 
     #[test]
@@ -6733,7 +6715,7 @@ mod tests {
         let columns = vec!["a".to_string(), "b".to_string()];
         store
             .create_index("ab", "rows", &columns, IndexMethodKind::Hash, false, &[])
-            .expect("composite hash index");
+            .expect("");
         store.register(RegisteredIndex {
             name: "ab".to_string(),
             collection: "rows".to_string(),
@@ -6743,30 +6725,28 @@ mod tests {
         });
         let old = row(&[("a", Value::text("x")), ("b", Value::text("1"))]);
         let new = row(&[("a", Value::text("x")), ("b", Value::text("2"))]);
-        let key = |fields: &[(String, Value)]| hash_index_key(&columns, fields).expect("key");
+        let key = |fields: &[(String, Value)]| hash_index_key(&columns, fields).expect("");
         let id = EntityId::new(1);
 
-        store.index_entity_insert("rows", id, &old).expect("insert");
+        store.index_entity_insert("rows", id, &old).expect("");
         assert_eq!(
-            store.hash_lookup("rows", "ab", &key(&old)).expect("lookup"),
+            store.hash_lookup("rows", "ab", &key(&old)).expect(""),
             vec![id]
         );
-        store
-            .index_entity_update("rows", id, &old, &new)
-            .expect("update");
+        store.index_entity_update("rows", id, &old, &new).expect("");
         assert!(store
             .hash_lookup("rows", "ab", &key(&old))
-            .expect("lookup")
+            .expect("")
             .is_empty());
         assert_eq!(
-            store.hash_lookup("rows", "ab", &key(&new)).expect("lookup"),
+            store.hash_lookup("rows", "ab", &key(&new)).expect(""),
             vec![id]
         );
 
-        store.index_entity_delete("rows", id, &new).expect("delete");
+        store.index_entity_delete("rows", id, &new).expect("");
         assert!(store
             .hash_lookup("rows", "ab", &key(&new))
-            .expect("lookup")
+            .expect("")
             .is_empty());
     }
 
@@ -6779,7 +6759,7 @@ mod tests {
         ] {
             store
                 .create_index(name, "rows", &columns, IndexMethodKind::BTree, false, &[])
-                .expect("composite index");
+                .expect("");
             store.register(RegisteredIndex {
                 name: name.to_string(),
                 collection: "rows".to_string(),
@@ -6797,13 +6777,9 @@ mod tests {
                     ("b".to_string(), Value::Integer(20)),
                 ],
             )
-            .expect("insert");
+            .expect("");
         for index in store.list_indices("rows") {
-            assert_eq!(
-                store.entries_indexed(&index),
-                Some(1),
-                "one posting per composite index"
-            );
+            assert_eq!(store.entries_indexed(&index), Some(1));
         }
     }
 
@@ -6827,7 +6803,7 @@ mod tests {
                 for name in ["first", "second"] {
                     store
                         .create_index(name, "rows", &columns, method, false, &[])
-                        .expect("index");
+                        .expect("");
                     store.register(RegisteredIndex {
                         name: name.to_string(),
                         collection: "rows".to_string(),
@@ -6860,18 +6836,13 @@ mod tests {
                 if batch_size == 1 {
                     store
                         .index_entity_insert("rows", rows[0].0, &rows[0].1)
-                        .expect("single");
+                        .expect("");
                 } else {
-                    store
-                        .index_entity_insert_batch("rows", &rows)
-                        .expect("batch");
+                    store.index_entity_insert_batch("rows", &rows).expect("");
                 }
                 let growth = store.memory_bytes() - before;
-                assert!(growth > 0, "fixture must populate {method:?}");
-                assert!(
-                    estimate >= growth,
-                    "{method:?}: estimated {estimate}, resident delta {growth}"
-                );
+                assert!(growth > 0);
+                assert!(estimate >= growth);
             }
         }
     }
@@ -6888,7 +6859,7 @@ mod tests {
         ] {
             store
                 .create_index("lookup", collection, &columns, method, false, &[])
-                .expect("physical index");
+                .expect("");
             store.register(RegisteredIndex {
                 name: "lookup".into(),
                 collection: collection.into(),
@@ -6899,7 +6870,7 @@ mod tests {
             assert_eq!(
                 store
                     .find_index_for_column(collection, "value")
-                    .expect("general discovery")
+                    .expect("")
                     .method,
                 method
             );
@@ -6919,7 +6890,7 @@ mod tests {
                 false,
                 &[],
             )
-            .expect("same column hash backing");
+            .expect("");
         store.register(RegisteredIndex {
             name: "other_hash".into(),
             collection: "bitmap".into(),
@@ -6930,7 +6901,7 @@ mod tests {
         assert_eq!(
             store
                 .find_hash_index_for_column("bitmap", "value")
-                .expect("select actual hash pocket")
+                .expect("")
                 .name,
             "other_hash"
         );
@@ -6949,7 +6920,7 @@ mod tests {
                 true,
                 &[],
             )
-            .expect("index");
+            .expect("");
         store.register(RegisteredIndex {
             name: "unique_tuple".into(),
             collection: "rows".into(),
@@ -6966,12 +6937,9 @@ mod tests {
             store.estimate_insert_growth("rows", std::iter::once(fields.as_slice()), false);
         store
             .index_entity_insert("rows", EntityId::new(1), &fields)
-            .expect("backfill");
+            .expect("");
         let actual = store.memory_bytes() - before;
-        assert!(
-            estimate >= actual,
-            "estimated {estimate}, resident growth {actual}"
-        );
+        assert!(estimate >= actual);
     }
 
     #[test]
@@ -6991,7 +6959,7 @@ mod tests {
                 false,
                 &[],
             )
-            .expect("auto index");
+            .expect("");
         store.register(RegisteredIndex {
             name: "idx_id".to_string(),
             collection: "rows".to_string(),
@@ -7001,20 +6969,15 @@ mod tests {
         });
         store
             .index_entity_insert("rows", EntityId::new(1), &fields)
-            .expect("single");
-        assert!(
-            estimate >= store.memory_bytes(),
-            "initial header and entry must fit"
-        );
+            .expect("");
+        assert!(estimate >= store.memory_bytes());
         assert_eq!(
             store.estimate_insert_growth("rows", rows.clone(), true),
-            store.estimate_insert_growth("rows", rows, false),
-            "registered id is not charged twice"
+            store.estimate_insert_growth("rows", rows, false)
         );
         assert_eq!(
             store.estimate_insert_growth("rows", std::iter::once([].as_slice()), true),
-            0,
-            "missing fields do not create index entries"
+            0
         );
     }
 
@@ -7126,23 +7089,16 @@ mod tests {
     #[test]
     fn h3_cell_value_encodes_geopoint_to_unsigned_cell() {
         let paris = Value::GeoPoint(48_856_600, 2_352_200);
-        let cell = h3_cell_value(&paris, 9).expect("geopoint must encode to a cell");
+        let cell = h3_cell_value(&paris, 9).expect("");
         match cell {
             Value::UnsignedInteger(n) => {
-                assert_ne!(n, 0, "valid coordinate must not yield the 0 sentinel");
-                assert_eq!(
-                    n,
-                    crate::geo::h3::lat_lng_to_cell(48.8566, 2.3522, 9),
-                    "index key must match the slice-1 encode of the same point"
-                );
+                assert_ne!(n, 0);
+                assert_eq!(n, crate::geo::h3::lat_lng_to_cell(48.8566, 2.3522, 9));
             }
-            other => panic!("expected UnsignedInteger cell, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         let fine = h3_cell_value(&paris, 12).unwrap();
-        assert_ne!(
-            fine, cell,
-            "a finer resolution must produce a distinct cell"
-        );
+        assert_ne!(fine, cell);
     }
 
     #[test]
@@ -7154,14 +7110,14 @@ mod tests {
     #[test]
     fn h3_cell_value_uses_shared_geo_recognition_for_json_objects() {
         let value = Value::Json(br#"{"latitude":48.8566,"longitude":2.3522}"#.to_vec());
-        let cell = h3_cell_value(&value, 9).expect("json object coordinate must encode");
+        let cell = h3_cell_value(&value, 9).expect("");
         assert_eq!(
             cell,
             Value::UnsignedInteger(crate::geo::h3::lat_lng_to_cell(48.8566, 2.3522, 9))
         );
 
         let geojson = Value::Json(br#"{"type":"Point","coordinates":[2.3522,48.8566]}"#.to_vec());
-        let cell = h3_cell_value(&geojson, 9).expect("GeoJSON Point must encode");
+        let cell = h3_cell_value(&geojson, 9).expect("");
         assert_eq!(
             cell,
             Value::UnsignedInteger(crate::geo::h3::lat_lng_to_cell(48.8566, 2.3522, 9))
@@ -7179,7 +7135,7 @@ mod tests {
             Value::Json(br#"{"lat":91.0,"lon":2.3522}"#.to_vec()),
             Value::Json(br#"{"type":"Point","coordinates":[2.3522,91.0]}"#.to_vec()),
         ] {
-            assert_eq!(h3_cell_value(&value, 9), None, "{value:?}");
+            assert_eq!(h3_cell_value(&value, 9), None);
         }
     }
 
@@ -7200,7 +7156,7 @@ mod tests {
             ),
         ];
         let derived = derive_h3_cell_entities(&entities, "loc", 9);
-        assert_eq!(derived.len(), 1, "only the valid geo row is indexed");
+        assert_eq!(derived.len(), 1);
         assert_eq!(derived[0].0, EntityId::new(1));
         assert!(matches!(
             derived[0].1.first(),
@@ -7445,7 +7401,7 @@ mod tests {
                 EntityId::new(1),
                 &[("email".to_string(), Value::text("a@b.com".to_string()))],
             )
-            .expect("delete must tolerate a missing backing index");
+            .expect("");
     }
 
     #[test]
@@ -7572,7 +7528,7 @@ mod checkpoint_gate_tests {
     #[test]
     fn a_statement_that_arrives_during_a_checkpoint_waits_before_it_marks_its_table() {
         let index = Arc::new(IndexStore::new());
-        let checkpoint = index.admit_checkpoint().expect("no statement is inside");
+        let checkpoint = index.admit_checkpoint().expect("");
         let (started_tx, started_rx) = mpsc::channel();
         let (marked_tx, marked_rx) = mpsc::channel();
         let writer = {
@@ -7586,13 +7542,10 @@ mod checkpoint_gate_tests {
             })
         };
         started_rx.recv().unwrap();
-        assert!(
-            marked_rx.recv_timeout(Duration::from_millis(150)).is_err(),
-            "the statement marked its table inside the checkpoint"
-        );
+        assert!(marked_rx.recv_timeout(Duration::from_millis(150)).is_err());
         assert!(!index.indexed_mutation_active_for("t"));
         drop(checkpoint);
-        assert!(marked_rx.recv_timeout(LONG).expect("the statement runs"));
+        assert!(marked_rx.recv_timeout(LONG).expect(""));
         writer.join().unwrap();
         assert!(!index.indexed_mutation_active_for("t"));
     }
@@ -7628,7 +7581,7 @@ mod checkpoint_gate_tests {
         })
         .join()
         .unwrap();
-        assert!(!admitted, "a statement was still inside");
+        assert!(!admitted);
         assert!(waited >= SHORT);
         let other = Arc::clone(&gate);
         let waited = thread::spawn(move || {
@@ -7638,13 +7591,13 @@ mod checkpoint_gate_tests {
         })
         .join()
         .unwrap();
-        assert!(waited < Duration::from_secs(1), "waited {waited:?}");
+        assert!(waited < Duration::from_secs(1));
 
         let other = Arc::clone(&gate);
         let checkpoint = thread::spawn(move || other.admit_checkpoint(LONG).is_some());
         thread::sleep(Duration::from_millis(30));
         drop(inside);
-        assert!(checkpoint.join().unwrap(), "the statement finished in time");
+        assert!(checkpoint.join().unwrap());
     }
 
     #[test]
@@ -7692,7 +7645,7 @@ mod checkpoint_gate_tests {
         drop(outer);
         let (holds, waited) = checkpoint.join().unwrap();
         assert!(holds);
-        assert!(waited < Duration::from_secs(1), "waited {waited:?}");
+        assert!(waited < Duration::from_secs(1));
     }
 
     #[test]
@@ -7767,15 +7720,11 @@ mod skip_scan_tests {
                 usize::MAX,
                 DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS,
             )
-            .expect("skip scan should succeed for D=8 on N=20,000");
+            .expect("");
         assert_eq!(ids, expected_1337);
         assert_eq!(stats.prefix_jumps, 8);
         assert_eq!(stats.matched_ids, 8);
-        assert!(
-            stats.keys_visited < 50,
-            "expected O(D * log N) keys visited, got {}",
-            stats.keys_visited
-        );
+        assert!(stats.keys_visited < 50);
         let k100 = value_to_sorted_key(&Value::Integer(100)).unwrap();
         let k102 = value_to_sorted_key(&Value::Integer(102)).unwrap();
         let (ids, stats) = idx
@@ -7787,7 +7736,7 @@ mod skip_scan_tests {
                 usize::MAX,
                 DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS,
             )
-            .expect("range skip scan");
+            .expect("");
         assert_eq!(ids, expected_range);
         assert_eq!(stats.prefix_jumps, 8);
         assert_eq!(stats.matched_ids, 24);
@@ -7803,7 +7752,7 @@ mod skip_scan_tests {
                 usize::MAX,
                 DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS,
             )
-            .expect("bounded leading range skip scan");
+            .expect("");
         assert_eq!(ids, expected_bounded_lead);
         assert_eq!(stats.prefix_jumps, 3);
         assert_eq!(stats.matched_ids, 3);
@@ -7871,7 +7820,7 @@ mod skip_scan_tests {
                 usize::MAX,
                 DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS,
             )
-            .expect("3-col skip 2");
+            .expect("");
         ids.sort_unstable();
         expected_ts50.sort_unstable();
         assert_eq!(ids, expected_ts50);
@@ -7888,7 +7837,7 @@ mod skip_scan_tests {
                 usize::MAX,
                 DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS,
             )
-            .expect("3-col intermediate skip");
+            .expect("");
         ids.sort_unstable();
         expected_acme_range.sort_unstable();
         assert_eq!(ids, expected_acme_range);
@@ -7903,7 +7852,7 @@ mod skip_scan_tests {
                 usize::MAX,
                 DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS,
             )
-            .expect("lt skip scan excludes NULL");
+            .expect("");
         ids.sort_unstable();
         expected_lt_3.sort_unstable();
         assert_eq!(ids, expected_lt_3);
@@ -7925,8 +7874,8 @@ mod skip_scan_tests {
             );
         }
         let k5 = value_to_sorted_key(&Value::Integer(5)).unwrap();
-        assert!(
-            idx.skip_scan(
+        assert!(idx
+            .skip_scan(
                 &[],
                 None,
                 1,
@@ -7934,19 +7883,14 @@ mod skip_scan_tests {
                 usize::MAX,
                 DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS,
             )
-            .is_none(),
-            "high-cardinality leading column must abort skip scan via cost guardrail"
-        );
-        assert!(
-            !idx.skip_scan_is_viable(
-                &[],
-                None,
-                1,
-                CanonicalKeyFamily::Integer,
-                DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS,
-            ),
-            "EXPLAIN viability probe must reject high-cardinality prefix"
-        );
+            .is_none());
+        assert!(!idx.skip_scan_is_viable(
+            &[],
+            None,
+            1,
+            CanonicalKeyFamily::Integer,
+            DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS,
+        ));
     }
 
     #[test]
@@ -7970,8 +7914,8 @@ mod skip_scan_tests {
             ],
         );
         let k1 = value_to_sorted_key(&Value::Integer(1)).unwrap();
-        assert!(
-            idx.skip_scan(
+        assert!(idx
+            .skip_scan(
                 &[],
                 None,
                 1,
@@ -7979,9 +7923,7 @@ mod skip_scan_tests {
                 usize::MAX,
                 DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS,
             )
-            .is_none(),
-            "mixed non-NULL families on seek column must fail closed"
-        );
+            .is_none());
     }
 }
 

@@ -5,13 +5,13 @@ pub const PAGE_ID: u32 = pager_io::FIRST_ALLOCATABLE_PAGE;
 
 pub fn fixture_page(value: &[u8]) -> Page {
     let mut page = Page::new(PageType::BTreeLeaf, PAGE_ID);
-    page.insert_cell(b"key", value).expect("fixture cell fits");
+    page.insert_cell(b"key", value).expect("");
     page.update_checksum();
     page
 }
 
 pub fn create<F: VfsFile>(file: &mut F) -> Result<(), pager_io::PagerIoError> {
-    assert_eq!(file.file_len()?, 0, "fixture only creates an empty file");
+    assert_eq!(file.file_len()?, 0);
     let header = Page::new_header_page(PAGE_ID + 1);
     pager_io::write_page(file, 0, &header)?;
     for (id, kind) in [(1, PageType::Header), (2, PageType::Vault)] {
@@ -30,10 +30,10 @@ pub fn create<F: VfsFile>(file: &mut F) -> Result<(), pager_io::PagerIoError> {
 
 pub fn verify<F: VfsFile>(file: &mut F, expected: &[u8]) -> Result<(), pager_io::PagerIoError> {
     let zone = pager_io::read_superblock_zone(file)?;
-    let selected = reddb_file::select_paged_superblock(&zone).expect("valid superblock");
-    assert_eq!(selected.generation, 2, "page I/O never publishes roots");
+    let selected = reddb_file::select_paged_superblock(&zone).expect("");
+    assert_eq!(selected.generation, 2);
     let page = pager_io::read_page(file, PAGE_ID, true)?;
-    assert_eq!(page.read_cell(0).expect("fixture cell exists").1, expected);
+    assert_eq!(page.read_cell(0).expect("").1, expected);
     Ok(())
 }
 

@@ -1358,28 +1358,28 @@ mod tests {
         }
 
         let bind = "127.0.0.1:0";
-        let seed = TcpListener::bind(bind).await.expect("bind seed");
-        let http = TcpListener::bind(bind).await.expect("bind HTTP");
-        let wire = TcpListener::bind(bind).await.expect("bind RedWire");
+        let seed = TcpListener::bind(bind).await.expect("");
+        let http = TcpListener::bind(bind).await.expect("");
+        let wire = TcpListener::bind(bind).await.expect("");
         let router = StatelessRouterNode::new(StatelessRouterConfig {
             node_id: "router".into(),
             seed_peers: vec![ClusterPeerInfo::data(
                 "seed",
-                format!("http://{}", seed.local_addr().expect("seed address")),
+                format!("http://{}", seed.local_addr().expect("")),
                 "",
                 "",
             )],
             shared_secret: Some("b139-test-secret".into()),
             inventory_id: None,
-            http_bind_addr: http.local_addr().expect("HTTP address").to_string(),
-            wire_bind_addr: wire.local_addr().expect("RedWire address").to_string(),
+            http_bind_addr: http.local_addr().expect("").to_string(),
+            wire_bind_addr: wire.local_addr().expect("").to_string(),
             topology_poll_interval: Duration::from_secs(60),
             rpc_timeout: Duration::from_secs(60),
         })
-        .expect("create router");
+        .expect("");
         let weak = Arc::downgrade(&router);
         #[cfg(unix)]
-        let signal = router_shutdown_signal().expect("install router signal handlers");
+        let signal = router_shutdown_signal().expect("");
         let mut stalled_peer = None;
         let shutdown = async {
             let (peer, _) = seed.accept().await?;
@@ -1407,17 +1407,17 @@ mod tests {
             serve_stateless_router(router, http, wire, shutdown),
         )
         .await
-        .expect("router waited for the seed RPC or next poll")
-        .expect("shutdown should return success");
+        .expect("")
+        .expect("");
         drop(stalled_peer);
-        assert!(weak.upgrade().is_none(), "topology watcher still running");
+        assert!(weak.upgrade().is_none());
     }
 
     fn b97_attach_unmanaged_supervisor(auth_enabled: bool) -> Result<RedDBGrpcServer, String> {
         let mut options = RedDBOptions::in_memory();
         options.auth.enabled = auth_enabled;
         let auth_store = Arc::new(AuthStore::new(options.auth.clone()));
-        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         let grpc = RedDBGrpcServer::with_options(
             runtime.clone(),
             GrpcServerOptions::default(),
@@ -1436,10 +1436,8 @@ mod tests {
         ]) {
             return;
         }
-        let error = b97_attach_unmanaged_supervisor(true)
-            .err()
-            .expect("authenticated supervisor must fail closed");
-        assert!(error.contains("REDDB_SUPERVISOR_SHARED_SECRET"), "{error}");
+        let error = b97_attach_unmanaged_supervisor(true).err().expect("");
+        assert!(error.contains("REDDB_SUPERVISOR_SHARED_SECRET"));
     }
 
     #[test]

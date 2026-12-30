@@ -651,7 +651,7 @@ mod tests {
             crate::storage::backend::BackendError,
         > {
             self.0.upload(path, key)?;
-            Ok(self.0.object_version(key)?.expect("object just written"))
+            Ok(self.0.object_version(key)?.expect(""))
         }
         fn delete_conditional(
             &self,
@@ -667,13 +667,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let key = root.path().join("leases/db.cas-probe");
         let key = key.to_string_lossy();
-        verify_conditional_writes(&crate::storage::backend::LocalBackend, &key)
-            .expect("a CAS backend passes, on first boot and again later");
-        verify_conditional_writes(&crate::storage::backend::LocalBackend, &key)
-            .expect("an existing sentinel is reused");
+        verify_conditional_writes(&crate::storage::backend::LocalBackend, &key).expect("");
+        verify_conditional_writes(&crate::storage::backend::LocalBackend, &key).expect("");
         let ignoring = IgnoresPreconditions(crate::storage::backend::LocalBackend);
         let err = verify_conditional_writes(&ignoring, &key).expect_err("must refuse");
-        assert!(err.to_string().contains("cannot fence"), "{err}");
+        assert!(err.to_string().contains("cannot fence"));
     }
 
     #[test]

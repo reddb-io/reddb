@@ -289,18 +289,16 @@ mod tests {
                 Some(done())
             },
         );
-        looked
-            .recv_timeout(Duration::from_secs(30))
-            .expect("the scheduler looks for the newest backup");
+        looked.recv_timeout(Duration::from_secs(30)).expect("");
         std::thread::sleep(Duration::from_millis(300));
         made.load(Ordering::SeqCst)
     }
 
     #[test]
     fn the_first_backup_is_due_one_interval_after_the_newest_one() {
-        assert_eq!(backups_after_start(None), 1, "there is no backup");
-        assert_eq!(backups_after_start(Some(2 * HOUR)), 1, "the newest is old");
-        assert_eq!(backups_after_start(Some(HOUR / 2)), 0, "it is new enough");
+        assert_eq!(backups_after_start(None), 1);
+        assert_eq!(backups_after_start(Some(2 * HOUR)), 1);
+        assert_eq!(backups_after_start(Some(HOUR / 2)), 0);
     }
 
     #[test]
@@ -317,9 +315,7 @@ mod tests {
         );
         assert!(backups.recv_timeout(Duration::from_millis(300)).is_err());
         scheduler.set_interval(1);
-        backups
-            .recv_timeout(Duration::from_secs(30))
-            .expect("the new interval counts at once");
+        backups.recv_timeout(Duration::from_secs(30)).expect("");
         scheduler.stop();
         assert!(!scheduler.is_running());
         while backups.recv_timeout(Duration::from_secs(30)).is_ok() {}

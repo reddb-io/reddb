@@ -342,7 +342,7 @@ mod tests {
             .with_catch_up(CatchUpEvidence::new(ident("CN=node-b"), 7, 400))
             .with_catch_up(CatchUpEvidence::new(ident("CN=node-c"), 7, 399));
 
-        let plan = plan_hot_mirror_failover(&inputs).expect("range is known");
+        let plan = plan_hot_mirror_failover(&inputs).expect("");
         assert_eq!(plan.previous_owner(), &ident("CN=node-a"));
         assert_eq!(plan.eligible_candidates(), &[ident("CN=node-b")]);
         assert_eq!(

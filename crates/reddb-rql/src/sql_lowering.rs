@@ -2343,8 +2343,8 @@ mod tests {
             (Value::text("red"), DataType::Enum, Value::text("red")),
         ] {
             let expr = cast(value, target);
-            assert_eq!(failed_constant_cast(&expr), None, "{expr:?}");
-            assert_eq!(fold_expr_to_value(expr.clone()), Ok(expected), "{expr:?}");
+            assert_eq!(failed_constant_cast(&expr), None);
+            assert_eq!(fold_expr_to_value(expr.clone()), Ok(expected));
         }
         for (value, target) in [
             (Value::text("x"), DataType::Integer),
@@ -2355,8 +2355,8 @@ mod tests {
             (Value::text("2024-13-01"), DataType::Date),
         ] {
             let expr = cast(value, target);
-            assert!(fold_expr_to_value(expr.clone()).is_err(), "{expr:?}");
-            assert!(failed_constant_cast(&expr).is_some(), "{expr:?}");
+            assert!(fold_expr_to_value(expr.clone()).is_err());
+            assert!(failed_constant_cast(&expr).is_some());
         }
         assert_eq!(failed_constant_cast(&col("age")), None);
     }
@@ -2624,7 +2624,7 @@ mod tests {
                 args,
                 span: Span::synthetic(),
             };
-            let projection = expr_to_projection(&expression).expect("text function projection");
+            let projection = expr_to_projection(&expression).expect("");
             assert_eq!(projection_to_expr(&projection), Some((expression, None)));
         }
     }
@@ -2653,8 +2653,7 @@ mod tests {
                 ],
                 span: Span::synthetic(),
             };
-            let projection =
-                expr_to_projection(&expression).expect("TS_ADAPTIVE_WINDOW projection");
+            let projection = expr_to_projection(&expression).expect("");
             assert_eq!(projection_to_expr(&projection), Some((expression, None)));
         }
     }
@@ -2662,8 +2661,8 @@ mod tests {
     #[test]
     fn secret_projection_literals_preserve_ciphertext_and_type() {
         let secret = Value::Secret(vec![1, 2, 3, 4]);
-        let projection = projection_from_literal(&secret).expect("projection");
-        let (expression, alias) = projection_to_expr(&projection).expect("typed literal");
+        let projection = projection_from_literal(&secret).expect("");
+        let (expression, alias) = projection_to_expr(&projection).expect("");
         assert_eq!(expression, Expr::lit(secret));
         assert_eq!(alias, None);
         assert!(projection_to_expr(&Projection::Function(
@@ -2704,12 +2703,12 @@ mod tests {
                 else_,
                 span: Span::synthetic(),
             };
-            let mut projection = expr_to_projection(&expression).expect("CASE projection");
+            let mut projection = expr_to_projection(&expression).expect("");
             let Projection::Function(name, _) = &mut projection else {
-                panic!("CASE projection must have its legacy function carrier");
+                panic!();
             };
             name.push_str(":result");
-            let (actual, alias) = projection_to_expr(&projection).expect("CASE expression");
+            let (actual, alias) = projection_to_expr(&projection).expect("");
             assert_eq!(actual, expression);
             assert_eq!(alias.as_deref(), Some("result"));
         }

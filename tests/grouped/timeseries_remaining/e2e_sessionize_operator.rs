@@ -5,23 +5,23 @@ use reddb_types::Value;
 use std::collections::HashSet;
 
 fn session_id(row: &reddb::storage::query::unified::UnifiedRecord) -> String {
-    match row.get("session_id").expect("session_id column") {
+    match row.get("session_id").expect("") {
         Value::Text(s) => s.to_string(),
-        other => panic!("expected text session_id, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
 fn id_int(row: &reddb::storage::query::unified::UnifiedRecord) -> i64 {
-    match row.get("id").expect("id column") {
+    match row.get("id").expect("") {
         Value::Integer(v) => *v,
         Value::BigInt(v) => *v,
         Value::UnsignedInteger(v) => *v as i64,
-        other => panic!("expected integer id, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
 fn setup_events() -> RedDBRuntime {
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     let q = &rt;
     q.exec("CREATE TABLE events (id INTEGER, user_id TEXT, ts BIGINT)");
     rt
@@ -46,13 +46,13 @@ fn single_actor_back_to_back_shares_session_id() {
                     SESSIONIZE BY user_id GAP 30 s ORDER BY ts"
                 .into(),
         })
-        .expect("sessionize select");
+        .expect("");
     let rows = &res.result.records;
     assert_eq!(rows.len(), 3);
     let s0 = session_id(&rows[0]);
     let s1 = session_id(&rows[1]);
     let s2 = session_id(&rows[2]);
-    assert_eq!(s0, s1, "consecutive events within gap share session");
+    assert_eq!(s0, s1);
     assert_eq!(s1, s2);
 }
 
@@ -68,14 +68,10 @@ fn gap_boundary_break_starts_new_session() {
                     SESSIONIZE BY user_id GAP 30 s ORDER BY ts"
                 .into(),
         })
-        .expect("sessionize select");
+        .expect("");
     let rows = &res.result.records;
     assert_eq!(rows.len(), 2);
-    assert_ne!(
-        session_id(&rows[0]),
-        session_id(&rows[1]),
-        "events past the gap get distinct session ids"
-    );
+    assert_ne!(session_id(&rows[0]), session_id(&rows[1]));
 }
 
 #[test]
@@ -92,23 +88,23 @@ fn multiple_actors_get_independent_sessions() {
                     SESSIONIZE BY user_id GAP 30 s ORDER BY ts"
                 .into(),
         })
-        .expect("sessionize select");
+        .expect("");
     let rows = &res.result.records;
     assert_eq!(rows.len(), 4);
 
     let mut by_user: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     for row in rows {
-        let user = match row.get("user_id").expect("user_id col") {
+        let user = match row.get("user_id").expect("") {
             Value::Text(s) => s.to_string(),
-            other => panic!("expected text user_id, got {other:?}"),
+            other => panic!("{other:?}"),
         };
         by_user.entry(user).or_default().push(session_id(row));
     }
 
-    assert_eq!(by_user["u1"][0], by_user["u1"][1], "u1's two events share");
-    assert_eq!(by_user["u2"][0], by_user["u2"][1], "u2's two events share");
-    assert_ne!(by_user["u1"][0], by_user["u2"][0], "different actors split");
+    assert_eq!(by_user["u1"][0], by_user["u1"][1]);
+    assert_eq!(by_user["u2"][0], by_user["u2"][1]);
+    assert_ne!(by_user["u1"][0], by_user["u2"][0]);
 }
 
 #[test]
@@ -122,7 +118,7 @@ fn single_event_session_assigns_an_id() {
                     SESSIONIZE BY user_id GAP 30 s ORDER BY ts"
                 .into(),
         })
-        .expect("sessionize select");
+        .expect("");
     let rows = &res.result.records;
     assert_eq!(rows.len(), 1);
     assert!(!session_id(&rows[0]).is_empty());
@@ -142,7 +138,7 @@ fn out_of_order_arrival_within_query_is_sorted() {
                     SESSIONIZE BY user_id GAP 30 s ORDER BY ts"
                 .into(),
         })
-        .expect("sessionize select");
+        .expect("");
     let rows = &res.result.records;
     assert_eq!(rows.len(), 4);
     let s: Vec<_> = rows.iter().map(session_id).collect();
@@ -157,10 +153,7 @@ fn missing_descriptor_and_clause_yields_typed_error() {
     insert(&rt, 1, "u1", 0);
     let err = &rt.exec_err("SELECT id, session_id FROM events SESSIONIZE ORDER BY ts");
     let msg = format!("{err}");
-    assert!(
-        msg.contains("MissingSessionKey"),
-        "error should be tagged MissingSessionKey, got: {msg}"
-    );
+    assert!(msg.contains("MissingSessionKey"));
 }
 
 #[test]
@@ -175,10 +168,7 @@ fn missing_actor_column_in_projection_yields_typed_error() {
         })
         .expect_err("expected MissingSessionKey error for absent column");
     let msg = format!("{err}");
-    assert!(
-        msg.contains("MissingSessionKey"),
-        "error should be tagged MissingSessionKey, got: {msg}"
-    );
+    assert!(msg.contains("MissingSessionKey"));
 }
 
 #[test]
@@ -196,7 +186,7 @@ fn composes_with_where_filter_before_sessionize() {
                     WHERE user_id = 'u1'"
                 .into(),
         })
-        .expect("where + sessionize compose");
+        .expect("");
     let rows = &res.result.records;
     assert_eq!(rows.len(), 2);
     let ids: HashSet<i64> = rows.iter().map(id_int).collect();
@@ -218,11 +208,11 @@ fn session_ids_are_stable_across_repeated_queries() {
                         SESSIONIZE BY user_id GAP 30 s ORDER BY ts"
                     .into(),
             })
-            .expect("sessionize select");
+            .expect("");
         res.result.records.iter().map(session_id).collect()
     };
 
     let first = run();
     let second = run();
-    assert_eq!(first, second, "session ids must be stable across runs");
+    assert_eq!(first, second);
 }

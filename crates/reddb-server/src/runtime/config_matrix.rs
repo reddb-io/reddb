@@ -361,11 +361,7 @@ mod tests {
     fn every_matrix_entry_has_a_default_that_resolves() {
         for entry in MATRIX {
             let value = (entry.default)();
-            assert!(
-                !matches!(value, JsonValue::Null),
-                "matrix key {} has a null default, defeats self-heal",
-                entry.key
-            );
+            assert!(!matches!(value, JsonValue::Null));
         }
     }
 
@@ -389,11 +385,7 @@ mod tests {
             "storage.btree.lehman_yao",
         ];
         for key in required_critical {
-            assert_eq!(
-                tier_for(key),
-                Some(Tier::Critical),
-                "{key} must be a Tier A (Critical) key",
-            );
+            assert_eq!(tier_for(key), Some(Tier::Critical));
         }
     }
 
@@ -410,7 +402,7 @@ mod tests {
             "storage.time_series.max_series_per_collection",
         ];
         for key in must_be_optional {
-            assert_eq!(tier_for(key), Some(Tier::Optional), "{key} tier mismatch");
+            assert_eq!(tier_for(key), Some(Tier::Optional));
         }
     }
 

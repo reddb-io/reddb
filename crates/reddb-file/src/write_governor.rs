@@ -292,8 +292,8 @@ mod tests {
 
     #[test]
     fn kicks_async_writeback_and_applies_backpressure_at_ceiling() {
-        let mut tmp = tempfile::NamedTempFile::new().expect("tempfile");
-        tmp.write_all(&vec![0xAB; 64 * 1024]).expect("write");
+        let mut tmp = tempfile::NamedTempFile::new().expect("");
+        tmp.write_all(&vec![0xAB; 64 * 1024]).expect("");
 
         let gov = WriteGovernor::with_limits(32 * 1024, 8 * 1024);
         assert_eq!(gov.ceiling_bytes(), 32 * 1024);
@@ -355,8 +355,8 @@ mod tests {
         assert!(!parse_disabled_flag("false"));
         assert!(!parse_disabled_flag(""));
 
-        let mut tmp = tempfile::NamedTempFile::new().expect("tempfile");
-        tmp.write_all(&vec![0xCD; 16 * 1024]).expect("write");
+        let mut tmp = tempfile::NamedTempFile::new().expect("");
+        tmp.write_all(&vec![0xCD; 16 * 1024]).expect("");
 
         let gov = WriteGovernor::with_limits(8 * 1024, 4 * 1024);
         assert!(gov.is_enabled());

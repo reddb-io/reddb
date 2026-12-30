@@ -10,10 +10,10 @@ const CONNECTION: u64 = 9301;
 
 #[test]
 fn pending_unique_keys_reserve_only_their_writer_branch() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     set_current_connection_id(CONNECTION);
     runtime.exec("CREATE TABLE items (code INT UNIQUE)");
-    runtime.vcs_set_versioned("items", true).expect("versioned");
+    runtime.vcs_set_versioned("items", true).expect("");
     fork(&runtime);
     checkout(&runtime, "main");
     runtime.exec("BEGIN");
@@ -28,7 +28,7 @@ fn pending_unique_keys_reserve_only_their_writer_branch() {
             target: CheckoutTarget::Branch("agent".into()),
             force: false,
         })
-        .expect("independent branch");
+        .expect("");
     runtime.exec("INSERT INTO items (code) VALUES (1)");
     set_current_connection_id(CONNECTION);
     runtime.exec("ROLLBACK");
@@ -52,7 +52,7 @@ fn commit(runtime: &RedDBRuntime) -> String {
             allow_empty: true,
             ..Default::default()
         })
-        .expect("commit")
+        .expect("")
         .hash
 }
 
@@ -63,7 +63,7 @@ fn checkout(runtime: &RedDBRuntime, branch: &str) {
             target: CheckoutTarget::Branch(branch.into()),
             force: false,
         })
-        .expect("checkout");
+        .expect("");
 }
 
 fn fork(runtime: &RedDBRuntime) {
@@ -74,7 +74,7 @@ fn fork(runtime: &RedDBRuntime) {
             name: "agent".into(),
             from: None,
         })
-        .expect("fork");
+        .expect("");
     checkout(runtime, "agent");
 }
 
@@ -90,11 +90,11 @@ fn merge(runtime: &RedDBRuntime) -> reddb::RedDBResult<reddb::application::Merge
 #[test]
 fn unique_keys_are_branch_local_and_rechecked_on_merge() {
     for standalone in [false, true] {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let options = reddb::RedDBOptions::persistent(directory.path().join("unique.rdb"))
             .with_storage_profile(reddb::StorageDeployPreset::Serverless.selection())
-            .expect("profile");
-        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+            .expect("");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         set_current_connection_id(CONNECTION);
         let ddl = if standalone {
             "CREATE TABLE items (code INT, value TEXT)"
@@ -105,7 +105,7 @@ fn unique_keys_are_branch_local_and_rechecked_on_merge() {
         if standalone {
             runtime.exec("CREATE UNIQUE INDEX items_code ON items (code)");
         }
-        runtime.vcs_set_versioned("items", true).expect("versioned");
+        runtime.vcs_set_versioned("items", true).expect("");
         fork(&runtime);
         runtime.exec("INSERT INTO items (code,value) VALUES (1,'agent')");
         commit(&runtime);
@@ -124,17 +124,14 @@ fn unique_keys_are_branch_local_and_rechecked_on_merge() {
                 .vcs_status(StatusInput {
                     connection_id: CONNECTION
                 })
-                .expect("status")
+                .expect("")
                 .head_commit,
             Some(head)
         );
         assert_eq!(runtime.exec("SELECT * FROM items").result.records.len(), 1);
         runtime.exec("UPDATE items SET code = 2");
         commit(&runtime);
-        assert!(merge(&runtime)
-            .expect("merge distinct keys")
-            .conflicts
-            .is_empty());
+        assert!(merge(&runtime).expect("").conflicts.is_empty());
         assert_eq!(runtime.exec("SELECT * FROM items").result.records.len(), 2);
         clear_current_connection_id();
     }
@@ -143,7 +140,7 @@ fn unique_keys_are_branch_local_and_rechecked_on_merge() {
 #[test]
 fn combined_fields_recheck_checks_and_recompute_generated_columns() {
     for generated in [false, true] {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         set_current_connection_id(CONNECTION);
         let ddl = if generated {
             "CREATE TABLE items (a INT, b INT, total INT GENERATED ALWAYS AS (a + b) STORED)"
@@ -151,7 +148,7 @@ fn combined_fields_recheck_checks_and_recompute_generated_columns() {
             "CREATE TABLE items (a INT, b INT CHECK (a < b))"
         };
         runtime.exec(ddl);
-        runtime.vcs_set_versioned("items", true).expect("versioned");
+        runtime.vcs_set_versioned("items", true).expect("");
         runtime.exec("INSERT INTO items (a,b) VALUES (1,10)");
         fork(&runtime);
         runtime.exec("UPDATE items SET b = 5");
@@ -160,10 +157,7 @@ fn combined_fields_recheck_checks_and_recompute_generated_columns() {
         runtime.exec("UPDATE items SET a = 7");
         commit(&runtime);
         if generated {
-            assert!(merge(&runtime)
-                .expect("derived field is recomputed")
-                .conflicts
-                .is_empty());
+            assert!(merge(&runtime).expect("").conflicts.is_empty());
             let rows = runtime.exec("SELECT total FROM items");
             assert_eq!(
                 rows.result.records[0].get("total"),
@@ -181,21 +175,18 @@ fn combined_fields_recheck_checks_and_recompute_generated_columns() {
 
 #[test]
 fn head_movement_cannot_restore_data_invalid_under_current_contract() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     set_current_connection_id(CONNECTION);
     runtime.exec("CREATE TABLE items (value INT)");
-    runtime.vcs_set_versioned("items", true).expect("versioned");
+    runtime.vcs_set_versioned("items", true).expect("");
     runtime.exec("INSERT INTO items (value) VALUES (NULL)");
     let old = commit(&runtime);
     runtime.exec("UPDATE items SET value = 1");
     let head = commit(&runtime);
-    let mut contract = runtime.db().collection_contract("items").expect("contract");
+    let mut contract = runtime.db().collection_contract("items").expect("");
     contract.declared_columns[0].not_null = true;
     contract.table_def = None;
-    runtime
-        .db()
-        .save_collection_contract(contract)
-        .expect("new contract");
+    runtime.db().save_collection_contract(contract).expect("");
     assert!(runtime
         .vcs_reset(ResetInput {
             connection_id: CONNECTION,
@@ -208,7 +199,7 @@ fn head_movement_cannot_restore_data_invalid_under_current_contract() {
             .vcs_status(StatusInput {
                 connection_id: CONNECTION
             })
-            .expect("status")
+            .expect("")
             .head_commit,
         Some(head)
     );

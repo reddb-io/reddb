@@ -273,12 +273,12 @@ mod tests {
 
     #[test]
     fn a_setting_that_asks_for_a_login_is_found() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("config.json");
-        let path = path.to_str().expect("path");
+        let path = path.to_str().expect("");
         let store = UnifiedStore::new();
         let found = || setting_that_asks_for_login(&store, path);
-        assert_eq!(found(), None, "no file");
+        assert_eq!(found(), None);
         for (text, setting) in [
             ("not JSON", None),
             (
@@ -291,9 +291,9 @@ mod tests {
             ),
             (r#"{"auth.enabled": "yes"}"#, Some("auth.enabled")),
         ] {
-            std::fs::write(path, text).expect("file");
+            std::fs::write(path, text).expect("");
             let expected = setting.map(|name| (name.to_string(), "the configuration file"));
-            assert_eq!(found(), expected, "{text}");
+            assert_eq!(found(), expected);
         }
         store.set_config_tree("auth.require_auth", &crate::json!(false));
         assert_eq!(found().map(|found| found.1), Some("the configuration file"));
@@ -304,16 +304,16 @@ mod tests {
 
     #[test]
     fn settings_of_the_file_that_do_not_count_are_named() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("config.json");
-        let path = path.to_str().expect("path");
+        let path = path.to_str().expect("");
         let store = UnifiedStore::new();
-        assert!(unused_settings(&store, path).is_empty(), "no file");
+        assert!(unused_settings(&store, path).is_empty());
         for text in ["not JSON", "[1]"] {
-            std::fs::write(path, text).expect("file");
+            std::fs::write(path, text).expect("");
             let warnings = unused_settings(&store, path);
-            assert_eq!(warnings.len(), 1, "{text}");
-            assert!(warnings[0].contains("isn't a JSON object"), "{warnings:?}");
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains("isn't a JSON object"));
         }
 
         std::fs::write(
@@ -328,7 +328,7 @@ mod tests {
                 "policy": {"enforcement_mode": "legacy_rbac"}
             }"#,
         )
-        .expect("file");
+        .expect("");
         store.set_config_tree(
             "backup",
             &crate::json!({"enabled": false, "interval_secs": 3600}),
@@ -336,7 +336,7 @@ mod tests {
         store.set_config_tree("query.max_recursion_depth", &crate::json!(1000));
         store.set_config_tree("logging.level", &crate::json!("debug"));
         let warnings = unused_settings(&store, path);
-        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        assert_eq!(warnings.len(), 4);
         let all = warnings.join("\n");
         for text in [
             "`durability.mode` has no effect",
@@ -347,11 +347,11 @@ mod tests {
             "`backup.interval_secs`",
             "use MIGRATE POLICY MODE",
         ] {
-            assert!(all.contains(text), "{text}: {all}");
+            assert!(all.contains(text));
         }
-        assert!(!all.contains("max_recursion_depth"), "{all}");
-        assert!(!all.contains("logging.level"), "{all}");
-        assert_eq!(apply_config_file(&store, path, false), 1, "the new setting");
+        assert!(!all.contains("max_recursion_depth"));
+        assert!(!all.contains("logging.level"));
+        assert_eq!(apply_config_file(&store, path, false), 1);
         assert_eq!(
             store.get_config("backup.enabled"),
             Some(reddb_types::Value::Boolean(false))

@@ -932,9 +932,7 @@ mod tests {
         let spec = three_region_spec();
         assert_eq!(spec.validate(), Ok(()));
 
-        let mut progress = spec
-            .track_write(42)
-            .expect("invariant: valid spec tracks write");
+        let mut progress = spec.track_write(42).expect("");
         assert_eq!(
             progress.record_owner_local_durable(42),
             AckRecordOutcome::Accepted
@@ -1018,9 +1016,7 @@ mod tests {
             };
             assert_eq!(mixed_spec.validate(), Ok(()));
 
-            let mut progress = mixed_spec
-                .track_write(10)
-                .expect("invariant: mixed spec is valid");
+            let mut progress = mixed_spec.track_write(10).expect("");
             assert_eq!(
                 progress.record_owner_local_durable(10),
                 AckRecordOutcome::Accepted
@@ -1078,7 +1074,7 @@ mod tests {
                 assert_eq!(disjoint_recovery_set.len(), 1);
                 assert_ne!(disjoint_write_set[0], disjoint_recovery_set[0]);
             }
-            other => panic!("unexpected error variant: {other:?}"),
+            other => panic!("{other:?}"),
         }
         let good_two = three_region_spec();
         assert_eq!(good_two.minimum_safe_remote_recovery_quorum(), Ok(2));
@@ -1190,9 +1186,7 @@ mod tests {
         };
         let joint = JointQuorumSpec { old_spec, new_spec };
         assert_eq!(joint.validate(), Ok(()));
-        let mut progress = joint
-            .track_write(77)
-            .expect("invariant: valid joint spec tracks write");
+        let mut progress = joint.track_write(77).expect("");
         assert_eq!(
             progress.record_owner_local_durable(77),
             AckRecordOutcome::Accepted
@@ -1227,9 +1221,7 @@ mod tests {
     #[test]
     fn strict_write_quorum_fails_closed_when_remote_region_killed_despite_local_majority() {
         let spec = three_region_spec();
-        let mut progress = spec
-            .track_write(99)
-            .expect("invariant: valid spec tracks write");
+        let mut progress = spec.track_write(99).expect("");
         assert_eq!(
             progress.record_owner_local_durable(99),
             AckRecordOutcome::Accepted

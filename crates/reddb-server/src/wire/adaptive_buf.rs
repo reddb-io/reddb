@@ -124,10 +124,6 @@ mod tests {
         send.flush_and_trim(&mut sink2).await.unwrap();
         assert_eq!(sink2.len(), 256 * 1024);
         assert_eq!(send.len(), 0);
-        assert_eq!(
-            send.capacity(),
-            FRAME_KEEP,
-            "oversized wire buffer must trim back to FRAME_KEEP (16 KiB)"
-        );
+        assert_eq!(send.capacity(), FRAME_KEEP);
     }
 }

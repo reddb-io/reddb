@@ -281,7 +281,7 @@ mod tests {
         let p1 = s.find("\"marker\":1").unwrap();
         let p2 = s.find("\"marker\":2").unwrap();
         let p3 = s.find("\"marker\":3").unwrap();
-        assert!(p1 < p2 && p2 < p3, "order: {s}");
+        assert!(p1 < p2 && p2 < p3);
     }
 
     #[test]
@@ -363,7 +363,7 @@ mod tests {
         let s = cell_str(&row, 10);
         let pz = s.find("urn:z").unwrap();
         let pa = s.find("urn:a").unwrap();
-        assert!(pz < pa, "order: {s}");
+        assert!(pz < pa);
     }
 
     #[test]
@@ -386,9 +386,9 @@ mod tests {
         };
         let encoded = encode(&r);
         let s = cell_str(&encoded, 11);
-        assert!(s.contains("\"ok\":false"), "got {s}");
-        assert!(s.contains("\"kind\":\"out_of_range\""), "got {s}");
-        assert!(s.contains("marker 5 > sources_count 2"), "got {s}");
+        assert!(s.contains("\"ok\":false"));
+        assert!(s.contains("\"kind\":\"out_of_range\""));
+        assert!(s.contains("marker 5 > sources_count 2"));
     }
 
     #[test]
@@ -404,16 +404,16 @@ mod tests {
         };
         let encoded = encode(&r);
         let s = cell_str(&encoded, 11);
-        assert!(s.contains("\"ok\":true"), "got {s}");
-        assert!(s.contains("\"kind\":\"mode_fallback\""), "got {s}");
+        assert!(s.contains("\"ok\":true"));
+        assert!(s.contains("\"kind\":\"mode_fallback\""));
     }
 
     #[test]
     fn validation_empty_arrays_are_present_not_null() {
         let row = encode(&fixture());
         let s = cell_str(&row, 11);
-        assert!(s.contains("\"errors\":[]"), "got {s}");
-        assert!(s.contains("\"warnings\":[]"), "got {s}");
+        assert!(s.contains("\"errors\":[]"));
+        assert!(s.contains("\"warnings\":[]"));
     }
 
     #[test]
@@ -435,7 +435,7 @@ mod tests {
     fn cells_index_aligns_with_columns_index() {
         let row = encode(&fixture());
         for (i, col) in row.columns.iter().enumerate() {
-            let cell = row.cells[i].as_ref().expect("no nulls");
+            let cell = row.cells[i].as_ref().expect("");
             match col.name {
                 "answer" => assert_eq!(cell.as_slice(), b"X is 42 [^1]."),
                 "cache_hit" => assert_eq!(cell.as_slice(), b"f"),
@@ -449,7 +449,7 @@ mod tests {
                 "retry_count" => assert_eq!(cell.as_slice(), b"0"),
                 "sources_flat" => assert!(cell.starts_with(b"[")),
                 "validation" => assert!(cell.starts_with(b"{")),
-                other => panic!("unexpected column {other}"),
+                other => panic!("{other}"),
             }
         }
     }
@@ -470,8 +470,8 @@ mod tests {
         let row = encode(&fixture());
         for idx in [2usize, 10, 11] {
             let s = cell_str(&row, idx);
-            assert!(!s.contains("\n"), "col {idx} not compact: {s}");
-            assert!(!s.contains(": "), "col {idx} pretty-spaced: {s}");
+            assert!(!s.contains("\n"));
+            assert!(!s.contains(": "));
         }
     }
 

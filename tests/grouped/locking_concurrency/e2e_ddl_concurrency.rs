@@ -52,17 +52,14 @@ fn ddl_on_one_collection_does_not_block_writes_on_another() {
         }));
     }
     for h in handles {
-        h.join().expect("writer panicked");
+        h.join().expect("");
     }
     let elapsed = started.elapsed();
-    assert!(
-        elapsed < std::time::Duration::from_secs(60),
-        "DDL serialised writes on another collection: took {elapsed:?}"
-    );
+    assert!(elapsed < std::time::Duration::from_secs(60));
 
     for t in 0..5 {
         let r = rt.execute_query(&format!("SELECT * FROM w{t}")).unwrap();
-        assert_eq!(r.result.records.len(), 50, "w{t} expected 50 rows");
+        assert_eq!(r.result.records.len(), 50);
     }
 }
 
@@ -73,7 +70,7 @@ fn hold_ddl_lock(rt: &RedDBRuntime, table: &str) -> LockerGuard {
         (Resource::Catalog, LockMode::Exclusive),
         (Resource::Collection(table.into()), LockMode::Exclusive),
     ] {
-        guard.acquire(resource, mode).expect("DDL lock");
+        guard.acquire(resource, mode).expect("");
     }
     guard
 }
@@ -129,12 +126,12 @@ fn writes_wait_while_ddl_holds_their_table() {
                 drop(ddl);
                 finished
                     .recv_timeout(Duration::from_secs(20))
-                    .expect("the write continues when DDL releases the table")
+                    .expect("")
                     .expect(sql);
             }
         }
     }
-    assert!(did_not_wait.is_empty(), "ran during DDL: {did_not_wait:?}");
+    assert!(did_not_wait.is_empty());
 }
 
 #[test]
@@ -142,7 +139,7 @@ fn prepared_insert_is_refused_while_ddl_holds_the_table() {
     let rt = runtime_with_one_row();
     let (_, token) = rt
         .resolve_prepared_fast_insert_token("INSERT INTO t (id, v) VALUES ($1, $2)")
-        .expect("eligible for the prepared path");
+        .expect("");
     let row = |id| [Value::Integer(id), Value::Integer(0)];
 
     let ddl = hold_ddl_lock(&rt, "t");
@@ -152,19 +149,19 @@ fn prepared_insert_is_refused_while_ddl_holds_the_table() {
     drop(ddl);
     let inserted = rt
         .try_execute_prepared_fast_insert_token(token.as_ref(), &row(2))
-        .expect("the prepared path is available again")
-        .expect("insert");
+        .expect("")
+        .expect("");
     assert_eq!(inserted, 1);
 }
 
 #[test]
 fn a_write_in_progress_does_not_block_other_writes() {
     let rt = runtime_with_one_row();
-    let _other_write = LockerGuard::try_fast_intent(rt.lock_manager(), 2).expect("no DDL");
+    let _other_write = LockerGuard::try_fast_intent(rt.lock_manager(), 2).expect("");
     for (sql, params) in simple_writes() {
         run_in_thread(&rt, sql, params)
             .recv_timeout(Duration::from_secs(20))
-            .unwrap_or_else(|_| panic!("{sql} waited for another write"))
+            .unwrap_or_else(|_| panic!("{sql}"))
             .expect(sql);
     }
 }
@@ -193,26 +190,23 @@ fn a_transaction_with_changed_rows_finishes_while_ddl_waits() {
         thread::sleep(Duration::from_millis(1));
     }
     let new_write = run_in_thread(&rt, "INSERT INTO t (id, v) VALUES (2, 20)", vec![]);
-    assert!(
-        new_write.recv_timeout(Duration::from_millis(300)).is_err(),
-        "a new write passed the waiting DDL"
-    );
+    assert!(new_write.recv_timeout(Duration::from_millis(300)).is_err());
 
     exec(&rt, "INSERT INTO t (id, v) VALUES (3, 30)");
     exec(&rt, "COMMIT");
     clear_current_connection_id();
     locks.release(write, &table);
-    assert_eq!(waiting_ddl.join().expect("DDL"), LockResult::Granted);
+    assert_eq!(waiting_ddl.join().expect(""), LockResult::Granted);
     new_write
         .recv_timeout(Duration::from_secs(20))
-        .expect("the new write continues after the DDL")
-        .expect("insert");
-    let rows = rt.execute_query("SELECT * FROM t").expect("select");
+        .expect("")
+        .expect("");
+    let rows = rt.execute_query("SELECT * FROM t").expect("");
     assert_eq!(rows.result.records.len(), 3);
 }
 
 fn open_persistent(path: &std::path::Path) -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("open database")
+    RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("")
 }
 
 struct DiskProbe {
@@ -226,15 +220,15 @@ impl DiskProbe {
             syncs: Arc::default(),
             stop: Arc::default(),
         };
-        let mut file = std::fs::File::create(folder.join("disk-probe")).expect("probe file");
+        let mut file = std::fs::File::create(folder.join("disk-probe")).expect("");
         let (syncs, stop) = (Arc::clone(&probe.syncs), Arc::clone(&probe.stop));
         thread::spawn(move || {
             while !stop.load(Ordering::Acquire) {
                 let started = Instant::now();
-                syncs.lock().expect("probe").1 = Some(started);
-                file.write_all(&[1; 4096]).expect("probe write");
-                file.sync_all().expect("probe sync");
-                let mut syncs = syncs.lock().expect("probe");
+                syncs.lock().expect("").1 = Some(started);
+                file.write_all(&[1; 4096]).expect("");
+                file.sync_all().expect("");
+                let mut syncs = syncs.lock().expect("");
                 *syncs = (syncs.0.max(started.elapsed()), None);
                 drop(syncs);
                 thread::sleep(Duration::from_millis(50));
@@ -244,7 +238,7 @@ impl DiskProbe {
     }
 
     fn longest_sync(&self) -> Duration {
-        let (longest, current) = *self.syncs.lock().expect("probe");
+        let (longest, current) = *self.syncs.lock().expect("");
         longest.max(current.map_or(Duration::ZERO, |started| started.elapsed()))
     }
 }
@@ -260,16 +254,13 @@ fn exec_with_retry(rt: &RedDBRuntime, disk: &DiskProbe, sql: &str) {
         match rt.execute_query(sql) {
             Err(err) if err.to_string().contains("lock acquire timed out") => {
                 let sync = disk.longest_sync();
-                assert!(
-                    sync > Duration::from_secs(1),
-                    "{sql}: {err:?}, but the longest disk sync took {sync:?}"
-                );
+                assert!(sync > Duration::from_secs(1));
             }
             Err(err) => panic!("{sql}: {err:?}"),
             Ok(_) => return,
         }
     }
-    panic!("{sql}: no lock after 24 attempts");
+    panic!("{sql}");
 }
 
 fn int_column(rt: &RedDBRuntime, table: &str, column: &str) -> BTreeMap<i64, Option<i64>> {
@@ -282,9 +273,9 @@ fn int_column(rt: &RedDBRuntime, table: &str, column: &str) -> BTreeMap<i64, Opt
     let count = rows.len();
     let by_id: BTreeMap<_, _> = rows
         .iter()
-        .map(|row| (int(row.get("id")).expect("id"), int(row.get(column))))
+        .map(|row| (int(row.get("id")).expect(""), int(row.get(column))))
         .collect();
-    assert_eq!(by_id.len(), count, "{table} returned a row twice");
+    assert_eq!(by_id.len(), count);
     by_id
 }
 
@@ -294,7 +285,7 @@ fn writes_during_alter_survive_with_the_new_default_after_reopen() {
     const SEED: i64 = 2_000;
     const WRITERS: i64 = 4;
 
-    let dir = tempfile::tempdir().expect("temporary directory");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("alter.rdb");
     let disk = Arc::new(DiskProbe::start(dir.path()));
     let rt = Arc::new(open_persistent(&path));
@@ -349,7 +340,7 @@ fn writes_during_alter_survive_with_the_new_default_after_reopen() {
 
         let mut values: BTreeMap<_, _> = (0..SEED).map(|id| (id, Some(0))).collect();
         for writer in writers {
-            let (updated_id, updates, inserted) = writer.join().expect("writer");
+            let (updated_id, updates, inserted) = writer.join().expect("");
             values.extend(inserted.map(|id| (id, Some(0))));
             values.insert(updated_id, Some(updates));
         }
@@ -364,16 +355,13 @@ fn writes_during_alter_survive_with_the_new_default_after_reopen() {
                 .filter(|&(id, value)| stored.get(id) != Some(value))
                 .map(|(id, value)| (id, value, stored.get(id)))
                 .collect();
-            assert!(wrong.is_empty(), "{when}, {table} lost writes: {wrong:?}");
-            assert_eq!(stored.len(), values.len(), "{when}, {table} has extra rows");
+            assert!(wrong.is_empty());
+            assert_eq!(stored.len(), values.len());
             let without_default: Vec<_> = int_column(rt, table, "extra")
                 .into_iter()
                 .filter(|(_, extra)| *extra != Some(7))
                 .collect();
-            assert!(
-                without_default.is_empty(),
-                "{when}, {table} rows without the default: {without_default:?}"
-            );
+            assert!(without_default.is_empty());
         }
     };
     check(&rt, "before reopen");
@@ -388,7 +376,7 @@ fn writes_during_drop_are_the_same_after_reopen() {
     const RUNNING: u8 = 1;
     const DROPPED: u8 = 2;
 
-    let dir = tempfile::tempdir().expect("temporary directory");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("drop.rdb");
     let disk = Arc::new(DiskProbe::start(dir.path()));
     let rt = Arc::new(open_persistent(&path));
@@ -435,7 +423,7 @@ fn writes_during_drop_are_the_same_after_reopen() {
 
         let results: Vec<_> = writers
             .into_iter()
-            .map(|writer| writer.join().expect("writer"))
+            .map(|writer| writer.join().expect(""))
             .collect();
         let stored = int_column(&rt, &table, "v");
         for (must_be_gone, must_stay) in results {
@@ -443,15 +431,12 @@ fn writes_during_drop_are_the_same_after_reopen() {
                 .iter()
                 .filter(|id| stored.contains_key(*id))
                 .collect();
-            assert!(
-                returned.is_empty(),
-                "{table} kept dropped rows: {returned:?}"
-            );
+            assert!(returned.is_empty());
             let lost: Vec<_> = must_stay
                 .iter()
                 .filter(|id| !stored.contains_key(*id))
                 .collect();
-            assert!(lost.is_empty(), "{table} lost confirmed rows: {lost:?}");
+            assert!(lost.is_empty());
         }
         stored_before.push((table, stored));
     }
@@ -459,10 +444,6 @@ fn writes_during_drop_are_the_same_after_reopen() {
     drop(rt);
     let rt = open_persistent(&path);
     for (table, stored) in stored_before {
-        assert_eq!(
-            int_column(&rt, &table, "v"),
-            stored,
-            "{table} changed when the database was reopened"
-        );
+        assert_eq!(int_column(&rt, &table, "v"), stored);
     }
 }

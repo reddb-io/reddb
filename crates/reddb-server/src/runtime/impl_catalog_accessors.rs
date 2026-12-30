@@ -1018,22 +1018,20 @@ mod security_boundary_tests {
 
     #[test]
     fn typed_entity_boundary_filters_before_pagination_and_hides_foreign_ids() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.exec("CREATE TABLE docs (id INT, tenant_id TEXT, body TEXT) TENANT BY (tenant_id)");
         runtime.exec(
             "INSERT INTO docs (id, tenant_id, body) VALUES \
                  (1, 'acme', 'first'), (2, 'globex', 'hidden'), (3, 'acme', 'second')",
         );
 
-        let unfiltered = runtime
-            .scan_collection("docs", None, 10)
-            .expect("platform scan");
+        let unfiltered = runtime.scan_collection("docs", None, 10).expect("");
         let foreign_id = unfiltered
             .items
             .iter()
             .find(|entity| text_field(entity, "tenant_id") == Some("globex"))
             .map(|entity| entity.id)
-            .expect("foreign row");
+            .expect("");
 
         let bundle = SnapshotBundle {
             auth: Some(("alice".to_string(), Role::Write)),
@@ -1042,17 +1040,13 @@ mod security_boundary_tests {
             ..Default::default()
         };
         with_snapshot_bundle(&bundle, || {
-            let first = runtime
-                .scan_collection("docs", None, 1)
-                .expect("first visible page");
+            let first = runtime.scan_collection("docs", None, 1).expect("");
             assert_eq!(first.total, 2);
             assert_eq!(first.items.len(), 1);
             assert_eq!(text_field(&first.items[0], "tenant_id"), Some("acme"));
             assert_eq!(first.next, Some(ScanCursor { offset: 1 }));
 
-            let second = runtime
-                .scan_collection("docs", first.next, 1)
-                .expect("second visible page");
+            let second = runtime.scan_collection("docs", first.next, 1).expect("");
             assert_eq!(second.total, 2);
             assert_eq!(second.items.len(), 1);
             assert_eq!(text_field(&second.items[0], "tenant_id"), Some("acme"));
@@ -1060,7 +1054,7 @@ mod security_boundary_tests {
 
             assert!(runtime
                 .get_collection_entity("docs", foreign_id)
-                .expect("typed get")
+                .expect("")
                 .is_none());
             assert!(matches!(
                 runtime.patch_entity(PatchEntityInput {
@@ -1076,7 +1070,7 @@ mod security_boundary_tests {
                     collection: "docs".to_string(),
                     id: foreign_id,
                 })
-                .expect("typed delete");
+                .expect("");
             assert!(!deleted.deleted);
         });
 
@@ -1085,22 +1079,18 @@ mod security_boundary_tests {
 
     #[test]
     fn scan_collection_pages_the_mvcc_view_across_rollback() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.exec("CREATE TABLE docs (id INT, body TEXT)");
         runtime.exec("INSERT INTO docs (id, body) VALUES (1, 'kept')");
 
         runtime.exec("BEGIN");
         runtime.exec("DELETE FROM docs WHERE id = 1");
-        let deleted = runtime
-            .scan_collection("docs", None, 1)
-            .expect("scan own transaction");
+        let deleted = runtime.scan_collection("docs", None, 1).expect("");
         assert_eq!(deleted.total, 0);
         assert!(deleted.items.is_empty());
 
         runtime.exec("ROLLBACK");
-        let restored = runtime
-            .scan_collection("docs", None, 1)
-            .expect("scan after rollback");
+        let restored = runtime.scan_collection("docs", None, 1).expect("");
         assert_eq!(restored.total, 1);
         assert_eq!(restored.items.len(), 1);
         assert_eq!(text_field(&restored.items[0], "body"), Some("kept"));
@@ -1109,7 +1099,7 @@ mod security_boundary_tests {
 
     #[test]
     fn typed_entity_boundary_uses_model_specific_rls_policies() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         for query in [
             "CREATE GRAPH links",
             "INSERT INTO links NODE (label,node_type,visible) VALUES ('shown','Item',true)",
@@ -1131,15 +1121,11 @@ mod security_boundary_tests {
             ..Default::default()
         };
         with_snapshot_bundle(&bundle, || {
-            let nodes = runtime
-                .scan_collection("links", None, 10)
-                .expect("typed graph scan");
+            let nodes = runtime.scan_collection("links", None, 10).expect("");
             assert_eq!(nodes.total, 1);
             assert_eq!(nodes.items.len(), 1);
 
-            let documents = runtime
-                .scan_collection("papers", None, 10)
-                .expect("typed document scan");
+            let documents = runtime.scan_collection("papers", None, 10).expect("");
             assert_eq!(documents.total, 1);
             assert_eq!(documents.items.len(), 1);
         });
@@ -1154,39 +1140,26 @@ mod security_boundary_tests {
         use std::sync::Arc;
 
         fn request(server: &RedDBServer, token: &str, path: &str) -> String {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("bind HTTP test listener");
-            let address = listener.local_addr().expect("HTTP test address");
+            let listener = TcpListener::bind("127.0.0.1:0").expect("");
+            let address = listener.local_addr().expect("");
             let server = server.clone();
             let task = std::thread::spawn(move || server.serve_one_on(listener));
-            let mut client = TcpStream::connect(address).expect("connect to HTTP test listener");
+            let mut client = TcpStream::connect(address).expect("");
             let wire = format!(
                 "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
             );
-            client
-                .write_all(wire.as_bytes())
-                .expect("send HTTP request");
+            client.write_all(wire.as_bytes()).expect("");
             let mut response = String::new();
-            client
-                .read_to_string(&mut response)
-                .expect("read HTTP response");
-            task.join()
-                .expect("HTTP server join")
-                .expect("serve HTTP request");
-            assert!(
-                response.starts_with("HTTP/1.1 200"),
-                "collection read should succeed: {response}"
-            );
-            response
-                .split_once("\r\n\r\n")
-                .expect("HTTP response body")
-                .1
-                .to_string()
+            client.read_to_string(&mut response).expect("");
+            task.join().expect("").expect("");
+            assert!(response.starts_with("HTTP/1.1 200"));
+            response.split_once("\r\n\r\n").expect("").1.to_string()
         }
 
         std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
             .spawn(|| {
-                let runtime = RedDBRuntime::in_memory().expect("runtime");
+                let runtime = RedDBRuntime::in_memory().expect("");
                 runtime
                     .exec(
                         "CREATE TABLE b128_masked (id INTEGER PRIMARY KEY, secret TEXT MASKED WITH DEFAULT)",
@@ -1197,7 +1170,7 @@ mod security_boundary_tests {
                     );
                 let id = runtime
                     .scan_collection("b128_masked", None, 1)
-                    .expect("seeded row")
+                    .expect("")
                     .items[0]
                     .id
                     .raw();
@@ -1213,9 +1186,9 @@ mod security_boundary_tests {
                 ]
                 .into_iter()
                 .map(|(name, role)| {
-                    auth.create_user(name, "pw", role).expect("create user");
+                    auth.create_user(name, "pw", role).expect("");
                     auth.create_api_key(name, "b128", role)
-                        .expect("create API key")
+                        .expect("")
                         .key
                 })
                 .collect();
@@ -1228,11 +1201,11 @@ mod security_boundary_tests {
                 for path in &paths {
                     for token in &tokens[..2] {
                         let body = request(&server, token, path);
-                        assert!(!body.contains("b128_secret_canary"), "masked value leaked from {path}: {body}");
-                        assert!(body.contains("****"), "masked value missing from {path}: {body}");
+                        assert!(!body.contains("b128_secret_canary"));
+                        assert!(body.contains("****"));
                     }
                     let admin = request(&server, &tokens[2], path);
-                    assert!(admin.contains("b128_secret_canary"), "admin should see unmasked value: {admin}");
+                    assert!(admin.contains("b128_secret_canary"));
                 }
 
                 let admin_scope = SnapshotBundle {
@@ -1246,7 +1219,7 @@ mod security_boundary_tests {
                 });
                 for path in &paths {
                     let body = request(&server, &tokens[0], path);
-                    assert!(body.contains("b128_secret_canary"), "UNMASK grant should expose original value: {body}");
+                    assert!(body.contains("b128_secret_canary"));
                 }
                 with_snapshot_bundle(&admin_scope, || {
                     runtime
@@ -1254,12 +1227,12 @@ mod security_boundary_tests {
                 });
                 for path in &paths {
                     let body = request(&server, &tokens[0], path);
-                    assert!(!body.contains("b128_secret_canary"), "revoked UNMASK should restore masking: {body}");
+                    assert!(!body.contains("b128_secret_canary"));
                 }
             })
-            .expect("spawn B-128 test")
+            .expect("")
             .join()
-            .expect("B-128 test thread");
+            .expect("");
     }
 }
 
@@ -1341,14 +1314,10 @@ pub(super) mod checkpoint_cut_test {
                         .unwrap());
                     assert!(worker.checkpoint_pending_delta(CLUSTER_DELTA_ROWS).unwrap());
                     let copies = take_republished_collections();
-                    assert!(
-                        !copies.iter().any(|s| s.starts_with("changes:")),
-                        "{copies:?}"
-                    );
+                    assert!(!copies.iter().any(|s| s.starts_with("changes:")));
                 })
                 .unwrap();
-            cut.recv_timeout(Duration::from_secs(60))
-                .expect("published delta");
+            cut.recv_timeout(Duration::from_secs(60)).expect("");
             db.exec("INSERT INTO changes (id) VALUES (-1)");
             resume.send(()).unwrap();
             handle.join().unwrap();
@@ -1363,12 +1332,7 @@ pub(super) mod checkpoint_cut_test {
             .args(["--exact", "runtime::impl_catalog_accessors::checkpoint_cut_test::cluster_delta_checkpoint_recovers_the_cut_and_a_later_commit", "--nocapture"])
             .env(CHILD, &path)
             .output().unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(72),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_eq!(output.status.code(), Some(72));
         let db = RedDBRuntime::with_options(options(&path)).unwrap();
         let mut ids: Vec<_> = db
             .exec("SELECT id FROM changes")
@@ -1484,7 +1448,7 @@ pub(super) mod checkpoint_cut_test {
 
     #[test]
     fn b120_checkpoint_after_sql_table_projection_leaves_clean_wal_for_scrub() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b120_projected.rdb");
         let open = |p: &std::path::Path| {
             let mut rt = RedDBRuntime::with_options(
@@ -1494,7 +1458,7 @@ pub(super) mod checkpoint_cut_test {
                     .with_durability_mode(crate::api::DurabilityMode::Strict)
                     .with_auto_checkpoint(0),
             )
-            .expect("open runtime");
+            .expect("");
             rt.stop_background_tasks_for_test();
             rt
         };
@@ -1524,21 +1488,16 @@ pub(super) mod checkpoint_cut_test {
                     "INSERT INTO b120_sales (id, grp, total, val) VALUES {values}"
                 ));
             }
-            rt.checkpoint().expect("checkpoint projected table");
+            rt.checkpoint().expect("");
             let before_noop = rt.db().store().volume_delta_telemetry().checkpoints_total;
-            rt.checkpoint().expect("unchanged follow-up checkpoint");
+            rt.checkpoint().expect("");
             let after_noop = rt.db().store().volume_delta_telemetry().checkpoints_total;
-            assert_eq!(
-                after_noop,
-                before_noop + 1,
-                "already-projected table must not run a redundant follow-up cut"
-            );
+            assert_eq!(after_noop, before_noop + 1);
 
             let plan_row = rt.exec(&explain).result;
             assert_eq!(
                 plan_row.records[0].get("table_scan"),
-                Some(&reddb_types::Value::text("columnar")),
-                "expected columnar projection to remain active after checkpoint"
+                Some(&reddb_types::Value::text("columnar"))
             );
             let agg = rt.exec(query).result;
             assert_eq!(
@@ -1550,13 +1509,8 @@ pub(super) mod checkpoint_cut_test {
                 Some(&reddb_types::Value::Integer(expected_s))
             );
         }
-        let scrub = crate::storage::compact::scrub_paged(&path)
-            .expect("scrub_paged immediately after checkpoint()");
-        assert!(
-            scrub.trees.findings.is_empty(),
-            "unexpected scrub findings: {:?}",
-            scrub.trees.findings
-        );
+        let scrub = crate::storage::compact::scrub_paged(&path).expect("");
+        assert!(scrub.trees.findings.is_empty());
         assert!(scrub.assets_verified);
         assert_eq!(scrub.unclassified_pages, 0);
         {
@@ -1565,8 +1519,7 @@ pub(super) mod checkpoint_cut_test {
             let plan_row = rt.exec(&explain).result;
             assert_eq!(
                 plan_row.records[0].get("table_scan"),
-                Some(&reddb_types::Value::text("columnar")),
-                "expected columnar projection to survive reopen"
+                Some(&reddb_types::Value::text("columnar"))
             );
             let agg = rt.exec(query).result;
             assert_eq!(
@@ -1577,20 +1530,14 @@ pub(super) mod checkpoint_cut_test {
                 agg.records[0].get("s"),
                 Some(&reddb_types::Value::Integer(expected_s))
             );
-            rt.checkpoint().expect("post-reopen checkpoint");
+            rt.checkpoint().expect("");
             let before_cp = rt.db().store().volume_delta_telemetry().checkpoints_total;
-            rt.checkpoint()
-                .expect("second post-reopen no-op checkpoint");
+            rt.checkpoint().expect("");
             let after_cp = rt.db().store().volume_delta_telemetry().checkpoints_total;
-            assert_eq!(
-                after_cp,
-                before_cp + 1,
-                "unchanged post-reopen table must not run a redundant follow-up cut"
-            );
+            assert_eq!(after_cp, before_cp + 1);
         }
 
-        let scrub_after =
-            crate::storage::compact::scrub_paged(&path).expect("scrub after reopen checkpoint");
+        let scrub_after = crate::storage::compact::scrub_paged(&path).expect("");
         assert!(scrub_after.trees.findings.is_empty());
         assert!(scrub_after.assets_verified);
         assert_eq!(scrub_after.unclassified_pages, 0);

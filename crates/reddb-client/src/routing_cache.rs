@@ -499,7 +499,7 @@ mod tests {
         ]);
 
         let slot = hash_shard_key_to_slot(b"order-42");
-        let route = cache.route_key("orders", b"order-42").expect("routed");
+        let route = cache.route_key("orders", b"order-42").expect("");
         assert!(route.contains_slot(slot));
         assert_eq!(
             route.owner_addr,
@@ -560,14 +560,14 @@ mod tests {
         for slot in 0..PRODUCTION_HASH_SLOT_COUNT {
             let binary = cache.route_slot("orders", slot);
             let linear = all_routes.iter().find(|r| r.contains_slot(slot));
-            assert_eq!(binary, linear, "mismatch at slot {slot}");
+            assert_eq!(binary, linear);
         }
         for i in 0..1_024u32 {
             let key = format!("customer:{i}");
             let slot = hash_shard_key_to_slot(key.as_bytes());
             let binary = cache.route_key("orders", key.as_bytes());
             let linear = all_routes.iter().find(|r| r.contains_slot(slot));
-            assert_eq!(binary, linear, "mismatch for key {key}");
+            assert_eq!(binary, linear);
         }
         cache.apply_topology_ranges(vec![
             ClusterRangeRoute {
@@ -604,10 +604,7 @@ mod tests {
             },
         ]);
         for missing_slot in [0u16, 99, 200, 350, 499, 600, PRODUCTION_HASH_SLOT_COUNT - 1] {
-            assert!(
-                cache.route_slot("gapped", missing_slot).is_none(),
-                "expected gap at slot {missing_slot}"
-            );
+            assert!(cache.route_slot("gapped", missing_slot).is_none());
         }
         assert_eq!(cache.route_slot("gapped", 100).unwrap().range_id, 10);
         assert_eq!(cache.route_slot("gapped", 199).unwrap().range_id, 10);
@@ -690,13 +687,13 @@ mod tests {
             ),
         ]);
         assert!(cache.route_slot("events", 0).is_none());
-        let r_empty = cache.route_key("events", b"").expect("empty key routes");
+        let r_empty = cache.route_key("events", b"").expect("");
         assert_eq!(r_empty.range_id, 2);
         assert_eq!(r_empty.logical_partition_id.as_deref(), Some("p-mid"));
 
         assert_eq!(cache.route_key("events", b"\x00").unwrap().range_id, 2);
         assert_eq!(cache.route_key("events", b"l\xff").unwrap().range_id, 2);
-        let r_m = cache.route_key("events", b"m").expect("boundary routes");
+        let r_m = cache.route_key("events", b"m").expect("");
         assert_eq!(r_m.range_id, 3);
         assert_eq!(r_m.logical_partition_id.as_deref(), Some("p-high"));
         assert_eq!(cache.route_key("events", b"\xff\xff").unwrap().range_id, 3);
@@ -730,10 +727,7 @@ mod tests {
             ),
         ]);
         for gap_key in [b"".as_slice(), b"a", b"d", b"e", b"h", b"z"] {
-            assert!(
-                cache.route_key("ordered_gaps", gap_key).is_none(),
-                "expected gap for {gap_key:?}"
-            );
+            assert!(cache.route_key("ordered_gaps", gap_key).is_none());
         }
         assert_eq!(cache.route_key("ordered_gaps", b"b").unwrap().range_id, 21);
         assert_eq!(
@@ -781,7 +775,7 @@ mod tests {
         for (idx, window) in boundaries.windows(2).enumerate() {
             routes.push(ordered_route(
                 "metrics",
-                u64::try_from(idx + 1).expect("range id"),
+                u64::try_from(idx + 1).expect(""),
                 Some(window[0].clone()),
                 Some(window[1].clone()),
                 Some(&format!("part-{idx}")),
@@ -790,7 +784,7 @@ mod tests {
         }
         routes.push(ordered_route(
             "metrics",
-            u64::try_from(boundaries.len()).expect("tail range id"),
+            u64::try_from(boundaries.len()).expect(""),
             boundaries.last().cloned(),
             None,
             Some("part-tail"),
@@ -823,8 +817,8 @@ mod tests {
         for probe in &probes {
             let binary = cache.route_key("metrics", probe);
             let linear = all_routes.iter().find(|r| r.contains_ordered_key(probe));
-            assert!(binary.is_some(), "probe {probe:?} must route");
-            assert_eq!(binary, linear, "binary search diverged for {probe:?}");
+            assert!(binary.is_some());
+            assert_eq!(binary, linear);
         }
     }
 
@@ -845,7 +839,7 @@ mod tests {
             "http://127.0.0.1:8001".to_string(),
             vec!["http://127.0.0.1:8002".to_string()],
         )
-        .expect("legacy json parses");
+        .expect("");
         assert_eq!(parsed_legacy.shard_key_mode, "hash");
         assert!(!parsed_legacy.is_ordered());
         assert_eq!(parsed_legacy.lower_bound, None);
@@ -870,7 +864,7 @@ mod tests {
             "http://127.0.0.1:8002".to_string(),
             Vec::new(),
         )
-        .expect("ordered json parses");
+        .expect("");
         assert!(parsed_ordered.is_ordered());
         assert_eq!(parsed_ordered.lower_bound, Some(Vec::new()));
         assert_eq!(parsed_ordered.upper_bound, Some(vec![0x00, 0xff, 0xab]));
@@ -888,7 +882,7 @@ mod tests {
             parsed_ordered.owner_addr.clone(),
             parsed_ordered.hot_mirror_replica_addrs.clone(),
         )
-        .expect("round trip re-parses");
+        .expect("");
         assert_eq!(reparsed, parsed_ordered);
         let open_null = serde_json::json!({
             "collection": "events",
@@ -904,7 +898,7 @@ mod tests {
             "http://127.0.0.1:8003".to_string(),
             Vec::new(),
         )
-        .expect("null bounds parse as open");
+        .expect("");
         assert_eq!(parsed_open.lower_bound, None);
         assert_eq!(parsed_open.upper_bound, None);
         assert_eq!(parsed_open.logical_partition_id, None);
@@ -927,15 +921,12 @@ mod tests {
             serde_json::json!({"collection": "e", "shard_key_mode": 42}),
             serde_json::json!({"collection": "e", "logical_partition_id": true}),
         ] {
-            assert!(
-                ClusterRangeRoute::from_topology_json(
-                    &bad,
-                    "http://127.0.0.1:8001".to_string(),
-                    Vec::new()
-                )
-                .is_err(),
-                "expected malformed topology range to fail closed: {bad}"
-            );
+            assert!(ClusterRangeRoute::from_topology_json(
+                &bad,
+                "http://127.0.0.1:8001".to_string(),
+                Vec::new()
+            )
+            .is_err());
         }
     }
 }

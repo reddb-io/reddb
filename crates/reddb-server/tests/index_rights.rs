@@ -32,25 +32,23 @@ fn clerk(runtime: &RedDBRuntime, sql: &str) -> Result<String, String> {
 }
 
 fn with_clerk(statements: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in statements {
         ok(&runtime, sql);
     }
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
-    store
-        .create_user("clerk", "p", Role::Write)
-        .expect("create user");
+    store.create_user("clerk", "p", Role::Write).expect("");
     let policy = r#"{"id":"clerk","version":1,"statements":[
         {"effect":"allow","actions":["*"],
          "resources":["database:*","table:*","collection:*"]},
         {"effect":"deny","actions":["select"],
          "resources":["column:pay.salary","column:docs.deep.pin"]}]}"#;
     store
-        .put_policy(Policy::from_json_str(policy).expect("policy"))
-        .expect("store policy");
+        .put_policy(Policy::from_json_str(policy).expect(""))
+        .expect("");
     store
         .attach_policy(PrincipalRef::User(UserId::platform("clerk")), "clerk")
-        .expect("attach policy");
+        .expect("");
     store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     runtime.set_auth_store(store);
     runtime
@@ -74,7 +72,7 @@ fn an_index_on_a_denied_column_is_refused_like_a_select() {
         ("docs", "deep"),
     ] {
         let select = clerk(&runtime, &format!("SELECT {column} FROM {table}")).expect_err(column);
-        assert!(select.contains(DENIED), "{column}: {select}");
+        assert!(select.contains(DENIED));
         for form in [
             "CREATE INDEX i ON {t} ({c})",
             "CREATE INDEX i ON {t} ({c}) USING HASH",
@@ -83,17 +81,17 @@ fn an_index_on_a_denied_column_is_refused_like_a_select() {
             "CREATE UNIQUE INDEX i ON {t} ({c}) USING HASH",
         ] {
             let sql = form.replace("{t}", table).replace("{c}", column);
-            assert_eq!(clerk(&runtime, &sql).expect_err(&sql), select, "{sql}");
+            assert_eq!(clerk(&runtime, &sql).expect_err(&sql), select);
         }
     }
     let error = clerk(&runtime, "CREATE UNIQUE INDEX i ON pay (note, salary)")
         .expect_err("one of two columns");
-    assert!(error.contains(DENIED), "{error}");
-    clerk(&runtime, "CREATE UNIQUE INDEX i ON pay (note)").expect("allowed column");
-    clerk(&runtime, "CREATE UNIQUE INDEX j ON docs (deep.org)").expect("allowed field");
+    assert!(error.contains(DENIED));
+    clerk(&runtime, "CREATE UNIQUE INDEX i ON pay (note)").expect("");
+    clerk(&runtime, "CREATE UNIQUE INDEX j ON docs (deep.org)").expect("");
     let error = run(&runtime, "CREATE UNIQUE INDEX twice ON pay (salary)").expect_err("duplicate");
-    assert!(error.contains("share the same (salary) key"), "{error}");
-    assert!(!error.contains(": rows share"), "{error}");
+    assert!(error.contains("share the same (salary) key"));
+    assert!(!error.contains(": rows share"));
 }
 
 #[test]
@@ -112,16 +110,15 @@ fn a_masked_column_gets_no_unique_index_and_no_count() {
                 error.replace(table, "T"),
                 clerk(&runtime, "CREATE UNIQUE INDEX u ON card (pin)")
                     .expect_err("masked")
-                    .replace("card", "T"),
-                "{sql}"
+                    .replace("card", "T")
             );
-            assert!(error.contains("masked for you"), "{error}");
+            assert!(error.contains("masked for you"));
         }
     }
-    let answer = clerk(&runtime, "CREATE INDEX i ON card (pin)").expect("ordinary index");
-    assert!(!answer.contains("entities indexed"), "{answer}");
-    let answer = clerk(&runtime, "CREATE UNIQUE INDEX j ON card (id)").expect("open column");
-    assert!(answer.contains("3 entities indexed"), "{answer}");
+    let answer = clerk(&runtime, "CREATE INDEX i ON card (pin)").expect("");
+    assert!(!answer.contains("entities indexed"));
+    let answer = clerk(&runtime, "CREATE UNIQUE INDEX j ON card (id)").expect("");
+    assert!(answer.contains("3 entities indexed"));
 }
 
 #[test]
@@ -144,9 +141,9 @@ fn hidden_rows_are_not_counted_and_not_named() {
         "CREATE UNIQUE INDEX l ON letters (id)",
     ] {
         let answer = clerk(&few, sql).expect(sql);
-        assert!(!answer.contains("entities"), "{sql}: {answer}");
-        assert_eq!(answer, clerk(&many, sql).expect(sql), "{sql}");
+        assert!(!answer.contains("entities"));
+        assert_eq!(answer, clerk(&many, sql).expect(sql));
     }
     let error = clerk(&many, "CREATE UNIQUE INDEX u ON letters (n)").expect_err("duplicate");
-    assert!(error.contains(": rows share the same (n) key"), "{error}");
+    assert!(error.contains(": rows share the same (n) key"));
 }

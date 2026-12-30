@@ -87,7 +87,7 @@ mod tests {
 
     #[test]
     fn set_config_refuses_values_that_it_would_lose() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         runtime.exec("SET CONFIG app.token = 'first'");
         for value in [
             "SECRET('five')",
@@ -101,8 +101,8 @@ mod tests {
                 .execute_query(&format!("SET CONFIG app.token = {value}"))
                 .expect_err(value)
                 .to_string();
-            assert!(error.contains("SET CONFIG can't store"), "{value}: {error}");
-            assert!(!error.contains("five"), "{value}: {error}");
+            assert!(error.contains("SET CONFIG can't store"));
+            assert!(!error.contains("five"));
         }
         let stored = runtime.db().store().get_config("app.token");
         assert_eq!(stored, Some(Value::text("first")));
@@ -131,32 +131,27 @@ mod tests {
 
     #[test]
     fn typed_config_readers_preserve_cold_values_and_live_updates() {
-        let directory = tempfile::tempdir().expect("config fixture");
+        let directory = tempfile::tempdir().expect("");
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(directory.path().join("config.rdb"))
                 .with_memory_budget(32 * 1024 * 1024)
                 .with_bounded_disk_residency(true),
         )
-        .expect("runtime");
+        .expect("");
         let store = runtime.db().store();
         store
             .try_set_config_tree(
                 "probe",
                 &crate::json!({"boolean": false, "integer": 42, "float": 1.5, "string": "saved"}),
             )
-            .expect("persist configuration");
+            .expect("");
         store
             .try_set_config_tree("queue.max_wait_ms", &crate::json!(1))
-            .expect("queue wait limit");
-        store.persist().expect("checkpoint");
-        let manager = store
-            .get_collection("red.config")
-            .expect("config collection");
-        assert!(manager.has_backing(), "fixture must read persisted rows");
-        assert!(
-            manager.query_all(|_| true).is_empty(),
-            "fixture must be cold"
-        );
+            .expect("");
+        store.persist().expect("");
+        let manager = store.get_collection("red.config").expect("");
+        assert!(manager.has_backing());
+        assert!(manager.query_all(|_| true).is_empty());
         assert_eq!(
             store.try_get_config("probe.integer").unwrap(),
             Some(Value::UnsignedInteger(42))
@@ -168,20 +163,20 @@ mod tests {
         assert!(runtime.redwire_queue_wait_cap_check(5).is_err());
         store
             .try_set_config_tree("probe.integer", &crate::json!(73))
-            .expect("live replacement");
+            .expect("");
         assert_eq!(runtime.config_u64("probe.integer", 9), 73);
         assert_eq!(runtime.config_u64("probe.missing", 9), 9);
     }
 
     #[test]
     fn show_config_lists_values_that_are_on_disk() {
-        let directory = tempfile::tempdir().expect("config fixture");
+        let directory = tempfile::tempdir().expect("");
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(directory.path().join("config.rdb"))
                 .with_memory_budget(32 * 1024 * 1024)
                 .with_bounded_disk_residency(true),
         )
-        .expect("runtime");
+        .expect("");
         let shown = |runtime: &RedDBRuntime| -> Vec<Value> {
             runtime
                 .exec("SHOW CONFIG probe.string")
@@ -193,15 +188,10 @@ mod tests {
         };
         runtime.exec("SET CONFIG probe.string = 'saved'");
         let store = runtime.db().store();
-        store.persist().expect("checkpoint");
-        let manager = store
-            .get_collection("red.config")
-            .expect("config collection");
-        assert!(manager.has_backing(), "fixture must read persisted rows");
-        assert!(
-            manager.query_all(|_| true).is_empty(),
-            "fixture must be cold"
-        );
+        store.persist().expect("");
+        let manager = store.get_collection("red.config").expect("");
+        assert!(manager.has_backing());
+        assert!(manager.query_all(|_| true).is_empty());
         assert_eq!(shown(&runtime), vec![Value::text("saved")]);
         runtime.exec("SET CONFIG probe.string = 'newer'");
         assert_eq!(shown(&runtime), vec![Value::text("newer")]);
@@ -209,26 +199,25 @@ mod tests {
 
     #[test]
     fn boot_defaults_and_overlay_preserve_cold_operator_configuration() {
-        let directory = tempfile::tempdir().expect("config fixture");
+        let directory = tempfile::tempdir().expect("");
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(directory.path().join("config.rdb"))
                 .with_memory_budget(32 * 1024 * 1024)
                 .with_bounded_disk_residency(true),
         )
-        .expect("runtime");
+        .expect("");
         let store = runtime.db().store();
         store
             .try_set_config_tree("concurrency.locking.enabled", &crate::json!(false))
-            .expect("operator configuration");
-        store.persist().expect("checkpoint");
+            .expect("");
+        store.persist().expect("");
         super::super::config_matrix::heal_critical_keys(store.as_ref());
         assert_eq!(
             store.try_get_config("concurrency.locking.enabled").unwrap(),
             Some(Value::Boolean(false))
         );
         let overlay = directory.path().join("overlay.json");
-        std::fs::write(&overlay, r#"{"concurrency":{"locking":{"enabled":true}}}"#)
-            .expect("overlay fixture");
+        std::fs::write(&overlay, r#"{"concurrency":{"locking":{"enabled":true}}}"#).expect("");
         assert_eq!(
             super::super::config_overlay::apply_config_file(
                 store.as_ref(),
@@ -245,12 +234,8 @@ mod tests {
 
     #[test]
     fn fresh_boot_never_persists_a_redundant_red_config_prefix() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let manager = runtime
-            .db()
-            .store()
-            .get_collection("red.config")
-            .expect("red.config");
+        let runtime = RedDBRuntime::in_memory().expect("");
+        let manager = runtime.db().store().get_collection("red.config").expect("");
         let mut invalid = Vec::new();
         manager.for_each_entity(|entity| {
             if let Some(Value::Text(key)) =
@@ -262,26 +247,20 @@ mod tests {
             }
             true
         });
-        assert!(
-            invalid.is_empty(),
-            "fresh red.config contains redundant prefixes: {invalid:?}"
-        );
+        assert!(invalid.is_empty());
     }
 
     #[test]
     fn sql_config_surfaces_reject_redundant_red_prefixes() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         for query in ["SET CONFIG red.auth.enabled = true", "SHOW CONFIG red.auth"] {
             let error = match runtime.execute_query(query) {
-                Ok(_) => panic!("legacy config key unexpectedly accepted: {query}"),
+                Ok(_) => panic!("{query}"),
                 Err(error) => error,
             };
-            assert!(
-                error
-                    .to_string()
-                    .contains("omit the redundant `red.` prefix"),
-                "unexpected error for {query}: {error}"
-            );
+            assert!(error
+                .to_string()
+                .contains("omit the redundant `red.` prefix"));
         }
     }
 }

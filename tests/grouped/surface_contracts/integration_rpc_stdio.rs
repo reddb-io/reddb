@@ -21,7 +21,7 @@ impl StdioSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .expect("spawn red rpc --stdio");
+            .expect("");
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         Self {
@@ -33,10 +33,10 @@ impl StdioSession {
     }
 
     fn send(&mut self, request: &str) -> String {
-        writeln!(self.stdin, "{request}").expect("write request");
-        self.stdin.flush().expect("flush stdin");
+        writeln!(self.stdin, "{request}").expect("");
+        self.stdin.flush().expect("");
         let mut line = String::new();
-        self.stdout.read_line(&mut line).expect("read response");
+        self.stdout.read_line(&mut line).expect("");
         line.trim_end().to_string()
     }
 
@@ -52,7 +52,7 @@ impl StdioSession {
 
 fn result_rows(response: &str) -> Vec<Value> {
     serde_json::from_str::<Value>(response)
-        .expect("response json")
+        .expect("")
         .get("result")
         .and_then(|result| result.get("rows"))
         .and_then(Value::as_array)
@@ -64,9 +64,9 @@ fn result_rows(response: &str) -> Vec<Value> {
 fn version_method_returns_protocol_one_zero() {
     let mut s = StdioSession::spawn();
     let resp = s.send(r#"{"jsonrpc":"2.0","id":1,"method":"version","params":{}}"#);
-    assert!(resp.contains("\"protocol\":\"1.0\""), "got: {resp}");
-    assert!(resp.contains("\"version\""), "got: {resp}");
-    assert!(resp.contains("\"id\":1"), "got: {resp}");
+    assert!(resp.contains("\"protocol\":\"1.0\""));
+    assert!(resp.contains("\"version\""));
+    assert!(resp.contains("\"id\":1"));
     s.close();
 }
 
@@ -74,8 +74,8 @@ fn version_method_returns_protocol_one_zero() {
 fn health_method_returns_ok_true() {
     let mut s = StdioSession::spawn();
     let resp = s.send(r#"{"jsonrpc":"2.0","id":42,"method":"health","params":{}}"#);
-    assert!(resp.contains("\"ok\":true"), "got: {resp}");
-    assert!(resp.contains("\"id\":42"), "got: {resp}");
+    assert!(resp.contains("\"ok\":true"));
+    assert!(resp.contains("\"id\":42"));
     s.close();
 }
 
@@ -83,8 +83,8 @@ fn health_method_returns_ok_true() {
 fn parse_error_on_invalid_json() {
     let mut s = StdioSession::spawn();
     let resp = s.send("this is not json");
-    assert!(resp.contains("\"code\":\"PARSE_ERROR\""), "got: {resp}");
-    assert!(resp.contains("\"id\":null"), "got: {resp}");
+    assert!(resp.contains("\"code\":\"PARSE_ERROR\""));
+    assert!(resp.contains("\"id\":null"));
     s.close();
 }
 
@@ -92,7 +92,7 @@ fn parse_error_on_invalid_json() {
 fn invalid_request_when_method_is_missing() {
     let mut s = StdioSession::spawn();
     let resp = s.send(r#"{"jsonrpc":"2.0","id":1,"params":{}}"#);
-    assert!(resp.contains("\"code\":\"INVALID_REQUEST\""), "got: {resp}");
+    assert!(resp.contains("\"code\":\"INVALID_REQUEST\""));
     s.close();
 }
 
@@ -100,8 +100,8 @@ fn invalid_request_when_method_is_missing() {
 fn invalid_request_for_unknown_method() {
     let mut s = StdioSession::spawn();
     let resp = s.send(r#"{"jsonrpc":"2.0","id":1,"method":"frobnicate","params":{}}"#);
-    assert!(resp.contains("\"code\":\"INVALID_REQUEST\""), "got: {resp}");
-    assert!(resp.contains("frobnicate"), "got: {resp}");
+    assert!(resp.contains("\"code\":\"INVALID_REQUEST\""));
+    assert!(resp.contains("frobnicate"));
     s.close();
 }
 
@@ -109,7 +109,7 @@ fn invalid_request_for_unknown_method() {
 fn invalid_params_when_query_sql_missing() {
     let mut s = StdioSession::spawn();
     let resp = s.send(r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{}}"#);
-    assert!(resp.contains("\"code\":\"INVALID_PARAMS\""), "got: {resp}");
+    assert!(resp.contains("\"code\":\"INVALID_PARAMS\""));
     s.close();
 }
 
@@ -140,9 +140,9 @@ fn pipelined_requests_keep_order() {
     let mut r3 = String::new();
     s.stdout.read_line(&mut r3).unwrap();
 
-    assert!(r1.contains("\"id\":1"), "got: {r1}");
-    assert!(r2.contains("\"id\":2"), "got: {r2}");
-    assert!(r3.contains("\"id\":3"), "got: {r3}");
+    assert!(r1.contains("\"id\":1"));
+    assert!(r2.contains("\"id\":2"));
+    assert!(r3.contains("\"id\":3"));
     s.close();
 }
 
@@ -150,9 +150,9 @@ fn pipelined_requests_keep_order() {
 fn close_method_exits_cleanly() {
     let mut s = StdioSession::spawn();
     let resp = s.send(r#"{"jsonrpc":"2.0","id":1,"method":"close","params":{}}"#);
-    assert!(resp.contains("\"id\":1"), "got: {resp}");
-    let status = s.child.wait().expect("wait child");
-    assert!(status.success(), "exit status: {status:?}");
+    assert!(resp.contains("\"id\":1"));
+    let status = s.child.wait().expect("");
+    assert!(status.success());
 }
 
 #[test]
@@ -161,24 +161,24 @@ fn insert_then_query_round_trip() {
     let r1 = s.send(
         r#"{"jsonrpc":"2.0","id":1,"method":"insert","params":{"collection":"users","payload":{"name":"Alice","age":30}}}"#,
     );
-    assert!(r1.contains("\"affected\":1"), "got: {r1}");
-    let inserted: Value = serde_json::from_str(&r1).expect("insert response json");
+    assert!(r1.contains("\"affected\":1"));
+    let inserted: Value = serde_json::from_str(&r1).expect("");
     let id = inserted
         .get("result")
         .and_then(|result| result.get("id"))
         .and_then(Value::as_str)
-        .expect("insert response includes id");
+        .expect("");
 
     let r2 = s.send(&format!(
         r#"{{"jsonrpc":"2.0","id":2,"method":"get","params":{{"collection":"users","id":"{id}"}}}}"#
     ));
-    assert!(r2.contains("Alice"), "got: {r2}");
+    assert!(r2.contains("Alice"));
 
     let r3 = s.send(
         r#"{"jsonrpc":"2.0","id":3,"method":"query","params":{"sql":"SELECT * FROM users"}}"#,
     );
-    assert!(r3.contains("\"result\""), "got: {r3}");
-    assert!(r3.contains("Alice"), "got: {r3}");
+    assert!(r3.contains("\"result\""));
+    assert!(r3.contains("Alice"));
     s.close();
 }
 
@@ -188,42 +188,38 @@ fn question_params_cover_select_insert_update_delete_over_stdio() {
     let create = s.send(
         r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"sql":"CREATE TABLE qp (id INTEGER, name TEXT)"}}"#,
     );
-    assert!(!create.contains("\"error\""), "got: {create}");
+    assert!(!create.contains("\"error\""));
 
     let insert = s.send(
         r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"sql":"INSERT INTO qp (id, name) VALUES (?, ?)","params":[1,"O'Reilly"]}}"#,
     );
-    assert!(insert.contains("\"affected\":1"), "got: {insert}");
+    assert!(insert.contains("\"affected\":1"));
 
     let select = s.send(
         r#"{"jsonrpc":"2.0","id":3,"method":"query","params":{"sql":"SELECT name FROM qp WHERE id = ?","params":[1]}}"#,
     );
     let rows = result_rows(&select);
-    assert_eq!(rows.len(), 1, "got: {select}");
+    assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get("name"), Some(&json!("O'Reilly")));
 
     let select_numbered = s.send(
         r#"{"jsonrpc":"2.0","id":4,"method":"query","params":{"sql":"SELECT name FROM qp WHERE name = ?1 AND id = ?2","params":["O'Reilly",1]}}"#,
     );
-    assert_eq!(
-        result_rows(&select_numbered).len(),
-        1,
-        "got: {select_numbered}"
-    );
+    assert_eq!(result_rows(&select_numbered).len(), 1);
 
     let update = s.send(
         r#"{"jsonrpc":"2.0","id":5,"method":"query","params":{"sql":"UPDATE qp SET name = ? WHERE id = ?","params":["Alice",1]}}"#,
     );
-    assert!(update.contains("\"affected\":1"), "got: {update}");
+    assert!(update.contains("\"affected\":1"));
 
     let delete = s.send(
         r#"{"jsonrpc":"2.0","id":6,"method":"query","params":{"sql":"DELETE FROM qp WHERE name = ?","params":["Alice"]}}"#,
     );
-    assert!(delete.contains("\"affected\":1"), "got: {delete}");
+    assert!(delete.contains("\"affected\":1"));
 
     let remaining =
         s.send(r#"{"jsonrpc":"2.0","id":7,"method":"query","params":{"sql":"SELECT * FROM qp"}}"#);
-    assert!(result_rows(&remaining).is_empty(), "got: {remaining}");
+    assert!(result_rows(&remaining).is_empty());
     s.close();
 }
 
@@ -234,24 +230,21 @@ fn stdio_prepared_statements_survive_a_definition_change() {
         r#"{"jsonrpc":"2.0","id":1,"method":"prepare","params":{"sql":"SELECT 1 AS value"}}"#,
     );
     let prepared_id = serde_json::from_str::<Value>(&prepared)
-        .expect("prepare response json")
+        .expect("")
         .get("result")
         .and_then(|result| result.get("prepared_id"))
         .and_then(Value::as_u64)
-        .expect("prepared response includes id");
+        .expect("");
 
     let ddl = s.send(
         r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"sql":"CREATE TABLE stdio_epoch_guard (id INTEGER)"}}"#,
     );
-    assert!(!ddl.contains("\"error\""), "got: {ddl}");
+    assert!(!ddl.contains("\"error\""));
 
     let execute = s.send(&format!(
         r#"{{"jsonrpc":"2.0","id":3,"method":"execute_prepared","params":{{"prepared_id":{prepared_id},"binds":[1]}}}}"#
     ));
-    assert!(
-        !execute.contains("\"error\""),
-        "the statement is planned again: {execute}"
-    );
+    assert!(!execute.contains("\"error\""));
     s.close();
 }
 
@@ -261,23 +254,23 @@ fn bulk_insert_returns_ordered_ids_that_round_trip_with_get() {
     let r1 = s.send(
         r#"{"jsonrpc":"2.0","id":1,"method":"bulk_insert","params":{"collection":"items","payloads":[{"name":"a"},{"name":"b"},{"name":"c"}]}}"#,
     );
-    assert!(r1.contains("\"affected\":3"), "got: {r1}");
-    let inserted: Value = serde_json::from_str(&r1).expect("bulk response json");
+    assert!(r1.contains("\"affected\":3"));
+    let inserted: Value = serde_json::from_str(&r1).expect("");
     let ids = inserted
         .get("result")
         .and_then(|result| result.get("ids"))
         .and_then(Value::as_array)
-        .expect("bulk response includes ids");
-    assert_eq!(ids.len(), 3, "got: {r1}");
+        .expect("");
+    assert_eq!(ids.len(), 3);
 
     for (index, expected_name) in ["a", "b", "c"].into_iter().enumerate() {
-        let id = ids[index].as_str().expect("id is string");
+        let id = ids[index].as_str().expect("");
         let response = s.send(&format!(
             r#"{{"jsonrpc":"2.0","id":{},"method":"get","params":{{"collection":"items","id":"{}"}}}}"#,
             index + 2,
             id
         ));
-        assert!(response.contains(expected_name), "got: {response}");
+        assert!(response.contains(expected_name));
     }
     s.close();
 }

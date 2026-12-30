@@ -883,10 +883,7 @@ mod tests {
         let elapsed = start.elapsed();
 
         assert!(matches!(result, Err(IterError::Cancelled)));
-        assert!(
-            elapsed < Duration::from_secs(1),
-            "cancel took too long to take effect: {elapsed:?}"
-        );
+        assert!(elapsed < Duration::from_secs(1));
     }
 
     #[test]
@@ -916,10 +913,7 @@ mod tests {
         let elapsed = start.elapsed();
 
         assert!(matches!(result, Err(IterError::Cancelled)));
-        assert!(
-            elapsed < Duration::from_secs(1),
-            "join cancel took too long: {elapsed:?}"
-        );
+        assert!(elapsed < Duration::from_secs(1));
     }
 
     #[test]

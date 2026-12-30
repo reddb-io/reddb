@@ -276,8 +276,8 @@ mod tests {
 
     #[test]
     fn every_listed_setting_has_a_reader() {
-        let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
-        let folder = tempfile::tempdir().expect("folder");
+        let runtime = crate::RedDBRuntime::in_memory().expect("");
+        let folder = tempfile::tempdir().expect("");
         let file = folder.path().join("config.json");
         std::fs::write(
             &file,
@@ -290,7 +290,7 @@ mod tests {
                 "slow_query": {"threshold_ms": 5, "sample_pct": 50}
             }"#,
         )
-        .expect("config file");
+        .expect("");
 
         let mut restart = apply_hot_reload(&file, &runtime.db().store());
 
@@ -306,9 +306,9 @@ mod tests {
                 "logging.keep_days" => logging.rotation_keep_days == 3,
                 "logging.dir" => logging.log_dir.as_deref() == Some(std::path::Path::new("/logs")),
                 "logging.file_prefix" => logging.file_prefix == "other.log",
-                other => panic!("nothing reads {other}"),
+                other => panic!("{other}"),
             };
-            assert!(new_value_is_read, "{name}");
+            assert!(new_value_is_read);
         }
         let mut expected = STORED_FOR_NEXT_START.to_vec();
         expected.sort_unstable();
@@ -348,7 +348,7 @@ mod tests {
             assert_eq!(json_to_str(map.get("n").unwrap()), "42");
             assert_eq!(json_to_str(map.get("b").unwrap()), "true");
         } else {
-            panic!("expected object");
+            panic!();
         }
     }
 

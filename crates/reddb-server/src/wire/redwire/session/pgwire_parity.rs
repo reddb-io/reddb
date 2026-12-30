@@ -32,11 +32,7 @@ fn shared_postgres_fields_agree_with_redwire_driver_bytes() {
             (1, binary.as_deref()),
         ] {
             let actual = pg_param_to_param_value(case.oid, format, value).unwrap();
-            assert_eq!(
-                actual, expected,
-                "OID {} format {format} {:?}",
-                case.oid, case.text
-            );
+            assert_eq!(actual, expected);
         }
     }
 }
@@ -164,7 +160,7 @@ fn floating_point_preserves_declared_precision_and_signed_zero() {
         f64::NAN,
     ] {
         let ParamValue::Float64(native) = redwire(Native::Float(n)) else {
-            panic!("float")
+            panic!()
         };
         assert_eq!(native.to_bits(), n.to_bits());
         for (format, bytes) in [
@@ -174,7 +170,7 @@ fn floating_point_preserves_declared_precision_and_signed_zero() {
             let ParamValue::Float64(pg) =
                 pg_param_to_param_value(701, format, Some(&bytes)).unwrap()
             else {
-                panic!("float")
+                panic!()
             };
             if n.is_nan() {
                 assert!(pg.is_nan());
@@ -328,10 +324,7 @@ fn invalid_hex_and_fixed_width_payloads_are_rejected() {
         (2950, 16),
     ] {
         for len in (0..width).chain([width + 1]) {
-            assert!(
-                pg_param_to_param_value(oid, 1, Some(&vec![0; len])).is_err(),
-                "oid {oid} accepted {len} bytes"
-            );
+            assert!(pg_param_to_param_value(oid, 1, Some(&vec![0; len])).is_err());
         }
     }
 }

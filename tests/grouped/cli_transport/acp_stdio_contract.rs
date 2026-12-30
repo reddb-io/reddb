@@ -25,9 +25,9 @@ impl AcpProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .expect("spawn red acp");
-        let stdin = child.stdin.take().expect("capture ACP stdin");
-        let stdout = child.stdout.take().expect("capture ACP stdout");
+            .expect("");
+        let stdin = child.stdin.take().expect("");
+        let stdout = child.stdout.take().expect("");
         let (sender, output) = mpsc::channel();
         let reader = thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
@@ -49,18 +49,15 @@ impl AcpProcess {
     }
 
     fn send(&mut self, message: Value) {
-        let stdin = self.stdin.as_mut().expect("ACP stdin is open");
-        serde_json::to_writer(&mut *stdin, &message).expect("serialize ACP request");
-        stdin.write_all(b"\n").expect("frame ACP request");
-        stdin.flush().expect("flush ACP request");
+        let stdin = self.stdin.as_mut().expect("");
+        serde_json::to_writer(&mut *stdin, &message).expect("");
+        stdin.write_all(b"\n").expect("");
+        stdin.flush().expect("");
     }
 
     fn receive(&self) -> Value {
-        let line = self
-            .output
-            .recv_timeout(RESPONSE_TIMEOUT)
-            .expect("timed out waiting for ACP output");
-        serde_json::from_str(&line).expect("ACP output is JSON")
+        let line = self.output.recv_timeout(RESPONSE_TIMEOUT).expect("");
+        serde_json::from_str(&line).expect("")
     }
 }
 
@@ -85,16 +82,12 @@ fn request(id: u64, method: &str, params: Value) -> Value {
 }
 
 fn result<T: DeserializeOwned>(message: &Value) -> T {
-    serde_json::from_value(message["result"].clone()).unwrap_or_else(|error| {
-        panic!("response does not match the official ACP schema: {error}; response={message}")
-    })
+    serde_json::from_value(message["result"].clone())
+        .unwrap_or_else(|error| panic!("{error} {message}"))
 }
 
 fn cwd() -> String {
-    std::env::current_dir()
-        .expect("current directory")
-        .display()
-        .to_string()
+    std::env::current_dir().expect("").display().to_string()
 }
 
 #[test]
@@ -113,7 +106,7 @@ fn red_acp_v1_process_matches_the_official_schema() {
     let _: v1::NewSessionResponse = result(&created);
     let session_id = created["result"]["sessionId"]
         .as_str()
-        .expect("v1 session id")
+        .expect("")
         .to_string();
 
     acp.send(request(
@@ -127,12 +120,9 @@ fn red_acp_v1_process_matches_the_official_schema() {
     let prompt_error = acp.receive();
     assert_eq!(prompt_error["id"], 3);
     assert_eq!(prompt_error["error"]["code"], -32603);
-    assert!(
-        prompt_error["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("no usable tokens")),
-        "{prompt_error}"
-    );
+    assert!(prompt_error["error"]["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("no usable tokens")));
 
     acp.send(request(
         4,
@@ -165,7 +155,7 @@ fn red_acp_v2_process_matches_the_official_schema_and_lifecycle() {
     let _: v2::NewSessionResponse = result(&created);
     let session_id = created["result"]["sessionId"]
         .as_str()
-        .expect("v2 session id")
+        .expect("")
         .to_string();
 
     acp.send(request(3, "session/list", json!({})));
@@ -180,8 +170,8 @@ fn red_acp_v2_process_matches_the_official_schema_and_lifecycle() {
     ));
     let resumed_state = acp.receive();
     assert_eq!(resumed_state["method"], "session/update");
-    let _: v2::UpdateSessionNotification = serde_json::from_value(resumed_state["params"].clone())
-        .expect("resume update matches the official ACP v2 schema");
+    let _: v2::UpdateSessionNotification =
+        serde_json::from_value(resumed_state["params"].clone()).expect("");
     let _: v2::ResumeSessionResponse = result(&acp.receive());
 
     acp.send(request(
@@ -199,15 +189,9 @@ fn red_acp_v2_process_matches_the_official_schema_and_lifecycle() {
         let notification = acp.receive();
         assert_eq!(notification["method"], "session/update");
         let _: v2::UpdateSessionNotification =
-            serde_json::from_value(notification["params"].clone())
-                .expect("prompt update matches the official ACP v2 schema");
+            serde_json::from_value(notification["params"].clone()).expect("");
         let update = &notification["params"]["update"];
-        updates.push(
-            update["sessionUpdate"]
-                .as_str()
-                .expect("session update discriminator")
-                .to_string(),
-        );
+        updates.push(update["sessionUpdate"].as_str().expect("").to_string());
         if update["sessionUpdate"] == "state_update" && update["state"] == "idle" {
             assert_eq!(update["stopReason"], "error");
             assert!(update["error"]["message"]

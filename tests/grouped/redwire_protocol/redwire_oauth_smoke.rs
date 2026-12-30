@@ -99,15 +99,13 @@ fn mint_rs256(claims: &Claims) -> String {
     use jsonwebtoken::{Algorithm, EncodingKey, Header};
     let mut header = Header::new(Algorithm::RS256);
     header.kid = Some(KID.to_string());
-    let key = EncodingKey::from_rsa_pem(TEST_RSA_PRIVATE_PEM.as_bytes())
-        .expect("test private PEM should parse");
-    jsonwebtoken::encode(&header, &claims.to_json(), &key).expect("JWT mint")
+    let key = EncodingKey::from_rsa_pem(TEST_RSA_PRIVATE_PEM.as_bytes()).expect("");
+    jsonwebtoken::encode(&header, &claims.to_json(), &key).expect("")
 }
 
 fn build_verifier() -> reddb::auth::oauth::JwtVerifier {
     use jsonwebtoken::{Algorithm, DecodingKey, Validation};
-    let decoding_key = DecodingKey::from_rsa_pem(TEST_RSA_PUBLIC_PEM.as_bytes())
-        .expect("test public PEM should parse");
+    let decoding_key = DecodingKey::from_rsa_pem(TEST_RSA_PUBLIC_PEM.as_bytes()).expect("");
     Box::new(move |_jwk, signing_input, signature| {
         let signing_input_str = std::str::from_utf8(signing_input)
             .map_err(|_| "signing_input not utf-8".to_string())?;
@@ -162,8 +160,8 @@ impl Drop for JwksServer {
 }
 
 async fn spawn_jwks_server(jwks_body: serde_json::Value) -> JwksServer {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind jwks");
-    let addr = listener.local_addr().expect("local_addr");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+    let addr = listener.local_addr().expect("");
     let issuer = format!("http://{addr}");
     let jwks_url = format!("{issuer}/jwks.json");
     let body = Arc::new(serde_json::to_vec(&jwks_body).unwrap());
@@ -264,9 +262,7 @@ async fn start_fixture() -> Fixture {
     };
     let issuer = jwks.issuer.clone();
     tokio::spawn(async move {
-        start_redwire_listener(cfg, runtime)
-            .await
-            .expect("RedWire server");
+        start_redwire_listener(cfg, runtime).await.expect("");
     });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
@@ -291,16 +287,14 @@ fn happy_claims(issuer: &str) -> Claims {
 }
 
 async fn run_handshake(addr: SocketAddr, jwt: &str) -> Frame {
-    let mut sock = TcpStream::connect(addr).await.expect("connect");
-    sock.write_all(&supported_client_preface())
-        .await
-        .expect("magic+version");
+    let mut sock = TcpStream::connect(addr).await.expect("");
+    sock.write_all(&supported_client_preface()).await.expect("");
 
     let hello_body =
         br#"{"versions":[1],"auth_methods":["oauth-jwt"],"features":0,"client_name":"reddb-rs-oauth-smoke"}"#
             .to_vec();
     let hello = Frame::new(MessageKind::Hello, 1, hello_body);
-    sock.write_all(&encode_frame(&hello)).await.expect("hello");
+    sock.write_all(&encode_frame(&hello)).await.expect("");
 
     let ack = read_frame(&mut sock).await;
     assert_eq!(ack.kind, MessageKind::HelloAck);
@@ -310,9 +304,7 @@ async fn run_handshake(addr: SocketAddr, jwt: &str) -> Frame {
     let body = serde_json::json!({ "jwt": jwt });
     let body_bytes = serde_json::to_vec(&body).unwrap();
     let resp = Frame::new(MessageKind::AuthResponse, 2, body_bytes);
-    sock.write_all(&encode_frame(&resp))
-        .await
-        .expect("auth response");
+    sock.write_all(&encode_frame(&resp)).await.expect("");
 
     read_frame(&mut sock).await
 }
@@ -324,13 +316,7 @@ async fn oauth_jwt_smoke_happy_path() {
     let jwt = mint_rs256(&claims);
 
     let frame = run_handshake(fix.redwire_addr, &jwt).await;
-    assert_eq!(
-        frame.kind,
-        MessageKind::AuthOk,
-        "happy path should AuthOk; got {:?} {}",
-        frame.kind,
-        String::from_utf8_lossy(&frame.payload)
-    );
+    assert_eq!(frame.kind, MessageKind::AuthOk);
 
     let ok: serde_json::Value = serde_json::from_slice(&frame.payload).unwrap();
     assert_eq!(ok["username"], "driver-smoke@example.com");
@@ -352,10 +338,7 @@ async fn oauth_jwt_smoke_expired_refused() {
     assert_eq!(frame.kind, MessageKind::AuthFail);
     let reason: serde_json::Value = serde_json::from_slice(&frame.payload).unwrap();
     let reason_str = reason["reason"].as_str().unwrap_or("");
-    assert!(
-        reason_str.contains("expired"),
-        "expired token reason should mention expiry: {reason_str}"
-    );
+    assert!(reason_str.contains("expired"));
 }
 
 #[tokio::test]
@@ -375,10 +358,7 @@ async fn oauth_jwt_smoke_tampered_signature_refused() {
     assert_eq!(frame.kind, MessageKind::AuthFail);
     let reason: serde_json::Value = serde_json::from_slice(&frame.payload).unwrap();
     let reason_str = reason["reason"].as_str().unwrap_or("");
-    assert!(
-        reason_str.contains("signature") || reason_str.contains("verif"),
-        "tampered sig reason should mention signature: {reason_str}"
-    );
+    assert!(reason_str.contains("signature") || reason_str.contains("verif"));
 }
 
 fn base64_url_no_pad(input: &[u8]) -> String {

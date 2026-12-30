@@ -6,16 +6,14 @@ use reddb_types::Value;
 fn text_field(record: &UnifiedRecord, field: &str) -> String {
     match record.get(field) {
         Some(Value::Text(value)) => value.as_ref().to_string(),
-        other => panic!("expected {field} text field, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
 fn json_field(record: &UnifiedRecord, field: &str) -> reddb::json::Value {
     match record.get(field) {
-        Some(Value::Json(value)) => {
-            reddb::json::from_slice(value).expect("json field should decode")
-        }
-        other => panic!("expected {field} json field, got {other:?} in {record:?}"),
+        Some(Value::Json(value)) => reddb::json::from_slice(value).expect(""),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
@@ -23,7 +21,7 @@ fn uint_field(record: &UnifiedRecord, field: &str) -> u64 {
     match record.get(field) {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected {field} unsigned integer field, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
@@ -173,10 +171,7 @@ fn removed_document_marker_is_rejected_and_graph_marker_still_gated_by_model() {
         &rt,
         "UPDATE accounts DOCUMENTS SET status = 'bad' WHERE id = 1",
     );
-    assert!(
-        documents.contains("has been removed"),
-        "expected didactic marker-removal error, got: {documents}"
-    );
+    assert!(documents.contains("has been removed"));
 
     let nodes = err_string(&rt, "UPDATE accounts NODES SET status = 'bad' WHERE id = 1");
     assert!(nodes.contains("does not allow 'graph' updates"));
@@ -192,10 +187,7 @@ fn dotted_set_target_is_rejected_off_a_document_collection() {
     exec(&rt, "INSERT INTO ledger (id, status) VALUES (1, 'new')");
 
     let dotted = err_string(&rt, "UPDATE ledger SET meta.tier = 'gold' WHERE id = 1");
-    assert!(
-        dotted.contains("only valid on document collections"),
-        "expected off-model dotted-target error, got: {dotted}"
-    );
+    assert!(dotted.contains("only valid on document collections"));
 
     let selected = exec(&rt, "SELECT status FROM ledger WHERE id = 1");
     assert_eq!(text_field(only_record(&selected), "status"), "new");

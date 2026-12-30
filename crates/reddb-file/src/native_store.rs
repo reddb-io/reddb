@@ -232,14 +232,14 @@ mod paged_retirement_tests {
     fn retirement_extension_accepts_legacy_padding_and_roundtrips() {
         let mut pos = 0;
         assert!(decode_native_paged_retired_trees(&[0; 32], &mut pos)
-            .expect("legacy")
+            .expect("")
             .is_empty());
         assert_eq!(pos, 0);
         let mut bytes = Vec::new();
-        encode_native_paged_retired_trees(&mut bytes, &[70, 90]).expect("encode");
+        encode_native_paged_retired_trees(&mut bytes, &[70, 90]).expect("");
         bytes.resize(32, 0);
         assert_eq!(
-            decode_native_paged_retired_trees(&bytes, &mut pos).expect("decode"),
+            decode_native_paged_retired_trees(&bytes, &mut pos).expect(""),
             [70, 90]
         );
         assert_eq!(pos, 16);
@@ -248,12 +248,12 @@ mod paged_retirement_tests {
     #[test]
     fn retirement_extension_rejects_truncation_duplicates_and_zero_roots() {
         let mut valid = Vec::new();
-        encode_native_paged_retired_trees(&mut valid, &[70, 90]).expect("encode");
+        encode_native_paged_retired_trees(&mut valid, &[70, 90]).expect("");
         for length in 4..valid.len() {
             assert!(decode_native_paged_retired_trees(&valid[..length], &mut 0).is_err());
         }
         let mut duplicate = Vec::new();
-        encode_native_paged_retired_trees(&mut duplicate, &[70, 70]).expect("encode duplicate");
+        encode_native_paged_retired_trees(&mut duplicate, &[70, 70]).expect("");
         assert!(decode_native_paged_retired_trees(&duplicate, &mut 0).is_err());
         valid[8..12].copy_from_slice(&0u32.to_le_bytes());
         assert!(decode_native_paged_retired_trees(&valid, &mut 0).is_err());

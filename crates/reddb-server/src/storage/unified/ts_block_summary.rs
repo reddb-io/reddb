@@ -465,13 +465,9 @@ mod tests {
                 10,
                 TieBreakOrder::Desc,
             );
-            assert_eq!(got, expected, "device {dev} mismatch");
+            assert_eq!(got, expected);
             assert_eq!(got.len(), 10);
-            assert!(
-                stats.rows_inspected <= 500,
-                "chronological 100.5k rows should inspect <= 500 rows, got {}",
-                stats.rows_inspected
-            );
+            assert!(stats.rows_inspected <= 500);
             assert!(stats.prefix_early_stops == 1);
             assert!(!stats.auto_disabled);
             if dev == 0 {
@@ -506,13 +502,9 @@ mod tests {
                 10,
                 TieBreakOrder::Desc,
             );
-            assert_eq!(got, expected, "late-5% device {dev} mismatch");
+            assert_eq!(got, expected);
             assert!(!stats.auto_disabled);
-            assert!(
-                stats.rows_inspected < 10_000,
-                "late-5% should still prune >90% of rows, inspected={}",
-                stats.rows_inspected
-            );
+            assert!(stats.rows_inspected < 10_000);
         }
         let before_blocks = summary.closed_block_count();
         for j in 0..269usize {
@@ -566,12 +558,9 @@ mod tests {
                 10,
                 TieBreakOrder::Desc,
             );
-            assert_eq!(got, expected, "shuffle round {round} mismatch");
+            assert_eq!(got, expected);
             if round >= 2 {
-                assert!(
-                    stats.auto_disabled,
-                    "shuffle must auto-disable by round {round}"
-                );
+                assert!(stats.auto_disabled);
                 assert_eq!(summary.memory_bytes(), 0);
             }
         }
@@ -611,7 +600,7 @@ mod tests {
             summary.invalidate();
             let expected = oracle_top_k(&rows, &[], &empty, 0, 10, tie_order);
             let (got, _) = run_summary_top_k(&mut summary, 1, &rows, &[], &empty, 0, 10, tie_order);
-            assert_eq!(got, expected, "exact tie order {tie_order:?} mismatch");
+            assert_eq!(got, expected);
         }
         let sparse_expected = oracle_top_k(&rows, &[], &empty, 99, 10, TieBreakOrder::Desc);
         assert!(sparse_expected.is_empty());

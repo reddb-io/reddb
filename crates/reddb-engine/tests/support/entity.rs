@@ -24,8 +24,7 @@ fn context(state: &TransactionState, connection: u64, serializable: bool) -> Sna
         own_xids: state.own_xids(connection),
         requires_index_fallback: true,
         hidden_writers_only: false,
-        serializable_reader: serializable
-            .then(|| state.writer_xid(connection).expect("active reader")),
+        serializable_reader: serializable.then(|| state.writer_xid(connection).expect("")),
     }
 }
 
@@ -52,11 +51,7 @@ fn entity_models_and_metadata() {
         "count".into(),
         Value::Integer(8),
     )])));
-    assert_eq!(
-        row.get_field("count"),
-        Some(&Value::Integer(8)),
-        "named fields retain precedence"
-    );
+    assert_eq!(row.get_field("count"), Some(&Value::Integer(8)));
     assert_eq!(row.iter_fields().count(), 1);
 
     let mut table = UnifiedEntity::table_row(EntityId::new(1024), "accounts", 1, vec![]);
@@ -77,13 +72,10 @@ fn entity_models_and_metadata() {
     assert!(matches!(&edge.kind, EntityKind::GraphEdge(edge) if edge.weight == 1500));
     let mut vector = UnifiedEntity::vector(EntityId::new(1027), "embeddings", vec![0.1, 0.2]);
     vector.ensure_table_logical_id();
-    assert!(
-        !vector.has_explicit_logical_id(),
-        "vector history rollout remains separate"
-    );
+    assert!(!vector.has_explicit_logical_id());
     let hybrid = VectorData::with_sparse(vec![1.0], SparseVector::new(vec![3], vec![2.0], 8));
     assert!(hybrid.is_hybrid());
-    assert_eq!(hybrid.sparse.expect("hybrid sparse component").get(3), 2.0);
+    assert_eq!(hybrid.sparse.expect("").get(3), 2.0);
 }
 
 fn entity_document_field_bloom() {
@@ -95,7 +87,7 @@ fn entity_document_field_bloom() {
         ],
         &mut body,
     )
-    .expect("canonical document container encodes");
+    .expect("");
     let data = EntityData::Row(RowData::with_names(
         vec![Value::Json(body.clone())],
         vec!["body".into()],
@@ -133,13 +125,7 @@ fn entity_auxiliary_and_timestamps() {
     ));
     assert!(entity.has_aux());
     assert!(!entity.is_stale(u64::MAX));
-    assert_eq!(
-        entity
-            .get_embedding("content")
-            .expect("embedding exists")
-            .dimension,
-        2
-    );
+    assert_eq!(entity.get_embedding("content").expect("").dimension, 2);
     assert_eq!(entity.cross_refs()[0].weight, 0.75);
     assert_eq!(
         entity.cross_refs()[0].ref_type.inverse(),
@@ -147,42 +133,25 @@ fn entity_auxiliary_and_timestamps() {
     );
     let mut cloned = entity.clone();
     cloned.embeddings_mut().clear();
-    assert_eq!(
-        entity.embeddings().len(),
-        1,
-        "auxiliary mutation is clone-local"
-    );
+    assert_eq!(entity.embeddings().len(), 1);
 }
 
 fn entity_own_subtransaction_visibility() {
     let state = TransactionState::new();
     let parent = state.begin(1, IsolationLevel::SnapshotIsolation);
-    let released = state.savepoint(1, "released").expect("active transaction");
-    state
-        .release_savepoint(1, "released")
-        .expect("savepoint exists");
-    let child = state.savepoint(1, "child").expect("active transaction");
+    let released = state.savepoint(1, "released").expect("");
+    state.release_savepoint(1, "released").expect("");
+    let child = state.savepoint(1, "child").expect("");
     let ctx = context(&state, 1, false);
     assert!(child > ctx.snapshot.xid);
     assert!(visibility_check(&ctx, released, 0));
     assert!(visibility_check(&ctx, child, 0));
-    assert!(
-        !visibility_check(&ctx, parent, child),
-        "own delete hides a row"
-    );
-    state
-        .rollback_to_savepoint(1, "child")
-        .expect("savepoint exists");
-    assert!(
-        !visibility_check(&ctx, child, 0),
-        "aborted own creator stays hidden even in a captured own-xid set"
-    );
-    assert!(
-        visibility_check(&ctx, parent, child),
-        "aborted own delete restores visibility"
-    );
+    assert!(!visibility_check(&ctx, parent, child));
+    state.rollback_to_savepoint(1, "child").expect("");
+    assert!(!visibility_check(&ctx, child, 0));
+    assert!(visibility_check(&ctx, parent, child));
     assert!(visibility_check(&ctx, 0, 0));
-    state.rollback(1).expect("parent exists");
+    state.rollback(1).expect("");
     assert!(!visibility_check(&ctx, released, 0));
 }
 
@@ -220,9 +189,7 @@ impl TableRowVersionStore for Versions {
 fn entity_logical_version_selection() {
     let state = TransactionState::new();
     let creator = state.begin(1, IsolationLevel::SnapshotIsolation);
-    state
-        .commit(1, |_| Ok::<_, ()>(()))
-        .expect("creator commits");
+    state.commit(1, |_| Ok::<_, ()>(())).expect("");
     let writer = state.begin(1, IsolationLevel::SnapshotIsolation);
     state.begin(2, IsolationLevel::SnapshotIsolation);
     let captured = context(&state, 2, false);
@@ -246,57 +213,21 @@ fn entity_logical_version_selection() {
             },
         )
     };
-    assert_eq!(
-        select(&captured, true, true)
-            .expect("old version visible")
-            .id
-            .raw(),
-        1024
-    );
-    state
-        .commit(1, |_| Ok::<_, ()>(()))
-        .expect("writer commits");
-    assert_eq!(
-        select(&captured, true, true)
-            .expect("captured exclusions stay fixed")
-            .id
-            .raw(),
-        1024
-    );
+    assert_eq!(select(&captured, true, true).expect("").id.raw(), 1024);
+    state.commit(1, |_| Ok::<_, ()>(())).expect("");
+    assert_eq!(select(&captured, true, true).expect("").id.raw(), 1024);
     let fresh = SnapshotContext {
         branch: None,
         snapshot: state.snapshot_manager().fresh_read_snapshot(),
         ..captured.clone()
     };
-    assert_eq!(
-        select(&fresh, true, true)
-            .expect("latest version visible")
-            .id
-            .raw(),
-        1025
-    );
-    assert!(
-        select(&fresh, true, false).is_none(),
-        "host gates run before version selection"
-    );
+    assert_eq!(select(&fresh, true, true).expect("").id.raw(), 1025);
+    assert!(select(&fresh, true, false).is_none());
     let reads = versions.history_reads.get();
-    assert_eq!(
-        select(&fresh, false, true)
-            .expect("current row visible")
-            .id
-            .raw(),
-        1025
-    );
-    assert_eq!(
-        versions.history_reads.get(),
-        reads,
-        "current lookup does not materialize history"
-    );
-    assert!(
-        select(&captured, false, true).is_none(),
-        "no historical fallback without host request"
-    );
-    state.rollback(2).expect("reader exists");
+    assert_eq!(select(&fresh, false, true).expect("").id.raw(), 1025);
+    assert_eq!(versions.history_reads.get(), reads);
+    assert!(select(&captured, false, true).is_none());
+    state.rollback(2).expect("");
 }
 
 fn entity_serializable_logical_identity() {
@@ -316,7 +247,7 @@ fn entity_serializable_logical_identity() {
             first,
             &HashSet::from([("accounts".into(), a.logical_id())])
         ));
-        state.commit(1, |_| Ok::<_, ()>(())).expect("first commits");
+        state.commit(1, |_| Ok::<_, ()>(())).expect("");
         assert_eq!(
             manager.serializable_commit_would_be_dangerous(
                 second,
@@ -324,7 +255,7 @@ fn entity_serializable_logical_identity() {
             ),
             track && table
         );
-        state.rollback(2).expect("second exits");
+        state.rollback(2).expect("");
     }
 }
 

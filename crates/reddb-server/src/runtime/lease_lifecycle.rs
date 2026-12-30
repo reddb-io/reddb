@@ -585,7 +585,7 @@ mod tests {
                 std::fs::write(&earlier, bytes).unwrap();
                 LocalBackend
                     .upload_conditional(&earlier, key, condition)
-                    .expect("the late write is still valid");
+                    .expect("");
                 std::fs::remove_file(earlier).unwrap();
             }
             let write = self.writes.lock().unwrap().pop_front();
@@ -633,13 +633,13 @@ mod tests {
     fn on_bad_line(tag: &str, ttl_ms: u64) -> OnBadLine {
         let (mut lifecycle, gate, _audit, drained, prefix) = build_lifecycle(tag);
         let line = Arc::new(BadLine::default());
-        let owned = Arc::get_mut(&mut lifecycle).expect("test owns the lifecycle");
+        let owned = Arc::get_mut(&mut lifecycle).expect("");
         owned.store = Arc::new(
             LeaseStore::new(Arc::clone(&line) as Arc<dyn AtomicRemoteBackend>)
                 .with_prefix(prefix.to_string_lossy().to_string()),
         );
         owned.ttl_ms = ttl_ms;
-        lifecycle.try_acquire().expect("acquire");
+        lifecycle.try_acquire().expect("");
         line.reads.store(0, Ordering::SeqCst);
         OnBadLine {
             lifecycle,
@@ -654,9 +654,9 @@ mod tests {
         fn assert_kept(&self) {
             assert_eq!(self.gate.lease_state(), LeaseGateState::Held);
             assert_eq!(self.drained.load(Ordering::SeqCst), 0);
-            let published = self.lifecycle.store.current("main").expect("read");
+            let published = self.lifecycle.store.current("main").expect("");
             assert_eq!(published, self.lifecycle.current_lease());
-            assert_eq!(published.expect("a lease").holder_id, "writer-1");
+            assert_eq!(published.expect("").holder_id, "writer-1");
         }
 
         fn assert_lost(&self) {
@@ -675,16 +675,16 @@ mod tests {
     #[test]
     fn a_failed_request_does_not_cost_the_lease() {
         let server = on_bad_line("one-failure", 60_000);
-        let before = server.lifecycle.current_lease().expect("lease");
+        let before = server.lifecycle.current_lease().expect("");
         server.line.failing_reads.store(1, Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(5));
-        server.lifecycle.refresh().expect("the second try works");
+        server.lifecycle.refresh().expect("");
         server.assert_kept();
-        let after = server.lifecycle.current_lease().expect("lease");
+        let after = server.lifecycle.current_lease().expect("");
         assert!(after.expires_at_ms > before.expires_at_ms);
 
         server.line.writes.lock().unwrap().push_back(Write::Lost);
-        server.lifecycle.refresh().expect("the second write works");
+        server.lifecycle.refresh().expect("");
         server.assert_kept();
     }
 
@@ -700,11 +700,8 @@ mod tests {
         server.lifecycle.refresh().expect_err("no store");
         let took = started.elapsed();
         server.assert_lost();
-        assert!(
-            server.line.reads.load(Ordering::SeqCst) >= 3,
-            "several tries"
-        );
-        assert!(took >= left / 3, "gave up after {took:?} of {left:?}");
+        assert!(server.line.reads.load(Ordering::SeqCst) >= 3);
+        assert!(took >= left / 3);
     }
 
     #[test]
@@ -712,7 +709,7 @@ mod tests {
         let server = on_bad_line("answer-lost", 60_000);
         for write in [Write::AnswerLost, Write::Late] {
             server.line.writes.lock().unwrap().push_back(write);
-            server.lifecycle.refresh().expect("it knows its own write");
+            server.lifecycle.refresh().expect("");
             assert!(server.line.writes.lock().unwrap().is_empty());
             assert!(server.line.late.lock().unwrap().is_none());
             server.assert_kept();
@@ -738,8 +735,8 @@ mod tests {
 
     fn http_store(silent: Arc<AtomicUsize>) -> String {
         use std::io::{BufRead, BufReader, Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
-        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let url = format!("http://{}", listener.local_addr().expect(""));
         std::thread::spawn(move || {
             let mut unanswered = Vec::new();
             let mut objects = std::collections::HashMap::<String, (String, Vec<u8>)>::new();
@@ -779,7 +776,7 @@ mod tests {
                 };
                 let length = header("content-length").and_then(|value| value.parse().ok());
                 let mut body = vec![0; length.unwrap_or(0)];
-                reader.read_exact(&mut body).expect("request body");
+                reader.read_exact(&mut body).expect("");
                 let stored = objects.get(&key).map(|(tag, _)| tag.clone());
                 let (status, tag, answer) = match (method.as_str(), stored) {
                     ("PUT", stored) => {
@@ -818,7 +815,7 @@ mod tests {
         let silent = Arc::new(AtomicUsize::new(0));
         let config =
             HttpBackendConfig::new(http_store(Arc::clone(&silent))).with_conditional_writes(true);
-        let backend = AtomicHttpBackend::try_new(config).expect("conditional writes");
+        let backend = AtomicHttpBackend::try_new(config).expect("");
         let (parts, gate, audit, drained, prefix) = build_lifecycle("silent-store");
         let ttl_ms = 12_000;
         let lifecycle = LeaseLifecycle::new(
@@ -831,19 +828,19 @@ mod tests {
             "main".to_string(),
             ttl_ms,
         );
-        lifecycle.try_acquire().expect("acquire");
-        let before = lifecycle.current_lease().expect("lease");
+        lifecycle.try_acquire().expect("");
+        let before = lifecycle.current_lease().expect("");
 
         silent.store(1, Ordering::SeqCst);
         let started = Instant::now();
-        lifecycle.refresh().expect("the store answers again");
+        lifecycle.refresh().expect("");
         assert_eq!(silent.load(Ordering::SeqCst), 0);
         assert!(started.elapsed() >= Duration::from_millis(1_500));
         assert_eq!(gate.lease_state(), LeaseGateState::Held);
         assert_eq!(drained.load(Ordering::SeqCst), 0);
-        let after = lifecycle.current_lease().expect("lease");
+        let after = lifecycle.current_lease().expect("");
         assert!(after.expires_at_ms > before.expires_at_ms);
-        assert_eq!(lifecycle.store.current("main").expect("read"), Some(after));
+        assert_eq!(lifecycle.store.current("main").expect(""), Some(after));
         let _ = std::fs::remove_dir_all(prefix);
     }
 
@@ -860,11 +857,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         let started = Instant::now();
-        server.lifecycle.release().expect("release");
-        assert!(refresh.join().expect("no panic").is_err());
+        server.lifecycle.release().expect("");
+        assert!(refresh.join().expect("").is_err());
         assert!(started.elapsed() < Duration::from_secs(20));
         assert_eq!(server.gate.lease_state(), LeaseGateState::NotHeld);
-        assert_eq!(server.drained.load(Ordering::SeqCst), 0, "it was no loss");
+        assert_eq!(server.drained.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -877,36 +874,32 @@ mod tests {
                 remote.to_string_lossy().to_string(),
             ),
         );
-        publication.observe_for_boot().expect("observe empty head");
+        publication.observe_for_boot().expect("");
         let initial = prefix.join("initial.rdb");
         std::fs::write(&initial, b"initial").unwrap();
         {
-            let owned = Arc::get_mut(&mut lifecycle).expect("test owns the lifecycle");
+            let owned = Arc::get_mut(&mut lifecycle).expect("");
             owned.snapshot_publication = Some(publication);
             owned.initial_snapshot_path = Some(initial);
         }
-        lifecycle
-            .try_acquire()
-            .expect("acquire with initial snapshot");
+        lifecycle.try_acquire().expect("");
         let published = lifecycle
             .publish_snapshot(|| {
                 let (done, renewed) = std::sync::mpsc::channel();
                 let owner = Arc::clone(&lifecycle);
                 let refresher = std::thread::spawn(move || {
                     for _ in 0..3 {
-                        owner.refresh().expect("renewal keeps succeeding");
+                        owner.refresh().expect("");
                     }
-                    done.send(()).expect("capture is waiting for renewal");
+                    done.send(()).expect("");
                 });
-                renewed
-                    .recv_timeout(Duration::from_secs(15))
-                    .expect("renew while capture is blocked");
-                refresher.join().expect("refresher finished");
+                renewed.recv_timeout(Duration::from_secs(15)).expect("");
+                refresher.join().expect("");
                 let payload = reddb_file::ServerlessWriterLeaseTempFile::new("slow-upload");
-                payload.write_bytes(b"slow").expect("write snapshot");
+                payload.write_bytes(b"slow").expect("");
                 Ok(payload)
             })
-            .expect("slow publication succeeds");
+            .expect("");
         assert!(published);
         assert_eq!(gate.lease_state(), LeaseGateState::Held);
         assert_eq!(drain.load(Ordering::SeqCst), 0);
@@ -930,15 +923,9 @@ mod tests {
     #[test]
     fn successor_acquire_cannot_leave_expired_predecessor_writable() {
         let (mut lifecycle, gate, _audit, drain, prefix) = build_lifecycle("expiry");
-        Arc::get_mut(&mut lifecycle)
-            .expect("invariant: test owns the only lifecycle reference")
-            .ttl_ms = 1_000;
-        lifecycle
-            .try_acquire()
-            .expect("first writer acquires lease");
-        let first = lifecycle
-            .current_lease()
-            .expect("acquire publishes the current lease");
+        Arc::get_mut(&mut lifecycle).expect("").ttl_ms = 1_000;
+        lifecycle.try_acquire().expect("");
+        let first = lifecycle.current_lease().expect("");
         let remaining = first
             .expires_at_ms
             .saturating_sub(crate::utils::now_unix_millis());
@@ -946,7 +933,7 @@ mod tests {
         let successor = lifecycle
             .store
             .try_acquire_for_term("main", "writer-2", 60_000, 1)
-            .expect("successor acquires expired lease");
+            .expect("");
         assert!(successor.generation > first.generation);
         assert!(gate
             .check(crate::runtime::write_gate::WriteKind::Dml)
@@ -954,21 +941,18 @@ mod tests {
         assert!(lifecycle.refresh().is_err());
         assert_eq!(drain.load(Ordering::SeqCst), 1);
         assert!(lifecycle.current_lease().is_none());
-        lifecycle
-            .store
-            .release(&successor)
-            .expect("successor lease releases cleanly");
+        lifecycle.store.release(&successor).expect("");
         let _ = std::fs::remove_dir_all(prefix);
     }
 
     #[test]
     fn refresh_cannot_reopen_a_released_gate() {
         let (lifecycle, gate, _audit, _drain, prefix) = build_lifecycle("release-race");
-        lifecycle.try_acquire().expect("writer acquires lease");
+        lifecycle.try_acquire().expect("");
         let worker = lifecycle.clone();
         let refresh = std::thread::spawn(move || worker.refresh());
-        lifecycle.release().expect("lease release succeeds");
-        let _ = refresh.join().expect("refresh worker does not panic");
+        lifecycle.release().expect("");
+        let _ = refresh.join().expect("");
         assert_eq!(gate.lease_state(), LeaseGateState::NotHeld);
         assert!(lifecycle.current_lease().is_none());
         let _ = std::fs::remove_dir_all(prefix);
@@ -977,44 +961,36 @@ mod tests {
     #[test]
     fn renewal_installs_a_new_local_deadline() {
         let (lifecycle, gate, _audit, _drain, prefix) = build_lifecycle("renewal");
-        lifecycle.try_acquire().expect("writer acquires lease");
+        lifecycle.try_acquire().expect("");
         gate.grant_lease_until(Instant::now() + Duration::from_millis(100));
-        lifecycle.refresh().expect("lease refresh succeeds");
+        lifecycle.refresh().expect("");
         std::thread::sleep(Duration::from_millis(120));
         assert_eq!(gate.lease_state(), LeaseGateState::Held);
-        lifecycle.release().expect("lease release succeeds");
+        lifecycle.release().expect("");
         let _ = std::fs::remove_dir_all(prefix);
     }
 
     #[test]
     fn minimum_configured_ttl_schedules_refresh_before_expiry() {
         let (mut lifecycle, gate, _audit, _drain, prefix) = build_lifecycle("short-ttl");
-        Arc::get_mut(&mut lifecycle)
-            .expect("invariant: test owns the only lifecycle reference")
-            .ttl_ms = 1_000;
-        lifecycle.try_acquire().expect("writer acquires lease");
+        Arc::get_mut(&mut lifecycle).expect("").ttl_ms = 1_000;
+        lifecycle.try_acquire().expect("");
         let delay = lifecycle.refresh_delay();
         assert!(delay < Duration::from_millis(334));
         assert!(delay < gate.lease_remaining());
         gate.grant_lease_until(Instant::now() + Duration::from_millis(90));
         assert!(lifecycle.refresh_delay() <= Duration::from_millis(30));
-        lifecycle.release().expect("lease release succeeds");
+        lifecycle.release().expect("");
         let _ = std::fs::remove_dir_all(prefix);
     }
 
     #[test]
     fn local_deadline_accounts_for_backend_timestamp_quantization() {
         let (mut lifecycle, _gate, _audit, _drain, prefix) = build_lifecycle("quantization");
-        Arc::get_mut(&mut lifecycle)
-            .expect("invariant: test owns the only lifecycle reference")
-            .ttl_ms = 1;
+        Arc::get_mut(&mut lifecycle).expect("").ttl_ms = 1;
         assert!(lifecycle.request_deadline().is_err());
-        Arc::get_mut(&mut lifecycle)
-            .expect("invariant: test owns the only lifecycle reference")
-            .ttl_ms = 1_000;
-        let deadline = lifecycle
-            .request_deadline()
-            .expect("one-second TTL has a conservative deadline");
+        Arc::get_mut(&mut lifecycle).expect("").ttl_ms = 1_000;
+        let deadline = lifecycle.request_deadline().expect("");
         assert!(deadline.saturating_duration_since(Instant::now()) <= Duration::from_millis(999));
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -1022,8 +998,7 @@ mod tests {
     #[test]
     fn delayed_acquire_response_never_opens_admission() {
         let (mut lifecycle, gate, _audit, _drain, prefix) = build_lifecycle("delayed-acquire");
-        let lifecycle_mut = Arc::get_mut(&mut lifecycle)
-            .expect("invariant: test owns the only lifecycle reference");
+        let lifecycle_mut = Arc::get_mut(&mut lifecycle).expect("");
         lifecycle_mut.ttl_ms = 2;
         lifecycle_mut.current_term = Arc::new(|| {
             std::thread::sleep(Duration::from_millis(5));
@@ -1071,7 +1046,7 @@ mod tests {
         let err = lifecycle.refresh().unwrap_err();
         match err {
             RedDBError::Internal(msg) => assert!(msg.contains("without an acquired lease")),
-            other => panic!("expected Internal, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         assert_eq!(gate.lease_state(), LeaseGateState::NotHeld);
         assert_eq!(drain.load(Ordering::SeqCst), 0);
@@ -1089,7 +1064,7 @@ mod tests {
 
         match err {
             RedDBError::Internal(msg) => assert_eq!(msg, "writer lease lost"),
-            other => panic!("expected Internal, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         assert_eq!(gate.lease_state(), LeaseGateState::NotHeld);
         assert_eq!(drain.load(Ordering::SeqCst), 1);

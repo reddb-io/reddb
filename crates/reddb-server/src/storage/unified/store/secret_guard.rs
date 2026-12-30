@@ -179,7 +179,7 @@ mod tests {
             Value::text("@@plain@@ is only text here"),
             Value::Array(vec![secret(&[7; 40]), Value::Integer(1)]),
         ] {
-            assert!(unprotected_value(&value).is_none(), "{value:?}");
+            assert!(unprotected_value(&value).is_none());
         }
         for value in [
             Value::Password("@@plain@@pw".into()),
@@ -192,7 +192,7 @@ mod tests {
             Value::Array(vec![Value::Integer(1), Value::Password("pw".into())]),
             Value::Array(vec![Value::Array(vec![secret(b"short")])]),
         ] {
-            assert!(unprotected_value(&value).is_some(), "{value:?}");
+            assert!(unprotected_value(&value).is_some());
         }
     }
 
@@ -210,7 +210,7 @@ mod tests {
             )),
         );
         let error = ensure_protected("users", &entity).unwrap_err().to_string();
-        assert!(error.contains("'users.pw'"), "{error}");
-        assert!(!error.contains("hunter2"), "{error}");
+        assert!(error.contains("'users.pw'"));
+        assert!(!error.contains("hunter2"));
     }
 }

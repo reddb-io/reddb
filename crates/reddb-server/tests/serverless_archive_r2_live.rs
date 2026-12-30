@@ -37,9 +37,9 @@ fn lease(holder: &str, generation: u64) -> WriterLease {
 #[test]
 #[ignore = "requires REDDB_SERVERLESS_R2_FIXTURE with scoped staging credentials"]
 fn serverless_archive_contract_holds_on_live_object_storage() {
-    let fixture_path = std::env::var("REDDB_SERVERLESS_R2_FIXTURE").expect("explicit fixture path");
+    let fixture_path = std::env::var("REDDB_SERVERLESS_R2_FIXTURE").expect("");
     let fixture: LiveFixture =
-        serde_json::from_slice(&fs::read(fixture_path).expect("fixture")).expect("fixture schema");
+        serde_json::from_slice(&fs::read(fixture_path).expect("")).expect("");
     assert!(fixture.endpoint.starts_with("https://"));
     assert!(fixture.prefix.starts_with("qualification/") && fixture.prefix.ends_with('/'));
     let run = format!(
@@ -61,17 +61,12 @@ fn serverless_archive_contract_holds_on_live_object_storage() {
     let dir = tempfile::tempdir().unwrap();
     let body = dir.path().join("body");
     fs::write(&body, b"segment").unwrap();
-    backend
-        .upload_if_absent(&body, "immutable")
-        .expect("first create");
+    backend.upload_if_absent(&body, "immutable").expect("");
     assert!(matches!(
         backend.upload_if_absent(&body, "immutable"),
         Err(BackendError::PreconditionFailed(_))
     ));
-    let version = backend
-        .object_version("immutable")
-        .expect("HEAD an existing object")
-        .expect("object exists");
+    let version = backend.object_version("immutable").expect("").expect("");
     fs::write(&body, b"segment-2").unwrap();
     backend
         .upload_conditional(
@@ -79,7 +74,7 @@ fn serverless_archive_contract_holds_on_live_object_storage() {
             "immutable",
             ConditionalPut::IfVersion(version.clone()),
         )
-        .expect("CAS with the current version");
+        .expect("");
     assert!(matches!(
         backend.upload_conditional(&body, "immutable", ConditionalPut::IfVersion(version)),
         Err(BackendError::PreconditionFailed(_))
@@ -150,7 +145,7 @@ fn serverless_archive_contract_holds_on_live_object_storage() {
     writer.observe_for_boot().unwrap();
     let epoch = writer
         .claim_generation_stream(&lease("a", 1), 1, Some(&pointer))
-        .expect("first claim");
+        .expect("");
     let mut payload = Vec::new();
     reddb_file::push_serverless_wal_segment_frame(&mut payload, b"f1");
     let (segment, _) = reddb_file::encode_serverless_wal_segment(
@@ -177,14 +172,14 @@ fn serverless_archive_contract_holds_on_live_object_storage() {
     successor.observe_for_boot().unwrap();
     successor
         .claim_generation_stream(&lease("b", 2), 2, None)
-        .expect("successor claim");
+        .expect("");
     assert!(matches!(
         writer.publish_generation(&lease("a", 1), &pointer),
         Err(SnapshotPublicationError::Fenced(_))
     ));
     let head = successor.observed_head().unwrap();
-    let restored = restore_generation(backend.as_ref(), &head, &dir.path().join("restore"))
-        .expect("restore from live storage");
+    let restored =
+        restore_generation(backend.as_ref(), &head, &dir.path().join("restore")).expect("");
     assert_eq!(restored.last_lsn, 1);
     let bytes = fs::read(dir.path().join("restore").join(&wal_name)).unwrap();
     assert!(bytes.ends_with(b"genf1"));

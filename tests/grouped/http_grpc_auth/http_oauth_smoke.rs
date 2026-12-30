@@ -103,7 +103,7 @@ fn build_oauth_validator() -> Arc<OAuthValidator> {
 
 fn spawn_http(rt: RedDBRuntime, auth_store: Arc<AuthStore>) -> String {
     let server = RedDBServer::new(rt).with_auth(auth_store);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
         let _ = server.serve_on(listener);
@@ -114,7 +114,7 @@ fn spawn_http(rt: RedDBRuntime, auth_store: Arc<AuthStore>) -> String {
 
 fn spawn_http_oauth_only(rt: RedDBRuntime) -> String {
     let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
         let _ = server.serve_on(listener);
@@ -124,7 +124,7 @@ fn spawn_http_oauth_only(rt: RedDBRuntime) -> String {
 }
 
 fn http_get(addr: &str, path: &str, bearer: Option<&str>) -> (u16, String) {
-    let mut tcp = TcpStream::connect(addr).expect("connect");
+    let mut tcp = TcpStream::connect(addr).expect("");
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
     let auth_header = bearer
@@ -161,9 +161,9 @@ fn valid_jwt_is_accepted_via_oauth_validator() {
     let token = make_jwt(header, &payload);
 
     let (status, body) = http_get(&addr, "/auth/whoami", Some(&token));
-    assert_eq!(status, 200, "expected 200, got body:\n{body}");
-    assert!(body.contains("\"username\":\"alice\""), "body = {body}");
-    assert!(body.contains("\"method\":\"oauth_jwt\""), "body = {body}");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"username\":\"alice\""));
+    assert!(body.contains("\"method\":\"oauth_jwt\""));
 }
 
 #[test]
@@ -174,15 +174,9 @@ fn oauth_only_server_fails_closed_and_preserves_tenant_identity() {
     let addr = spawn_http_oauth_only(rt);
 
     let (missing_status, _) = http_get(&addr, "/collections", None);
-    assert_eq!(
-        missing_status, 401,
-        "OAuth-only mode must require a bearer token"
-    );
+    assert_eq!(missing_status, 401);
     let (invalid_status, _) = http_get(&addr, "/collections", Some("invalid-token"));
-    assert_eq!(
-        invalid_status, 401,
-        "OAuth-only mode must reject invalid tokens"
-    );
+    assert_eq!(invalid_status, 401);
 
     let now = now_secs();
     let header = r#"{"alg":"RS256","kid":"k1","typ":"JWT"}"#;
@@ -193,18 +187,12 @@ fn oauth_only_server_fails_closed_and_preserves_tenant_identity() {
     let token = make_jwt(header, &payload);
 
     let (collections_status, body) = http_get(&addr, "/collections", Some(&token));
-    assert_eq!(
-        collections_status, 200,
-        "valid OAuth identity must pass; body={body}"
-    );
+    assert_eq!(collections_status, 200);
 
     let (whoami_status, body) = http_get(&addr, "/auth/whoami", Some(&token));
-    assert_eq!(
-        whoami_status, 200,
-        "OAuth-only whoami must work; body={body}"
-    );
-    assert!(body.contains("\"username\":\"alice\""), "body = {body}");
-    assert!(body.contains("\"tenant_id\":\"acme\""), "body = {body}");
+    assert_eq!(whoami_status, 200);
+    assert!(body.contains("\"username\":\"alice\""));
+    assert!(body.contains("\"tenant_id\":\"acme\""));
 }
 
 #[test]
@@ -288,14 +276,11 @@ fn opaque_api_key_still_works_with_oauth_configured() {
 
     let api_key = auth_store
         .create_api_key("alice", "ci-token", Role::Write)
-        .expect("create api key");
+        .expect("");
     assert!(api_key.key.starts_with("rk_"));
 
     let (status, body) = http_get(&addr, "/auth/whoami", Some(&api_key.key));
-    assert_eq!(
-        status, 200,
-        "fallback bearer path must succeed; body={body}"
-    );
+    assert_eq!(status, 200);
     assert!(body.contains("\"username\":\"alice\""));
 }
 

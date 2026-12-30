@@ -27,9 +27,9 @@ fn record_event_emits_jsonl_with_required_fields() {
     assert!(logger.wait_idle(Duration::from_secs(2)));
 
     let body = std::fs::read_to_string(logger.path()).unwrap();
-    let line = body.lines().next().expect("at least one line");
+    let line = body.lines().next().expect("");
 
-    let parsed = AuditEvent::parse_line(line).expect("line parses");
+    let parsed = AuditEvent::parse_line(line).expect("");
     assert_eq!(parsed.action, "auth/login.ok");
     assert_eq!(parsed.principal.as_deref(), Some("alice@acme"));
     assert_eq!(parsed.tenant.as_deref(), Some("acme"));
@@ -135,11 +135,11 @@ fn event_ids_are_unique_across_burst() {
     let body = std::fs::read_to_string(logger.path()).unwrap();
     let mut ids: Vec<String> = Vec::new();
     for line in body.lines() {
-        let ev = AuditEvent::parse_line(line).expect("parse");
+        let ev = AuditEvent::parse_line(line).expect("");
         ids.push(ev.event_id);
     }
     ids.sort();
     let len = ids.len();
     ids.dedup();
-    assert_eq!(ids.len(), len, "event_id collisions detected");
+    assert_eq!(ids.len(), len);
 }

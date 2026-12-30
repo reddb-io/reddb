@@ -159,15 +159,13 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
-        .expect("crate lives under <repo>/crates/reddb-server")
+        .expect("")
         .to_path_buf()
 }
 
 fn collect_toml_cases(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in
-        std::fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot read {}: {}", dir.display(), e))
-    {
-        let entry = entry.unwrap_or_else(|e| panic!("read_dir entry under {}: {e}", dir.display()));
+    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{} {}", dir.display(), e)) {
+        let entry = entry.unwrap_or_else(|e| panic!("{} {e}", dir.display()));
         let path = entry.path();
         if path.is_dir() {
             collect_toml_cases(&path, out);
@@ -183,19 +181,15 @@ fn conformance_cases() -> Vec<(PathBuf, ConformanceCase)> {
     collect_toml_cases(&dir, &mut entries);
     entries.sort();
 
-    assert!(
-        !entries.is_empty(),
-        "no *.toml cases found in {}",
-        dir.display()
-    );
+    assert!(!entries.is_empty());
 
     entries
         .into_iter()
         .map(|path| {
             let raw = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("read {}: {}", path.display(), e));
-            let case: ConformanceCase = toml::from_str(&raw)
-                .unwrap_or_else(|e| panic!("parse toml {}: {}", path.display(), e));
+            let case: ConformanceCase =
+                toml::from_str(&raw).unwrap_or_else(|e| panic!("{} {}", path.display(), e));
             (path, case)
         })
         .collect()
@@ -342,7 +336,7 @@ fn conformance_corpus() {
     }
 
     if !failures.is_empty() {
-        panic!("conformance failures:\n\n{}", failures.join("\n\n"));
+        panic!("{}", failures.join("\n\n"));
     }
 }
 
@@ -359,10 +353,7 @@ fn conformance_sources_exist() {
     }
 
     if !failures.is_empty() {
-        panic!(
-            "conformance source reference failures:\n\n{}",
-            failures.join("\n\n")
-        );
+        panic!("{}", failures.join("\n\n"));
     }
 }
 
@@ -374,10 +365,7 @@ fn positive_conformance_corpus_covers_documented_parser_surface() {
         .filter(|(_, case)| case.kind == "positive")
         .count();
 
-    assert!(
-        positive_count >= 40,
-        "expected at least 40 positive conformance cases for issue #231, found {positive_count}"
-    );
+    assert!(positive_count >= 40);
 
     let required: &[(&str, fn(&str, &str) -> bool)] = &[
         ("SELECT", |_: &str, upper: &str| {
@@ -427,11 +415,7 @@ fn positive_conformance_corpus_covers_documented_parser_surface() {
         .filter_map(|(label, predicate)| (!has_case(&cases, *predicate)).then_some(*label))
         .collect();
 
-    assert!(
-        missing.is_empty(),
-        "positive conformance corpus is missing required parser surfaces: {}",
-        missing.join(", ")
-    );
+    assert!(missing.is_empty());
 }
 
 #[test]
@@ -452,9 +436,5 @@ fn conformance_corpus_contains_no_unmasked_secret_shapes() {
         }
     }
 
-    assert!(
-        violations.is_empty(),
-        "conformance corpus contains unmasked secret-shaped substrings for issue #97:\n{}",
-        violations.join("\n")
-    );
+    assert!(violations.is_empty());
 }

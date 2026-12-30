@@ -333,10 +333,7 @@ mod tests {
         let r = LabelRegistry::empty();
         let n = r.intern(Namespace::Node, "host").unwrap();
         let e = r.intern(Namespace::Edge, "host").unwrap();
-        assert_ne!(
-            n, e,
-            "same label in different namespaces must get distinct ids"
-        );
+        assert_ne!(n, e);
         assert_eq!(r.label_of(Namespace::Node, n).as_deref(), Some("host"));
         assert_eq!(r.label_of(Namespace::Edge, e).as_deref(), Some("host"));
         assert_eq!(r.label_of(Namespace::Node, e), None);
@@ -442,7 +439,7 @@ mod tests {
             for j in 0..50 {
                 let label = format!("label_{}_{}", i, j);
                 let id = r.lookup(Namespace::Node, &label).unwrap();
-                assert!(seen_ids.insert(id), "duplicate id {:?} for {}", id, label);
+                assert!(seen_ids.insert(id));
             }
         }
         assert_eq!(seen_ids.len(), 200);

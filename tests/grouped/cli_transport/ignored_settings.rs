@@ -18,8 +18,8 @@ fn log_until(data: &Path, settings: &[(&str, &str)], last: &str) -> String {
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("start the server");
-    let stderr = child.stderr.take().expect("stderr");
+        .expect("");
+    let stderr = child.stderr.take().expect("");
     let (sender, lines) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
@@ -40,7 +40,7 @@ fn log_until(data: &Path, settings: &[(&str, &str)], last: &str) -> String {
     }
     let _ = child.kill();
     let _ = child.wait();
-    assert!(log.contains(last), "no line with `{last}` in:\n{log}");
+    assert!(log.contains(last));
     log
 }
 
@@ -48,7 +48,7 @@ const READY: &str = "listener online";
 
 #[test]
 fn a_variable_that_is_never_read_is_named_in_the_log() {
-    let folder = tempfile::tempdir().expect("folder");
+    let folder = tempfile::tempdir().expect("");
     let log = log_until(
         &folder.path().join("data.rdb"),
         &[
@@ -61,35 +61,35 @@ fn a_variable_that_is_never_read_is_named_in_the_log() {
         "RED_REPLICATION_MODE is set, but it has no effect; use REDDB_NODE_ROLE",
         "RED_PRIMARY_ADDR is set, but it has no effect; use REDDB_PRIMARY_ADDR",
     ] {
-        assert!(log.contains(text), "{log}");
+        assert!(log.contains(text));
     }
     let log = log_until(&folder.path().join("other.rdb"), &[], READY);
-    assert!(!log.contains("has no effect"), "{log}");
+    assert!(!log.contains("has no effect"));
 }
 
 #[test]
 fn the_configuration_file_counts_on_the_first_start() {
-    let folder = tempfile::tempdir().expect("folder");
+    let folder = tempfile::tempdir().expect("");
     let data = folder.path().join("data.rdb");
     let file = folder.path().join("config.json");
-    let path = file.to_str().expect("path");
+    let path = file.to_str().expect("");
     let write = |format: &str, seconds: u64| {
         let text = format!(
             r#"{{"logging": {{"format": "{format}"}}, "backup": {{"interval_secs": {seconds}}}}}"#
         );
-        std::fs::write(&file, text).expect("write the file");
+        std::fs::write(&file, text).expect("");
     };
     let is_json = |log: &str| log.lines().any(|line| line.starts_with('{'));
 
     write("json", 901);
     let log = log_until(&data, &[("REDDB_CONFIG_FILE", path)], READY);
-    assert!(is_json(&log), "{log}");
-    assert!(!log.contains("they win"), "{log}");
+    assert!(is_json(&log));
+    assert!(!log.contains("they win"));
 
     write("pretty", 902);
     let log = log_until(&data, &[("REDDB_CONFIG_FILE", path)], READY);
-    assert!(is_json(&log), "the stored format stays: {log}");
+    assert!(is_json(&log));
     for text in ["they win", "`logging.format`", "`backup.interval_secs`"] {
-        assert!(log.contains(text), "{text}: {log}");
+        assert!(log.contains(text));
     }
 }

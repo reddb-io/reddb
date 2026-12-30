@@ -35,22 +35,16 @@ fn graph_node_hidden_until_commit_across_connections() {
     );
 
     let own_count = visible_entities(&rt, "social");
-    assert!(
-        own_count >= 1,
-        "writer must see own pre-commit node (found {own_count})"
-    );
+    assert!(own_count >= 1);
     set_current_connection_id(202);
     let other_count = visible_entities(&rt, "social");
-    assert_eq!(
-        other_count, 0,
-        "other connection must not see pre-commit node"
-    );
+    assert_eq!(other_count, 0);
     set_current_connection_id(101);
     exec(&rt, "COMMIT");
 
     set_current_connection_id(202);
     let after_count = visible_entities(&rt, "social");
-    assert_eq!(after_count, 1, "post-commit node must be visible");
+    assert_eq!(after_count, 1);
 
     clear_current_connection_id();
 }
@@ -63,25 +57,19 @@ fn queue_ack_inside_tx_is_tombstone_not_physical_delete() {
     exec(&rt, "QUEUE PUSH jobs {payload: 'ship-order-1'}");
 
     let base = visible_entities(&rt, "jobs");
-    assert!(base >= 1, "queue message should be visible pre-tx");
+    assert!(base >= 1);
     set_current_connection_id(505);
     exec(&rt, "BEGIN");
     exec(&rt, "QUEUE POP jobs");
     set_current_connection_id(606);
     let other_count = visible_entities(&rt, "jobs");
-    assert!(
-        other_count >= 1,
-        "queue tombstone must stay invisible to other sessions until COMMIT (saw {other_count})"
-    );
+    assert!(other_count >= 1);
     set_current_connection_id(505);
     exec(&rt, "ROLLBACK");
 
     set_current_connection_id(707);
     let revived = visible_entities(&rt, "jobs");
-    assert!(
-        revived >= 1,
-        "rolled-back queue ACK must revive the message (saw {revived})"
-    );
+    assert!(revived >= 1);
 
     clear_current_connection_id();
 }
@@ -131,9 +119,9 @@ fn cross_model_atomic_rollback() {
         })
         .unwrap_or(0);
 
-    assert_eq!(users_visible, 0, "rolled-back row must vanish");
-    assert_eq!(queue_visible, 0, "rolled-back queue message must vanish");
-    assert_eq!(nodes_visible, 0, "rolled-back graph node must vanish");
+    assert_eq!(users_visible, 0);
+    assert_eq!(queue_visible, 0);
+    assert_eq!(nodes_visible, 0);
 
     clear_current_connection_id();
 }

@@ -57,13 +57,13 @@ fn restore_fails_closed_on_segment_sha256_mismatch() {
             prev.clone(),
         )
         .unwrap()
-        .expect("archived");
+        .expect("");
         prev = m.sha256.clone();
         metas.push(m);
     }
     let mut sidecar2 = load_wal_segment_manifest(&LocalBackend, &metas[1].key)
         .unwrap()
-        .expect("segment 2 sidecar");
+        .expect("");
     sidecar2.sha256 = Some("ff".repeat(32));
     publish_wal_segment_manifest(&LocalBackend, &sidecar2).unwrap();
 
@@ -76,8 +76,5 @@ fn restore_fails_closed_on_segment_sha256_mismatch() {
         .restore_to(0, &restore_path)
         .expect_err("sha256 mismatch must fail closed");
     let msg = err.to_string().to_lowercase();
-    assert!(
-        msg.contains("integrity") || msg.contains("sha256"),
-        "error must mention integrity/sha256; got: {msg}"
-    );
+    assert!(msg.contains("integrity") || msg.contains("sha256"));
 }

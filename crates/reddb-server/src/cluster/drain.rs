@@ -853,17 +853,16 @@ mod tests {
             .with_catch_up("CN=node-c", 1, 10);
 
         let outcome = run_drain(&ident("CN=node-a"), &members, &mut catalog, &signals);
-        assert!(outcome.is_drained(), "every range moved off node-a");
+        assert!(outcome.is_drained());
         assert_eq!(outcome.handoffs.len(), 1);
         assert!(outcome.handoffs[0].is_ok());
         assert_eq!(outcome.evacuations.len(), 1);
         let r1 = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(r1.owner(), &ident("CN=node-b"));
-        assert!(r1.epoch().value() > 1, "epoch bumped to fence old owner");
+        assert!(r1.epoch().value() > 1);
         let r2 = catalog.range(&events, RangeId::new(1)).unwrap();
         assert!(!r2.replicas().contains(&ident("CN=node-a")));
-        let removed = commit_drain_removal(&ident("CN=node-a"), &mut members, &catalog)
-            .expect("drained member is removable");
+        let removed = commit_drain_removal(&ident("CN=node-a"), &mut members, &catalog).expect("");
         assert_eq!(removed.identity(), &ident("CN=node-a"));
         assert!(!members.is_authorized(&ident("CN=node-a")));
         let err = catalog
@@ -904,9 +903,9 @@ mod tests {
             RemovalRejection::StillOwnsRanges { ranges, .. } => {
                 assert_eq!(ranges, vec![(orders.clone(), RangeId::new(1))]);
             }
-            other => panic!("expected StillOwnsRanges, got {other:?}"),
+            other => panic!("{other:?}"),
         }
-        assert!(members.is_authorized(&ident("CN=node-a")), "still a member");
+        assert!(members.is_authorized(&ident("CN=node-a")));
     }
 
     #[test]
@@ -937,7 +936,7 @@ mod tests {
             DrainStep::Evacuate(evac) => {
                 assert_eq!(evac.replacement, Some(ident("CN=node-c")));
             }
-            other => panic!("expected Evacuate, got {other:?}"),
+            other => panic!("{other:?}"),
         }
 
         run_drain(&ident("CN=node-a"), &members, &mut catalog, &signals);
@@ -960,12 +959,8 @@ mod tests {
 
         let plan = plan_drain(&ident("CN=node-a"), &members, &catalog, &signals);
         match &plan.steps[0] {
-            DrainStep::Handoff(h) => assert_eq!(
-                h.target,
-                ident("CN=node-c"),
-                "draining node-b is not a placement target"
-            ),
-            other => panic!("expected Handoff, got {other:?}"),
+            DrainStep::Handoff(h) => assert_eq!(h.target, ident("CN=node-c")),
+            other => panic!("{other:?}"),
         }
 
         run_drain(&ident("CN=node-a"), &members, &mut catalog, &signals);
@@ -1019,7 +1014,7 @@ mod tests {
 
         let result = run_force_remove(&order, &mut members, &mut catalog, &signals);
         assert_eq!(result.promotions.len(), 1);
-        assert!(!result.audit.promotions[0].3, "does not cover watermark");
+        assert!(!result.audit.promotions[0].3);
         assert!(result.audit.has_potential_write_loss());
         assert!(result.audit.to_string().contains("POTENTIAL WRITE LOSS"));
         let r1 = catalog.range(&orders, RangeId::new(1)).unwrap();
@@ -1067,7 +1062,7 @@ mod tests {
         let r1 = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(r1.owner(), &ident("CN=node-b"));
         assert!(!r1.replicas().contains(&ident("CN=node-a")));
-        assert_eq!(r1.epoch(), OwnershipEpoch::initial(), "owner unchanged");
+        assert_eq!(r1.epoch(), OwnershipEpoch::initial());
     }
 
     #[test]

@@ -498,7 +498,7 @@ mod tests {
                 assert_eq!(current.holder_id, "writer-a");
                 assert_eq!(current.generation, 1);
             }
-            other => panic!("expected Held, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -509,10 +509,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(10));
         let lease = s.try_acquire("db", "writer-b", 60_000).unwrap();
         assert_eq!(lease.holder_id, "writer-b");
-        assert_eq!(
-            lease.generation, 2,
-            "generation must increment when poaching"
-        );
+        assert_eq!(lease.generation, 2);
     }
 
     #[test]
@@ -578,7 +575,7 @@ mod tests {
                 assert_eq!(attempted_term, 4);
                 assert_eq!(current_term, 5);
             }
-            other => panic!("expected Fenced, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -590,7 +587,7 @@ mod tests {
         let lease = s.try_acquire_for_term("db", "new", 60_000, 6).unwrap();
         assert_eq!(lease.holder_id, "new");
         assert_eq!(lease.term, 6);
-        assert_eq!(lease.generation, 2, "poaching advances the generation");
+        assert_eq!(lease.generation, 2);
     }
 
     #[test]
@@ -608,7 +605,7 @@ mod tests {
                 assert_eq!(attempted_term, 4);
                 assert_eq!(current_term, 5);
             }
-            other => panic!("expected Fenced, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 

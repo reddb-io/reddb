@@ -2512,18 +2512,17 @@ mod b78c_tests {
     }
 
     fn canonical_json(v: crate::serde_json::Value) -> crate::serde_json::Value {
-        let s = crate::serde_json::to_string(&v).expect("serialize canonical json");
-        crate::serde_json::from_str(&s).expect("parse canonical json")
+        let s = crate::serde_json::to_string(&v).expect("");
+        crate::serde_json::from_str(&s).expect("")
     }
 
     fn query_adaptive_json(rt: &RedDBRuntime, sql: &str) -> crate::serde_json::Value {
         let res = exec(rt, sql);
         let text = match res.result.records.first().and_then(|r| r.get("j")) {
             Some(Value::Text(s)) => s.to_string(),
-            other => panic!("unexpected adaptive cell: {other:?} for {sql}"),
+            other => panic!("{other:?} {sql}"),
         };
-        crate::serde_json::from_str(&text)
-            .unwrap_or_else(|e| panic!("invalid JSON from {sql}: {e}\n{text}"))
+        crate::serde_json::from_str(&text).unwrap_or_else(|e| panic!("{sql} {e} {text}"))
     }
 
     fn configure_adaptive(rt: &RedDBRuntime, mode: &str, hll_enabled: bool, hll_min_rows: u64) {
@@ -2551,15 +2550,13 @@ mod b78c_tests {
 
     pub(super) fn pause_after_snapshot() {
         if let Some((ready, resume)) = SNAPSHOT_PAUSE.take() {
-            ready.send(()).expect("writer waiting");
-            resume
-                .recv_timeout(Duration::from_secs(10))
-                .expect("writer committed");
+            ready.send(()).expect("");
+            resume.recv_timeout(Duration::from_secs(10)).expect("");
         }
     }
 
     fn race_window(mode: &str, kind: &str, warm: usize, mutation: &str) {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
         exec(
             &rt,
@@ -2587,8 +2584,7 @@ mod b78c_tests {
                 SNAPSHOT_PAUSE.set(Some((ready, committed)));
                 query_adaptive_json(&rt, &sql)
             });
-            wait.recv_timeout(Duration::from_secs(10))
-                .expect("reader took snapshot");
+            wait.recv_timeout(Duration::from_secs(10)).expect("");
             match mutation {
                 "ttl" => rt.db().set_collection_default_ttl_ms("samples", 60_000),
                 "newer reader" => {
@@ -2601,28 +2597,25 @@ mod b78c_tests {
                     exec(&rt, sql);
                 }
             }
-            resume.send(()).expect("resume reader");
-            reader.join().expect("reader completed")
+            resume.send(()).expect("");
+            reader.join().expect("")
         });
         let fresh = query_adaptive_json(&rt, &next);
         let repeated = query_adaptive_json(&rt, &next);
         configure_adaptive(&rt, "off", true, 1);
         let oracle = query_adaptive_json(&rt, &next);
-        assert_eq!(
-            paused["value"], before["value"],
-            "statement snapshot: {mutation}"
-        );
+        assert_eq!(paused["value"], before["value"]);
         for result in [&fresh, &repeated] {
-            assert_eq!(result["value"], oracle["value"], "fresh read: {mutation}");
+            assert_eq!(result["value"], oracle["value"]);
             if result["shadow"] != crate::serde_json::Value::Null {
-                assert_eq!(result["shadow"], oracle["value"], "shadow: {mutation}");
+                assert_eq!(result["shadow"], oracle["value"]);
             }
         }
-        assert_eq!(paused["served"].as_str(), Some("raw"), "{mutation}");
-        assert_eq!(paused["fallback"].as_bool(), Some(true), "{mutation}");
+        assert_eq!(paused["served"].as_str(), Some("raw"));
+        assert_eq!(paused["fallback"].as_bool(), Some(true));
         assert_eq!(paused["shadow"], crate::serde_json::Value::Null);
         assert_eq!(paused["source_revision_confirmed"].as_bool(), Some(false));
-        assert_eq!(paused["slots"], before["slots"], "keep the proven cut");
+        assert_eq!(paused["slots"], before["slots"]);
         if mutation == APPEND || mutation == "newer reader" {
             if mode == "shadow" {
                 assert_ne!(repeated["shadow"], crate::serde_json::Value::Null);
@@ -2750,11 +2743,7 @@ mod b78c_tests {
                     );
                     let out = query_adaptive_json(&rt, &sql);
                     if step >= 2 {
-                        assert_eq!(
-                            out["served"].as_str(),
-                            Some("candidate"),
-                            "step={step} kind={kind_str}"
-                        );
+                        assert_eq!(out["served"].as_str(), Some("candidate"));
                     }
                     let req = AdaptiveWindowQuery {
                         table: "panel".into(),
@@ -2777,10 +2766,7 @@ mod b78c_tests {
                             .unwrap()
                             .to_json_value(),
                     );
-                    assert_eq!(
-                        out["value"], raw,
-                        "parity mismatch at step={step} series={series} kind={kind_str}"
-                    );
+                    assert_eq!(out["value"], raw);
                 }
 
                 if step % 2 == 0 {
@@ -2806,19 +2792,10 @@ mod b78c_tests {
             }
 
             let stats = stats_snapshot_for_db(&db);
-            assert_eq!(
-                stats.destructive_rebuilds, 0,
-                "kind={kind_str}: minute rollover must NOT trigger destructive_rebuilds"
-            );
-            assert!(
-                stats.suffix_updates > 0,
-                "kind={kind_str}: expected O(delta) suffix_updates > 0, got 0"
-            );
-            assert_eq!(stats.fallbacks, 0, "kind={kind_str}: unexpected fallback");
-            assert_eq!(
-                stats.hits, 20,
-                "kind={kind_str}: expected 10 steps x 2 series hits"
-            );
+            assert_eq!(stats.destructive_rebuilds, 0);
+            assert!(stats.suffix_updates > 0);
+            assert_eq!(stats.fallbacks, 0);
+            assert_eq!(stats.hits, 20);
             if hll_on {
                 assert_eq!(stats.hll_hits, 20);
             }
@@ -2861,10 +2838,7 @@ mod b78c_tests {
 
         let db = rt.db();
         let manager = db.store().get_collection("panel").unwrap();
-        assert!(
-            manager.has_backing(),
-            "expected paged backing after checkpoint"
-        );
+        assert!(manager.has_backing());
 
         configure_adaptive(&rt, "opt_in", true, 100);
         for step in 0..3u64 {
@@ -2920,11 +2894,7 @@ mod b78c_tests {
                     &rt,
                     &format!("SELECT TS_ADAPTIVE_WINDOW('panel','ts','series',0,'{col}',{lo},{hi},'{kind_str}',14) AS j"),
                 );
-                assert_eq!(
-                    out["served"].as_str(),
-                    Some("candidate"),
-                    "step={step} kind={kind_str}"
-                );
+                assert_eq!(out["served"].as_str(), Some("candidate"));
                 let req = AdaptiveWindowQuery {
                     table: "panel".into(),
                     tenant: None,
@@ -2942,17 +2912,11 @@ mod b78c_tests {
                         .unwrap()
                         .to_json_value(),
                 );
-                assert_eq!(
-                    out["value"], raw,
-                    "parity mismatch post-checkpoint step={step}"
-                );
+                assert_eq!(out["value"], raw);
             }
         }
 
-        assert!(
-            manager.backing_revision() > backing_rev_before,
-            "checkpoint must advance backing_revision"
-        );
+        assert!(manager.backing_revision() > backing_rev_before);
         let stats = stats_snapshot_for_db(&db);
         assert_eq!(stats.admissions, admissions_before);
         assert_eq!(stats.destructive_rebuilds, 0);
@@ -3014,33 +2978,17 @@ mod b78c_tests {
             for rec in &sql_res.result.records {
                 let v = match rec.get("val") {
                     Some(Value::Integer(v)) | Some(Value::BigInt(v)) => *v,
-                    other => panic!("unexpected val={other:?} during {label}"),
+                    other => panic!("{other:?} {label}"),
                 };
                 n += 1;
                 total += v;
                 min_v = min_v.min(v);
                 max_v = max_v.max(v);
             }
-            assert_eq!(
-                out["value"]["n"].as_i64(),
-                Some(n),
-                "n divergence during {label}"
-            );
-            assert_eq!(
-                out["value"]["total"].as_i64(),
-                Some(total),
-                "total divergence during {label}"
-            );
-            assert_eq!(
-                out["value"]["minimum"].as_i64(),
-                Some(min_v),
-                "min divergence during {label}"
-            );
-            assert_eq!(
-                out["value"]["maximum"].as_i64(),
-                Some(max_v),
-                "max divergence during {label}"
-            );
+            assert_eq!(out["value"]["n"].as_i64(), Some(n));
+            assert_eq!(out["value"]["total"].as_i64(), Some(total));
+            assert_eq!(out["value"]["minimum"].as_i64(), Some(min_v));
+            assert_eq!(out["value"]["maximum"].as_i64(), Some(max_v));
             out
         };
         for step in 0..3u64 {
@@ -3180,13 +3128,13 @@ mod b78c_tests {
             let rec = &res.result.records[0];
             let n = match rec.get("n") {
                 Some(Value::Integer(v)) => *v,
-                other => panic!("unexpected count {other:?}"),
+                other => panic!("{other:?}"),
             };
             let total = match rec.get("total") {
                 Some(Value::Integer(v)) => *v,
                 Some(Value::Float(f)) => *f as i64,
                 Some(Value::Null) => 0,
-                other => panic!("unexpected sum {other:?}"),
+                other => panic!("{other:?}"),
             };
             (n, total)
         };
@@ -3201,13 +3149,13 @@ mod b78c_tests {
             let rec = &res.result.records[0];
             let n = match rec.get("n") {
                 Some(Value::Integer(v)) => *v,
-                other => panic!("unexpected count {other:?}"),
+                other => panic!("{other:?}"),
             };
             let total = match rec.get("total") {
                 Some(Value::Integer(v)) => *v,
                 Some(Value::Float(f)) => *f as i64,
                 Some(Value::Null) => 0,
-                other => panic!("unexpected sum {other:?}"),
+                other => panic!("{other:?}"),
             };
             (n, total)
         };
@@ -3216,10 +3164,10 @@ mod b78c_tests {
             |reg: &PreparedRegistry, sql: &str, params: Vec<ParamValue>| -> serde_json::Value {
                 let res = QueryRequestExecutor::new(&rt, reg)
                     .execute(QueryRequest::sql(sql, params))
-                    .expect("execute param TS_ADAPTIVE_WINDOW");
+                    .expect("");
                 match res.result.records[0].get("j") {
-                    Some(Value::Text(s)) => serde_json::from_str(s).expect("valid json"),
-                    other => panic!("expected json text, got {other:?}"),
+                    Some(Value::Text(s)) => serde_json::from_str(s).expect(""),
+                    other => panic!("{other:?}"),
                 }
             };
         for mode in ["off", "shadow", "opt_in"] {
@@ -3241,25 +3189,20 @@ mod b78c_tests {
                 for &(key, _) in &text_series {
                     let (exp_ts_n, exp_ts_sum) =
                         sql_oracle_text("b116_ts", "timestamp", "metric", key, "value", lo, hi);
-                    assert!(exp_ts_n > 0, "expected rows for ts key '{key}'");
+                    assert!(exp_ts_n > 0);
                     let lit_ts = query_adaptive_json(
                         &rt,
                         &format!(
                             "SELECT TS_ADAPTIVE_WINDOW('b116_ts','timestamp','metric','{key}','value',{lo},{hi},'numeric',14) AS j"
                         ),
                     );
-                    assert_eq!(
-                        lit_ts["value"]["n"].as_i64(),
-                        Some(exp_ts_n),
-                        "mode={mode} step={step} ts literal n mismatch for '{key}'"
-                    );
+                    assert_eq!(lit_ts["value"]["n"].as_i64(), Some(exp_ts_n));
                     assert_eq!(
                         lit_ts["value"]["total"]
                             .as_f64()
                             .map(|v| v as i64)
                             .or_else(|| lit_ts["value"]["total"].as_i64()),
-                        Some(exp_ts_sum),
-                        "mode={mode} step={step} ts literal sum mismatch for '{key}'"
+                        Some(exp_ts_sum)
                     );
                     if mode == "opt_in" && lit_ts["served"].as_str() == Some("candidate") {
                         saw_candidate_ts = true;
@@ -3274,16 +3217,8 @@ mod b78c_tests {
                             "SELECT TS_ADAPTIVE_WINDOW('b116_text_tbl','ts','series','{key}','val',{lo},{hi},'numeric',14) AS j"
                         ),
                     );
-                    assert_eq!(
-                        lit_txt["value"]["n"].as_i64(),
-                        Some(exp_txt_n),
-                        "mode={mode} step={step} text_tbl literal n mismatch for '{key}'"
-                    );
-                    assert_eq!(
-                        lit_txt["value"]["total"].as_i64(),
-                        Some(exp_txt_sum),
-                        "mode={mode} step={step} text_tbl literal sum mismatch for '{key}'"
-                    );
+                    assert_eq!(lit_txt["value"]["n"].as_i64(), Some(exp_txt_n));
+                    assert_eq!(lit_txt["value"]["total"].as_i64(), Some(exp_txt_sum));
                     if mode == "opt_in" && lit_txt["served"].as_str() == Some("candidate") {
                         saw_candidate_text = true;
                     }
@@ -3300,18 +3235,13 @@ mod b78c_tests {
                             ParamValue::Int64(hi as i64),
                         ],
                     );
-                    assert_eq!(
-                        p_ts["value"]["n"].as_i64(),
-                        Some(exp_n),
-                        "param ts '{key}' mode={mode}"
-                    );
+                    assert_eq!(p_ts["value"]["n"].as_i64(), Some(exp_n));
                     assert_eq!(
                         p_ts["value"]["total"]
                             .as_f64()
                             .map(|v| v as i64)
                             .or_else(|| p_ts["value"]["total"].as_i64()),
-                        Some(exp_sum),
-                        "param ts sum '{key}' mode={mode}"
+                        Some(exp_sum)
                     );
 
                     let p_txt = run_param_adaptive(
@@ -3323,16 +3253,8 @@ mod b78c_tests {
                             ParamValue::Int64(hi as i64),
                         ],
                     );
-                    assert_eq!(
-                        p_txt["value"]["n"].as_i64(),
-                        Some(exp_n),
-                        "param text_tbl '{key}' mode={mode}"
-                    );
-                    assert_eq!(
-                        p_txt["value"]["total"].as_i64(),
-                        Some(exp_sum),
-                        "param text_tbl sum '{key}' mode={mode}"
-                    );
+                    assert_eq!(p_txt["value"]["n"].as_i64(), Some(exp_n));
+                    assert_eq!(p_txt["value"]["total"].as_i64(), Some(exp_sum));
                 }
                 let p_ts_int = run_param_adaptive(
                     &reg,
@@ -3343,11 +3265,7 @@ mod b78c_tests {
                         ParamValue::Int64(hi as i64),
                     ],
                 );
-                assert_eq!(
-                    p_ts_int["value"]["n"].as_i64(),
-                    Some(0),
-                    "integer 1 on native TIMESERIES metric must not match text '1' or tags['metric'] (mode={mode})"
-                );
+                assert_eq!(p_ts_int["value"]["n"].as_i64(), Some(0));
                 let lit_ts_int = query_adaptive_json(
                     &rt,
                     &format!(
@@ -3365,11 +3283,7 @@ mod b78c_tests {
                         ParamValue::Int64(hi as i64),
                     ],
                 );
-                assert_eq!(
-                    p_txt_int["value"]["n"].as_i64(),
-                    Some(0),
-                    "integer 1 on TEXT column must not match '1' (mode={mode})"
-                );
+                assert_eq!(p_txt_int["value"]["n"].as_i64(), Some(0));
                 for int_key in [0i64, 1i64] {
                     let (exp_n, exp_sum) = sql_oracle_int(int_key, lo, hi);
                     assert!(exp_n > 0);
@@ -3403,11 +3317,7 @@ mod b78c_tests {
                         ParamValue::Int64(hi as i64),
                     ],
                 );
-                assert_eq!(
-                    p_int_text["value"]["n"].as_i64(),
-                    Some(0),
-                    "text '1' on INT column must not match integer 1 (mode={mode})"
-                );
+                assert_eq!(p_int_text["value"]["n"].as_i64(), Some(0));
             }
 
             if mode == "opt_in" {
@@ -3458,14 +3368,8 @@ mod b78c_tests {
                         }
                     }
                 }
-                assert!(
-                    saw_candidate_ts,
-                    "expected opt_in mode to admit and serve candidate region for native TIMESERIES"
-                );
-                assert!(
-                    saw_candidate_text,
-                    "expected opt_in mode to admit and serve candidate region for TEXT table"
-                );
+                assert!(saw_candidate_ts);
+                assert!(saw_candidate_text);
             }
         }
     }

@@ -82,7 +82,7 @@ fn count_star_per_group() {
         .map(
             |r| match (r.group_key, r.aggregate_values.into_iter().next()) {
                 (Value::Text(k), Some(Value::Integer(n))) => (k.to_string(), n),
-                other => panic!("unexpected row shape: {other:?}"),
+                other => panic!("{other:?}"),
             },
         )
         .collect();
@@ -122,13 +122,11 @@ fn borrowed_inputs_keep_extrema_after_the_source_buffer_is_reused() {
             agg(AggregateOp::Max, 0, "hi"),
         ],
     );
-    let mut planner = AggregateQueryPlanner::new(&plan, 1).expect("valid plan");
+    let mut planner = AggregateQueryPlanner::new(&plan, 1).expect("");
     let mut inputs = vec![Value::text("middle")];
     for text in ["middle", "alpha", "zulu"] {
         inputs[0] = Value::text(text);
-        planner
-            .push_inputs(Value::Integer(1), &inputs)
-            .expect("fold");
+        planner.push_inputs(Value::Integer(1), &inputs).expect("");
     }
     inputs.clear();
     let rows = planner.finish().into_vec();
@@ -145,11 +143,9 @@ fn integer_counts_and_other_keys_share_one_group_limit() {
         (Value::Integer(-1), Value::Null, Value::Integer(2)),
         (Value::UnsignedInteger(1), Value::Integer(1), Value::Null),
     ] {
-        let mut planner = AggregateQueryPlanner::new(&plan, 2).expect("valid count");
+        let mut planner = AggregateQueryPlanner::new(&plan, 2).expect("");
         for key in [&first, &second, &first] {
-            planner
-                .push_inputs(key.clone(), &[])
-                .expect("admitted group");
+            planner.push_inputs(key.clone(), &[]).expect("");
         }
         assert_eq!(
             planner.push_inputs(third, &[]),
@@ -161,10 +157,7 @@ fn integer_counts_and_other_keys_share_one_group_limit() {
         let rows = planner.finish().into_vec();
         assert_eq!(rows.len(), 2);
         for (key, count) in [(first, 2), (second, 1)] {
-            let row = rows
-                .iter()
-                .find(|r| r.group_key == key)
-                .expect("distinct typed group");
+            let row = rows.iter().find(|r| r.group_key == key).expect("");
             assert_eq!(row.aggregate_values, [Value::Integer(count)]);
         }
     }
@@ -173,21 +166,15 @@ fn integer_counts_and_other_keys_share_one_group_limit() {
 #[test]
 fn partitioned_counts_preserve_mixed_keys_and_stop_at_the_global_limit() {
     let plan = ast("g", vec![agg(AggregateOp::CountStar, 0, "n")]);
-    let mut planner = AggregateQueryPlanner::new(&plan, 10_001).expect("valid count");
+    let mut planner = AggregateQueryPlanner::new(&plan, 10_001).expect("");
     for key in -5000..5000 {
-        planner
-            .push_inputs(Value::Integer(key), &[])
-            .expect("new group");
-        planner
-            .push_inputs(Value::Integer(key), &[])
-            .expect("repeat group");
+        planner.push_inputs(Value::Integer(key), &[]).expect("");
+        planner.push_inputs(Value::Integer(key), &[]).expect("");
         if key == 4000 {
-            planner.push_inputs(Value::Null, &[]).expect("mixed group");
+            planner.push_inputs(Value::Null, &[]).expect("");
         }
     }
-    planner
-        .push_inputs(Value::Null, &[])
-        .expect("existing null at ceiling");
+    planner.push_inputs(Value::Null, &[]).expect("");
     assert_eq!(
         planner.push_inputs(Value::Integer(5000), &[]),
         Err(PlanError::GroupLimitExceeded {
@@ -206,15 +193,13 @@ fn partitioned_counts_preserve_mixed_keys_and_stop_at_the_global_limit() {
 fn integer_count_does_not_allocate_an_accumulator_per_group() {
     use crate::storage::no_malloc_hot_paths::measure_allocations;
     let plan = ast("g", vec![agg(AggregateOp::CountStar, 0, "n")]);
-    let mut planner = AggregateQueryPlanner::new(&plan, 1024).expect("valid count");
+    let mut planner = AggregateQueryPlanner::new(&plan, 1024).expect("");
     let (_, allocations) = measure_allocations(|| {
         for key in 0..1024 {
-            planner
-                .push_inputs(Value::Integer(key), &[])
-                .expect("admitted group");
+            planner.push_inputs(Value::Integer(key), &[]).expect("");
         }
     });
-    assert!(allocations.allocs < 32, "{allocations:?}");
+    assert!(allocations.allocs < 32);
     assert_eq!(planner.finish().len(), 1024);
 }
 
@@ -228,18 +213,18 @@ fn borrowed_numeric_inputs_do_not_allocate_per_row() {
             agg(AggregateOp::Sum, 0, "sum"),
         ],
     );
-    let mut planner = AggregateQueryPlanner::new(&plan, 1).expect("valid plan");
+    let mut planner = AggregateQueryPlanner::new(&plan, 1).expect("");
     planner
         .push_inputs(Value::Integer(1), &[Value::Integer(0)])
-        .expect("first group");
+        .expect("");
     let (_, allocations) = measure_allocations(|| {
         for value in 1..=1000 {
             planner
                 .push_inputs(Value::Integer(1), &[Value::Integer(value)])
-                .expect("fold");
+                .expect("");
         }
     });
-    assert_eq!(allocations.allocs, 0, "{allocations:?}");
+    assert_eq!(allocations.allocs, 0);
     let rows = planner.finish().into_vec();
     assert_eq!(
         rows[0].aggregate_values,
@@ -247,7 +232,7 @@ fn borrowed_numeric_inputs_do_not_allocate_per_row() {
     );
     assert!(matches!(
         AggregateQueryPlanner::new(&plan, 0)
-            .expect("valid plan")
+            .expect("")
             .push_inputs(Value::Integer(1), &[]),
         Err(PlanError::GroupLimitExceeded {
             limit: 0,
@@ -394,31 +379,21 @@ fn materializes_one_row_per_group_not_per_input() {
     }
 
     let stream = AggregateQueryPlanner::plan(&plan, VecScan::new(rows)).unwrap();
-    assert_eq!(
-        stream.len(),
-        groups,
-        "planner emitted {} rows; expected exactly one per group ({})",
-        stream.len(),
-        groups,
-    );
+    assert_eq!(stream.len(), groups);
     let mut by_group: Vec<(i64, i64, f64)> = stream
         .into_iter()
         .map(|r| match (r.group_key, &r.aggregate_values[..]) {
             (Value::Integer(k), [Value::Integer(n), Value::Integer(s)]) => (k, *n, *s as f64),
             (Value::Integer(k), [Value::Integer(n), Value::Float(s)]) => (k, *n, *s),
-            other => panic!("unexpected planner row: {other:?}"),
+            other => panic!("{other:?}"),
         })
         .collect();
     by_group.sort_by_key(|(k, _, _)| *k);
     for (k, n, _s) in &by_group {
-        assert_eq!(*n, (total_rows / groups) as i64, "group {k} count");
+        assert_eq!(*n, (total_rows / groups) as i64);
     }
 
     let after = MATERIALIZED_COUNT.load(Ordering::Relaxed);
     let delta = after - before;
-    assert!(
-        delta < total_rows / 2,
-        "regression: push-down materialised {delta} rows across all parallel callers; \
-         expected far fewer than the {total_rows}-row legacy baseline",
-    );
+    assert!(delta < total_rows / 2);
 }

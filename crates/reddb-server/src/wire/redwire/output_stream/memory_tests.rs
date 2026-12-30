@@ -12,7 +12,7 @@ fn runtime() -> Arc<RedDBRuntime> {
         RedDBRuntime::with_options(
             crate::RedDBOptions::in_memory().with_memory_budget(1024 * 1024),
         )
-        .expect("bounded runtime"),
+        .expect(""),
     )
 }
 
@@ -23,8 +23,7 @@ fn charged(runtime: &RedDBRuntime) -> u64 {
 }
 
 fn reply(size: usize) -> Frame {
-    reddb_wire::redwire::build_reply_frame(17, MessageKind::Result, vec![b'x'; size])
-        .expect("reply fixture")
+    reddb_wire::redwire::build_reply_frame(17, MessageKind::Result, vec![b'x'; size]).expect("")
 }
 
 fn binary_response(
@@ -52,7 +51,7 @@ async fn binary_response_admission_survives_framing_queue_and_clones_without_dou
     let encoded_length = original_length - 5 + FRAME_HEADER_SIZE;
     let retained = match &response {
         crate::wire::listener::LegacyQueryResponse::Admitted(bytes) => bytes.slice(..1),
-        _ => panic!("materialized result is admitted"),
+        _ => panic!(),
     };
     runtime.refresh_memory_accounting();
     let headroom =
@@ -62,10 +61,7 @@ async fn binary_response_admission_survives_framing_queue_and_clones_without_dou
         .unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let sender = FrameTx::new(tx, Arc::clone(&runtime));
-    sender
-        .send_legacy_response(response, 91)
-        .await
-        .expect("only one output copy needs new admission");
+    sender.send_legacy_response(response, 91).await.expect("");
     drop(filler);
     assert_eq!(charged(&runtime), (original_length + encoded_length) as u64);
     drop(retained);
@@ -167,19 +163,16 @@ async fn blocked_output_stream_retains_result_admission_until_cancelled() {
                 }
                 std::task::Poll::Pending => std::task::Poll::Pending,
                 std::task::Poll::Ready(()) => {
-                    panic!("the output stream completed before its queue became blocked")
+                    panic!()
                 }
             }),
         )
         .await
-        .expect("the blocking worker should materialize the stream result");
-        let ack = rx.recv().await.expect("OpenAck before rows");
+        .expect("");
+        let ack = rx.recv().await.expect("");
         assert_eq!(decode_frame(&ack).unwrap().0.kind, MessageKind::OpenAck);
         drop(ack);
-        assert!(
-            charged(&runtime) >= 16 * 8192,
-            "the blocked producer must retain admission for all materialized rows, not just its encoded chunk"
-        );
+        assert!(charged(&runtime) >= 16 * 8192);
     }
     assert_eq!(charged(&runtime), 0);
     assert!(rx.recv().await.is_none());
@@ -219,11 +212,7 @@ async fn oversized_stream_row_reports_error_instead_of_empty_success() {
     drop(ack);
     let error = rx.recv().await.unwrap();
     let frame = decode_frame(&error).unwrap().0;
-    assert_eq!(
-        frame.kind,
-        MessageKind::StreamError,
-        "an unencodable row must not disappear into a successful StreamEnd"
-    );
+    assert_eq!(frame.kind, MessageKind::StreamError);
     let payload = crate::serde_json::from_slice::<JsonValue>(&frame.payload).unwrap();
     assert_eq!(
         payload["code"].as_str(),
@@ -261,10 +250,7 @@ async fn cancelling_a_full_queue_send_releases_only_its_own_buffer() {
     assert_eq!(charged(&runtime), original_charge);
     drop(rx.recv().await.unwrap());
     assert_eq!(charged(&runtime), 0);
-    sender
-        .send_frame(reply(8192))
-        .await
-        .expect("retry after cancellation");
+    sender.send_frame(reply(8192)).await.expect("");
     drop(rx);
     assert_eq!(charged(&runtime), 0);
 }
@@ -288,10 +274,7 @@ async fn socket_blocked_by_slow_reader_retains_charge_then_drains_on_clean_close
         .unwrap()
         .unwrap();
     assert_eq!(charged(&runtime), 128 * 1024 + FRAME_HEADER_SIZE as u64);
-    assert!(
-        !task.is_finished(),
-        "socket cannot write the rest until peer reads"
-    );
+    assert!(!task.is_finished());
     drop(sender);
     timeout(budget, peer.read_to_end(&mut received))
         .await
@@ -339,15 +322,10 @@ async fn admission_failure_unblocks_socket_and_full_queue_and_refuses_later_succ
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        charged(&runtime),
-        0,
-        "queued, blocked producer and socket owners released"
-    );
+    assert_eq!(charged(&runtime), 0);
     assert!(sender
         .send_frame(
-            reddb_wire::redwire::build_reply_frame(17, MessageKind::StreamEnd, vec![])
-                .expect("terminal fixture")
+            reddb_wire::redwire::build_reply_frame(17, MessageKind::StreamEnd, vec![]).expect("")
         )
         .await
         .is_err());
@@ -355,7 +333,7 @@ async fn admission_failure_unblocks_socket_and_full_queue_and_refuses_later_succ
     FrameTx::new(tx, Arc::clone(&runtime))
         .send_frame(reply(4096))
         .await
-        .expect("new connection can retry");
+        .expect("");
     drop(rx.recv().await.unwrap());
     assert_eq!(charged(&runtime), 0);
 }
@@ -411,7 +389,7 @@ async fn one_four_and_sixteen_connections_compete_for_one_budget_and_recover() {
         }
         assert!(admitted > 0);
         if connections == 16 {
-            assert!(denied > 0, "held responses cannot exceed the shared budget");
+            assert!(denied > 0);
         }
         assert_eq!(
             charged(&runtime),
@@ -425,11 +403,7 @@ async fn one_four_and_sixteen_connections_compete_for_one_budget_and_recover() {
                 <= runtime.memory_budget().resolved_bytes
         );
         drop(queues);
-        assert_eq!(
-            charged(&runtime),
-            0,
-            "all connections return their reservations"
-        );
+        assert_eq!(charged(&runtime), 0);
     }
 }
 

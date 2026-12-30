@@ -16,7 +16,7 @@ fn open(path: &Path, primary: bool) -> RedDBRuntime {
     if primary {
         options = options.with_replication(ReplicationConfig::primary());
     }
-    RedDBRuntime::with_options(options).expect("runtime")
+    RedDBRuntime::with_options(options).expect("")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) -> reddb_server::runtime::RuntimeQueryResult {
@@ -45,7 +45,7 @@ fn seed(rt: &RedDBRuntime) {
             }
         }
     }
-    rt.checkpoint().expect("baseline checkpoint");
+    rt.checkpoint().expect("");
 }
 
 fn change(rt: &RedDBRuntime, way: &str, name: &str) {
@@ -60,10 +60,10 @@ fn change(rt: &RedDBRuntime, way: &str, name: &str) {
             .iter()
             .map(|record| match record.get("message_id") {
                 Some(Value::Text(id)) => id.to_string(),
-                other => panic!("message_id: {other:?}"),
+                other => panic!("{other:?}"),
             })
             .collect();
-        assert_eq!(ids.len(), 2, "{name}");
+        assert_eq!(ids.len(), 2);
         ids
     } else {
         Vec::new()
@@ -112,7 +112,7 @@ fn child(path: &Path, primary: bool) -> ! {
             _ => {}
         }
     }
-    std::fs::write(path.with_extension("ready"), b"committed").expect("publish readiness");
+    std::fs::write(path.with_extension("ready"), b"committed").expect("");
     loop {
         std::thread::park();
     }
@@ -120,27 +120,24 @@ fn child(path: &Path, primary: bool) -> ! {
 
 fn run_and_kill(test: &str, path: &Path) {
     let ready = path.with_extension("ready");
-    let mut process = Command::new(std::env::current_exe().expect("test executable"))
+    let mut process = Command::new(std::env::current_exe().expect(""))
         .args(["--exact", test, "--nocapture"])
         .env(CHILD_PATH, path)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
-        .expect("writer");
+        .expect("");
     let deadline = Instant::now() + Duration::from_secs(60);
     while !ready.exists() {
-        assert!(
-            process.try_wait().expect("writer status").is_none(),
-            "the writer stopped before its last COMMIT"
-        );
+        assert!(process.try_wait().expect("").is_none());
         if Instant::now() >= deadline {
-            process.kill().expect("stop stuck writer");
-            panic!("the writer did not finish within 60 seconds");
+            process.kill().expect("");
+            panic!();
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    process.kill().expect("kill writer");
-    assert!(!process.wait().expect("reap writer").success());
+    process.kill().expect("");
+    assert!(!process.wait().expect("").success());
 }
 
 fn payloads(rt: &RedDBRuntime, sql: &str) -> Vec<String> {
@@ -150,7 +147,7 @@ fn payloads(rt: &RedDBRuntime, sql: &str) -> Vec<String> {
         .iter()
         .map(|record| match record.get("payload") {
             Some(Value::Text(text)) => text.to_string(),
-            other => panic!("{sql}: payload {other:?}"),
+            other => panic!("{sql} {other:?}"),
         })
         .collect();
     found.sort();
@@ -172,7 +169,7 @@ fn length(rt: &RedDBRuntime, name: &str) -> u64 {
     let answer = exec(rt, &format!("QUEUE LEN {name}"));
     match answer.result.records[0].get("len") {
         Some(Value::UnsignedInteger(length)) => *length,
-        other => panic!("{name}: length {other:?}"),
+        other => panic!("{name} {other:?}"),
     }
 }
 
@@ -222,28 +219,28 @@ fn verify(rt: &RedDBRuntime, when: &str) {
             }
         }
     }
-    assert!(wrong.is_empty(), "{when}:\n{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }
 
 fn survives_a_kill(test: &str, primary: bool) {
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         child(Path::new(&path), primary);
     }
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("queues.rdb");
     {
         let rt = open(&path, primary);
         seed(&rt);
-        rt.graceful_shutdown(false).expect("shutdown");
+        rt.graceful_shutdown(false).expect("");
     }
     run_and_kill(test, &path);
     for when in ["after the kill", "after a checkpoint and a second start"] {
         let rt = open(&path, primary);
         set_current_connection_id(9000);
         verify(&rt, when);
-        rt.checkpoint().expect("checkpoint");
+        rt.checkpoint().expect("");
         clear_current_connection_id();
-        rt.graceful_shutdown(false).expect("shutdown");
+        rt.graceful_shutdown(false).expect("");
     }
 }
 
@@ -258,7 +255,7 @@ fn committed_queue_removals_survive_a_kill_of_a_primary() {
 }
 
 fn restart(rt: RedDBRuntime, path: &Path, primary: bool) -> RedDBRuntime {
-    rt.graceful_shutdown(false).expect("shutdown");
+    rt.graceful_shutdown(false).expect("");
     drop(rt);
     open(path, primary)
 }
@@ -283,7 +280,7 @@ fn fill(rt: &RedDBRuntime, name: &str, kind: &str) {
 fn rollback_puts_messages_on_disk_back(primary: bool) {
     let mut wrong = Vec::new();
     for place in ["memory", "checkpoint", "restart"] {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("queues.rdb");
         let mut rt = open(&path, primary);
         set_current_connection_id(8100);
@@ -297,7 +294,7 @@ fn rollback_puts_messages_on_disk_back(primary: bool) {
             fill(&rt, &format!("{kind}_{way}"), kind);
         }
         if place != "memory" {
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().expect("");
         }
         if place == "restart" {
             rt = restart(rt, &path, primary);
@@ -324,9 +321,9 @@ fn rollback_puts_messages_on_disk_back(primary: bool) {
             }
         }
         clear_current_connection_id();
-        rt.graceful_shutdown(false).expect("shutdown");
+        rt.graceful_shutdown(false).expect("");
     }
-    assert!(wrong.is_empty(), "primary {primary}:\n{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }
 
 #[test]
@@ -341,34 +338,34 @@ fn rollback_puts_queue_messages_back_after_a_checkpoint_and_a_restart_of_a_prima
 
 #[test]
 fn queue_move_takes_messages_that_are_only_on_disk() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("queues.rdb");
     let rt = open(&path, false);
     for kind in ["work", "fanout", "versioned"] {
         fill(&rt, &format!("q_{kind}"), kind);
     }
-    rt.checkpoint().expect("checkpoint");
+    rt.checkpoint().expect("");
     let rt = restart(rt, &path, false);
     for kind in ["work", "fanout", "versioned"] {
         let name = format!("q_{kind}");
         exec(&rt, &format!("QUEUE MOVE FROM {name} TO {name}_to LIMIT 2"));
-        assert_eq!(messages(&rt, &name), ["m2", "m3"], "{kind}");
-        assert_eq!(messages(&rt, &format!("{name}_to")), ["m0", "m1"], "{kind}");
+        assert_eq!(messages(&rt, &name), ["m2", "m3"]);
+        assert_eq!(messages(&rt, &format!("{name}_to")), ["m0", "m1"]);
     }
-    rt.graceful_shutdown(false).expect("shutdown");
+    rt.graceful_shutdown(false).expect("");
 }
 
 #[test]
 fn a_queue_message_goes_to_one_consumer_while_a_transaction_is_open() {
     for on_disk in [false, true] {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("queues.rdb");
         let mut rt = open(&path, false);
         for name in ["q_both", "q_pop", "q_read", "q_moved"] {
             fill(&rt, name, "work");
         }
         if on_disk {
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().expect("");
             rt = restart(rt, &path, false);
         }
         let first = |name: &str| {
@@ -376,8 +373,7 @@ fn a_queue_message_goes_to_one_consumer_while_a_transaction_is_open() {
             exec(&rt, "BEGIN");
             assert_eq!(
                 payloads(&rt, &format!("QUEUE POP {name} COUNT 2")),
-                ["m0", "m1"],
-                "{name}"
+                ["m0", "m1"]
             );
             set_current_connection_id(8302);
         };
@@ -413,7 +409,7 @@ fn a_queue_message_goes_to_one_consumer_while_a_transaction_is_open() {
         assert_eq!(messages(&rt, "q_moved"), ["m0", "m1"]);
 
         clear_current_connection_id();
-        rt.graceful_shutdown(false).expect("shutdown");
+        rt.graceful_shutdown(false).expect("");
     }
 }
 
@@ -438,9 +434,9 @@ fn stored(rt: &RedDBRuntime, name: &str) -> Vec<String> {
     let mut found = Vec::new();
     store
         .get_collection("red.queue.meta")
-        .expect("queue deliveries")
+        .expect("")
         .try_for_each_entity(usize::MAX, |entity| {
-            let row = entity.data.as_row().expect("row");
+            let row = entity.data.as_row().expect("");
             if row.get_field("queue") == Some(&Value::text(name)) {
                 let mut fields: Vec<_> = row
                     .iter_fields()
@@ -456,16 +452,16 @@ fn stored(rt: &RedDBRuntime, name: &str) -> Vec<String> {
             }
             true
         })
-        .expect("read deliveries");
+        .expect("");
     let mut messages = Vec::new();
     store
         .get_collection(name)
-        .expect("queue")
+        .expect("")
         .try_for_each_entity(usize::MAX, |entity| {
             messages.push((entity.id, entity.xmax, format!("{:?}", entity.data)));
             true
         })
-        .expect("read messages");
+        .expect("");
     for (id, xmax, message) in messages {
         let mut metadata: Vec<_> = store
             .get_metadata(name, id)
@@ -505,7 +501,7 @@ fn change_deliveries(rt: &RedDBRuntime, way: &str, name: &str, taken: &[[String;
     let nack = format!("QUEUE NACK {name} GROUP workers '{message}'");
     let read = format!("QUEUE READ {name} GROUP workers CONSUMER d COUNT 4");
     match way {
-        "read" => assert_eq!(payloads(rt, &read), ["m2", "m3"], "{name}"),
+        "read" => assert_eq!(payloads(rt, &read), ["m2", "m3"]),
         "ack" => {
             exec(rt, &format!("QUEUE ACK {name} GROUP workers '{message}'"));
         }
@@ -531,12 +527,12 @@ fn change_deliveries(rt: &RedDBRuntime, way: &str, name: &str, taken: &[[String;
         }
         "nack_read" => {
             exec(rt, &nack);
-            assert_eq!(payloads(rt, &read), ["m0", "m2", "m3"], "{name}");
+            assert_eq!(payloads(rt, &read), ["m0", "m2", "m3"]);
         }
         "claim" => {
             std::thread::sleep(Duration::from_millis(10));
             let claim = format!("QUEUE CLAIM {name} GROUP workers CONSUMER d MIN_IDLE 0");
-            assert_eq!(payloads(rt, &claim), ["m0", "m1"], "{name}");
+            assert_eq!(payloads(rt, &claim), ["m0", "m1"]);
         }
         "extend" => {
             exec(
@@ -563,7 +559,7 @@ fn change_deliveries(rt: &RedDBRuntime, way: &str, name: &str, taken: &[[String;
 fn rollback_puts_deliveries_back(primary: bool) {
     let mut wrong = Vec::new();
     for place in ["memory", "checkpoint", "restart"] {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("queues.rdb");
         let mut rt = open(&path, primary);
         set_current_connection_id(8400);
@@ -583,12 +579,12 @@ fn rollback_puts_deliveries_back(primary: bool) {
                     exec(&rt, &format!("QUEUE PUSH {name} 'm{message}'"));
                 }
                 let taken = delivery_ids(&rt, &name, 2);
-                assert_eq!(taken.len(), 2, "{name}");
+                assert_eq!(taken.len(), 2);
                 cases.push((way, end, name, taken));
             }
         }
         if place != "memory" {
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().expect("");
         }
         if place == "restart" {
             rt = restart(rt, &path, primary);
@@ -644,7 +640,7 @@ fn rollback_puts_deliveries_back(primary: bool) {
         }
         for when in ["restart", "checkpoint and restart"] {
             if when != "restart" {
-                rt.checkpoint().expect("checkpoint");
+                rt.checkpoint().expect("");
             }
             rt = restart(rt, &path, primary);
             for ((_, _, name, _), expected) in cases.iter().zip(&expected) {
@@ -677,9 +673,9 @@ fn rollback_puts_deliveries_back(primary: bool) {
             }
         }
         clear_current_connection_id();
-        rt.graceful_shutdown(false).expect("shutdown");
+        rt.graceful_shutdown(false).expect("");
     }
-    assert!(wrong.is_empty(), "primary {primary}:\n{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }
 
 #[test]
@@ -695,7 +691,7 @@ fn rollback_puts_queue_deliveries_back_on_a_primary() {
 #[test]
 fn a_queue_delivery_that_a_transaction_ends_stays_in_work_until_commit() {
     for on_disk in [false, true] {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("queues.rdb");
         let mut rt = open(&path, false);
         set_current_connection_id(8501);
@@ -714,21 +710,21 @@ fn a_queue_delivery_that_a_transaction_ends_stays_in_work_until_commit() {
             }
         }
         if on_disk {
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().expect("");
             rt = restart(rt, &path, false);
         }
         for (way, end, name, taken) in &queues {
             let read = format!("QUEUE READ {name} GROUP workers CONSUMER other COUNT 4");
-            let connection = rt.acquire().expect("connection");
+            let connection = rt.acquire().expect("");
             set_current_connection_id(connection.id());
             exec(&rt, "BEGIN");
             change_deliveries(&rt, way, name, taken);
             let delayed = usize::from(*way == "nack_delay");
-            assert_eq!(in_work(&rt, name), delayed, "{name}");
+            assert_eq!(in_work(&rt, name), delayed);
 
             set_current_connection_id(8502);
-            assert_eq!(in_work(&rt, name), 1, "{name}");
-            assert!(payloads(&rt, &read).is_empty(), "{name}");
+            assert_eq!(in_work(&rt, name), 1);
+            assert!(payloads(&rt, &read).is_empty());
 
             if *end != "disconnect" {
                 set_current_connection_id(connection.id());
@@ -741,11 +737,11 @@ fn a_queue_delivery_that_a_transaction_ends_stays_in_work_until_commit() {
             } else {
                 &[]
             };
-            assert_eq!(payloads(&rt, &read), again, "{name}");
+            assert_eq!(payloads(&rt, &read), again);
             let working = usize::from(*end != "COMMIT" || *way != "ack");
-            assert_eq!(in_work(&rt, name), working, "{name}");
+            assert_eq!(in_work(&rt, name), working);
         }
         clear_current_connection_id();
-        rt.graceful_shutdown(false).expect("shutdown");
+        rt.graceful_shutdown(false).expect("");
     }
 }

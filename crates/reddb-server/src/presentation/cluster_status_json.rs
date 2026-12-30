@@ -556,7 +556,7 @@ mod tests {
             "last_error",
             "replication",
         ] {
-            assert!(root.contains_key(key), "missing key {key}");
+            assert!(root.contains_key(key));
         }
 
         assert_eq!(s(root.get("phase").unwrap()), "ready");
@@ -861,11 +861,7 @@ mod tests {
         });
         let json = cluster_status_json(&inputs);
         let load = obj(obj(&json).get("load").unwrap());
-        assert_eq!(
-            n(load.get("active_queries").unwrap()),
-            0.0,
-            "transient negative gauge must clamp to zero at the presentation layer"
-        );
+        assert_eq!(n(load.get("active_queries").unwrap()), 0.0);
     }
 
     #[test]

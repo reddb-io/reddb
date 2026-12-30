@@ -1323,7 +1323,7 @@ mod tests {
         let reserved = HashSet::from([103u64]);
         let sel = hot
             .select_available_candidates("orders", QueueSide::Left, None, &reserved, None, 2)
-            .expect("seeded");
+            .expect("");
         assert_eq!(sel.entries, vec![(10, 101), (13, 104)]);
         assert!(!sel.has_delayed);
         assert!(!sel.has_ordering_keys);
@@ -1337,7 +1337,7 @@ mod tests {
             loop {
                 let next = hot
                     .select_available_candidates("orders", side, None, &HashSet::new(), after, 1)
-                    .expect("seeded");
+                    .expect("");
                 let Some(&entry) = next.entries.last() else {
                     break;
                 };
@@ -1359,7 +1359,7 @@ mod tests {
         let reserved: HashSet<u64> = (1..=4_096).collect();
         let sel = hot
             .select_available_candidates("bigq", QueueSide::Left, None, &reserved, None, 4)
-            .expect("seeded");
+            .expect("");
         assert!(sel.entries.is_empty());
         assert!(sel.needs_refill);
     }
@@ -1371,7 +1371,7 @@ mod tests {
             let none = HashSet::new();
             let selection = hot
                 .select_available_candidates("q", QueueSide::Left, None, &none, None, 100)
-                .expect("seeded");
+                .expect("");
             let ids: Vec<u64> = selection.entries.iter().map(|&(_, id)| id).collect();
             (ids, selection.complete)
         };
@@ -1430,7 +1430,7 @@ mod tests {
                 finished: None,
             })
         })
-        .expect("position")
+        .expect("")
         .0[0]
     }
 
@@ -1460,7 +1460,7 @@ mod tests {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             finished
                 .into_iter()
-                .flat_map(|positions| positions.expect("a push failed"))
+                .flat_map(|positions| positions.expect(""))
                 .collect::<Vec<_>>()
         });
         positions.sort_unstable();
@@ -1511,14 +1511,14 @@ mod tests {
         for expected in [ABSORBED_PER_ACK, ABSORBED_PER_ACK, 9] {
             let plan = hot
                 .plan_fanout_ack_watermark("q", "g", &[1], &HashSet::new(), &HashSet::new())
-                .expect("plan");
+                .expect("");
             assert_eq!(plan.absorbed_acked_ids.len(), expected);
             progress += expected as u64;
             assert_eq!(plan.new_watermark, Some((progress, progress)));
             let remembered = |hot: &QueueHotIndex| {
                 let slot = hot.slot("q");
                 let state = slot.lock();
-                let pending = state.pending.as_ref().expect("seeded");
+                let pending = state.pending.as_ref().expect("");
                 pending.extra_meta_by_msg.len()
             };
             let before = remembered(&hot);

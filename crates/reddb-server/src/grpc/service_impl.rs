@@ -4560,8 +4560,8 @@ mod tests {
             RedDBOptions::in_memory()
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
-        .expect("primary runtime");
-        let primary = runtime.primary_replication().expect("primary replication");
+        .expect("");
+        let primary = runtime.primary_replication().expect("");
         let service = RedDBGrpcServer::new(runtime).grpc_runtime();
         let opened = primary.current_logical_lsn();
         for (lsn, data) in numbered(opened, payloads) {
@@ -4604,7 +4604,7 @@ mod tests {
             (Some("127.0.0.1:4000"), false, true),
             (Some("[::1]:4000"), false, true),
         ] {
-            let runtime = RedDBRuntime::in_memory().expect("runtime");
+            let runtime = RedDBRuntime::in_memory().expect("");
             let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
                 enabled: true,
                 require_auth: true,
@@ -4624,25 +4624,25 @@ mod tests {
                     .extensions_mut()
                     .insert(tonic::transport::server::TcpConnectInfo {
                         local_addr: None,
-                        remote_addr: Some(peer.parse().expect("peer address")),
+                        remote_addr: Some(peer.parse().expect("")),
                     });
             }
             if forwarded {
                 request
                     .metadata_mut()
-                    .insert("x-forwarded-for", "203.0.113.9".parse().expect("metadata"));
+                    .insert("x-forwarded-for", "203.0.113.9".parse().expect(""));
             }
             let result = RedDb::auth_bootstrap(&service, request).await;
             match result {
-                Ok(_) => assert!(admitted, "{peer:?} forwarded={forwarded}"),
+                Ok(_) => assert!(admitted),
                 Err(status) => {
-                    assert!(!admitted, "{peer:?} forwarded={forwarded}: {status}");
+                    assert!(!admitted);
                     assert_eq!(status.code(), tonic::Code::PermissionDenied);
                 }
             }
-            assert_eq!(auth_store.needs_bootstrap(), !admitted, "{peer:?}");
+            assert_eq!(auth_store.needs_bootstrap(), !admitted);
             let policies = auth_store.effective_policies(&crate::auth::UserId::platform("admin"));
-            assert_eq!(policies.len(), usize::from(admitted), "{peer:?}");
+            assert_eq!(policies.len(), usize::from(admitted));
         }
     }
 
@@ -4650,8 +4650,8 @@ mod tests {
     async fn wal_pull_progresses_while_query_holds_the_only_bulk_slot() {
         let (service, opened) = grpc_primary_with_wal(&[]);
         let queries = service.runtime.configure_execution_admission(2, 0, 100);
-        let _writer = queries.acquire().await.expect("writer admission");
-        let primary = service.runtime.primary_replication().expect("primary");
+        let _writer = queries.acquire().await.expect("");
+        let primary = service.runtime.primary_replication().expect("");
         let mut request = wal_stream_request(opened, 1024);
         request.await_data = true;
         request.await_timeout_ms = 5_000;
@@ -4659,21 +4659,17 @@ mod tests {
         tokio::pin!(open);
         tokio::select! {
             biased;
-            _ = &mut open => panic!("empty WAL should still be waiting for publication"),
+            _ = &mut open => panic!(),
             _ = std::future::ready(()) => {}
         }
         assert_eq!(primary.wal_read_admission.active(), 0);
         primary.append_logical_record(opened + 1, vec![0x42]);
         let response = tokio::time::timeout(std::time::Duration::from_secs(2), open)
             .await
-            .expect("a waiting writer must not stall replication")
-            .expect("WAL stream");
+            .expect("")
+            .expect("");
         let mut stream = response.into_inner();
-        let first = stream
-            .next()
-            .await
-            .expect("published chunk")
-            .expect("read WAL");
+        let first = stream.next().await.expect("").expect("");
         assert_eq!(first.records.len(), 1);
         assert_eq!(first.records[0].lsn, opened + 1);
         assert_eq!(first.records[0].data.as_ref(), &[0x42]);
@@ -4688,18 +4684,14 @@ mod tests {
         let request = Request::new(wal_stream_request(opened, 1024));
         let response = RedDb::stream_wal_records(&service, request)
             .await
-            .expect("binary WAL stream");
+            .expect("");
         let mut stream = response.into_inner();
         let mut actual = Vec::new();
         let mut chunk_count = 0;
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.expect("WAL chunk");
+            let chunk = chunk.expect("");
             assert_eq!(chunk.version, WAL_STREAM_VERSION);
-            assert!(
-                chunk.encoded_len() <= 1024,
-                "encoded chunk exceeded byte bound: {}",
-                chunk.encoded_len()
-            );
+            assert!(chunk.encoded_len() <= 1024, "{}", chunk.encoded_len());
             actual.extend(
                 chunk
                     .records
@@ -4710,7 +4702,7 @@ mod tests {
         }
 
         assert_eq!(actual, expected);
-        assert_eq!(chunk_count, 3, "each 600-byte record needs its own chunk");
+        assert_eq!(chunk_count, 3);
     }
 
     #[tokio::test]
@@ -4722,11 +4714,11 @@ mod tests {
         let request = Request::new(wal_stream_request(opened, 1024));
         let mut stream = RedDb::stream_wal_records(&service, request)
             .await
-            .expect("open stream")
+            .expect("")
             .into_inner();
         let mut chunks = Vec::new();
         while let Some(chunk) = stream.next().await {
-            let records = chunk.expect("chunk").records;
+            let records = chunk.expect("").records;
             chunks.push(
                 records
                     .into_iter()
@@ -4735,7 +4727,7 @@ mod tests {
             );
         }
 
-        assert_eq!(chunks.len(), 3, "the large record needs its own message");
+        assert_eq!(chunks.len(), 3);
         assert_eq!(chunks.concat(), expected);
     }
 
@@ -4746,13 +4738,13 @@ mod tests {
 
         let request = Request::new(wal_stream_request(opened, 1024));
         let error = match RedDb::stream_wal_records(&service, request).await {
-            Ok(_) => panic!("a record above the gRPC limit cannot be sent"),
+            Ok(_) => panic!(),
             Err(error) => error,
         };
 
         assert_eq!(error.code(), tonic::Code::ResourceExhausted);
         let record = format!("logical record at LSN {} ", opened + 1);
-        assert!(error.message().contains(&record), "{}", error.message());
+        assert!(error.message().contains(&record));
         assert!(error.message().contains("REDDB_GRPC_MAX_MESSAGE_BYTES"));
     }
 
@@ -4763,7 +4755,7 @@ mod tests {
         request.version = WAL_STREAM_VERSION + 1;
 
         let error = match RedDb::stream_wal_records(&service, Request::new(request)).await {
-            Ok(_) => panic!("unknown protocol version must fail closed"),
+            Ok(_) => panic!(),
             Err(error) => error,
         };
 
@@ -4775,14 +4767,11 @@ mod tests {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory().with_replication(
             crate::replication::ReplicationConfig::primary().with_slot_retention_max_lag_lsn(1),
         ))
-        .expect("primary runtime");
-        let primary = runtime.primary_replication().expect("primary replication");
+        .expect("");
+        let primary = runtime.primary_replication().expect("");
         primary.ensure_replica_registered("binary-stream-test", 0);
         for lsn in 1..=3 {
-            primary.append_logical_record(
-                lsn,
-                vec![u8::try_from(lsn).expect("fixture LSN fits in u8"); 32],
-            );
+            primary.append_logical_record(lsn, vec![u8::try_from(lsn).expect(""); 32]);
         }
         primary.enforce_retention_limits(0);
         let service = RedDBGrpcServer::new(runtime).grpc_runtime();
@@ -4790,14 +4779,14 @@ mod tests {
         let request = Request::new(wal_stream_request(0, 1024));
         let response = RedDb::stream_wal_records(&service, request)
             .await
-            .expect("rebootstrap stream");
+            .expect("");
         let chunks: Vec<_> = response
             .into_inner()
             .collect::<Vec<_>>()
             .await
             .into_iter()
             .collect::<Result<_, _>>()
-            .expect("rebootstrap chunks");
+            .expect("");
 
         assert_eq!(chunks.len(), 1);
         assert!(chunks[0].needs_rebootstrap);
@@ -4852,11 +4841,7 @@ mod tests {
             for len in [0usize, 1, 127, 128, 16_383, 16_384] {
                 let data = bytes::Bytes::from(vec![0x5au8; len]);
                 let expected = GrpcWalStreamRecord { lsn, data }.encoded_len();
-                assert_eq!(
-                    grpc_wal_record_encoded_len(lsn, len),
-                    expected,
-                    "length mismatch for lsn={lsn} len={len}"
-                );
+                assert_eq!(grpc_wal_record_encoded_len(lsn, len), expected);
             }
         }
         let metadata = GrpcWalStreamChunk {
@@ -4882,22 +4867,21 @@ mod tests {
             .collect();
         let ptrs: Vec<*const u8> = batch.iter().map(|(_, b)| b.as_ptr()).collect();
         let mut two_probe: std::collections::VecDeque<_> = batch[..2].iter().cloned().collect();
-        let two_chunk = take_wal_stream_chunk(&metadata, &mut two_probe, usize::MAX, usize::MAX)
-            .expect("two-record probe");
+        let two_chunk =
+            take_wal_stream_chunk(&metadata, &mut two_probe, usize::MAX, usize::MAX).expect("");
         let two_cap = two_chunk.encoded_len();
 
         let mut replica_wire_outputs = Vec::new();
         for _replica in 0..4 {
             let mut pending: std::collections::VecDeque<_> = batch.iter().cloned().collect();
-            let first = take_wal_stream_chunk(&metadata, &mut pending, two_cap, two_cap)
-                .expect("first partial chunk");
+            let first = take_wal_stream_chunk(&metadata, &mut pending, two_cap, two_cap).expect("");
             assert_eq!(first.records.len(), 2);
             assert_eq!(first.records[0].data.as_ptr(), ptrs[0]);
             assert_eq!(first.records[1].data.as_ptr(), ptrs[1]);
             assert_eq!(pending.len(), 2);
 
-            let second = take_wal_stream_chunk(&metadata, &mut pending, two_cap, two_cap)
-                .expect("second partial chunk");
+            let second =
+                take_wal_stream_chunk(&metadata, &mut pending, two_cap, two_cap).expect("");
             assert_eq!(second.records.len(), 2);
             assert_eq!(second.records[0].data.as_ptr(), ptrs[2]);
             assert_eq!(second.records[1].data.as_ptr(), ptrs[3]);
@@ -4916,8 +4900,8 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::ResourceExhausted);
         assert_eq!(oversize_pending.len(), 2);
         assert_eq!(oversize_pending[0].0, 1);
-        let alone = take_wal_stream_chunk(&metadata, &mut oversize_pending, small, usize::MAX)
-            .expect("a record above the chunk size is sent alone");
+        let alone =
+            take_wal_stream_chunk(&metadata, &mut oversize_pending, small, usize::MAX).expect("");
         assert_eq!(alone.records.len(), 1);
         assert_eq!(alone.records[0].data.as_ptr(), ptrs[0]);
         assert_eq!(oversize_pending.len(), 1);
@@ -4929,20 +4913,17 @@ mod tests {
         const GONE: u64 = 9_000_000;
         let (service, _) = grpc_primary_with_wal(&[]);
         let runtime = service.runtime.clone();
-        let primary = runtime.primary_replication().expect("primary");
+        let primary = runtime.primary_replication().expect("");
         runtime.exec("CREATE QUEUE jobs");
         runtime.exec("QUEUE PUSH jobs 'a'");
         let store = runtime.db().store();
-        let stored = store
-            .get_collection("jobs")
-            .expect("jobs")
-            .query_all(|_| true)[0]
+        let stored = store.get_collection("jobs").expect("").query_all(|_| true)[0]
             .id
             .raw();
         let start = primary.current_logical_lsn();
         runtime
             .cdc_emit(ChangeOperation::Insert, "jobs", GONE, "queue_message")
-            .expect("log the insert");
+            .expect("");
         let old = |lsn, collection: &str, entity_id, range_id| {
             let record = ChangeRecord {
                 term: crate::replication::DEFAULT_REPLICATION_TERM,
@@ -4965,12 +4946,12 @@ mod tests {
         let request = Request::new(wal_stream_request(start, 0));
         let mut stream = RedDb::stream_wal_records(&service, request)
             .await
-            .expect("open stream")
+            .expect("")
             .into_inner();
         let mut sent = Vec::new();
         while let Some(chunk) = stream.next().await {
-            for record in chunk.expect("chunk").records {
-                let change = ChangeRecord::decode(&record.data).expect("record");
+            for record in chunk.expect("").records {
+                let change = ChangeRecord::decode(&record.data).expect("");
                 assert_eq!(change.lsn, record.lsn);
                 sent.push((
                     change.lsn - start,
@@ -4994,14 +4975,14 @@ mod tests {
 
     #[tokio::test]
     async fn b62_multi_replica_live_stream_shares_bytes_and_preserves_spool_catchup_and_fencing() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b62_stream.rdb");
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&db_path)
                 .with_replication(crate::replication::ReplicationConfig::primary().with_term(7)),
         )
-        .expect("open primary");
-        let primary = runtime.primary_replication().expect("primary");
+        .expect("");
+        let primary = runtime.primary_replication().expect("");
         let service = GrpcRuntime {
             runtime: runtime.clone(),
             auth_store: Arc::new(AuthStore::new(crate::auth::AuthConfig::default())),
@@ -5012,13 +4993,11 @@ mod tests {
         let mut initial = [(opened + 1, vec![0xa1u8; 64])];
         primary
             .try_append_logical_records_outbox_backed(&mut initial)
-            .expect("seed the first record");
-        primary
-            .sync_durable_projections()
-            .expect("sync the first record");
+            .expect("");
+        primary.sync_durable_projections().expect("");
         let stale = Request::new(wal_stream_request(opened, 0));
         let stale_err = match RedDb::stream_wal_records(&service, stale).await {
-            Ok(_) => panic!("stale term must be fenced"),
+            Ok(_) => panic!(),
             Err(err) => err,
         };
         assert_eq!(stale_err.code(), tonic::Code::FailedPrecondition);
@@ -5036,15 +5015,15 @@ mod tests {
         req_b.await_timeout_ms = 2_000;
         let mut stream_a = RedDb::stream_wal_records(&service, Request::new(req_a))
             .await
-            .expect("stream r1")
+            .expect("")
             .into_inner();
         let mut stream_b = RedDb::stream_wal_records(&service, Request::new(req_b))
             .await
-            .expect("stream r2")
+            .expect("")
             .into_inner();
 
-        let mut first_a = stream_a.next().await.expect("a1").expect("ok a1");
-        let first_b = stream_b.next().await.expect("b1").expect("ok b1");
+        let mut first_a = stream_a.next().await.expect("").expect("");
+        let first_b = stream_b.next().await.expect("").expect("");
         assert!(first_a.partial_resync_count <= first_b.partial_resync_count);
         first_a.partial_resync_count = first_b.partial_resync_count;
         assert_eq!(first_a.encode_to_vec(), first_b.encode_to_vec());
@@ -5057,20 +5036,19 @@ mod tests {
         let mut live = [(opened + 2, p2), (opened + 3, p3)];
         primary
             .try_append_logical_records_outbox_backed(&mut live)
-            .expect("append live batch");
+            .expect("");
 
-        let chunk_a = stream_a.next().await.expect("a2").expect("ok a2");
-        let chunk_b = stream_b.next().await.expect("b2").expect("ok b2");
+        let chunk_a = stream_a.next().await.expect("").expect("");
+        let chunk_b = stream_b.next().await.expect("").expect("");
         assert_eq!(chunk_a.encode_to_vec(), chunk_b.encode_to_vec());
         assert_eq!(chunk_a.records.len(), 2);
         assert_eq!(chunk_a.records[0].data.as_ptr(), p2_ptr);
         assert_eq!(chunk_b.records[0].data.as_ptr(), p2_ptr);
         assert_eq!(chunk_a.records[1].data.as_ptr(), p3_ptr);
         assert_eq!(chunk_b.records[1].data.as_ptr(), p3_ptr);
-        primary.sync_durable_projections().expect("sync spool");
+        primary.sync_durable_projections().expect("");
         primary.wal_buffer.prune_through(opened + 3);
-        let spooled = read_wal_records_bounded(&primary, opened, 16, usize::MAX)
-            .expect("spool catch-up after RAM eviction");
+        let spooled = read_wal_records_bounded(&primary, opened, 16, usize::MAX).expect("");
         assert_eq!(spooled.len(), 3);
         assert_eq!(spooled[1].1.as_ref(), &[0xb2u8; 192]);
         assert_eq!(spooled[2].1.as_ref(), &[0xc3u8; 192]);
@@ -5078,7 +5056,7 @@ mod tests {
         let fenced_a = stream_a
             .next()
             .await
-            .expect("fenced a")
+            .expect("")
             .expect_err("demoted primary must fence stream a");
         assert_eq!(fenced_a.code(), tonic::Code::FailedPrecondition);
     }
@@ -5114,41 +5092,38 @@ mod tests {
     #[tokio::test]
     async fn persistent_binary_wal_stream_delivers_multiple_batches_without_reopening() {
         let (service, opened) = grpc_primary_with_wal(&[vec![0x11; 32]]);
-        let primary = service
-            .runtime
-            .primary_replication()
-            .expect("primary replication");
+        let primary = service.runtime.primary_replication().expect("");
         let mut request = wal_stream_request(opened, 4096);
         request.await_data = true;
         request.await_timeout_ms = 5_000;
 
         let response = RedDb::stream_wal_records(&service, Request::new(request))
             .await
-            .expect("open persistent WAL stream");
+            .expect("");
         let mut stream = response.into_inner();
 
         let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
             .await
-            .expect("first chunk timely")
-            .expect("first chunk present")
-            .expect("first chunk ok");
+            .expect("")
+            .expect("")
+            .expect("");
         assert_eq!(first.records.len(), 1);
         assert_eq!(first.records[0].lsn, opened + 1);
         primary.append_logical_record(opened + 2, vec![0x22; 32]);
         let second = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
             .await
-            .expect("second chunk timely")
-            .expect("second chunk present")
-            .expect("second chunk ok");
+            .expect("")
+            .expect("")
+            .expect("");
         assert_eq!(second.records.len(), 1);
         assert_eq!(second.records[0].lsn, opened + 2);
 
         primary.append_logical_record(opened + 3, vec![0x33; 32]);
         let third = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
             .await
-            .expect("third chunk timely")
-            .expect("third chunk present")
-            .expect("third chunk ok");
+            .expect("")
+            .expect("")
+            .expect("");
         assert_eq!(third.records.len(), 1);
         assert_eq!(third.records[0].lsn, opened + 3);
         assert_eq!(primary.partial_resync_count(), 1);
@@ -5156,13 +5131,13 @@ mod tests {
 
     #[tokio::test]
     async fn chunked_replication_snapshot_pins_bytes_across_shrink_and_promoted_timeline() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let data_path = dir.path().join("snap_pin.rdb");
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&data_path)
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
-        .expect("primary runtime");
+        .expect("");
         runtime.exec("CREATE TABLE items (id INT, body TEXT)");
         let big = "x".repeat(400);
         for i in 1..=20 {
@@ -5172,17 +5147,17 @@ mod tests {
         }
         runtime
             .record_failover_timeline_promotion("replica-promoter", 20)
-            .expect("promote timeline to 2");
+            .expect("");
         drop(runtime);
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&data_path)
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
-        .expect("reopen promoted primary runtime on timeline 2");
+        .expect("");
         let history = runtime
             .primary_replica_timeline_history()
-            .expect("timeline history")
-            .expect("history present");
+            .expect("")
+            .expect("");
         assert_eq!(history.current(), Some(reddb_file::TimelineId(2)));
 
         let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
@@ -5194,20 +5169,18 @@ mod tests {
             .insert("x-reddb-snapshot-max-bytes", "2048".parse().unwrap());
         req1.metadata_mut()
             .insert("x-reddb-snapshot-offset", "0".parse().unwrap());
-        let resp1 = RedDb::replication_snapshot(&service, req1)
-            .await
-            .expect("chunk 1");
+        let resp1 = RedDb::replication_snapshot(&service, req1).await.expect("");
         let chunk1 = reddb_wire::replication::BaseBackupChunk::decode_json(
             resp1.into_inner().payload.as_bytes(),
         )
-        .expect("decode chunk 1");
-        let token = chunk1.snapshot_token.clone().expect("snapshot token");
-        let total_bytes = chunk1.snapshot_total_bytes.expect("total bytes");
-        assert!(total_bytes > 2048, "snapshot must span multiple chunks");
+        .expect("");
+        let token = chunk1.snapshot_token.clone().expect("");
+        let total_bytes = chunk1.snapshot_total_bytes.expect("");
+        assert!(total_bytes > 2048);
         assert!(!chunk1.snapshot_complete);
-        let next_offset = chunk1.next_snapshot_offset.expect("next offset");
+        let next_offset = chunk1.next_snapshot_offset.expect("");
         runtime.exec("DELETE FROM items WHERE id > 1");
-        runtime.checkpoint().expect("checkpoint after shrink");
+        runtime.checkpoint().expect("");
 
         let mut req2 = Request::new(Empty {});
         req2.metadata_mut()
@@ -5220,33 +5193,28 @@ mod tests {
         );
         req2.metadata_mut()
             .insert("x-reddb-snapshot-token", token.parse().unwrap());
-        let resp2 = RedDb::replication_snapshot(&service, req2)
-            .await
-            .expect("resumed chunk 2 must succeed on timeline 2 and pinned snapshot");
+        let resp2 = RedDb::replication_snapshot(&service, req2).await.expect("");
         let chunk2 = reddb_wire::replication::BaseBackupChunk::decode_json(
             resp2.into_inner().payload.as_bytes(),
         )
-        .expect("decode chunk 2");
+        .expect("");
         assert_eq!(chunk2.snapshot_total_bytes, Some(total_bytes));
         assert_eq!(chunk2.snapshot_offset, next_offset);
         assert!(chunk2
             .snapshot_chunk
             .as_ref()
             .is_some_and(|b| !b.is_empty()));
-        assert!(
-            chunk2.basebackup_manifest.is_some(),
-            "resumed chunk on timeline 2 must still resolve its basebackup manifest"
-        );
+        assert!(chunk2.basebackup_manifest.is_some());
     }
 
     #[tokio::test]
     async fn a_new_replica_can_fetch_the_image_in_pieces() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(dir.path().join("pieces.rdb"))
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
-        .expect("primary runtime");
+        .expect("");
         runtime.exec("CREATE TABLE items (id INT, body TEXT)");
         for i in 1..=20 {
             runtime.exec(&format!(
@@ -5267,7 +5235,7 @@ mod tests {
                     reddb_wire::replication::BaseBackupChunk::decode_json(
                         answer.into_inner().payload.as_bytes(),
                     )
-                    .expect("decode piece"),
+                    .expect(""),
                 )
             }
         };
@@ -5282,28 +5250,23 @@ mod tests {
             headers
         };
 
-        let first = fetch(headers(0, None)).await.expect("first piece");
-        assert!(
-            !first.snapshot_complete,
-            "the image must need several pieces"
-        );
+        let first = fetch(headers(0, None)).await.expect("");
+        assert!(!first.snapshot_complete);
         assert!(first.basebackup_manifest.is_none() && first.snapshot_hex.is_none());
-        let token = first.snapshot_token.clone().expect("token");
-        let checksum = first.snapshot_checksum.expect("checksum");
-        let mut image = first.snapshot_chunk.expect("bytes");
+        let token = first.snapshot_token.clone().expect("");
+        let checksum = first.snapshot_checksum.expect("");
+        let mut image = first.snapshot_chunk.expect("");
         assert_eq!(image.len(), 4096);
         runtime.exec("DELETE FROM items WHERE id > 1");
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         loop {
-            let piece = fetch(headers(image.len(), Some(&token)))
-                .await
-                .expect("next piece");
+            let piece = fetch(headers(image.len(), Some(&token))).await.expect("");
             assert_eq!(piece.snapshot_offset, image.len() as u64);
             assert_eq!(piece.snapshot_token.as_deref(), Some(token.as_str()));
             assert_eq!(piece.snapshot_checksum, Some(checksum));
             assert_eq!(piece.snapshot_total_bytes, first.snapshot_total_bytes);
             assert_eq!(piece.snapshot_lsn, first.snapshot_lsn);
-            image.extend(piece.snapshot_chunk.expect("bytes"));
+            image.extend(piece.snapshot_chunk.expect(""));
             if piece.snapshot_complete {
                 break;
             }
@@ -5332,7 +5295,7 @@ mod tests {
         assert_eq!(lost.code(), tonic::Code::FailedPrecondition);
         let old = fetch(vec![("x-reddb-replica-id", "old-replica".to_string())])
             .await
-            .expect("whole image");
+            .expect("");
         assert!(old.snapshot_hex.is_some() && old.snapshot_checksum.is_none());
     }
 
@@ -5398,32 +5361,32 @@ mod tests {
     fn ask_stream_events_preserve_answer_tokens_between_sources_and_validation() {
         let result = ask_runtime_result(Some(r#"["streamed ","answer"]"#));
 
-        let events = ask_stream_events_from_runtime_result(&result).expect("events");
+        let events = ask_stream_events_from_runtime_result(&result).expect("");
 
         assert_eq!(events.len(), 4);
         match &events[0].event {
             Some(ask_stream_event::Event::Sources(sources)) => {
                 assert!(sources.sources_flat_json.contains("urn:incident:1"));
             }
-            other => panic!("expected sources event, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         match &events[1].event {
             Some(ask_stream_event::Event::AnswerToken(token)) => {
                 assert_eq!(token.text, "streamed ");
             }
-            other => panic!("expected first answer_token event, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         match &events[2].event {
             Some(ask_stream_event::Event::AnswerToken(token)) => {
                 assert_eq!(token.text, "answer");
             }
-            other => panic!("expected second answer_token event, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         match &events[3].event {
             Some(ask_stream_event::Event::Validation(validation)) => {
                 assert!(validation.ok);
             }
-            other => panic!("expected validation event, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -5431,20 +5394,20 @@ mod tests {
     fn ask_stream_events_fall_back_to_full_answer_when_tokens_are_absent() {
         let result = ask_runtime_result(None);
 
-        let events = ask_stream_events_from_runtime_result(&result).expect("events");
+        let events = ask_stream_events_from_runtime_result(&result).expect("");
 
         assert_eq!(events.len(), 3);
         match &events[1].event {
             Some(ask_stream_event::Event::AnswerToken(token)) => {
                 assert_eq!(token.text, "streamed answer");
             }
-            other => panic!("expected answer_token event, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
     #[tokio::test]
     async fn tenant_admin_cannot_create_platform_user() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
             enabled: true,
             require_auth: true,
@@ -5452,7 +5415,7 @@ mod tests {
         }));
         auth_store
             .create_user_in_tenant(Some("acme"), "tenant-admin", "p", Role::Admin)
-            .expect("tenant admin");
+            .expect("");
         let grpc = GrpcRuntime {
             runtime,
             auth_store: Arc::clone(&auth_store),
@@ -5472,9 +5435,7 @@ mod tests {
                 )),
             });
 
-        grpc.auth_create_user(request)
-            .await
-            .expect("tenant-scoped user creation");
+        grpc.auth_create_user(request).await.expect("");
 
         assert!(auth_store.get_user(Some("acme"), "minted").is_some());
         assert!(auth_store.get_user(None, "minted").is_none());
@@ -5495,10 +5456,10 @@ mod tests {
         ] {
             auth_store
                 .create_user_in_tenant(tenant, name, "password", role)
-                .expect("user");
+                .expect("");
         }
         GrpcRuntime {
-            runtime: RedDBRuntime::in_memory().expect("runtime"),
+            runtime: RedDBRuntime::in_memory().expect(""),
             auth_store,
             prepared_registry: Arc::new(PreparedRegistry::new()),
             oauth_validator: None,
@@ -5522,7 +5483,7 @@ mod tests {
     }
 
     fn account_reply(reply: Result<Response<PayloadReply>, Status>) -> JsonValue {
-        json_from_str(&reply.expect("accepted").into_inner().payload).expect("json")
+        json_from_str(&reply.expect("").into_inner().payload).expect("")
     }
 
     #[tokio::test]
@@ -5610,7 +5571,7 @@ mod tests {
     async fn an_api_key_follows_the_tenant_and_ends() {
         let grpc = accounts_grpc();
         let store = Arc::clone(&grpc.auth_store);
-        let key = |reply: &JsonValue| json_string_field(reply, "key").expect("key");
+        let key = |reply: &JsonValue| json_string_field(reply, "key").expect("");
 
         let short = account_reply(
             grpc.auth_create_api_key(account_request(
@@ -5628,9 +5589,9 @@ mod tests {
             ))
             .await,
         );
-        let (owner, _) = store.validate_token_full(&key(&short)).expect("valid now");
+        let (owner, _) = store.validate_token_full(&key(&short)).expect("");
         assert_eq!(owner, crate::auth::UserId::scoped("acme", "twin"));
-        let (owner, _) = store.validate_token_full(&key(&lasting)).expect("valid");
+        let (owner, _) = store.validate_token_full(&key(&lasting)).expect("");
         assert_eq!(owner, crate::auth::UserId::platform("twin".to_string()));
         assert!(short
             .get("expires_at")
@@ -5648,7 +5609,7 @@ mod tests {
                 .auth_create_api_key(account_request(None, "root", &json))
                 .await
                 .expect_err(wrong);
-            assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{wrong}");
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument);
         }
     }
 
@@ -5683,11 +5644,7 @@ mod tests {
                 ),
             ] {
                 let refused = refused.expect_err(call);
-                assert_eq!(
-                    refused.code(),
-                    tonic::Code::InvalidArgument,
-                    "{call} {wrong}"
-                );
+                assert_eq!(refused.code(), tonic::Code::InvalidArgument);
             }
         }
         assert_eq!(store.list_users().len(), users);
@@ -5754,11 +5711,8 @@ mod tests {
             json_string_field(&boss, "tenant_id").as_deref(),
             Some("acme")
         );
-        let token = json_string_field(&boss, "token").expect("token");
-        let (id, _) = grpc
-            .auth_store
-            .validate_token_full(&token)
-            .expect("session");
+        let token = json_string_field(&boss, "token").expect("");
+        let (id, _) = grpc.auth_store.validate_token_full(&token).expect("");
         assert_eq!(id, crate::auth::UserId::scoped("acme", "boss"));
 
         let root = account_reply(login(r#"{"username":"root","password":"password"}"#).await);
@@ -5809,10 +5763,10 @@ mod tests {
         use crate::auth::store::PrincipalRef;
         use crate::auth::UserId;
 
-        let dir = tempfile::tempdir().expect("temporary directory");
+        let dir = tempfile::tempdir().expect("");
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("b146.rdb")))
-                .expect("runtime");
+                .expect("");
         let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
             enabled: true,
             require_auth: true,
@@ -5830,28 +5784,24 @@ mod tests {
         ] {
             let policy = format!(r#"{{"id":"{id}","version":1,"statements":[{statement}]}}"#);
             auth_store
-                .put_policy(crate::auth::policies::Policy::from_json_str(&policy).expect("policy"))
-                .expect("install policy");
+                .put_policy(crate::auth::policies::Policy::from_json_str(&policy).expect(""))
+                .expect("");
         }
         for (user, role, policies) in [
             ("denied", Role::Admin, &["b146_allow", "b146_deny"][..]),
             ("writer", Role::Write, &["b146_allow"][..]),
         ] {
-            auth_store.create_user(user, "p", role).expect("user");
+            auth_store.create_user(user, "p", role).expect("");
             for policy in policies {
                 auth_store
                     .attach_policy(PrincipalRef::User(UserId::platform(user)), policy)
-                    .expect("attach policy");
+                    .expect("");
             }
         }
         auth_store
             .set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
         runtime.set_auth_store(Arc::clone(&auth_store));
-        runtime
-            .db()
-            .store()
-            .create_collection("b146_g")
-            .expect("collection");
+        runtime.db().store().create_collection("b146_g").expect("");
         let grpc = GrpcRuntime {
             runtime: runtime.clone(),
             auth_store,
@@ -5893,7 +5843,7 @@ mod tests {
                 run_as(id.clone(), role, grpc.describe_collection(named())).await,
                 run_as(id.clone(), role, grpc.rebuild_indexes(named())).await,
             ];
-            assert_eq!(codes, [tonic::Code::PermissionDenied; 4], "{id}");
+            assert_eq!(codes, [tonic::Code::PermissionDenied; 4]);
         }
         assert!(runtime.db().store().get_collection("b146_g").is_some());
         assert!(runtime.db().store().get_collection("b146_new").is_none());
@@ -5925,7 +5875,7 @@ mod tests {
         use crate::auth::store::PrincipalRef;
         use crate::auth::UserId;
 
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         for sql in [
             "CREATE TABLE pay (n INT, email TEXT)",
             "INSERT INTO pay (n, email) VALUES (1, 'a@example.com')",
@@ -5946,16 +5896,14 @@ mod tests {
             ("outsider", side.to_string()),
             ("partial", format!("{all},{no_email}")),
         ] {
-            auth_store
-                .create_user(user, "p", Role::Write)
-                .expect("user");
+            auth_store.create_user(user, "p", Role::Write).expect("");
             let policy = format!(r#"{{"id":"{user}","version":1,"statements":[{statements}]}}"#);
             auth_store
-                .put_policy(crate::auth::policies::Policy::from_json_str(&policy).expect("policy"))
-                .expect("install policy");
+                .put_policy(crate::auth::policies::Policy::from_json_str(&policy).expect(""))
+                .expect("");
             auth_store
                 .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
-                .expect("attach policy");
+                .expect("");
         }
         auth_store
             .set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
@@ -5980,7 +5928,7 @@ mod tests {
             });
             let plan = grpc.explain_query(request);
             let code = run_as(UserId::platform(user), Role::Write, plan).await;
-            assert_eq!(code == tonic::Code::Ok, allowed, "{user}: {sql}: {code:?}");
+            assert_eq!(code == tonic::Code::Ok, allowed);
         }
     }
 
@@ -5989,10 +5937,10 @@ mod tests {
         use crate::auth::store::PrincipalRef;
         use crate::auth::UserId;
 
-        let dir = tempfile::tempdir().expect("temporary directory");
+        let dir = tempfile::tempdir().expect("");
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("b161.rdb")))
-                .expect("runtime");
+                .expect("");
         for statement in [
             "CREATE TABLE b161_hidden (id INT)",
             "CREATE TABLE b161_open (id INT)",
@@ -6001,7 +5949,7 @@ mod tests {
         ] {
             runtime.execute_query(statement).expect(statement);
         }
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
             enabled: true,
             require_auth: true,
@@ -6019,18 +5967,18 @@ mod tests {
         ] {
             let policy = format!(r#"{{"id":"{id}","version":1,"statements":[{statement}]}}"#);
             auth_store
-                .put_policy(crate::auth::policies::Policy::from_json_str(&policy).expect("policy"))
-                .expect("install policy");
+                .put_policy(crate::auth::policies::Policy::from_json_str(&policy).expect(""))
+                .expect("");
         }
         for (user, policies) in [
             ("denied", &["b161_allow", "b161_deny"][..]),
             ("full", &["b161_allow"][..]),
         ] {
-            auth_store.create_user(user, "p", Role::Read).expect("user");
+            auth_store.create_user(user, "p", Role::Read).expect("");
             for policy in policies {
                 auth_store
                     .attach_policy(PrincipalRef::User(UserId::platform(user)), policy)
-                    .expect("attach policy");
+                    .expect("");
             }
         }
         auth_store
@@ -6085,11 +6033,7 @@ mod tests {
             UserId::scoped("acme", "full"),
         ] {
             for (method, reply) in ask!(id.clone(), "b161_hidden") {
-                assert_eq!(
-                    reply.err(),
-                    Some(tonic::Code::PermissionDenied),
-                    "{id} {method}"
-                );
+                assert_eq!(reply.err(), Some(tonic::Code::PermissionDenied));
             }
             for code in [
                 run_as(
@@ -6105,11 +6049,11 @@ mod tests {
                 )
                 .await,
             ] {
-                assert_eq!(code, tonic::Code::PermissionDenied, "{id}");
+                assert_eq!(code, tonic::Code::PermissionDenied);
             }
             for (method, reply) in ask!(id.clone(), "") {
                 let payload = reply.expect(method).payload;
-                assert!(!payload.contains("b161_hidden"), "{id} {method}: {payload}");
+                assert!(!payload.contains("b161_hidden"));
             }
             for reply in [
                 reply_as(
@@ -6125,25 +6069,25 @@ mod tests {
                 )
                 .await,
             ] {
-                let payload = reply.expect("index status").payload;
-                assert!(!payload.contains("b161_hidden"), "{id}: {payload}");
+                let payload = reply.expect("").payload;
+                assert!(!payload.contains("b161_hidden"));
             }
         }
         let full = || UserId::platform("full");
         for name in ["b161_hidden", ""] {
             for (method, reply) in ask!(full(), name) {
                 let payload = reply.expect(method).payload;
-                assert!(payload.contains("b161_hidden"), "{method}: {payload}");
+                assert!(payload.contains("b161_hidden"));
             }
         }
         let statuses = |id| reply_as(id, Role::Read, grpc.index_statuses(Request::new(Empty {})));
-        let payload = statuses(full()).await.expect("index statuses").payload;
-        assert!(payload.contains("b161_hidden"), "{payload}");
+        let payload = statuses(full()).await.expect("").payload;
+        assert!(payload.contains("b161_hidden"));
         let payload = statuses(UserId::platform("denied"))
             .await
-            .expect("index statuses")
+            .expect("")
             .payload;
-        assert!(payload.contains("b161_open"), "{payload}");
+        assert!(payload.contains("b161_open"));
         for code in [
             run_as(
                 full(),
@@ -6167,7 +6111,7 @@ mod tests {
         use crate::auth::store::PrincipalRef;
         use crate::auth::UserId;
 
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         for statement in [
             "CREATE GRAPH b163_g",
             "INSERT INTO b163_g NODE (label, node_type) VALUES ('b163_label', 'person')",
@@ -6191,14 +6135,12 @@ mod tests {
         ] {
             let policy = format!(r#"{{"id":"{user}","version":1,"statements":[{statements}]}}"#);
             auth_store
-                .put_policy(crate::auth::policies::Policy::from_json_str(&policy).expect("policy"))
-                .expect("install policy");
-            auth_store
-                .create_user(user, "p", Role::Write)
-                .expect("user");
+                .put_policy(crate::auth::policies::Policy::from_json_str(&policy).expect(""))
+                .expect("");
+            auth_store.create_user(user, "p", Role::Write).expect("");
             auth_store
                 .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
-                .expect("attach policy");
+                .expect("");
         }
         auth_store
             .set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
@@ -6225,8 +6167,8 @@ mod tests {
         let full = || UserId::platform("full");
         let reply = reply_as(full(), Role::Write, grpc.graph_neighborhood(near()))
             .await
-            .expect("full grant");
-        assert!(reply.payload.contains("b163_label"), "{}", reply.payload);
+            .expect("");
+        assert!(reply.payload.contains("b163_label"));
         let denied = UserId::platform("denied");
         assert!(
             reply_as(denied, Role::Write, grpc.graph_neighborhood(near()))
@@ -6251,14 +6193,14 @@ mod tests {
                 )
                 .await,
             ] {
-                assert_eq!(code, tonic::Code::PermissionDenied, "{id}");
+                assert_eq!(code, tonic::Code::PermissionDenied);
             }
         }
     }
     #[tokio::test]
     async fn create_kv_stores_the_same_values_as_http() {
         use reddb_types::Value;
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let http = crate::server::RedDBServer::new(runtime.clone());
         let grpc = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
         let create = |payload: String| {
@@ -6270,7 +6212,7 @@ mod tests {
         let stored = |key: &str| {
             grpc.entity_use_cases()
                 .get_kv("items", key)
-                .expect("read")
+                .expect("")
                 .map(|(value, _)| value)
         };
         let json = |text: &str| Value::Json(text.as_bytes().to_vec());
@@ -6306,32 +6248,30 @@ mod tests {
             ))
             .await
             .expect(written);
-            assert!(reply.into_inner().ok, "{written}");
+            assert!(reply.into_inner().ok);
             let body = format!(r#"{{"value":{written},"tags":["t"]}}"#);
             let status = http
                 .handle_put_kv("items", "http", body.into_bytes())
                 .status;
-            assert!(status == 200 || status == 201, "{written}: {status}");
-            assert_eq!(stored("grpc"), Some(expected.clone()), "gRPC: {written}");
-            assert_eq!(stored("http"), Some(expected), "HTTP: {written}");
+            assert!(status == 200 || status == 201);
+            assert_eq!(stored("grpc"), Some(expected.clone()));
+            assert_eq!(stored("http"), Some(expected));
         }
 
-        create(r#"{"key":"no_value"}"#.to_string())
-            .await
-            .expect("a key without a value");
+        create(r#"{"key":"no_value"}"#.to_string()).await.expect("");
         assert_eq!(stored("no_value"), Some(Value::Null));
 
         for tags in [r#""red""#, "7", r#"["red",7]"#] {
             let refused = create(format!(r#"{{"key":"tagged","value":1,"tags":{tags}}}"#))
                 .await
                 .expect_err(tags);
-            assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{tags}");
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument);
             let body = format!(r#"{{"value":1,"tags":{tags}}}"#);
             let status = http
                 .handle_put_kv("items", "tagged", body.into_bytes())
                 .status;
-            assert_eq!(status, 400, "{tags}");
-            assert_eq!(stored("tagged"), None, "{tags}");
+            assert_eq!(status, 400);
+            assert_eq!(stored("tagged"), None);
         }
     }
 }

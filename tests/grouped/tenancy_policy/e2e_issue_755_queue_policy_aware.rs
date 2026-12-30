@@ -10,8 +10,7 @@ use reddb::{RedDBOptions, RedDBRuntime};
 
 fn runtime_with_auth() -> (RedDBRuntime, Arc<AuthStore>, support::TempDataDir) {
     let dir = support::temp_data_dir("e2e-issue-755");
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.join("data.rdb")))
-        .expect("runtime");
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.join("data.rdb"))).expect("");
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     store.set_enforcement_mode(reddb::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
     store.create_user("admin", "p", Role::Admin).unwrap();
@@ -45,12 +44,9 @@ fn catalog_advertises_granular_queue_actions() {
         "queue:presence:read",
         "queue:*",
     ] {
-        assert!(is_valid_action(action), "missing catalog entry: {action}");
-        let entry = lookup(action).expect("lookup entry");
-        assert!(
-            !entry.gates_description.is_empty(),
-            "{action} missing gates_description",
-        );
+        assert!(is_valid_action(action));
+        let entry = lookup(action).expect("");
+        assert!(!entry.gates_description.is_empty());
     }
 }
 
@@ -87,9 +83,9 @@ fn enqueue_denied_returns_structured_reason() {
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("QUEUE PUSH jobs 'work'")
     }));
-    assert!(err.contains("action=`queue:enqueue`"), "got {err}");
-    assert!(err.contains("resource=`queue:jobs`"), "got {err}");
-    assert!(err.contains("denied by IAM policy"), "got {err}");
+    assert!(err.contains("action=`queue:enqueue`"));
+    assert!(err.contains("resource=`queue:jobs`"));
+    assert!(err.contains("denied by IAM policy"));
 }
 
 #[test]
@@ -149,8 +145,8 @@ fn read_pop_denied_without_queue_read_grant() {
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("QUEUE POP jobs")
     }));
-    assert!(err.contains("action=`queue:read`"), "got {err}");
-    assert!(err.contains("resource=`queue:jobs`"), "got {err}");
+    assert!(err.contains("action=`queue:read`"));
+    assert!(err.contains("resource=`queue:jobs`"));
 }
 
 #[test]
@@ -171,14 +167,11 @@ fn ack_and_nack_are_independently_grantable() {
     let ack_err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("QUEUE ACK jobs GROUP g '1'")
     }));
-    assert!(
-        !ack_err.contains("denied by IAM policy"),
-        "ack should pass the IAM gate, got {ack_err}"
-    );
+    assert!(!ack_err.contains("denied by IAM policy"));
     let nack_err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("QUEUE NACK jobs GROUP g '1'")
     }));
-    assert!(nack_err.contains("action=`queue:nack`"), "got {nack_err}");
+    assert!(nack_err.contains("action=`queue:nack`"));
 }
 
 #[test]
@@ -198,7 +191,7 @@ fn purge_requires_dedicated_grant() {
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("QUEUE PURGE jobs")
     }));
-    assert!(err.contains("action=`queue:purge`"), "got {err}");
+    assert!(err.contains("action=`queue:purge`"));
     attach_alice_policy(
         &store,
         "queue-purge-jobs",
@@ -227,8 +220,8 @@ fn dlq_move_uses_dedicated_action() {
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("QUEUE MOVE FROM jobs TO jobs_dlq")
     }));
-    assert!(err.contains("action=`queue:dlq:move`"), "got {err}");
-    assert!(err.contains("resource=`queue:jobs`"), "got {err}");
+    assert!(err.contains("action=`queue:dlq:move`"));
+    assert!(err.contains("resource=`queue:jobs`"));
 }
 
 #[test]
@@ -259,8 +252,8 @@ fn a_move_needs_the_right_to_push_into_the_target() {
     };
 
     let err = err_string(moved());
-    assert!(err.contains("action=`queue:enqueue`"), "got {err}");
-    assert!(err.contains("resource=`queue:other`"), "got {err}");
+    assert!(err.contains("action=`queue:enqueue`"));
+    assert!(err.contains("resource=`queue:other`"));
     assert_eq!((peek("jobs"), peek("other")), (1, 0));
 
     attach_alice_policy(
@@ -296,7 +289,7 @@ fn a_dead_letter_queue_needs_the_right_to_push_into_it() {
         "CREATE QUEUE jobs_a WITH DLQ missing",
     ] {
         let err = err_string(run(sql));
-        assert!(err.contains("action=`queue:enqueue`"), "{sql}: {err}");
+        assert!(err.contains("action=`queue:enqueue`"));
     }
     run("CREATE QUEUE IF NOT EXISTS jobs WITH DLQ other").unwrap();
     run("CREATE QUEUE jobs_a WITH DLQ jobs_a_failed").unwrap();
@@ -311,7 +304,7 @@ fn a_dead_letter_queue_needs_the_right_to_push_into_it() {
     );
     run("CREATE QUEUE jobs_b WITH DLQ other").unwrap();
     let err = err_string(run("CREATE QUEUE jobs_c WITH DLQ missing"));
-    assert!(err.contains("create"), "got {err}");
+    assert!(err.contains("create"));
     let store = rt.db().store();
     assert!(store.get_collection("missing").is_none() && store.get_collection("jobs_c").is_none());
 }

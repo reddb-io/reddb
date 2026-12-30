@@ -45,8 +45,8 @@ mod tests {
             let QueryExpr::TransactionControl(parsed) = parsed else {
                 panic!("{query}: {parsed:?}");
             };
-            assert_eq!(command, parsed, "{query}");
-            assert_eq!(detect_mode(query), QueryMode::Sql, "{query}");
+            assert_eq!(command, parsed);
+            assert_eq!(detect_mode(query), QueryMode::Sql);
         }
     }
 
@@ -82,7 +82,7 @@ mod tests {
             "WITHIN TENANT 'a' BEGIN",
             "SELECT 'BEGIN'",
         ] {
-            assert_eq!(plain_transaction_command(query), None, "{query}");
+            assert_eq!(plain_transaction_command(query), None);
         }
     }
 }

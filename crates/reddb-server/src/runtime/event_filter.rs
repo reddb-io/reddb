@@ -161,34 +161,30 @@ mod tests {
             ("no = 1 TO q REDACT ( note )", false),
             ("no IN ( SELECT no FROM t )", false),
         ] {
-            let runtime = RedDBRuntime::in_memory().expect("runtime");
+            let runtime = RedDBRuntime::in_memory().expect("");
             let run = |sql: &str| runtime.execute_query(sql).expect(sql);
             run("CREATE TABLE t (no INT, note TEXT) WITH EVENTS TO q WHERE no = 1");
             let db = runtime.db();
-            let mut contract = db.collection_contract("t").expect("contract");
+            let mut contract = db.collection_contract("t").expect("");
             contract.subscriptions[0].where_filter = Some(stored.to_string());
-            db.save_collection_contract(contract).expect("saved");
+            db.save_collection_contract(contract).expect("");
 
             run("INSERT INTO t (no, note) VALUES (1, 'a'), (2, 'b')");
             run("DELETE FROM t WHERE no > 0");
             let sent = db
                 .store()
                 .get_collection("q")
-                .expect("queue")
+                .expect("")
                 .query_all(|entity| matches!(entity.kind, EntityKind::QueueMessage { .. }))
                 .len();
-            assert_eq!(sent, if works { 2 } else { 0 }, "{stored}");
+            assert_eq!(sent, if works { 2 } else { 0 });
 
             assert_eq!(runtime.warn_about_event_filters(), usize::from(!works));
             let backfill = runtime.execute_query("EVENTS BACKFILL t TO q");
-            assert_eq!(backfill.is_ok(), works, "{stored}");
+            assert_eq!(backfill.is_ok(), works);
             let shown = run("SELECT filter_error FROM red.subscriptions");
             let error = shown.result.records[0].get("filter_error").cloned();
-            assert_eq!(
-                matches!(error, Some(Value::Null)),
-                works,
-                "{stored}: {error:?}"
-            );
+            assert_eq!(matches!(error, Some(Value::Null)), works);
         }
     }
 }

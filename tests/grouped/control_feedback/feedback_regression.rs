@@ -15,7 +15,7 @@ fn try_exec(rt: &RedDBRuntime, sql: &str) -> Result<RuntimeQueryResult, String> 
 fn text(row: &UnifiedRecord, column: &str) -> String {
     match row.get(column) {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text column {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -24,7 +24,7 @@ fn uint_value(row: &UnifiedRecord, column: &str) -> u64 {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) if *value >= 0 => *value as u64,
         Some(Value::Float(value)) if value.is_finite() && *value >= 0.0 => *value as u64,
-        other => panic!("expected numeric column {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -32,17 +32,9 @@ fn assert_matrix_row(fb_id: &str, source: &str, contract: &str) -> &'static str 
     let line = MATRIX
         .lines()
         .find(|line| line.trim_start().starts_with(&format!("| {fb_id} |")))
-        .unwrap_or_else(|| {
-            panic!("feedback id {fb_id} missing from public-surface-contract-matrix.md")
-        });
-    assert!(
-        line.contains(source),
-        "{fb_id} should be sourced from `{source}`; row was: {line}"
-    );
-    assert!(
-        line.contains(contract),
-        "{fb_id} should map to contract row `{contract}`; row was: {line}"
-    );
+        .unwrap_or_else(|| panic!("{fb_id}"));
+    assert!(line.contains(source));
+    assert!(line.contains(contract));
     line
 }
 
@@ -108,7 +100,7 @@ fn fb_old_09_basic_aggregates_and_grouping_work() {
         &rt,
         "SELECT word, SUM(freq) AS total FROM words GROUP BY word ORDER BY word",
     );
-    assert_eq!(res.result.records.len(), 2, "two distinct words expected");
+    assert_eq!(res.result.records.len(), 2);
     assert_eq!(text(&res.result.records[0], "word"), "forest");
     assert_eq!(uint_value(&res.result.records[0], "total"), 5);
     assert_eq!(text(&res.result.records[1], "word"), "witch");
@@ -178,11 +170,8 @@ fn fb_old_18_create_vector_disposition_tracked() {
     let psc_018 = MATRIX
         .lines()
         .find(|l| l.trim_start().starts_with("| PSC-018 |"))
-        .expect("PSC-018 row present");
-    assert!(
-        psc_018.contains("failing"),
-        "PSC-018 disposition changed; review {line}"
-    );
+        .expect("");
+    assert!(psc_018.contains("failing"), "{line}");
 }
 
 #[test]
@@ -191,11 +180,8 @@ fn fb_old_19_create_document_is_cleared() {
     let psc_004 = MATRIX
         .lines()
         .find(|l| l.trim_start().starts_with("| PSC-004 |"))
-        .expect("PSC-004 row present");
-    assert!(
-        psc_004.contains("passing"),
-        "PSC-004 should be passing after document CRUD conformance"
-    );
+        .expect("");
+    assert!(psc_004.contains("passing"));
 
     let rt = runtime();
     exec(&rt, "CREATE DOCUMENT fb_old_19_docs");
@@ -224,8 +210,7 @@ fn fb_old_20_basic_native_ddl_works() {
         "CREATE QUEUE fb_old_20_queue",
         "CREATE TIMESERIES fb_old_20_ts RETENTION 1 d",
     ] {
-        try_exec(&rt, sql)
-            .unwrap_or_else(|err| panic!("FB-OLD-20: native DDL `{sql}` must succeed, got: {err}"));
+        try_exec(&rt, sql).unwrap_or_else(|err| panic!("{sql} {err}"));
     }
 }
 
@@ -323,7 +308,7 @@ fn fb_old_32_timeseries_tags_round_trip() {
     let row = only_record(&res);
     match row.get("tags") {
         Some(Value::Json(_)) => {}
-        other => panic!("expected JSON tags (not placeholder string), got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -587,16 +572,10 @@ fn fb_bundle_covers_every_matrix_feedback_id() {
             missing.push(id.clone());
         }
     }
-    assert!(
-        missing.is_empty(),
-        "tests/grouped/control_feedback/feedback_regression.rs is missing regression entries for: {missing:?}"
-    );
+    assert!(missing.is_empty());
 }
 
 #[test]
 fn fb_bundle_is_cross_referenced_from_the_matrix() {
-    assert!(
-        MATRIX.contains("tests/grouped/control_feedback/feedback_regression.rs"),
-        "public-surface-contract-matrix.md must cross-reference tests/grouped/control_feedback/feedback_regression.rs"
-    );
+    assert!(MATRIX.contains("tests/grouped/control_feedback/feedback_regression.rs"));
 }

@@ -467,7 +467,7 @@ mod tests {
             )),
         };
         let entity = d.to_row_entity();
-        let back = decode_row(&entity).expect("decode");
+        let back = decode_row(&entity).expect("");
         assert_eq!(d, back);
     }
 
@@ -482,7 +482,7 @@ mod tests {
             owner: None,
         };
         let entity = d.to_row_entity();
-        let back = decode_row(&entity).expect("decode");
+        let back = decode_row(&entity).expect("");
         assert!(back.refresh_every_ms.is_none());
         assert!(back.retention_duration_ms.is_none());
     }

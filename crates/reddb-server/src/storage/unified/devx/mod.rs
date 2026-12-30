@@ -197,9 +197,9 @@ mod tests {
         let row_id = db
             .row("scans", vec![("status", Value::text("raw".to_string()))])
             .save()
-            .expect("row save should succeed");
+            .expect("");
 
-        let entity = db.get(row_id).expect("saved row should be retrievable");
+        let entity = db.get(row_id).expect("");
         match entity.data {
             EntityData::Row(row) => {
                 assert_eq!(
@@ -207,7 +207,7 @@ mod tests {
                     Some(&Value::text("normalized".to_string()))
                 );
             }
-            other => panic!("expected row entity, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -223,16 +223,14 @@ mod tests {
             .batch()
             .add_node("hosts", "Host", properties, HashMap::new())
             .execute()
-            .expect("batch execution should succeed");
+            .expect("");
 
-        let entity = db
-            .get(batch.nodes[0])
-            .expect("batch-inserted node should be retrievable");
+        let entity = db.get(batch.nodes[0]).expect("");
         match entity.data {
             EntityData::Node(node) => {
                 assert_eq!(node.get("preprocessed"), Some(&Value::Boolean(true)));
             }
-            other => panic!("expected node entity, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 }

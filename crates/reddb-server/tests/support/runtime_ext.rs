@@ -14,20 +14,20 @@ impl RuntimeTestExt for RedDBRuntime {
     #[track_caller]
     fn exec(&self, query: &str) -> RuntimeQueryResult {
         self.execute_query(query)
-            .unwrap_or_else(|err| panic!("query failed: {query}\nerror: {err:?}"))
+            .unwrap_or_else(|err| panic!("{query} {err:?}"))
     }
 
     #[track_caller]
     fn exec_params(&self, query: &str, params: &[Value]) -> RuntimeQueryResult {
         self.execute_query_with_params(query, params)
-            .unwrap_or_else(|err| panic!("query failed: {query}\nerror: {err:?}"))
+            .unwrap_or_else(|err| panic!("{query} {err:?}"))
     }
 
     #[track_caller]
     fn exec_err(&self, query: &str) -> RedDBError {
         match self.execute_query(query) {
             Err(err) => err,
-            Ok(res) => panic!("expected query to fail: {query}\ngot: {res:?}"),
+            Ok(res) => panic!("{query} {res:?}"),
         }
     }
 }

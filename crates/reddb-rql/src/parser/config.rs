@@ -339,7 +339,7 @@ mod tests {
             tags,
         }) = expr("PUT CONFIG App.Prod Feature = 'on' SCHEMA string TAGS [scope:prod]").unwrap()
         else {
-            panic!("expected config put");
+            panic!();
         };
         assert_eq!(collection, "app.prod");
         assert_eq!(key, "feature");
@@ -354,7 +354,7 @@ mod tests {
             ..
         }) = expr("ROTATE CONFIG app feature = true WITH TYPE bool").unwrap()
         else {
-            panic!("expected config rotate");
+            panic!();
         };
         assert_eq!(collection, "app");
         assert_eq!(key, "feature");
@@ -411,7 +411,7 @@ mod tests {
             "PUT CONFIG app feature = 'v' WITH",
             "PUT CONFIG app feature = 'v' WITH TYPE nope",
         ] {
-            assert!(expr(sql).is_err(), "{sql}");
+            assert!(expr(sql).is_err());
         }
         assert!(crate::sql::parse_frontend("LIST CONFIG app key").is_err());
     }

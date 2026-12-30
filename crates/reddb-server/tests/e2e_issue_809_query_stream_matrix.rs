@@ -42,7 +42,7 @@ const PRINCIPAL_MALLORY: (&str, &str) = ("Authorization", "Bearer mallory-token"
 
 fn seed_big(addr: std::net::SocketAddr, n: usize) {
     let (s, b) = post_query(addr, "CREATE TABLE big (id INT)");
-    assert_eq!(s, 200, "create big: {b}");
+    assert_eq!(s, 200);
     let mut i = 0usize;
     while i < n {
         let end = (i + 1000).min(n);
@@ -54,7 +54,7 @@ fn seed_big(addr: std::net::SocketAddr, n: usize) {
             values.push_str(&format!("({j})"));
         }
         let (s, b) = post_query(addr, &format!("INSERT INTO big (id) VALUES {values}"));
-        assert_eq!(s, 200, "bulk insert [{i}..{end}): {b}");
+        assert_eq!(s, 200);
         i = end;
     }
 }
@@ -71,7 +71,7 @@ fn open_cursor(addr: std::net::SocketAddr) -> String {
         None,
     );
     let (head, lines, _chunks) = stream_lines(&raw);
-    assert!(head.starts_with("HTTP/1.1 200"), "open head=\n{head}");
+    assert!(head.starts_with("HTTP/1.1 200"));
     cursor_token(&lines)
 }
 
@@ -92,48 +92,28 @@ fn chunk_order_is_descriptor_then_cursor_then_rows_then_end() {
     );
     let (head, lines, _chunks) = stream_lines(&raw);
 
-    assert!(head.starts_with("HTTP/1.1 200"), "head=\n{head}");
-    assert!(
-        head.to_ascii_lowercase()
-            .contains("transfer-encoding: chunked"),
-        "stream must use chunked encoding, head=\n{head}"
-    );
-    assert!(
-        head.to_ascii_lowercase().contains("application/x-ndjson"),
-        "stream must be NDJSON, head=\n{head}"
-    );
-    assert!(
-        lines[0].starts_with("{\"descriptor\":"),
-        "descriptor must be first: {}",
-        lines[0]
-    );
+    assert!(head.starts_with("HTTP/1.1 200"));
+    assert!(head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked"));
+    assert!(head.to_ascii_lowercase().contains("application/x-ndjson"));
+    assert!(lines[0].starts_with("{\"descriptor\":"));
     assert!(
         lines[0].contains("\"schema_fingerprint\"")
             && lines[0].contains("\"id\"")
-            && lines[0].contains("\"name\""),
-        "descriptor carries fingerprint + columns: {}",
-        lines[0]
+            && lines[0].contains("\"name\"")
     );
-    assert!(
-        lines[1].starts_with("{\"cursor\":"),
-        "cursor frame follows the descriptor: {}",
-        lines[1]
-    );
+    assert!(lines[1].starts_with("{\"cursor\":"));
     assert!(
         lines[1].contains("\"token\":\"")
             && lines[1].contains("\"snapshot_lsn\":")
             && lines[1].contains("\"ttl_ms\":")
-            && lines[1].contains("\"expires_at_ms\":"),
-        "cursor frame carries token + snapshot pin + TTL: {}",
-        lines[1]
+            && lines[1].contains("\"expires_at_ms\":")
     );
     let rows = lines.iter().filter(|l| l.starts_with("{\"row\":")).count();
-    assert_eq!(rows, 2, "two row frames: {lines:?}");
+    assert_eq!(rows, 2);
     let end = lines.last().unwrap();
-    assert!(
-        end.starts_with("{\"end\":") && end.contains("\"row_count\":2"),
-        "terminal end frame with row_count=2: {end}"
-    );
+    assert!(end.starts_with("{\"end\":") && end.contains("\"row_count\":2"));
 }
 
 #[test]
@@ -149,20 +129,17 @@ fn paging_streams_every_row_once_across_multiple_chunks() {
         None,
     );
     let (head, lines, chunks) = stream_lines(&raw);
-    assert!(head.starts_with("HTTP/1.1 200"), "head=\n{head}");
-    assert!(
-        chunks >= 2,
-        "a large scan must flush incrementally (bounded buffer), saw {chunks} chunk(s)"
-    );
+    assert!(head.starts_with("HTTP/1.1 200"));
+    assert!(chunks >= 2);
 
     let rows = lines.iter().filter(|l| l.starts_with("{\"row\":")).count();
-    assert_eq!(rows, N, "every row streams exactly once: got {rows}");
+    assert_eq!(rows, N);
     assert!(
         lines
             .last()
             .unwrap()
             .contains(&format!("\"row_count\":{N}")),
-        "terminal frame reports the full count: {}",
+        "{}",
         lines.last().unwrap()
     );
 }
@@ -180,35 +157,24 @@ fn representative_long_running_read_drains_complete_under_a_slow_reader() {
         Some(Duration::from_millis(1)),
     );
     let (head, lines, chunks) = stream_lines(&raw);
-    assert!(head.starts_with("HTTP/1.1 200"), "head=\n{head}");
-    assert!(
-        lines[0].starts_with("{\"descriptor\":"),
-        "descriptor still first under a slow reader: {}",
-        lines[0]
-    );
-    assert!(
-        chunks >= 2,
-        "slow read still flushes incrementally: {chunks}"
-    );
+    assert!(head.starts_with("HTTP/1.1 200"));
+    assert!(lines[0].starts_with("{\"descriptor\":"));
+    assert!(chunks >= 2);
     let ids: Vec<usize> = lines
         .iter()
         .filter(|l| l.starts_with("{\"row\":"))
         .map(|l| {
             let needle = "\"id\":";
-            let start = l.find(needle).expect("row id") + needle.len();
+            let start = l.find(needle).expect("") + needle.len();
             let rest = &l[start..];
             let end = rest
                 .find(|c: char| !c.is_ascii_digit())
                 .unwrap_or(rest.len());
-            rest[..end].parse::<usize>().expect("numeric id")
+            rest[..end].parse::<usize>().expect("")
         })
         .collect();
-    assert_eq!(ids.len(), N, "slow reader receives every row");
-    assert_eq!(
-        ids,
-        (0..N).collect::<Vec<_>>(),
-        "rows arrive in scan order with no loss or reorder"
-    );
+    assert_eq!(ids.len(), N);
+    assert_eq!(ids, (0..N).collect::<Vec<_>>());
 }
 
 #[test]
@@ -227,27 +193,17 @@ fn read_only_gate_refuses_mutation_without_streaming() {
         None,
     );
     let (head, body) = split_head_body(&raw);
-    assert!(
-        head.starts_with("HTTP/1.1 400"),
-        "mutation refused with 400, head=\n{head}"
-    );
-    assert!(
-        !head
-            .to_ascii_lowercase()
-            .contains("transfer-encoding: chunked"),
-        "refusal is non-streaming, head=\n{head}"
-    );
+    assert!(head.starts_with("HTTP/1.1 400"));
+    assert!(!head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked"));
     let body = String::from_utf8_lossy(&body);
     assert!(
         body.contains("\"code\":\"stream_unsupported_statement\"")
-            && body.contains("\"statement_kind\":\"mutation\""),
-        "structured refusal names the statement kind: {body}"
+            && body.contains("\"statement_kind\":\"mutation\"")
     );
     let (_s, after) = post_query(h.addr, "SELECT id FROM users");
-    assert!(
-        !after.contains("carol") && !after.contains("\"id\":3"),
-        "refused mutation did not execute: {after}"
-    );
+    assert!(!after.contains("carol") && !after.contains("\"id\":3"));
 }
 
 #[test]
@@ -263,14 +219,10 @@ fn cursor_resume_restreams_the_pinned_view() {
         None,
     );
     let (head, lines, _chunks) = stream_lines(&raw);
-    assert!(head.starts_with("HTTP/1.1 200"), "resume head=\n{head}");
-    assert!(
-        lines[0].starts_with("{\"descriptor\":"),
-        "resume replays a descriptor-first stream: {}",
-        lines[0]
-    );
+    assert!(head.starts_with("HTTP/1.1 200"));
+    assert!(lines[0].starts_with("{\"descriptor\":"));
     let rows = lines.iter().filter(|l| l.starts_with("{\"row\":")).count();
-    assert_eq!(rows, 2, "resume re-streams the pinned rows: {lines:?}");
+    assert_eq!(rows, 2);
 }
 
 #[test]
@@ -285,12 +237,9 @@ fn authorization_scope_masks_foreign_tenant_and_principal_as_404() {
         &[TENANT_EVIL, PRINCIPAL_ALICE],
         &format!("{{\"cursor\": {}}}", json_string(&token)),
     );
-    assert_eq!(status, 404, "cross-tenant resume masked: {body}");
-    assert!(body.contains("cursor_not_found"), "uniform code: {body}");
-    assert!(
-        !body.contains(&token) && !body.to_ascii_lowercase().contains("forbidden"),
-        "no existence leak: {body}"
-    );
+    assert_eq!(status, 404);
+    assert!(body.contains("cursor_not_found"));
+    assert!(!body.contains(&token) && !body.to_ascii_lowercase().contains("forbidden"));
     let (status, body) = request_collect(
         h.addr,
         "POST",
@@ -298,8 +247,8 @@ fn authorization_scope_masks_foreign_tenant_and_principal_as_404() {
         &[TENANT_ACME, PRINCIPAL_MALLORY],
         &format!("{{\"cursor\": {}}}", json_string(&token)),
     );
-    assert_eq!(status, 404, "cross-principal resume masked: {body}");
-    assert!(body.contains("cursor_not_found"), "uniform code: {body}");
+    assert_eq!(status, 404);
+    assert!(body.contains("cursor_not_found"));
     let raw = post_stream(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),
@@ -308,10 +257,7 @@ fn authorization_scope_masks_foreign_tenant_and_principal_as_404() {
         None,
     );
     let (head, _lines, _chunks) = stream_lines(&raw);
-    assert!(
-        head.starts_with("HTTP/1.1 200"),
-        "owner still resumes after foreign probes: {head}"
-    );
+    assert!(head.starts_with("HTTP/1.1 200"));
 }
 
 #[test]
@@ -319,7 +265,7 @@ fn cursor_expiry_after_ttl_is_refused_410_to_owner() {
     let h = start_server();
     seed_users(h.addr);
     let (s, b) = put_config(h.addr, "stream.snapshot.ttl_ms", "1");
-    assert_eq!(s, 200, "set ttl config: {b}");
+    assert_eq!(s, 200);
 
     let token = open_cursor(h.addr);
     thread::sleep(Duration::from_millis(20));
@@ -331,11 +277,8 @@ fn cursor_expiry_after_ttl_is_refused_410_to_owner() {
         &[TENANT_ACME, PRINCIPAL_ALICE],
         &format!("{{\"cursor\": {}}}", json_string(&token)),
     );
-    assert_eq!(status, 410, "expired resume refused 410: {body}");
-    assert!(
-        body.contains("cursor_expired"),
-        "owner learns expiry: {body}"
-    );
+    assert_eq!(status, 410);
+    assert!(body.contains("cursor_expired"));
 }
 
 #[test]
@@ -348,17 +291,14 @@ fn explicit_cancel_tombstones_and_resume_is_refused_409() {
         &format!("{{\"cursor\": {}}}", json_string(&token)),
         &[TENANT_ACME, PRINCIPAL_ALICE],
     );
-    assert_eq!(status, 200, "owner cancel succeeds: {body}");
-    assert!(
-        body.contains("\"status\":\"cancelled\""),
-        "cancel envelope: {body}"
-    );
+    assert_eq!(status, 200);
+    assert!(body.contains("\"status\":\"cancelled\""));
     let (status, body) = post_cancel(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),
         &[TENANT_ACME, PRINCIPAL_ALICE],
     );
-    assert_eq!(status, 200, "second cancel still 200: {body}");
+    assert_eq!(status, 200);
     let (status, body) = request_collect(
         h.addr,
         "POST",
@@ -366,11 +306,8 @@ fn explicit_cancel_tombstones_and_resume_is_refused_409() {
         &[TENANT_ACME, PRINCIPAL_ALICE],
         &format!("{{\"cursor\": {}}}", json_string(&token)),
     );
-    assert_eq!(status, 409, "cancelled cursor refuses resume: {body}");
-    assert!(
-        body.contains("cursor_cancelled"),
-        "dedicated reason: {body}"
-    );
+    assert_eq!(status, 409);
+    assert!(body.contains("cursor_cancelled"));
 }
 
 #[test]
@@ -387,25 +324,25 @@ fn client_disconnect_midstream_tombstones_the_cursor() {
         body.len(),
         body
     );
-    let mut stream = TcpStream::connect(h.addr).expect("connect");
+    let mut stream = TcpStream::connect(h.addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set read timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.shutdown(Shutdown::Write).expect("shutdown write");
+        .expect("");
+    stream.write_all(request.as_bytes()).expect("");
+    stream.shutdown(Shutdown::Write).expect("");
     let mut prefix = Vec::new();
     let mut buf = [0u8; 512];
     let token = loop {
-        let n = stream.read(&mut buf).expect("read prelude");
+        let n = stream.read(&mut buf).expect("");
         if n == 0 {
-            panic!("stream closed before cursor frame");
+            panic!();
         }
         prefix.extend_from_slice(&buf[..n]);
         let text = String::from_utf8_lossy(&prefix);
         if let Some(tok) = token_after_needle(&text) {
             break tok;
         }
-        assert!(prefix.len() < 64 * 1024, "cursor frame not seen in prelude");
+        assert!(prefix.len() < 64 * 1024);
     };
     stream.shutdown(Shutdown::Both).ok();
     drop(stream);
@@ -423,12 +360,6 @@ fn client_disconnect_midstream_tombstones_the_cursor() {
         }
         thread::sleep(Duration::from_millis(50));
     };
-    assert_eq!(
-        status, 409,
-        "disconnect must tombstone the cursor (resume → 409): {resume_body}"
-    );
-    assert!(
-        resume_body.contains("cursor_cancelled"),
-        "disconnect tombstone surfaces as cursor_cancelled: {resume_body}"
-    );
+    assert_eq!(status, 409);
+    assert!(resume_body.contains("cursor_cancelled"));
 }

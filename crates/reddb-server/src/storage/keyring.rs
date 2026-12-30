@@ -329,7 +329,7 @@ mod tests {
         let _guard = keyring_test_guard();
         let _ = clear_keyring();
         let result = save_to_keyring("test_keyring_password_12345");
-        assert!(result.is_ok(), "Failed to save to keyring: {:?}", result);
+        assert!(result.is_ok());
         let retrieved = get_from_keyring();
         assert!(retrieved.is_some());
         assert_eq!(retrieved.unwrap(), "test_keyring_password_12345");

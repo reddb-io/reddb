@@ -128,9 +128,9 @@ fn physical_metadata_saves_are_atomic_for_concurrent_readers() {
     stop.store(true, Ordering::Release);
     let torn_reads: usize = readers
         .into_iter()
-        .map(|reader| reader.join().expect("reader thread"))
+        .map(|reader| reader.join().expect(""))
         .sum();
-    assert_eq!(torn_reads, 0, "readers observed a torn metadata document");
+    assert_eq!(torn_reads, 0);
 
     let mut leftovers: Vec<_> = fs::read_dir(&root)
         .unwrap()
@@ -142,8 +142,7 @@ fn physical_metadata_saves_are_atomic_for_concurrent_readers() {
         vec![
             "main.rdb.meta.json".to_string(),
             "main.rdb.meta.rdbx".to_string()
-        ],
-        "no temporary file may outlive a save"
+        ]
     );
 
     let _ = fs::remove_dir_all(root);
@@ -200,10 +199,7 @@ fn physical_metadata_document_root_envelope_round_trips() {
         let mut document = document.clone();
         document.collection_contracts_json.push(broken.into());
         let error = encode_physical_metadata_document_root_json(&document, false).unwrap_err();
-        assert!(
-            error.to_string().contains("collection_contracts"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("collection_contracts"));
     }
 }
 
@@ -477,10 +473,10 @@ fn physical_collection_contract_with_ai_policy_round_trips() {
         ..Default::default()
     };
 
-    let json = encode_physical_collection_contract_json(&contract).expect("encode ai policy");
+    let json = encode_physical_collection_contract_json(&contract).expect("");
     assert!(json.contains("\"hard_delete_on_reject\""));
     assert_eq!(
-        decode_physical_collection_contract_json(&json).expect("decode ai policy"),
+        decode_physical_collection_contract_json(&json).expect(""),
         contract
     );
     let bare = PhysicalCollectionContract {
@@ -492,9 +488,9 @@ fn physical_collection_contract_with_ai_policy_round_trips() {
         }),
         ..contract
     };
-    let json = encode_physical_collection_contract_json(&bare).expect("encode bare policy");
+    let json = encode_physical_collection_contract_json(&bare).expect("");
     assert_eq!(
-        decode_physical_collection_contract_json(&json).expect("decode bare policy"),
+        decode_physical_collection_contract_json(&json).expect(""),
         bare
     );
 }
@@ -524,14 +520,8 @@ fn physical_metadata_core_contracts_round_trip() {
         collection_roots: roots,
     };
     let json = encode_physical_superblock_json(&superblock).unwrap();
-    assert!(
-        json.contains(&format!("\"sequence\":\"{}\"", u64::MAX)),
-        "large u64 values stay string-encoded for legacy compatibility: {json}"
-    );
-    assert!(
-        json.contains(&format!("\"checksum\":\"{}\"", u128::MAX)),
-        "large u128 values stay string-encoded for legacy compatibility: {json}"
-    );
+    assert!(json.contains(&format!("\"sequence\":\"{}\"", u64::MAX)));
+    assert!(json.contains(&format!("\"checksum\":\"{}\"", u128::MAX)));
     assert_eq!(
         decode_physical_superblock_json(&json)
             .unwrap()
@@ -741,19 +731,17 @@ fn physical_column_expressions_roundtrip_and_legacy_absence() {
         masking: Some("partial(0, \"***-**-\", 4)".into()),
         ..Default::default()
     };
-    let encoded =
-        encode_physical_declared_column_contract_json(&column).expect("encode expressions");
+    let encoded = encode_physical_declared_column_contract_json(&column).expect("");
     assert!(encoded.contains("\"masking\""));
     assert_eq!(
-        decode_physical_declared_column_contract_json(&encoded).expect("decode expressions"),
+        decode_physical_declared_column_contract_json(&encoded).expect(""),
         column
     );
-    let mut legacy: serde_json::Value = serde_json::from_str(&encoded).expect("metadata object");
-    let object = legacy.as_object_mut().expect("object");
+    let mut legacy: serde_json::Value = serde_json::from_str(&encoded).expect("");
+    let object = legacy.as_object_mut().expect("");
     object.remove("generated");
     object.remove("check");
     object.remove("masking");
-    let decoded = decode_physical_declared_column_contract_json(&legacy.to_string())
-        .expect("legacy metadata");
+    let decoded = decode_physical_declared_column_contract_json(&legacy.to_string()).expect("");
     assert!(decoded.generated.is_none() && decoded.check.is_none() && decoded.masking.is_none());
 }

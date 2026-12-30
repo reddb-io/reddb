@@ -5,8 +5,7 @@ use crate::replication::{
     LivenessObservation, LivenessStatus, MemberHealthInput, ReceivedSignal, SignalPlaneMessage,
 };
 
-use super::identity::NodeIdentity;
-use super::identity::NodeIdentityError;
+use super::identity::{NodeIdentity, NodeIdentityError};
 use super::membership::MembershipCatalog;
 use super::ownership::{CollectionId, RangeId, ShardOwnershipCatalog};
 use super::ownership_transition::{
@@ -601,7 +600,7 @@ mod tests {
             unhealthy_for: Duration::ZERO,
         };
         let score = policy.evaluate(&signals);
-        assert_eq!(score.liveness, 80, "heartbeat at 1/5 of the timeout");
+        assert_eq!(score.liveness, 80);
         assert_eq!(score.lag, 100);
         assert_eq!(score.errors, 100);
         assert_eq!(score.overall, 86);
@@ -659,7 +658,7 @@ mod tests {
         let signals = FakeSignals::new(CommitWatermark::new(1, 10));
 
         let plan = supervisor.plan_failovers(&members, &catalog, &signals);
-        assert!(plan.is_empty(), "no failover when every owner is healthy");
+        assert!(plan.is_empty());
     }
 
     #[test]
@@ -678,10 +677,10 @@ mod tests {
         );
 
         let score = supervisor.assess(&signals.member_signals(&ident("CN=node-a")));
-        assert_eq!(score.class, HealthClass::Degraded, "detected as degraded");
+        assert_eq!(score.class, HealthClass::Degraded);
 
         let plan = supervisor.plan_failovers(&members, &catalog, &signals);
-        assert!(plan.is_empty(), "a degraded owner is not failed over");
+        assert!(plan.is_empty());
     }
 
     #[test]
@@ -699,18 +698,11 @@ mod tests {
         assert!(plan.blocked.is_empty());
         let promotion = &plan.promotions[0];
         assert_eq!(promotion.failed_owner, ident("CN=node-a"));
-        assert_eq!(
-            promotion.candidate,
-            ident("CN=node-b"),
-            "healthiest, tie -> lowest id"
-        );
+        assert_eq!(promotion.candidate, ident("CN=node-b"));
 
-        let outcome = outcomes[0].as_ref().expect("promotion should activate");
+        let outcome = outcomes[0].as_ref().expect("");
         assert_eq!(outcome.kind, TransitionKind::Promote);
-        assert!(
-            outcome.fenced_old_owner(),
-            "epoch bumped to fence old owner"
-        );
+        assert!(outcome.fenced_old_owner());
         assert_eq!(outcome.new_owner, ident("CN=node-b"));
         let range = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(range.owner(), &ident("CN=node-b"));
@@ -739,7 +731,7 @@ mod tests {
             .with_catch_up("CN=node-b", 2, 49);
 
         let (outcomes, plan) = supervisor.run_failovers(&members, &mut catalog, &signals);
-        assert!(plan.promotions.is_empty(), "no safe promotion");
+        assert!(plan.promotions.is_empty());
         assert!(outcomes.is_empty());
         assert_eq!(plan.blocked.len(), 1);
         assert_eq!(plan.blocked[0].reason, BlockedReason::NoSafeCandidate);
@@ -769,7 +761,7 @@ mod tests {
         let score = supervisor.assess(&signals.member_signals(&ident("CN=node-a")));
         assert_eq!(score.class, HealthClass::Failed);
         let plan = supervisor.plan_failovers(&members, &catalog, &signals);
-        assert!(plan.is_empty(), "flap inside grace period is damped");
+        assert!(plan.is_empty());
     }
 
     #[test]
@@ -795,7 +787,7 @@ mod tests {
             .with_catch_up("CN=node-c", 9, 999);
 
         let plan = supervisor.plan_failovers(&members, &catalog, &signals);
-        assert_eq!(plan.blocked.len(), 1, "no replica -> no safe candidate");
+        assert_eq!(plan.blocked.len(), 1);
         assert!(plan.promotions.is_empty());
     }
 
@@ -836,11 +828,7 @@ mod tests {
 
         let plan = supervisor.plan_failovers(&members, &catalog, &signals);
         assert_eq!(plan.promotions.len(), 1);
-        assert_eq!(
-            plan.promotions[0].candidate,
-            ident("CN=node-c"),
-            "healthier candidate preferred over identity tie-break",
-        );
+        assert_eq!(plan.promotions[0].candidate, ident("CN=node-c"));
     }
 
     #[test]

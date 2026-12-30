@@ -726,17 +726,16 @@ mod temporary_directory_tests {
     #[test]
     fn creates_directory_only_on_spill_and_removes_it_after_drain() {
         let mut agg = SpilledHashAgg::<i64, CountState>::temporary(1024, 600);
-        agg.spill_partition().expect("empty partition");
-        agg.accumulate(1, CountState(2)).expect("in-memory group");
+        agg.spill_partition().expect("");
+        agg.accumulate(1, CountState(2)).expect("");
         assert!(matches!(agg.spill_dir, SpillDirectory::Temporary(None)));
-        agg.accumulate(2, CountState(1)).expect("first spill");
+        agg.accumulate(2, CountState(1)).expect("");
         let path = agg.spilled_batches[0].path.clone();
         assert!(path.is_file());
-        agg.accumulate(1, CountState(5))
-            .expect("merge with spilled group");
-        let groups = agg.drain().expect("drain spilled and resident groups");
+        agg.accumulate(1, CountState(5)).expect("");
+        let groups = agg.drain().expect("");
         assert_eq!(groups[&1].0, 7);
         assert_eq!(groups[&2].0, 1);
-        assert!(!path.parent().expect("spill directory").exists());
+        assert!(!path.parent().expect("").exists());
     }
 }

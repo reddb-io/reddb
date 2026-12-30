@@ -16,11 +16,11 @@ fn options(path: &Path) -> RedDBOptions {
 
 #[test]
 fn automatic_residency_follows_the_file_and_preserves_legacy_snapshots() {
-    let directory = tempfile::tempdir().expect("private residency fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("automatic.rdb");
     for read_only in [false, true, false] {
-        let runtime = RedDBRuntime::with_options(options(&path).with_read_only(read_only))
-            .expect("automatic open");
+        let runtime =
+            RedDBRuntime::with_options(options(&path).with_read_only(read_only)).expect("");
         let store = runtime.db().store();
         assert!(store.is_paged());
         assert_eq!(
@@ -32,7 +32,7 @@ fn automatic_residency_follows_the_file_and_preserves_legacy_snapshots() {
             )
         );
         if !read_only {
-            runtime.checkpoint().expect("publish");
+            runtime.checkpoint().expect("");
         }
     }
     assert!(RedDBRuntime::with_options(options(&path).with_bounded_disk_residency(false)).is_err());
@@ -41,11 +41,11 @@ fn automatic_residency_follows_the_file_and_preserves_legacy_snapshots() {
     {
         let runtime =
             RedDBRuntime::with_options(options(&legacy).with_bounded_disk_residency(false))
-                .expect("explicit snapshot");
+                .expect("");
         assert!(!runtime.db().store().is_paged());
-        runtime.checkpoint().expect("publish snapshot");
+        runtime.checkpoint().expect("");
     }
-    let runtime = RedDBRuntime::with_options(options(&legacy)).expect("legacy reopen");
+    let runtime = RedDBRuntime::with_options(options(&legacy)).expect("");
     assert!(!runtime.db().store().is_paged());
     assert_eq!(
         runtime.db().store().config().resident_memory_bytes_max,
@@ -74,10 +74,7 @@ fn write_rows(runtime: &RedDBRuntime, start: usize, end: usize) {
             payload(id)
         );
         if let Err(error) = runtime.execute_query(&statement) {
-            panic!(
-                "committed write {id}/{ROWS} failed after {} logical payload bytes with a {BUDGET_BYTES}-byte budget: {error}",
-                id * PAYLOAD_BYTES,
-            );
+            panic!("{id} {ROWS} {} {BUDGET_BYTES} {error}", id * PAYLOAD_BYTES,);
         }
         maximum_resident = maximum_resident.max(runtime.db().store().segment_memory_bytes());
         assert!(maximum_resident < BUDGET_BYTES);
@@ -98,11 +95,10 @@ fn verify(runtime: &RedDBRuntime, ids: impl IntoIterator<Item = usize>) {
         let result = runtime.exec(&format!(
             "SELECT payload FROM sustained_rows WHERE id = {id}"
         ));
-        assert_eq!(result.result.records.len(), 1, "row {id}");
+        assert_eq!(result.result.records.len(), 1);
         assert_eq!(
             result.result.records[0].get("payload"),
-            Some(&Value::text(payload(id).as_str())),
-            "row {id}",
+            Some(&Value::text(payload(id).as_str()))
         );
     }
 }
@@ -113,14 +109,9 @@ fn verify_all(runtime: &RedDBRuntime) {
     for (id, row) in result.result.records.iter().enumerate() {
         assert_eq!(
             row.get("id").map(Value::display_string),
-            Some(id.to_string()),
-            "row order at {id}",
+            Some(id.to_string())
         );
-        assert_eq!(
-            row.get("payload"),
-            Some(&Value::text(payload(id).as_str())),
-            "row {id}",
-        );
+        assert_eq!(row.get("payload"), Some(&Value::text(payload(id).as_str())));
     }
 }
 
@@ -129,7 +120,7 @@ fn bounded_write_crash_child() {
     let Some(path) = std::env::var_os(CHILD_PATH) else {
         return;
     };
-    let runtime = RedDBRuntime::with_options(options(Path::new(&path))).expect("bounded runtime");
+    let runtime = RedDBRuntime::with_options(options(Path::new(&path))).expect("");
     runtime.exec("CREATE TABLE sustained_rows (id INTEGER PRIMARY KEY, payload TEXT)");
     write_rows(&runtime, 0, ROWS);
     verify(&runtime, [0, ROWS / 2, ROWS - 1]);
@@ -138,24 +129,20 @@ fn bounded_write_crash_child() {
 
 #[test]
 fn committed_data_can_outgrow_ram_without_manual_checkpoints() {
-    let directory = tempfile::tempdir().expect("private write-pressure fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("pressure.rdb");
     assert!(ROWS * PAYLOAD_BYTES >= 4 * BUDGET_BYTES as usize);
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "bounded_write_crash_child", "--nocapture"])
         .env(CHILD_PATH, &path)
         .status()
-        .expect("run crash child");
-    assert_eq!(
-        status.code(),
-        Some(73),
-        "writer must acknowledge every row before crash"
-    );
-    let runtime = RedDBRuntime::with_options(options(&path)).expect("recover acknowledged writes");
+        .expect("");
+    assert_eq!(status.code(), Some(73));
+    let runtime = RedDBRuntime::with_options(options(&path)).expect("");
     verify_all(&runtime);
-    runtime.checkpoint().expect("checkpoint recovered state");
+    runtime.checkpoint().expect("");
     drop(runtime);
-    let runtime = RedDBRuntime::with_options(options(&path)).expect("reopen recovered checkpoint");
+    let runtime = RedDBRuntime::with_options(options(&path)).expect("");
     verify(&runtime, [0, ROWS / 2, ROWS - 1]);
 }
 
@@ -180,9 +167,9 @@ fn concurrent_committed_writers_can_outgrow_ram() {
 #[test]
 fn checkpoint_keeps_uncommitted_resident_rows_until_transaction_finishes() {
     for commit in [false, true] {
-        let directory = tempfile::tempdir().expect("private transaction fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("transaction.rdb");
-        let runtime = RedDBRuntime::with_options(options(&path)).expect("bounded runtime");
+        let runtime = RedDBRuntime::with_options(options(&path)).expect("");
         runtime.exec("CREATE TABLE pending_rows (id INTEGER PRIMARY KEY, payload TEXT)");
         runtime.exec("INSERT INTO pending_rows (id, payload) VALUES (1, 'committed'), (3, 'keep')");
         runtime.exec("BEGIN");
@@ -190,13 +177,9 @@ fn checkpoint_keeps_uncommitted_resident_rows_until_transaction_finishes() {
         runtime.exec("UPDATE pending_rows SET payload = 'updated' WHERE id = 1");
         runtime.exec("DELETE FROM pending_rows WHERE id = 3");
         for _ in 0..2 {
-            runtime.checkpoint().expect("checkpoint during transaction");
+            runtime.checkpoint().expect("");
             let result = runtime.exec("SELECT id, payload FROM pending_rows ORDER BY id");
-            assert_eq!(
-                result.result.records.len(),
-                2,
-                "retain the live transaction's rows"
-            );
+            assert_eq!(result.result.records.len(), 2);
             assert_eq!(
                 result.result.records[0].get("payload"),
                 Some(&Value::text("updated"))

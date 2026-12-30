@@ -2747,14 +2747,13 @@ mod named_row_recovery_tests {
         for names in [["title", "id"], ["a", "a"], ["", "café"]] {
             let mut bytes = vec![2];
             for (name, value) in names.into_iter().zip([Value::Integer(7), Value::text("v")]) {
-                write_varu32(&mut bytes, u32::try_from(name.len()).expect("short key"));
+                write_varu32(&mut bytes, u32::try_from(name.len()).expect(""));
                 bytes.extend_from_slice(name.as_bytes());
                 write_native_value(&mut bytes, &value);
             }
             bytes.push(0xff);
             let mut end = 0;
-            let expected = read_properties(&mut NativeReader::new(&bytes, &mut end))
-                .expect("ordinary named row");
+            let expected = read_properties(&mut NativeReader::new(&bytes, &mut end)).expect("");
             assert_eq!(end, bytes.len() - 1);
             for schema in [
                 None,
@@ -2768,7 +2767,7 @@ mod named_row_recovery_tests {
                     &mut NativeReader::new(&bytes, &mut pos),
                     &mut ctx,
                 )
-                .expect("contextual named row");
+                .expect("");
                 assert_eq!(pos, end);
                 assert_eq!(row.iter_fields().count(), expected.len());
                 for (name, value) in &expected {
@@ -2808,7 +2807,7 @@ mod projected_table_decode_tests {
         let mut row = RowData::new(vec![
             Value::text(format!("msg-{id:06}")),
             Value::text(format!("thread-{}", id % 7)),
-            Value::Integer(i64::try_from(id).expect("invariant: test id fits i64")),
+            Value::Integer(i64::try_from(id).expect("")),
             payload_text,
             payload_blob,
         ]);
@@ -2880,8 +2879,8 @@ mod projected_table_decode_tests {
                 &mut NativeReader::new(&body, &mut full_pos).with_reference_names(names),
                 STORE_VERSION_CURRENT,
             )
-            .expect("invariant: full decode succeeds");
-            assert_eq!(full_pos, body.len(), "{label}");
+            .expect("");
+            assert_eq!(full_pos, body.len());
 
             let mut plan =
                 TableRowProjectionPlan::new(&["message_id", "thread_id"], Some(Arc::clone(schema)));
@@ -2891,38 +2890,35 @@ mod projected_table_decode_tests {
                 STORE_VERSION_CURRENT,
                 &mut plan,
             )
-            .expect("invariant: projected decode succeeds") else {
-                panic!("{label}: expected Decoded outcome");
+            .expect("") else {
+                panic!("{label}");
             };
-            assert_eq!(proj_pos, body.len(), "{label}");
-            assert_eq!(projected.id, full.id, "{label}");
-            assert_eq!(projected.kind, full.kind, "{label}");
-            assert_eq!(projected.created_at, full.created_at, "{label}");
-            assert_eq!(projected.updated_at, full.updated_at, "{label}");
-            assert_eq!(projected.sequence_id, full.sequence_id, "{label}");
-            assert_eq!(projected.logical_id(), full.logical_id(), "{label}");
-            assert_eq!(projected.xmin, full.xmin, "{label}");
-            assert_eq!(projected.xmax, full.xmax, "{label}");
-            assert_eq!(projected.branch_version(), full.branch_version(), "{label}");
-            assert_eq!(projected.field_bloom, 0, "{label}");
+            assert_eq!(proj_pos, body.len());
+            assert_eq!(projected.id, full.id);
+            assert_eq!(projected.kind, full.kind);
+            assert_eq!(projected.created_at, full.created_at);
+            assert_eq!(projected.updated_at, full.updated_at);
+            assert_eq!(projected.sequence_id, full.sequence_id);
+            assert_eq!(projected.logical_id(), full.logical_id());
+            assert_eq!(projected.xmin, full.xmin);
+            assert_eq!(projected.xmax, full.xmax);
+            assert_eq!(projected.branch_version(), full.branch_version());
+            assert_eq!(projected.field_bloom, 0);
 
-            let proj_row = projected.data.as_row().expect("invariant: row data");
-            assert!(proj_row.named.is_none(), "{label}: must avoid HashMap");
+            let proj_row = projected.data.as_row().expect("");
+            assert!(proj_row.named.is_none());
             assert_eq!(
                 proj_row.get_field("message_id"),
-                Some(&Value::text("msg-000017")),
-                "{label}"
+                Some(&Value::text("msg-000017"))
             );
             assert_eq!(
                 proj_row.get_field("thread_id"),
-                Some(&Value::text("thread-3")),
-                "{label}"
+                Some(&Value::text("thread-3"))
             );
-            assert_eq!(proj_row.get_field("seq"), Some(&Value::Null), "{label}");
+            assert_eq!(proj_row.get_field("seq"), Some(&Value::Null));
             assert_eq!(
                 proj_row.get_field(schema[4].as_str()),
-                Some(&Value::Blob(Vec::new())),
-                "{label}"
+                Some(&Value::Blob(Vec::new()))
             );
         }
     }
@@ -2959,11 +2955,11 @@ mod projected_table_decode_tests {
             STORE_VERSION_CURRENT,
             &mut plan,
         )
-        .expect("invariant: positional projected decode") else {
-            panic!("expected positional row to decode projected");
+        .expect("") else {
+            panic!();
         };
         assert_eq!(pos, raw.len());
-        let row = decoded.data.as_row().expect("invariant: row");
+        let row = decoded.data.as_row().expect("");
         assert_eq!(row.get_field("message_id"), Some(&Value::text("m-5")));
         assert_eq!(row.get_field("payload_json"), Some(&Value::Null));
         let mut empty_plan = TableRowProjectionPlan::new(&[], Some(Arc::clone(&schema)));
@@ -2973,12 +2969,12 @@ mod projected_table_decode_tests {
                 STORE_VERSION_CURRENT,
                 &mut empty_plan,
             )
-            .expect("invariant: empty plan falls back"),
+            .expect(""),
             ProjectedEntityOutcome::NeedFullDecode
         ));
         let mut rdoc_body = Vec::new();
         reddb_types::document_body_codec::encode(&[("a", &Value::Integer(1))], &mut rdoc_body)
-            .expect("invariant: encode rdoc");
+            .expect("");
         let doc_entity = UnifiedEntity::from_decoded(
             EntityId::new(6),
             EntityKind::TableRow {
@@ -3002,7 +2998,7 @@ mod projected_table_decode_tests {
                 STORE_VERSION_CURRENT,
                 &mut doc_plan,
             )
-            .expect("invariant: rdoc falls back"),
+            .expect(""),
             ProjectedEntityOutcome::NeedFullDecode
         ));
         let vec_entity = UnifiedEntity::vector(EntityId::new(7), "vecs", vec![1.0, 2.0]);
@@ -3014,7 +3010,7 @@ mod projected_table_decode_tests {
                 STORE_VERSION_CURRENT,
                 &mut plan,
             )
-            .expect("invariant: non-table falls back"),
+            .expect(""),
             ProjectedEntityOutcome::NeedFullDecode
         ));
     }

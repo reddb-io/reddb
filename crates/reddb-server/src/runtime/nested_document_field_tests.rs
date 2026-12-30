@@ -48,8 +48,7 @@ const CONDITIONS: [(&str, Hits); 18] = [
 ];
 
 fn open(directory: &Path) -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::persistent(directory.join("data.rdb")))
-        .expect("runtime")
+    RedDBRuntime::with_options(RedDBOptions::persistent(directory.join("data.rdb"))).expect("")
 }
 
 fn try_run(runtime: &RedDBRuntime, sql: &str, params: &[Value]) -> RedDBResult<RuntimeQueryResult> {
@@ -151,27 +150,24 @@ fn hits(
 fn check(condition: &str, expected: Hits, [shown, changed, removed]: [BTreeSet<String>; 3]) {
     let with_x = set(&["x", "dotted", "dotted_first"]);
     match expected {
-        Hits::X => assert_eq!(shown, with_x, "{condition}"),
-        Hits::NotX => assert!(
-            shown.is_disjoint(&with_x) && shown.is_superset(&set(&["y", "top"])),
-            "{condition}: {shown:?}"
-        ),
-        Hits::AsSelect => assert!(!shown.is_empty(), "{condition}"),
+        Hits::X => assert_eq!(shown, with_x),
+        Hits::NotX => assert!(shown.is_disjoint(&with_x) && shown.is_superset(&set(&["y", "top"]))),
+        Hits::AsSelect => assert!(!shown.is_empty()),
     }
-    assert_eq!(changed, shown, "UPDATE, {condition}");
-    assert_eq!(removed, shown, "DELETE, {condition}");
+    assert_eq!(changed, shown);
+    assert_eq!(removed, shown);
 }
 
 #[test]
 fn writes_hit_what_select_shows_before_and_after_a_restart() {
     for restart in [false, true] {
-        let directory = tempfile::tempdir().expect("folder");
+        let directory = tempfile::tempdir().expect("");
         let mut runtime = open(directory.path());
         for n in 0..CONDITIONS.len() {
             create(&runtime, &format!("d{n}"), &DOCUMENTS);
         }
         if restart {
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
             drop(runtime);
             runtime = open(directory.path());
         }
@@ -184,7 +180,7 @@ fn writes_hit_what_select_shows_before_and_after_a_restart() {
 
 #[test]
 fn writes_with_parameters_hit_what_select_shows() {
-    let directory = tempfile::tempdir().expect("folder");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(directory.path());
     for (n, (condition, params, expected)) in [
         ("deep.org = $1", &["x"][..], Hits::X),
@@ -205,7 +201,7 @@ fn writes_with_parameters_hit_what_select_shows() {
 
 #[test]
 fn a_row_policy_on_a_nested_field_limits_writes() {
-    let directory = tempfile::tempdir().expect("folder");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(directory.path());
     for (n, (condition, expected)) in CONDITIONS.into_iter().enumerate() {
         let table = format!("d{n}");
@@ -230,7 +226,7 @@ const WITHOUT_OBJECT: [(&str, &str); 7] = [
 
 #[test]
 fn a_field_of_a_missing_object_has_no_value() {
-    let directory = tempfile::tempdir().expect("folder");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(directory.path());
     let absent = &["only_x", "only_y", "null", "text", "other"][..];
     let mut n = 0;
@@ -258,7 +254,7 @@ fn a_field_of_a_missing_object_has_no_value() {
                 &[],
                 policy,
             )) {
-                assert_eq!(rows, set(expected), "{verb}, {policy}, {condition}");
+                assert_eq!(rows, set(expected));
             }
         }
     }
@@ -266,7 +262,7 @@ fn a_field_of_a_missing_object_has_no_value() {
 
 #[test]
 fn select_shows_no_value_for_a_field_of_a_missing_object() {
-    let directory = tempfile::tempdir().expect("folder");
+    let directory = tempfile::tempdir().expect("");
     let mut runtime = open(directory.path());
     create(&runtime, "d", &WITHOUT_OBJECT);
     run(&runtime, "CREATE TABLE t (code TEXT, org TEXT, deep JSON)");
@@ -284,7 +280,7 @@ fn select_shows_no_value_for_a_field_of_a_missing_object() {
     run(&runtime, "INSERT INTO t (code, org) VALUES ('only_y', 'y')");
     for restart in [false, true] {
         if restart {
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
             drop(runtime);
             runtime = open(directory.path());
         }
@@ -301,14 +297,14 @@ fn select_shows_no_value_for_a_field_of_a_missing_object() {
             ] {
                 let sql = sql.replace("{t}", table);
                 let records = run(&runtime, &sql).result.records;
-                assert_eq!(records.len(), if table == "d" { 7 } else { 5 }, "{sql}");
+                assert_eq!(records.len(), if table == "d" { 7 } else { 5 });
                 for record in records {
                     let text = |name: &str| match record.get(name) {
                         Some(Value::Text(text)) => Some(text.to_string()),
                         None | Some(Value::Null) => None,
                         other => panic!("{sql}: {other:?}"),
                     };
-                    let code = text("code").expect("code");
+                    let code = text("code").expect("");
                     let expected = match code.as_str() {
                         "deep_x" => Some("x"),
                         "deep_y" => Some("y"),
@@ -328,12 +324,12 @@ fn select_shows_no_value_for_a_field_of_a_missing_object() {
                 };
                 let sql = format!("SELECT code, deep.org AS g FROM {table} WHERE rid = {rid}");
                 let records = run(&runtime, &sql).result.records;
-                assert_eq!(records.len(), 1, "{sql}");
+                assert_eq!(records.len(), 1);
                 let shown = records[0].get("g").and_then(Value::as_text);
-                assert_eq!(shown, expected, "{sql}, {restart}, {code}");
+                assert_eq!(shown, expected);
             }
             let sql = format!("SELECT DISTINCT ON (deep.org) code FROM {table}");
-            assert_eq!(run(&runtime, &sql).result.records.len(), 3, "{sql}");
+            assert_eq!(run(&runtime, &sql).result.records.len(), 3);
         }
     }
 }
@@ -372,7 +368,7 @@ fn an_index_on_a_field_of_the_same_name_changes_no_answer_under_a_policy() {
 }
 
 fn index_on_a_field_of_the_same_name(policy: bool) {
-    let directory = tempfile::tempdir().expect("folder");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(directory.path());
     let mut n = 0;
     for columns in INDEXES {
@@ -402,7 +398,7 @@ fn index_on_a_field_of_the_same_name(policy: bool) {
                 &[],
                 policy,
             )) {
-                assert_eq!(rows, expected, "{verb}, {columns}, {policy}, {condition}");
+                assert_eq!(rows, expected);
             }
         }
     }
@@ -410,7 +406,7 @@ fn index_on_a_field_of_the_same_name(policy: bool) {
 
 #[test]
 fn every_kind_of_read_ignores_an_index_on_a_field_of_the_same_name() {
-    let directory = tempfile::tempdir().expect("folder");
+    let directory = tempfile::tempdir().expect("");
     let mut runtime = open(directory.path());
     run(&runtime, "CREATE TABLE names (code TEXT, org TEXT)");
     run(
@@ -423,7 +419,7 @@ fn every_kind_of_read_ignores_an_index_on_a_field_of_the_same_name() {
     }
     for restart in [false, true] {
         if restart {
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
             drop(runtime);
             runtime = open(directory.path());
         }
@@ -460,7 +456,7 @@ fn every_kind_of_read_ignores_an_index_on_a_field_of_the_same_name() {
                         other => panic!("{sql}: {other:?}"),
                     })
                     .collect();
-                assert_eq!(shown, set(expected), "{columns}, {restart}, {sql}");
+                assert_eq!(shown, set(expected));
             }
         }
     }
@@ -468,7 +464,7 @@ fn every_kind_of_read_ignores_an_index_on_a_field_of_the_same_name() {
 
 #[test]
 fn not_in_a_subquery_on_a_nested_field_accepts_no_other_row() {
-    let directory = tempfile::tempdir().expect("folder");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(directory.path());
     for (n, columns) in INDEXES.into_iter().enumerate() {
         let table = format!("d{n}");
@@ -492,7 +488,7 @@ fn not_in_a_subquery_on_a_nested_field_accepts_no_other_row() {
                 &[],
                 policy,
             )) {
-                assert_eq!(rows, set(&["top_x", "no_x"]), "{verb}, {columns}, {policy}");
+                assert_eq!(rows, set(&["top_x", "no_x"]));
             }
         }
     }
@@ -500,7 +496,7 @@ fn not_in_a_subquery_on_a_nested_field_accepts_no_other_row() {
 
 #[test]
 fn a_field_of_the_document_itself_keeps_its_index() {
-    let directory = tempfile::tempdir().expect("folder");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(directory.path());
     create(&runtime, "d", &WITH_BOTH);
     index(&runtime, "d", 0, "(org) USING HASH");
@@ -515,21 +511,21 @@ fn a_field_of_the_document_itself_keeps_its_index() {
     ] {
         let sql = format!("SELECT code FROM d a WHERE {condition}");
         let reddb_rql::ast::QueryExpr::Table(query) =
-            reddb_rql::modes::parse_multi(&sql).expect("parse")
+            reddb_rql::modes::parse_multi(&sql).expect("")
         else {
-            panic!("{sql}: no table query");
+            panic!("{sql}");
         };
-        let filter = query_exec::bound_table_filter(&runtime.db(), &query).expect("filter");
+        let filter = query_exec::bound_table_filter(&runtime.db(), &query).expect("");
         let ids = query_exec::try_hash_eq_lookup(&filter, "d", runtime.index_store_ref())
-            .expect("lookup")
+            .expect("")
             .map(|ids| ids.len());
-        assert_eq!(ids, found, "{condition}");
+        assert_eq!(ids, found);
     }
 }
 
 #[test]
 fn a_nested_field_called_rid_is_not_the_number_of_the_row() {
-    let directory = tempfile::tempdir().expect("folder");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(directory.path());
     create(
         &runtime,
@@ -560,7 +556,7 @@ fn a_nested_field_called_rid_is_not_the_number_of_the_row() {
 
 #[test]
 fn new_values_have_to_fulfil_a_policy_on_a_nested_field() {
-    let directory = tempfile::tempdir().expect("folder");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(directory.path());
     for (n, policy) in ["deep.org = 'x'", "deep.org NOT IN ('y', 'z')"]
         .into_iter()
@@ -581,7 +577,7 @@ fn new_values_have_to_fulfil_a_policy_on_a_nested_field() {
             );
             try_run(&runtime, &sql, &[]).map(|result| result.affected_rows)
         };
-        assert_eq!(insert("new", "x", "").expect("own document"), 1, "{policy}");
+        assert_eq!(insert("new", "x", "").expect(""), 1);
         let refused = [
             insert("other", "y", "").expect_err("INSERT"),
             try_run(
@@ -593,22 +589,22 @@ fn new_values_have_to_fulfil_a_policy_on_a_nested_field() {
         ];
         for error in refused {
             let error = error.to_string();
-            assert!(error.contains("row-level security"), "{policy}: {error}");
+            assert!(error.contains("row-level security"));
         }
         let upsert = " ON CONFLICT (code) DO UPDATE SET hit = 'yes'";
-        insert("x", "x", upsert).expect("upsert of an own document");
+        insert("x", "x", upsert).expect("");
         let _ = insert("y", "x", upsert);
         policies(&runtime, &table, "DISABLE");
         let changed = format!("SELECT code FROM {table} WHERE hit = 'yes'");
-        assert_eq!(keys(&runtime, &changed, &[]), set(&["x"]), "{policy}");
+        assert_eq!(keys(&runtime, &changed, &[]), set(&["x"]));
         let of_y = format!("SELECT code FROM {table} WHERE deep.org = 'y'");
-        assert_eq!(keys(&runtime, &of_y, &[]), set(&["y"]), "{policy}");
+        assert_eq!(keys(&runtime, &of_y, &[]), set(&["y"]));
     }
 }
 
 #[test]
 fn a_column_called_body_is_no_document() {
-    let directory = tempfile::tempdir().expect("folder");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(directory.path());
     for (n, (condition, expected)) in [
         ("deep.org = 'x'", ["one"]),
@@ -639,7 +635,7 @@ fn a_column_called_body_is_no_document() {
             &[],
             false,
         )) {
-            assert_eq!(rows, expected, "{verb}, {condition}");
+            assert_eq!(rows, expected);
         }
     }
 }
@@ -720,7 +716,7 @@ fn groups_and_aggregates_of_a_field_inside_an_object() {
         shown
     };
 
-    let directory = tempfile::tempdir().expect("folder");
+    let directory = tempfile::tempdir().expect("");
     let mut runtime = open(directory.path());
     let mut tables = Vec::new();
     for (n, columns) in indexes.into_iter().enumerate() {
@@ -762,7 +758,7 @@ fn groups_and_aggregates_of_a_field_inside_an_object() {
     }
     for restart in [false, true] {
         if restart {
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
             drop(runtime);
             runtime = open(directory.path());
         }
@@ -783,7 +779,7 @@ fn groups_and_aggregates_of_a_field_inside_an_object() {
                 let sql = format!(
                     "SELECT deep.org AS g, COUNT(*) AS c FROM {table} WHERE {condition} GROUP BY deep.org"
                 );
-                assert_eq!(ask(&runtime, &sql, &["g", "c"]), expected, "{place}");
+                assert_eq!(ask(&runtime, &sql, &["g", "c"]), expected);
                 let mut groups = std::collections::BTreeMap::new();
                 for row in &found {
                     let (sum, last) = groups.entry(row.org).or_insert((0, "NULL"));
@@ -798,13 +794,13 @@ fn groups_and_aggregates_of_a_field_inside_an_object() {
                 );
                 let sums: Vec<_> = ask(&runtime, &sql, &["org", "c"])
                     .into_iter()
-                    .map(|row| (row[0].clone(), row[1].parse::<f64>().expect("a sum")))
+                    .map(|row| (row[0].clone(), row[1].parse::<f64>().expect("")))
                     .collect();
                 let expected: Vec<_> = groups
                     .iter()
                     .map(|(org, (sum, _))| (org.to_string(), *sum as f64))
                     .collect();
-                assert_eq!(sums, expected, "{place}, sum");
+                assert_eq!(sums, expected);
                 let sql = format!(
                     "SELECT org, MAX(deep.org) AS c FROM {table} WHERE {condition} GROUP BY org"
                 );
@@ -812,7 +808,7 @@ fn groups_and_aggregates_of_a_field_inside_an_object() {
                     .iter()
                     .map(|(org, (_, last))| vec![org.to_string(), last.to_string()])
                     .collect();
-                assert_eq!(ask(&runtime, &sql, &["org", "c"]), expected, "{place}, max");
+                assert_eq!(ask(&runtime, &sql, &["org", "c"]), expected);
 
                 let orgs: BTreeSet<_> = found.iter().filter_map(|row| row.deep_org).collect();
                 let count = |test: Test| found.iter().filter(|row| test(row)).count().to_string();
@@ -829,8 +825,7 @@ fn groups_and_aggregates_of_a_field_inside_an_object() {
                 );
                 assert_eq!(
                     ask(&runtime, &sql, &["lo", "hi", "d", "n", "p", "l"]),
-                    expected,
-                    "{place}"
+                    expected
                 );
             }
         }

@@ -824,7 +824,7 @@ mod tests {
         let sales = results
             .iter()
             .find(|b| b.get(&Var::new("dept")) == Some(&Value::String("Sales".into())))
-            .expect("Sales group not found");
+            .expect("");
 
         assert_eq!(sales.get(&Var::new("total")), Some(&Value::Integer(110000)));
         assert_eq!(sales.get(&Var::new("count")), Some(&Value::Integer(2)));

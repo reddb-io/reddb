@@ -670,15 +670,15 @@ mod tests {
         assert!(first.old_entry.is_none());
         assert_eq!(
             shard.bytes,
-            shard.entries.get(&k).expect("entry").l1_charge_bytes
+            shard.entries.get(&k).expect("").l1_charge_bytes
         );
 
         let second = shard.insert(k.clone(), entry(b"xy", 128));
-        assert_eq!(second.old_entry.expect("old entry").size, 3);
+        assert_eq!(second.old_entry.expect("").size, 3);
         assert_eq!(shard.len(), 1);
         assert_eq!(
             shard.bytes,
-            shard.entries.get(&k).expect("entry").l1_charge_bytes
+            shard.entries.get(&k).expect("").l1_charge_bytes
         );
         assert!(matches!(shard.contains(&k, 1_000, 0), Lookup::Present));
     }
@@ -689,11 +689,11 @@ mod tests {
         let k = key("same");
 
         shard.insert(k.clone(), entry(b"abc", 128));
-        let first_slot = shard.entries.get(&k).expect("entry").slot_index;
+        let first_slot = shard.entries.get(&k).expect("").slot_index;
 
         shard.insert(k.clone(), entry(b"xy", 128));
 
-        let replaced = shard.entries.get(&k).expect("entry");
+        let replaced = shard.entries.get(&k).expect("");
         assert_eq!(replaced.slot_index, first_slot);
         assert_eq!(shard.slots[first_slot].as_ref(), Some(&k));
     }
@@ -707,13 +707,13 @@ mod tests {
         shard.insert(a.clone(), entry(b"aa", 128));
         shard.insert(b.clone(), entry(b"bb", 128));
         shard.insert(c.clone(), entry(b"cc", 128));
-        let b_slot = shard.entries.get(&b).expect("b").slot_index;
-        let c_slot = shard.entries.get(&c).expect("c").slot_index;
+        let b_slot = shard.entries.get(&b).expect("").slot_index;
+        let c_slot = shard.entries.get(&c).expect("").slot_index;
 
-        shard.remove(&b).expect("removed");
+        shard.remove(&b).expect("");
 
         assert!(shard.slots[b_slot].is_none());
-        assert_eq!(shard.entries.get(&c).expect("c").slot_index, c_slot);
+        assert_eq!(shard.entries.get(&c).expect("").slot_index, c_slot);
         assert_eq!(shard.slots[c_slot].as_ref(), Some(&c));
     }
 
@@ -725,14 +725,14 @@ mod tests {
         shard.insert(a.clone(), entry(b"aa", 128));
         shard.insert(b.clone(), entry(b"bb", 128));
 
-        let removed = shard.remove(&a).expect("removed");
+        let removed = shard.remove(&a).expect("");
         assert_eq!(removed.size, 2);
         assert_eq!(shard.len(), 1);
         assert_eq!(
             shard.bytes,
-            shard.entries.get(&b).expect("entry").l1_charge_bytes
+            shard.entries.get(&b).expect("").l1_charge_bytes
         );
-        let evicted = shard.evict_one().expect("remaining entry evicted");
+        let evicted = shard.evict_one().expect("");
         assert_eq!(evicted.0, b);
     }
 
@@ -745,7 +745,7 @@ mod tests {
         shard.insert(high.clone(), entry(b"hi", 250));
 
         assert!(matches!(shard.contains(&high, 1_000, 0), Lookup::Present));
-        let (evicted_key, _) = shard.evict_one().expect("victim");
+        let (evicted_key, _) = shard.evict_one().expect("");
         assert_eq!(evicted_key, low);
         assert!(matches!(shard.contains(&high, 1_000, 0), Lookup::Present));
     }
@@ -853,7 +853,7 @@ mod tests {
         shard.insert(cache_key.clone(), expiring);
         assert_eq!(shard.expiry_heap.len(), 1);
 
-        shard.remove(&cache_key).expect("entry removed");
+        shard.remove(&cache_key).expect("");
 
         assert!(shard.expiry_heap.is_empty());
         assert_eq!(shard.expiry_heap.capacity(), 0);

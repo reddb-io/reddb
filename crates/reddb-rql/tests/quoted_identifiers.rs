@@ -5,15 +5,15 @@ use reddb_types::Value;
 
 fn literal(input: &str) -> Value {
     let sql = format!("SELECT {input}");
-    let QueryExpr::Table(table) = Parser::new(&sql).expect("lexer").parse().expect("select") else {
-        panic!("table")
+    let QueryExpr::Table(table) = Parser::new(&sql).expect("").parse().expect("") else {
+        panic!()
     };
     let SelectItem::Expr {
         expr: Expr::Literal { value, .. },
         ..
     } = table.select_items[0].clone()
     else {
-        panic!("literal")
+        panic!()
     };
     value
 }
@@ -22,9 +22,9 @@ fn literal(input: &str) -> Value {
 fn quoted_identifiers_are_columns_not_literals_or_contextual_keywords() {
     let mut parser =
         Parser::new(r#"SELECT "CASE", "current_user", "a""b" AS "output name" FROM "select""#)
-            .expect("lex");
-    let QueryExpr::Table(table) = parser.parse().expect("quoted identifiers") else {
-        panic!("table query")
+            .expect("");
+    let QueryExpr::Table(table) = parser.parse().expect("") else {
+        panic!()
     };
     assert_eq!(table.table, "select");
     for (item, expected) in table
@@ -41,13 +41,13 @@ fn quoted_identifiers_are_columns_not_literals_or_contextual_keywords() {
             ..
         } = item
         else {
-            panic!("column: {item:?}")
+            panic!("{item:?}")
         };
         assert!(table.is_empty());
         assert_eq!(column, expected);
     }
     let SelectItem::Expr { alias, .. } = &table.select_items[2] else {
-        panic!("alias")
+        panic!()
     };
     assert_eq!(alias.as_deref(), Some("output name"));
 }
@@ -73,10 +73,10 @@ fn json_quotes_remain_values_and_sql_single_quotes_remain_strings() {
         r#"{key:"text", nested:["value"]}"#,
     ] {
         let Value::Json(value) = literal(sql) else {
-            panic!("JSON value")
+            panic!()
         };
         assert_eq!(
-            std::str::from_utf8(&value).expect("UTF-8"),
+            std::str::from_utf8(&value).expect(""),
             r#"{"key":"text","nested":["value"]}"#
         );
     }
@@ -87,9 +87,9 @@ fn quoted_constraint_keyword_is_a_column_name() {
     let mut parser = Parser::new(
         r#"CREATE TABLE "select" ("CONSTRAINT" TEXT, "value" INT, UNIQUE ("CONSTRAINT", "value"))"#,
     )
-    .expect("lexer");
-    let QueryExpr::CreateTable(table) = parser.parse().expect("table") else {
-        panic!("table")
+    .expect("");
+    let QueryExpr::CreateTable(table) = parser.parse().expect("") else {
+        panic!()
     };
     assert_eq!(table.columns[0].name, "CONSTRAINT");
     assert_eq!(table.unique_constraints[0].columns, ["CONSTRAINT", "value"]);
@@ -99,15 +99,15 @@ fn quoted_constraint_keyword_is_a_column_name() {
 fn lexer_distinguishes_identifier_and_string_quotes() {
     let mut lexer = Lexer::new(r#""key" 'value' "a""b""#);
     assert_eq!(
-        lexer.next_token().expect("identifier").token,
+        lexer.next_token().expect("").token,
         Token::QuotedIdent("key".into())
     );
     assert_eq!(
-        lexer.next_token().expect("string").token,
+        lexer.next_token().expect("").token,
         Token::String("value".into())
     );
     assert_eq!(
-        lexer.next_token().expect("escaped identifier").token,
+        lexer.next_token().expect("").token,
         Token::QuotedIdent("a\"b".into())
     );
 }
@@ -126,12 +126,8 @@ fn identifier_renderer_preserves_keywords_and_escaped_names() {
     ] {
         let rendered = reddb_rql::renderer::render_identifier(name);
         let sql = format!("SELECT {rendered} FROM example");
-        let QueryExpr::Table(table) = Parser::new(&sql)
-            .expect("lexer")
-            .parse()
-            .expect("rendered query")
-        else {
-            panic!("table")
+        let QueryExpr::Table(table) = Parser::new(&sql).expect("").parse().expect("") else {
+            panic!()
         };
         let SelectItem::Expr {
             expr:
@@ -142,7 +138,7 @@ fn identifier_renderer_preserves_keywords_and_escaped_names() {
             ..
         } = &table.select_items[0]
         else {
-            panic!("column")
+            panic!()
         };
         assert_eq!(column, name);
     }
@@ -152,7 +148,7 @@ fn identifier_renderer_preserves_keywords_and_escaped_names() {
 fn empty_json_strings_remain_valid_but_empty_or_nul_identifiers_fail() {
     assert_eq!(literal(r#"[""]"#), Value::Array(vec![Value::text("")]));
     for sql in ["SELECT \"\"", "SELECT \"a\0b\""] {
-        assert!(Parser::new(sql).expect("lexer").parse().is_err());
+        assert!(Parser::new(sql).expect("").parse().is_err());
     }
 }
 
@@ -164,12 +160,9 @@ fn quoted_write_names_survive_rendering() {
         r#"DELETE FROM "select" WHERE "key name" = 1"#,
         r#"QUEUE PUSH "queue name" 'value'"#,
     ] {
-        let original = Parser::new(sql).expect("lexer").parse().expect("query");
+        let original = Parser::new(sql).expect("").parse().expect("");
         let rendered = reddb_rql::renderer::render(&original);
-        let reparsed = Parser::new(&rendered)
-            .expect("rendered lexer")
-            .parse()
-            .expect("rendered query");
+        let reparsed = Parser::new(&rendered).expect("").parse().expect("");
         assert_eq!(reddb_rql::renderer::render(&reparsed), rendered);
         assert_eq!(rendered, sql);
     }
@@ -178,10 +171,10 @@ fn quoted_write_names_survive_rendering() {
 #[test]
 fn quoted_paths_keep_separators_outside_delimiters() {
     let sql = r#"UPDATE docs SET "profile name".city = 'Lisbon' WHERE name = 'ada'"#;
-    let parsed = Parser::new(sql).expect("lexer").parse().expect("path");
+    let parsed = Parser::new(sql).expect("").parse().expect("");
     assert_eq!(reddb_rql::renderer::render(&parsed), sql);
     assert!(Parser::new(r#"SELECT "literal.dot" FROM docs"#)
-        .expect("lexer")
+        .expect("")
         .parse()
         .is_err());
 }

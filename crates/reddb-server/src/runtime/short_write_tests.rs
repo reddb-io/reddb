@@ -91,12 +91,12 @@ impl Pair {
     }
 
     fn in_memory() -> Self {
-        Self::new(|| RedDBRuntime::in_memory().expect("runtime"))
+        Self::new(|| RedDBRuntime::in_memory().expect(""))
     }
 
     fn setup(&self, caller: Option<Caller>, sql: &str) {
         let answer = self.run(caller, sql, &[]);
-        assert!(answer.is_ok(), "{sql}: {answer:?}");
+        assert!(answer.is_ok());
     }
 
     fn run(&self, caller: Option<Caller>, sql: &str, params: &[Value]) -> Result<String, String> {
@@ -128,13 +128,13 @@ impl Pair {
                 })
                 .map_err(|error| error.to_string())
         });
-        assert_eq!(short, long, "{caller:?}: {sql} {params:?}");
+        assert_eq!(short, long);
         short
     }
 
     fn rows(&self) -> String {
         self.run(None, "SELECT id, n, hidden FROM t", &[])
-            .expect("rows")
+            .expect("")
     }
 
     fn takes_short_way(&self, caller: Caller, sql: &str, params: &[Value]) -> bool {
@@ -151,8 +151,8 @@ impl Pair {
                 let rows = self.rows();
                 if answer.is_err() {
                     let again = self.run(Some(caller), sql, &params);
-                    assert_eq!(answer, again, "{when}: {caller:?}: {sql}");
-                    assert_eq!(rows, self.rows(), "{when}: {caller:?}: {sql}");
+                    assert_eq!(answer, again);
+                    assert_eq!(rows, self.rows());
                 }
             }
             self.setup(None, "DELETE FROM t WHERE id > 40");
@@ -167,7 +167,7 @@ impl Pair {
             RedDBRuntime::with_options(
                 RedDBOptions::persistent(path).with_replication(ReplicationConfig::primary()),
             )
-            .expect("primary")
+            .expect("")
         })
     }
 
@@ -183,17 +183,17 @@ impl Pair {
                 ..AuthConfig::default()
             }));
             for (name, role) in CALLERS {
-                store.create_user(name, "password", role).expect("user");
+                store.create_user(name, "password", role).expect("");
             }
             store.set_enforcement_mode(mode);
             if mode == PolicyEnforcementMode::PolicyOnly {
                 let all = r#"{"id":"root","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#;
                 store
-                    .put_policy(Policy::from_json_str(all).expect("policy"))
-                    .expect("put policy");
+                    .put_policy(Policy::from_json_str(all).expect(""))
+                    .expect("");
                 store
                     .attach_policy(PrincipalRef::User(UserId::platform("root")), "root")
-                    .expect("attach policy");
+                    .expect("");
             }
             runtime.set_auth_store(store);
         }
@@ -213,10 +213,10 @@ const EVERYTHING: &str = r#""table:*","collection:*","column:*""#;
 fn every_caller_gets_the_answer_of_the_full_executor() {
     let one = [Value::Integer(1)];
     let pair = Pair::with_users(PolicyEnforcementMode::LegacyRbac);
-    assert!(pair.takes_short_way(ANN, ADD, &one), "ann has the role");
+    assert!(pair.takes_short_way(ANN, ADD, &one));
     let new = [60, 1, 1].map(Value::Integer);
-    assert!(pair.takes_short_way(ANN, INSERT, &new), "ann has the role");
-    assert!(!pair.takes_short_way(BOB, ADD, &one), "bob may only read");
+    assert!(pair.takes_short_way(ANN, INSERT, &new));
+    assert!(!pair.takes_short_way(BOB, ADD, &one));
     pair.compare_all("before the first grant");
     for sql in [
         "GRANT UPDATE ON TABLE t TO bob",
@@ -227,12 +227,9 @@ fn every_caller_gets_the_answer_of_the_full_executor() {
         pair.setup(Some(ROOT), sql);
         pair.compare_all(sql);
     }
-    assert!(pair.takes_short_way(ANN, ADD, &one), "ann may update");
+    assert!(pair.takes_short_way(ANN, ADD, &one));
     pair.setup(Some(ROOT), "REVOKE UPDATE ON TABLE t FROM ann");
-    assert!(
-        !pair.takes_short_way(ANN, ADD, &one),
-        "ann may not any more"
-    );
+    assert!(!pair.takes_short_way(ANN, ADD, &one));
     pair.compare_all("after REVOKE");
     let pair = Pair::with_users(PolicyEnforcementMode::PolicyOnly);
     pair.compare_all("without a policy");
@@ -244,14 +241,10 @@ fn every_caller_gets_the_answer_of_the_full_executor() {
     pair.setup(Some(ROOT), "ATTACH POLICY 'all' TO USER bob");
     pair.compare_all("everything allowed");
     for (sql, params, short) in statements() {
-        assert_eq!(
-            pair.takes_short_way(ANN, sql, &params),
-            short,
-            "{sql} {params:?}"
-        );
+        assert_eq!(pair.takes_short_way(ANN, sql, &params), short);
     }
     pair.setup(None, "DELETE FROM t WHERE id > 40");
-    assert!(!pair.takes_short_way(BOB, ADD, &one), "bob may only read");
+    assert!(!pair.takes_short_way(BOB, ADD, &one));
     for (id, actions, resources) in [
         ("no_change", r#""update""#, r#""column:t.hidden""#),
         ("no_read", r#""select""#, r#""column:t.hidden""#),
@@ -264,7 +257,7 @@ fn every_caller_gets_the_answer_of_the_full_executor() {
         pair.compare_all(id);
         pair.setup(Some(ROOT), &format!("DETACH POLICY '{id}' FROM USER ann"));
         pair.compare_all("detached again");
-        assert!(pair.takes_short_way(ANN, ADD, &one), "after {id}");
+        assert!(pair.takes_short_way(ANN, ADD, &one));
     }
 }
 
@@ -304,7 +297,7 @@ fn a_denied_field_inside_a_value_is_found() {
     for (field, open) in [("city", false), ("size", true)] {
         let check = |sql: &str, params: &[Value]| {
             let answer = pair.run(Some(ANN), sql, params);
-            assert_eq!(answer.is_ok(), open, "{sql} {params:?}: {answer:?}");
+            assert_eq!(answer.is_ok(), open);
         };
         check(set, &[text(field), one.clone()]);
         let set_json = "UPDATE notes SET home = $1 WHERE id = $2";
@@ -346,8 +339,8 @@ fn a_change_of_rights_counts_on_the_next_write() {
         pair.setup(Some(ROOT), "ATTACH POLICY 'all' TO USER ann");
         let new = |id| [id, 1, 1].map(Value::Integer);
         for id in [60, 61] {
-            assert!(pair.takes_short_way(ANN, ADD, &one), "before {change:?}");
-            assert!(pair.takes_short_way(ANN, INSERT, &new(id)), "{change:?}");
+            assert!(pair.takes_short_way(ANN, ADD, &one));
+            assert!(pair.takes_short_way(ANN, INSERT, &new(id)));
         }
         for sql in change {
             pair.setup(Some(ROOT), sql);
@@ -361,10 +354,7 @@ fn a_change_of_rights_counts_on_the_next_write() {
             (READ_HIDDEN, one.to_vec()),
             (INSERT, new(62).to_vec()),
         ] {
-            assert!(
-                !pair.takes_short_way(ANN, sql, &params),
-                "after {change:?}: {sql}"
-            );
+            assert!(!pair.takes_short_way(ANN, sql, &params));
         }
         pair.compare_all(change[0]);
     }
@@ -385,7 +375,7 @@ fn a_prepared_insert_asks_for_the_rights_of_each_caller() {
         with_snapshot_bundle(&bundle(caller), || {
             runtime
                 .resolve_prepared_fast_insert_token(INSERT)
-                .expect("token")
+                .expect("")
                 .1
         })
     };
@@ -399,7 +389,7 @@ fn a_prepared_insert_asks_for_the_rights_of_each_caller() {
         with_snapshot_bundle(&bundle(caller), || {
             runtime.try_execute_prepared_fast_insert_token(&*token, &values)
         })
-        .map(|answer| answer.expect("insert"))
+        .map(|answer| answer.expect(""))
     };
     for (caller, id) in [(ROOT, 20), (ANN, 21)] {
         let values = [id, 1, 1].map(Value::Integer);
@@ -422,10 +412,10 @@ fn a_prepared_insert_asks_for_the_rights_of_each_caller() {
 fn a_caller_with_a_tenant_goes_to_the_full_executor() {
     let pair = Pair::with_users(PolicyEnforcementMode::LegacyRbac);
     for runtime in &pair.0 {
-        let store = runtime.auth_store().expect("users");
+        let store = runtime.auth_store().expect("");
         store
             .create_user_in_tenant(Some("acme"), "eve", "password", Role::Write)
-            .expect("user");
+            .expect("");
     }
     let writes = |id| {
         [
@@ -434,7 +424,7 @@ fn a_caller_with_a_tenant_goes_to_the_full_executor() {
         ]
     };
     for (sql, params) in writes(60) {
-        assert!(pair.takes_short_way(ANN, sql, &params), "{sql}");
+        assert!(pair.takes_short_way(ANN, sql, &params));
     }
     let of_tenant = SnapshotBundle {
         auth: Some(("eve".to_string(), Role::Write)),
@@ -492,7 +482,7 @@ fn an_open_transaction_keeps_its_rows_beside_the_short_way() {
     let row = "SELECT id, n, hidden FROM t WHERE id = 1";
     for level in ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"] {
         for (primary, saved) in [(false, false), (false, true), (true, false), (true, true)] {
-            let directory = tempfile::tempdir().expect("directory");
+            let directory = tempfile::tempdir().expect("");
             let pair = if primary {
                 Pair::primaries(directory.path())
             } else {
@@ -501,25 +491,25 @@ fn an_open_transaction_keeps_its_rows_beside_the_short_way() {
             let pair = pair.add_users(PolicyEnforcementMode::LegacyRbac);
             if saved {
                 for runtime in &pair.0 {
-                    runtime.checkpoint().expect("checkpoint");
+                    runtime.checkpoint().expect("");
                 }
             }
             set_current_connection_id(1);
             let what = format!("{level}, primary {primary}, saved {saved}");
-            let old = pair.run(None, row, &[]).expect("row");
+            let old = pair.run(None, row, &[]).expect("");
             as_connection(2, || {
                 pair.setup(None, &format!("BEGIN ISOLATION LEVEL {level}"));
-                assert_eq!(pair.run(None, row, &[]).expect("row"), old);
+                assert_eq!(pair.run(None, row, &[]).expect(""), old);
             });
             for _ in 0..3 {
-                assert!(pair.takes_short_way(ANN, ADD, &one), "{what}");
+                assert!(pair.takes_short_way(ANN, ADD, &one));
             }
             as_connection(2, || {
-                let seen = pair.run(None, row, &[]).expect("row");
-                assert_eq!(seen == old, level != "READ COMMITTED", "{what}: {seen}");
+                let seen = pair.run(None, row, &[]).expect("");
+                assert_eq!(seen == old, level != "READ COMMITTED");
                 let by_key = pair.run(None, "SELECT n FROM t WHERE id = 1", &[]);
                 let by_scan = pair.run(None, "SELECT n FROM t WHERE hidden = 100", &[]);
-                assert_eq!(by_key, by_scan, "{what}");
+                assert_eq!(by_key, by_scan);
                 let _ = pair.run(None, "SELECT COUNT(*) AS n FROM t", &[]);
                 let answer = pair.run(None, "UPDATE t SET n = 0 WHERE id = 1", &[]);
                 let _ = answer.and_then(|_| pair.run(None, "COMMIT", &[]));
@@ -530,13 +520,10 @@ fn an_open_transaction_keeps_its_rows_beside_the_short_way() {
                 pair.setup(None, &format!("BEGIN ISOLATION LEVEL {level}"));
                 pair.setup(None, "UPDATE t SET n = 500 WHERE id = 1");
             });
-            assert!(!pair.takes_short_way(ANN, ADD, &one), "{what}");
-            assert!(
-                pair.takes_short_way(ANN, ADD, &[Value::Integer(2)]),
-                "{what}: the other row is free"
-            );
+            assert!(!pair.takes_short_way(ANN, ADD, &one));
+            assert!(pair.takes_short_way(ANN, ADD, &[Value::Integer(2)]));
             as_connection(2, || pair.setup(None, "ROLLBACK"));
-            assert!(pair.takes_short_way(ANN, ADD, &one), "{what}: rolled back");
+            assert!(pair.takes_short_way(ANN, ADD, &one));
             pair.rows();
         }
     }
@@ -547,8 +534,8 @@ fn a_locked_row_makes_the_short_way_wait() {
     let runtime = Pair::in_memory().0[0].clone();
     as_connection(2, || {
         runtime.exec("BEGIN");
-        let row = reddb_rql::modes::parse_multi("SELECT * FROM t WHERE id = 1").expect("query");
-        runtime.select_for_update(&row, None, false).expect("lock");
+        let row = reddb_rql::modes::parse_multi("SELECT * FROM t WHERE id = 1").expect("");
+        runtime.select_for_update(&row, None, false).expect("");
     });
     let (done, is_done) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
@@ -556,31 +543,31 @@ fn a_locked_row_makes_the_short_way_wait() {
             set_current_connection_id(3);
             let answer = runtime.execute_query_with_params(ADD, &[Value::Integer(1)]);
             done.send(answer.map(|answer| (answer.affected_rows, answer.engine)))
-                .expect("test waits");
+                .expect("");
         });
         let early = is_done.recv_timeout(std::time::Duration::from_millis(300));
-        assert!(early.is_err(), "it did not wait: {early:?}");
+        assert!(early.is_err());
         as_connection(2, || runtime.exec("COMMIT"));
         let answer = is_done
             .recv_timeout(std::time::Duration::from_secs(20))
-            .expect("the lock is free")
-            .expect("update");
+            .expect("")
+            .expect("");
         assert_eq!(answer, (1, "runtime-dml-fast"));
     });
 }
 
 #[test]
 fn a_primary_records_the_same_change() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let pair = Pair::primaries(directory.path());
     for runtime in &pair.0 {
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
     }
     let changes = |runtime: &RedDBRuntime| {
-        let primary = runtime.primary_replication().expect("primary");
+        let primary = runtime.primary_replication().expect("");
         let records: Vec<String> = (primary.wal_buffer.read_since(0, usize::MAX).into_iter())
             .map(|(_, bytes)| {
-                let record = crate::replication::cdc::ChangeRecord::decode(&bytes).expect("record");
+                let record = crate::replication::cdc::ChangeRecord::decode(&bytes).expect("");
                 format!(
                     "{:?} {} {} {} {:?} {:?}",
                     record.operation,
@@ -608,55 +595,55 @@ fn a_primary_records_the_same_change() {
     }
     let [short, long] = [&pair.0[0], &pair.0[1]].map(changes);
     assert_eq!(short, long);
-    assert_eq!(short.0.len(), before.len() + 3, "one record per change");
+    assert_eq!(short.0.len(), before.len() + 3);
 }
 
 #[test]
 fn a_row_that_was_replaced_since_the_read_is_not_overwritten() {
     for (primary, saved) in [(false, false), (false, true), (true, false)] {
         let what = format!("primary {primary}, saved {saved}");
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let mut options = RedDBOptions::persistent(directory.path().join("replaced.rdb"));
         if primary {
             options = options.with_replication(ReplicationConfig::primary());
         }
-        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         for sql in [
             "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)",
             "INSERT INTO t (id, n) VALUES (1, 10)",
         ] {
             runtime.execute_query(sql).expect(sql);
         }
-        let manager = runtime.db().store().get_collection("t").expect("table");
+        let manager = runtime.db().store().get_collection("t").expect("");
         let id = manager.query_all(|_| true)[0].id;
         if saved {
-            runtime.checkpoint().expect("checkpoint");
-            assert!(manager.get_with(id, |_| ()).is_none(), "the row is on disk");
+            runtime.checkpoint().expect("");
+            assert!(manager.get_with(id, |_| ()).is_none());
         }
         let mark = move |manager: &crate::storage::SegmentManager, xid| {
-            let mut row = manager.try_get(id, usize::MAX).expect("read").expect("row");
+            let mut row = manager.try_get(id, usize::MAX).expect("").expect("");
             row.set_xmax(xid);
-            manager.update(row).expect("mark");
+            manager.update(row).expect("");
         };
         let other = runtime.snapshot_manager().begin_in("t");
         let writer = manager.clone();
         super::FAST_UPDATE_READ.set(Some(Box::new(move || mark(&writer, other))));
         let update = || runtime.try_fast_param_update(ADD, &[Value::Integer(1)]);
         let before = runtime.primary_logical_head_lsn();
-        assert!(update().is_none(), "{what}: the short way overwrote it");
+        assert!(update().is_none());
         let versions = manager.query_all(|_| true);
-        assert_eq!(versions.len(), 1, "{what}");
-        assert_eq!(versions[0].xmax, other, "{what}: the other mark stays");
-        assert_eq!(runtime.primary_logical_head_lsn(), before, "{what}");
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].xmax, other);
+        assert_eq!(runtime.primary_logical_head_lsn(), before);
         mark(&manager, 0);
         runtime.snapshot_manager().rollback(other);
-        let answer = update().expect("the short way").expect("update");
-        assert_eq!(answer.affected_rows, 1, "{what}");
+        let answer = update().expect("").expect("");
+        assert_eq!(answer.affected_rows, 1);
         let rows = runtime.exec("SELECT n FROM t");
-        assert_eq!(rows.result.records.len(), 1, "{what}");
+        assert_eq!(rows.result.records.len(), 1);
         let n = rows.result.records[0].get("n").cloned();
-        assert_eq!(n, Some(Value::Integer(11)), "{what}");
+        assert_eq!(n, Some(Value::Integer(11)));
         let records = runtime.primary_logical_head_lsn() - before;
-        assert_eq!(records, u64::from(primary), "{what}");
+        assert_eq!(records, u64::from(primary));
     }
 }

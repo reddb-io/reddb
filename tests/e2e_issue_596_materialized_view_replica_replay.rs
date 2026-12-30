@@ -74,9 +74,9 @@ fn run_with_large_stack(name: &str, f: fn()) {
         .name(name.to_string())
         .stack_size(16 * 1024 * 1024)
         .spawn(f)
-        .expect("spawn materialized view replica replay test")
+        .expect("")
         .join()
-        .expect("materialized view replica replay test panicked");
+        .expect("");
 }
 
 #[test]
@@ -93,7 +93,7 @@ fn replica_replay_of_refresh_collection_matches_primary_row_for_row_impl() {
     let primary_rt = {
         let opts =
             RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary());
-        RedDBRuntime::with_options(opts).expect("open primary")
+        RedDBRuntime::with_options(opts).expect("")
     };
     let primary_store = primary_rt.db().store();
 
@@ -101,16 +101,12 @@ fn replica_replay_of_refresh_collection_matches_primary_row_for_row_impl() {
 
     let serialized = primary_store
         .refresh_collection(BACKING, entities)
-        .expect("primary refresh_collection succeeds");
-    assert_eq!(
-        serialized.len(),
-        2,
-        "primary refresh must write exactly the supplied row count"
-    );
+        .expect("");
+    assert_eq!(serialized.len(), 2);
 
     let primary_snapshot = snapshot(&primary_store, BACKING);
     assert_eq!(primary_snapshot.len(), 2);
-    let replica = RedDB::open(&replica_path).expect("open replica");
+    let replica = RedDB::open(&replica_path).expect("");
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -122,17 +118,13 @@ fn replica_replay_of_refresh_collection_matches_primary_row_for_row_impl() {
     assert_eq!(
         applier
             .apply(&replica, &refresh_record, ApplyMode::Replica)
-            .expect("replica apply must succeed"),
+            .expect(""),
         ApplyOutcome::Applied
     );
     assert_eq!(applier.last_applied_lsn(), 42);
 
     let replica_snapshot = snapshot(&replica.store(), BACKING);
-    assert_eq!(
-        replica_snapshot, primary_snapshot,
-        "replica's backing collection must match primary's row-for-row \
-         after a single RefreshCollection replay"
-    );
+    assert_eq!(replica_snapshot, primary_snapshot);
 
     drop(primary_rt);
     drop(replica);
@@ -153,7 +145,7 @@ fn replica_replay_of_refresh_collection_is_idempotent_impl() {
     let primary_rt = {
         let opts =
             RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary());
-        RedDBRuntime::with_options(opts).expect("open primary")
+        RedDBRuntime::with_options(opts).expect("")
     };
     let primary_store = primary_rt.db().store();
 
@@ -162,10 +154,10 @@ fn replica_replay_of_refresh_collection_is_idempotent_impl() {
             BACKING,
             vec![table_row(1, "paid", 100), table_row(2, "paid", 200)],
         )
-        .expect("primary refresh");
+        .expect("");
     let primary_snapshot = snapshot(&primary_store, BACKING);
 
-    let replica = RedDB::open(&path).expect("open replica");
+    let replica = RedDB::open(&path).expect("");
     let timestamp = 1_700_000_000_000u64;
     let refresh_record = ChangeRecord::for_refresh(7, timestamp, BACKING.to_string(), serialized);
 
@@ -173,22 +165,19 @@ fn replica_replay_of_refresh_collection_is_idempotent_impl() {
     assert_eq!(
         applier
             .apply(&replica, &refresh_record, ApplyMode::Replica)
-            .expect("first replay"),
+            .expect(""),
         ApplyOutcome::Applied
     );
     assert_eq!(
         applier
             .apply(&replica, &refresh_record, ApplyMode::Replica)
-            .expect("idempotent replay"),
+            .expect(""),
         ApplyOutcome::Idempotent
     );
     assert_eq!(applier.last_applied_lsn(), 7);
 
     let replica_snapshot = snapshot(&replica.store(), BACKING);
-    assert_eq!(
-        replica_snapshot, primary_snapshot,
-        "idempotent replay must leave backing contents byte-equivalent to the primary"
-    );
+    assert_eq!(replica_snapshot, primary_snapshot);
 
     drop(primary_rt);
     drop(replica);
@@ -206,7 +195,7 @@ fn primary_refresh_materialized_view_emits_refresh_cdc_event_impl() {
     let primary_path = temp_path("primary-cdc");
     let opts =
         RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary());
-    let rt = RedDBRuntime::with_options(opts).expect("open primary");
+    let rt = RedDBRuntime::with_options(opts).expect("");
 
     rt.exec("CREATE TABLE orders_596 (id INT, total INT, status TEXT)");
     rt.exec(
@@ -228,16 +217,9 @@ fn primary_refresh_materialized_view_emits_refresh_cdc_event_impl() {
         .iter()
         .filter(|event| event.operation == ChangeOperation::Refresh)
         .collect();
-    assert_eq!(
-        refresh_events.len(),
-        1,
-        "expected exactly one Refresh CDC event after REFRESH MATERIALIZED VIEW; got {events:?}"
-    );
+    assert_eq!(refresh_events.len(), 1);
     let refresh_event = refresh_events[0];
-    assert_eq!(
-        refresh_event.collection, "mv_596",
-        "Refresh CDC event must target the materialized view's backing collection name"
-    );
+    assert_eq!(refresh_event.collection, "mv_596");
 
     drop(rt);
 }

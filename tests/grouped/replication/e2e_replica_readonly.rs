@@ -14,12 +14,9 @@ fn assert_read_only_err<T: std::fmt::Debug>(
     expected_token: &str,
 ) {
     match res {
-        Ok(value) => panic!("{surface} accepted a mutation on a replica — got {value:?}"),
-        Err(RedDBError::ReadOnly(msg)) => assert!(
-            msg.contains(expected_token),
-            "{surface} returned ReadOnly but message lacked '{expected_token}': {msg}"
-        ),
-        Err(other) => panic!("{surface} returned {other:?}, expected ReadOnly"),
+        Ok(value) => panic!("{surface} {value:?}"),
+        Err(RedDBError::ReadOnly(msg)) => assert!(msg.contains(expected_token)),
+        Err(other) => panic!("{surface} {other:?}"),
     }
 }
 
@@ -30,20 +27,17 @@ fn replica_rejects_sql_ddl_and_dml_on_every_surface() {
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(&primary_path).with_bounded_disk_residency(false),
         )
-        .expect("primary open");
+        .expect("");
         rt.exec("CREATE TABLE accounts (id INT, name TEXT)");
         rt.exec("INSERT INTO accounts (id, name) VALUES (1, 'alice')");
     }
     let opts = RedDBOptions::persistent(&primary_path)
         .with_bounded_disk_residency(false)
         .with_replication(ReplicationConfig::replica("http://primary:55055"));
-    let rt = RedDBRuntime::with_options(opts).expect("replica open");
+    let rt = RedDBRuntime::with_options(opts).expect("");
 
     let read = rt.exec("SELECT id, name FROM accounts");
-    assert!(
-        !read.result.records.is_empty(),
-        "replica must serve reads from the existing table"
-    );
+    assert!(!read.result.records.is_empty());
 
     assert_read_only_err(
         rt.execute_query("CREATE TABLE other (id INT)"),
@@ -119,7 +113,7 @@ fn replica_rejects_every_change_of_branches_and_checkpoints() {
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
         )
-        .expect("primary open");
+        .expect("");
         let checkpoint = |message: &str| {
             VcsUseCases::new(&rt)
                 .commit(CreateCommitInput {
@@ -128,7 +122,7 @@ fn replica_rejects_every_change_of_branches_and_checkpoints() {
                     allow_empty: true,
                     ..Default::default()
                 })
-                .expect("checkpoint")
+                .expect("")
                 .hash
         };
         exec(&rt, "CREATE TABLE items (id INT)");
@@ -146,17 +140,17 @@ fn replica_rejects_every_change_of_branches_and_checkpoints() {
             .with_bounded_disk_residency(false)
             .with_replication(ReplicationConfig::replica("http://primary:55055")),
     )
-    .expect("replica open");
+    .expect("");
     let vcs = VcsUseCases::new(&rt);
     let refs = || {
-        let mut all = vcs.branch_list().expect("branches");
-        all.extend(vcs.tag_list().expect("tags"));
+        let mut all = vcs.branch_list().expect("");
+        all.extend(vcs.tag_list().expect(""));
         let mut all: Vec<_> = all.into_iter().map(|r| (r.name, r.target)).collect();
         all.sort();
         all
     };
     let before = refs();
-    assert_eq!(before.len(), 3, "main, work and one: {before:?}");
+    assert_eq!(before.len(), 3);
 
     for sql in [
         "CHECKPOINT 'own'".to_string(),
@@ -174,8 +168,8 @@ fn replica_rejects_every_change_of_branches_and_checkpoints() {
         "DROP TAG 'one'".to_string(),
     ] {
         assert_read_only_err(rt.execute_query(&sql), &sql, REFUSED);
-        assert_eq!(count(&rt, "SELECT id FROM items"), 2, "rows after {sql}");
-        assert_eq!(refs(), before, "branches and tags after {sql}");
+        assert_eq!(count(&rt, "SELECT id FROM items"), 2);
+        assert_eq!(refs(), before);
     }
 
     let commit = vcs.commit(CreateCommitInput {
@@ -230,13 +224,13 @@ fn replica_rejects_every_change_of_branches_and_checkpoints() {
 fn explicit_read_only_flag_rejects_writes_on_standalone() {
     let path = support::temp_db_file("readonly-flag");
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("seed open");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         rt.exec("CREATE TABLE flag_test (id INT)");
         rt.exec("INSERT INTO flag_test (id) VALUES (1)");
     }
 
     let opts = RedDBOptions::persistent(&path).with_read_only(true);
-    let rt = RedDBRuntime::with_options(opts).expect("read-only open");
+    let rt = RedDBRuntime::with_options(opts).expect("");
     assert_read_only_err(
         rt.execute_query("INSERT INTO flag_test (id) VALUES (2)"),
         "SQL INSERT under read_only flag",
@@ -253,15 +247,12 @@ fn explicit_read_only_flag_rejects_writes_on_standalone() {
 fn standalone_primary_default_is_writable() {
     let path = support::temp_db_file("primary-writable");
 
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("primary open");
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     rt.exec("CREATE TABLE writable (id INT)");
     rt.exec("INSERT INTO writable (id) VALUES (1)");
 
     let writable_gate = !rt.write_gate().is_read_only();
-    assert!(
-        writable_gate,
-        "standalone primary must report a writable gate"
-    );
+    assert!(writable_gate);
 }
 
 #[test]
@@ -273,14 +264,14 @@ fn replica_internal_apply_path_remains_privileged() {
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
         )
-        .expect("primary open");
+        .expect("");
         rt.exec("CREATE TABLE shipped (id INT, payload TEXT)");
     }
 
     let opts = RedDBOptions::persistent(&path)
         .with_bounded_disk_residency(false)
         .with_replication(ReplicationConfig::replica("http://primary:55055"));
-    let rt = RedDBRuntime::with_options(opts).expect("replica open");
+    let rt = RedDBRuntime::with_options(opts).expect("");
     assert_read_only_err(
         rt.execute_query("INSERT INTO shipped (id, payload) VALUES (1, 'x')"),
         "SQL INSERT on replica",
@@ -310,13 +301,7 @@ fn replica_internal_apply_path_remains_privileged() {
         },
         EntityData::Row(row),
     );
-    let _ = store
-        .insert_auto("shipped", entity)
-        .expect("privileged store insert must succeed on replica");
+    let _ = store.insert_auto("shipped", entity).expect("");
     let read = rt.exec("SELECT id, payload FROM shipped WHERE id = 7");
-    assert_eq!(
-        read.result.records.len(),
-        1,
-        "privileged-applied row must be visible to readers"
-    );
+    assert_eq!(read.result.records.len(), 1);
 }

@@ -139,11 +139,7 @@ mod tests {
                         };
                         let now = hard.saturating_add(stale).saturating_add(1);
                         let decision = EffectiveExpiry::compute(Some(hard), now, now, &ext);
-                        assert_eq!(
-                            decision,
-                            ExpiryDecision::Expired,
-                            "hard={hard} stale={stale} idle={idle:?} jitter={jitter} now={now}",
-                        );
+                        assert_eq!(decision, ExpiryDecision::Expired);
                     }
                 }
             }
@@ -301,10 +297,7 @@ mod tests {
         for &hard in &[0u64, 1, 100, 10_000, u64::MAX] {
             for &now in &[0u64, 1, 99, 100, 101, 10_001, u64::MAX] {
                 let d = EffectiveExpiry::compute(Some(hard), now, now, &ext);
-                assert!(
-                    matches!(d, ExpiryDecision::Fresh | ExpiryDecision::Expired),
-                    "off() must not produce Stale: hard={hard} now={now} got {d:?}",
-                );
+                assert!(matches!(d, ExpiryDecision::Fresh | ExpiryDecision::Expired));
             }
         }
     }
@@ -313,11 +306,7 @@ mod tests {
     fn jitter_zero_is_identity() {
         for base in [0u64, 1, 100, 1_000, 10_000_000] {
             for seed in [0u64, 1, 42, u64::MAX] {
-                assert_eq!(
-                    EffectiveExpiry::jittered_ttl_ms(base, 0, seed),
-                    base,
-                    "base={base} seed={seed}",
-                );
+                assert_eq!(EffectiveExpiry::jittered_ttl_ms(base, 0, seed), base);
             }
         }
     }
@@ -335,10 +324,7 @@ mod tests {
         let pct = 20u8;
         for seed in 0u64..1_000 {
             let v = EffectiveExpiry::jittered_ttl_ms(base, pct, seed);
-            assert!(
-                (1_000..=1_200).contains(&v),
-                "seed={seed} v={v} out of [1000, 1200]",
-            );
+            assert!((1_000..=1_200).contains(&v));
         }
     }
 
@@ -349,7 +335,7 @@ mod tests {
         for seed in [0u64, 1, 42, 999, u64::MAX, 0xDEAD_BEEF] {
             let a = EffectiveExpiry::jittered_ttl_ms(base, pct, seed);
             let b = EffectiveExpiry::jittered_ttl_ms(base, pct, seed);
-            assert_eq!(a, b, "seed={seed}: {a} != {b}");
+            assert_eq!(a, b);
         }
     }
 
@@ -358,10 +344,7 @@ mod tests {
         let base = 1_000u64;
         for seed in 0u64..200 {
             let v = EffectiveExpiry::jittered_ttl_ms(base, 250, seed);
-            assert!(
-                (1_000..=2_000).contains(&v),
-                "seed={seed} v={v} out of [1000, 2000] for clamped pct",
-            );
+            assert!((1_000..=2_000).contains(&v));
         }
     }
 
@@ -375,8 +358,8 @@ mod tests {
             min_seen = min_seen.min(v);
             max_seen = max_seen.max(v);
         }
-        assert!(min_seen <= 1_100, "min_seen={min_seen} too high");
-        assert!(max_seen >= 1_900, "max_seen={max_seen} too low");
+        assert!(min_seen <= 1_100);
+        assert!(max_seen >= 1_900);
     }
 
     #[test]
@@ -471,10 +454,7 @@ mod tests {
 
             let actual = EffectiveExpiry::compute(hard, now, last_access, &ext);
             let expected = reference_decision(hard, now, last_access, &ext);
-            assert_eq!(
-                actual, expected,
-                "hard={hard:?} now={now} last={last_access} ext={ext:?}",
-            );
+            assert_eq!(actual, expected);
         }
     }
 }

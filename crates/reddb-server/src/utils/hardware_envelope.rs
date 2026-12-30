@@ -824,7 +824,7 @@ mod tests {
     #[test]
     fn background_thread_priority_helper_never_panics() {
         let handle = std::thread::spawn(apply_background_thread_priority);
-        let _ = handle.join().expect("thread joined cleanly");
+        let _ = handle.join().expect("");
     }
 
     #[test]
@@ -926,8 +926,7 @@ mod tests {
                 Some(500_000),
                 false,
             ),
-            legacy_sv,
-            "serverless cap must never be exceeded by explicit override"
+            legacy_sv
         );
         let b_pi = budget(3 * GIB);
         let env_pi =
@@ -955,14 +954,10 @@ mod tests {
             auto8,
             plan8.page_cache_capacity_pages(HardwareGreedMode::Greedy)
         );
-        assert!(
-            auto8 > legacy8 * 2,
-            "8 GiB construction slots {auto8} must exceed 2x legacy {legacy8}"
-        );
+        assert!(auto8 > legacy8 * 2);
         assert_eq!(
             resolve_page_cache_construction_slots(b8, DeployProfile::Embedded, &plan8, None, true,),
-            legacy8,
-            "REDDB_DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET rollback must restore legacy 20% slots"
+            legacy8
         );
         let b32 = budget(32 * GIB);
         let env32 = HardwareEnvelope::from_parts(16.0, CpuQuotaSource::CgroupV2, 32, b32, storage);
@@ -979,10 +974,7 @@ mod tests {
             auto32,
             plan32.page_cache_capacity_pages(HardwareGreedMode::Greedy)
         );
-        assert!(
-            auto32 > legacy32 * 3,
-            "32 GiB construction slots {auto32} must exceed 3x legacy {legacy32}"
-        );
+        assert!(auto32 > legacy32 * 3);
         assert_eq!(
             resolve_page_cache_construction_slots(
                 b32,
@@ -991,8 +983,7 @@ mod tests {
                 Some(512),
                 false,
             ),
-            512,
-            "explicit user cache_pages override must be preserved verbatim"
+            512
         );
         let b64m = budget(64 * MIB);
         let capped = resolve_page_cache_construction_slots(
@@ -1003,14 +994,10 @@ mod tests {
             false,
         );
         assert!(
-            (capped as u64) * crate::storage::memory_pools::PAGE_CACHE_PAGE_SIZE_BYTES <= 64 * MIB,
-            "oversized explicit override must stay strictly inside process memory budget"
+            (capped as u64) * crate::storage::memory_pools::PAGE_CACHE_PAGE_SIZE_BYTES <= 64 * MIB
         );
         let shares_auto = resolve_boot_memory_shares_with_flag(b32, DeployProfile::Cluster, false);
         let shares_legacy = resolve_boot_memory_shares_with_flag(b32, DeployProfile::Cluster, true);
-        assert!(
-            shares_auto.page_cache_slots() > shares_legacy.page_cache_slots() * 3,
-            "boot shares must align 1:1 with Big-RAM PageCache construction capacity"
-        );
+        assert!(shares_auto.page_cache_slots() > shares_legacy.page_cache_slots() * 3);
     }
 }

@@ -1190,7 +1190,7 @@ mod tests {
     fn temp_path(name: &str) -> PathBuf {
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("clock")
+            .expect("")
             .as_nanos();
         std::env::temp_dir().join(format!("reddb-file-control-{name}-{suffix}.json"))
     }
@@ -1199,17 +1199,11 @@ mod tests {
     fn last_vote_round_trips_and_defaults() {
         let path = temp_path("lastvote");
         let store = FileLastVoteStore::new(&path);
-        assert_eq!(
-            store.load_file().expect("default"),
-            DurableLastVote::default()
-        );
+        assert_eq!(store.load_file().expect(""), DurableLastVote::default());
 
         let vote = DurableLastVote::new(9, Some("replica-a".into()));
-        store.persist_file(&vote).expect("persist");
-        assert_eq!(
-            FileLastVoteStore::new(&path).load_file().expect("load"),
-            vote
-        );
+        store.persist_file(&vote).expect("");
+        assert_eq!(FileLastVoteStore::new(&path).load_file().expect(""), vote);
 
         let _ = fs::remove_file(path);
     }
@@ -1218,10 +1212,10 @@ mod tests {
     fn term_round_trips_and_defaults() {
         let path = temp_path("term");
         let store = FileTermStore::with_default_term(&path, 3);
-        assert_eq!(store.load_file().expect("default"), 3);
+        assert_eq!(store.load_file().expect(""), 3);
 
-        store.persist_file(12).expect("persist");
-        assert_eq!(FileTermStore::new(&path).load_file().expect("load"), 12);
+        store.persist_file(12).expect("");
+        assert_eq!(FileTermStore::new(&path).load_file().expect(""), 12);
 
         let _ = fs::remove_file(path);
     }
@@ -1230,13 +1224,10 @@ mod tests {
     fn watermark_store_is_monotonic_across_reopen() {
         let path = temp_path("watermark");
         let store = FileWatermarkStore::new(&path);
-        assert_eq!(store.load_file().expect("default"), 0);
-        assert_eq!(store.persist_monotonic(42).expect("advance"), 42);
-        assert_eq!(store.persist_monotonic(17).expect("no regress"), 42);
-        assert_eq!(
-            FileWatermarkStore::new(&path).load_file().expect("reopen"),
-            42
-        );
+        assert_eq!(store.load_file().expect(""), 0);
+        assert_eq!(store.persist_monotonic(42).expect(""), 42);
+        assert_eq!(store.persist_monotonic(17).expect(""), 42);
+        assert_eq!(FileWatermarkStore::new(&path).load_file().expect(""), 42);
         let _ = fs::remove_file(path);
     }
 
@@ -1254,22 +1245,20 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 for step in 1..=16u64 {
                     let term = worker * 100 + step;
-                    term_store
-                        .persist_file(term)
-                        .expect("concurrent term persist");
-                    let _ = term_store.load_file().expect("concurrent term load");
+                    term_store.persist_file(term).expect("");
+                    let _ = term_store.load_file().expect("");
                     vote_store
                         .persist_file(&DurableLastVote::new(term, Some(format!("node-{worker}"))))
-                        .expect("concurrent vote persist");
-                    let _ = vote_store.load_file().expect("concurrent vote load");
+                        .expect("");
+                    let _ = vote_store.load_file().expect("");
                 }
             }));
         }
         for handle in handles {
-            handle.join().expect("worker join");
+            handle.join().expect("");
         }
-        assert!(term_store.load_file().expect("final term") > 0);
-        assert!(vote_store.load_file().expect("final vote").term > 0);
+        assert!(term_store.load_file().expect("") > 0);
+        assert!(vote_store.load_file().expect("").term > 0);
 
         let _ = fs::remove_file(term_path);
         let _ = fs::remove_file(vote_path);
@@ -1287,15 +1276,13 @@ mod tests {
                 payload: index.to_le_bytes().to_vec(),
             })
             .collect();
-        let first = log.replicate_entries(&entries, 250).expect("initial log");
+        let first = log.replicate_entries(&entries, 250).expect("");
         assert_eq!(first.entries, entries);
-        assert_eq!(log.replicate_entries(&entries, 249).expect("replay"), first);
+        assert_eq!(log.replicate_entries(&entries, 249).expect(""), first);
 
         entries[250].term = 2;
         entries.truncate(252);
-        let replaced = log
-            .replicate_entries(&entries[250..], 252)
-            .expect("new suffix");
+        let replaced = log.replicate_entries(&entries[250..], 252).expect("");
         assert_eq!(replaced.entries, entries);
         assert_eq!(replaced.commit_index, 252);
         let mut invalid = entries[251].clone();
@@ -1303,7 +1290,7 @@ mod tests {
         assert!(log.replicate_entries(&[invalid], 252).is_err());
         entries[251].payload.clear();
         assert!(log.replicate_entries(&entries, 252).is_err());
-        assert_eq!(log.load_state().expect("unchanged log"), replaced);
+        assert_eq!(log.load_state().expect(""), replaced);
         let _ = fs::remove_file(path);
     }
 
@@ -1312,7 +1299,7 @@ mod tests {
         let path = temp_path("cplog");
         let log = FileControlPlaneLog::new(&path);
         assert_eq!(
-            log.load_state().expect("empty state"),
+            log.load_state().expect(""),
             DurableControlPlaneLogState::default()
         );
 
@@ -1322,7 +1309,7 @@ mod tests {
                 DurableControlPlaneKind::LeaderConfiguration,
                 b"leader=node-1".to_vec(),
             )
-            .expect("append e1");
+            .expect("");
         assert_eq!(e1.index, 1);
         let e2 = log
             .append(
@@ -1330,9 +1317,9 @@ mod tests {
                 DurableControlPlaneKind::OwnershipTransition,
                 b"range=0,owner=node-1".to_vec(),
             )
-            .expect("append e2");
+            .expect("");
         assert_eq!(e2.index, 2);
-        assert_eq!(log.advance_commit_index(1).expect("commit 1"), 1);
+        assert_eq!(log.advance_commit_index(1).expect(""), 1);
         let replacement = DurableControlPlaneEntry {
             index: 2,
             term: 2,
@@ -1341,7 +1328,7 @@ mod tests {
         };
         let state = log
             .replicate_entries(&[e1.clone(), replacement.clone()], 2)
-            .expect("replicate higher term suffix");
+            .expect("");
         assert_eq!(state.commit_index, 2);
         assert!(log.commit_entry(&e2).is_err());
         let missing = DurableControlPlaneEntry { index: 3, ..e2 };
@@ -1355,9 +1342,7 @@ mod tests {
             payload: b"evil".to_vec(),
         };
         assert!(log.replicate_entries(&[conflicting_committed], 2).is_err());
-        let reopened = FileControlPlaneLog::new(&path)
-            .load_state()
-            .expect("reopen");
+        let reopened = FileControlPlaneLog::new(&path).load_state().expect("");
         assert_eq!(reopened.commit_index, 2);
         assert_eq!(reopened.entries.len(), 2);
 
@@ -1368,7 +1353,7 @@ mod tests {
     fn control_plane_log_caches_reads_serves_deltas_and_skips_noop_disk_io() {
         let path = temp_path("cplog-cache");
         let log = FileControlPlaneLog::new(&path);
-        assert_eq!(log.last_index().expect("cold last_index"), 0);
+        assert_eq!(log.last_index().expect(""), 0);
         assert_eq!(log.disk_read_count(), 1);
         assert_eq!(log.disk_write_count(), 0);
         let e1 = log
@@ -1377,64 +1362,50 @@ mod tests {
                 DurableControlPlaneKind::LeaderConfiguration,
                 b"e1".to_vec(),
             )
-            .expect("append e1");
+            .expect("");
         let e2 = log
             .append(
                 1,
                 DurableControlPlaneKind::OwnershipTransition,
                 b"e2".to_vec(),
             )
-            .expect("append e2");
+            .expect("");
         let e3 = log
             .append(2, DurableControlPlaneKind::MembershipChange, b"e3".to_vec())
-            .expect("append e3");
+            .expect("");
         assert_eq!(log.disk_read_count(), 1);
         assert_eq!(log.disk_write_count(), 3);
 
-        assert_eq!(log.advance_commit_index(2).expect("commit 2"), 2);
+        assert_eq!(log.advance_commit_index(2).expect(""), 2);
         assert_eq!(log.disk_write_count(), 4);
-        assert_eq!(log.advance_commit_index(2).expect("noop commit"), 2);
+        assert_eq!(log.advance_commit_index(2).expect(""), 2);
         assert_eq!(log.disk_read_count(), 1);
         assert_eq!(log.disk_write_count(), 4);
-        assert_eq!(log.summary().expect("summary"), (2, 3, 2));
-        assert_eq!(log.commit_index().expect("commit_index"), 2);
-        assert_eq!(log.last_index().expect("last_index"), 3);
-        assert_eq!(log.last_term().expect("last_term"), 2);
-        assert!(log.contains_entry(&e2).expect("contains e2"));
+        assert_eq!(log.summary().expect(""), (2, 3, 2));
+        assert_eq!(log.commit_index().expect(""), 2);
+        assert_eq!(log.last_index().expect(""), 3);
+        assert_eq!(log.last_term().expect(""), 2);
+        assert!(log.contains_entry(&e2).expect(""));
         assert_eq!(
-            log.entries().expect("entries"),
+            log.entries().expect(""),
             vec![e1.clone(), e2.clone(), e3.clone()]
         );
         assert_eq!(
-            log.entries_after(0).expect("full"),
+            log.entries_after(0).expect(""),
             (2, 3, vec![e1.clone(), e2.clone(), e3.clone()])
         );
         assert_eq!(
-            log.entries_after(1).expect("delta after 1"),
+            log.entries_after(1).expect(""),
             (2, 3, vec![e2.clone(), e3.clone()])
         );
-        assert_eq!(
-            log.entries_after(2).expect("delta after 2"),
-            (2, 3, vec![e3.clone()])
-        );
-        assert_eq!(
-            log.entries_after(3).expect("empty delta"),
-            (2, 3, Vec::new())
-        );
-        assert_eq!(
-            log.entries_after(99).expect("beyond tail"),
-            (2, 3, Vec::new())
-        );
+        assert_eq!(log.entries_after(2).expect(""), (2, 3, vec![e3.clone()]));
+        assert_eq!(log.entries_after(3).expect(""), (2, 3, Vec::new()));
+        assert_eq!(log.entries_after(99).expect(""), (2, 3, Vec::new()));
         let writes_before = log.disk_write_count();
-        assert_eq!(
-            log.replicate_entries(&[], 2)
-                .expect("noop empty")
-                .last_index(),
-            3
-        );
+        assert_eq!(log.replicate_entries(&[], 2).expect("").last_index(), 3);
         assert_eq!(
             log.replicate_entries(&[e1.clone(), e2.clone(), e3.clone()], 2)
-                .expect("noop replay")
+                .expect("")
                 .last_index(),
             3
         );
@@ -1446,19 +1417,14 @@ mod tests {
             kind: DurableControlPlaneKind::OwnershipTransition,
             payload: b"e4".to_vec(),
         };
-        let state = log
-            .replicate_entries(&[e4.clone()], 3)
-            .expect("delta append");
+        let state = log.replicate_entries(&[e4.clone()], 3).expect("");
         assert_eq!(state.last_index(), 4);
         assert_eq!(state.commit_index, 3);
         assert_eq!(log.disk_read_count(), 1);
         assert_eq!(log.disk_write_count(), writes_before + 1);
         let reopened = FileControlPlaneLog::new(&path);
-        assert_eq!(reopened.summary().expect("reopened summary"), (3, 4, 2));
-        assert_eq!(
-            reopened.entries().expect("reopened entries"),
-            vec![e1, e2, e3, e4]
-        );
+        assert_eq!(reopened.summary().expect(""), (3, 4, 2));
+        assert_eq!(reopened.entries().expect(""), vec![e1, e2, e3, e4]);
         assert_eq!(reopened.disk_read_count(), 1);
 
         let _ = fs::remove_file(path);
@@ -1468,8 +1434,8 @@ mod tests {
     fn control_plane_log_cache_is_not_corrupted_when_persist_fails() {
         let path = temp_path("cplog-persist-fail");
         let log = FileControlPlaneLog::new(&path);
-        assert_eq!(log.last_index().expect("warm empty cache"), 0);
-        fs::create_dir(&path).expect("create blocking dir");
+        assert_eq!(log.last_index().expect(""), 0);
+        fs::create_dir(&path).expect("");
         assert!(log
             .append(
                 1,
@@ -1477,19 +1443,19 @@ mod tests {
                 b"blocked".to_vec()
             )
             .is_err());
-        assert_eq!(log.last_index().expect("cache stays clean"), 0);
+        assert_eq!(log.last_index().expect(""), 0);
         assert_eq!(log.disk_write_count(), 0);
 
-        fs::remove_dir(&path).expect("remove blocking dir");
+        fs::remove_dir(&path).expect("");
         let persisted = log
             .append(
                 1,
                 DurableControlPlaneKind::LeaderConfiguration,
                 b"ok".to_vec(),
             )
-            .expect("append succeeds once unblocked");
+            .expect("");
         assert_eq!(persisted.index, 1);
-        assert_eq!(log.last_index().expect("updated cache"), 1);
+        assert_eq!(log.last_index().expect(""), 1);
         assert_eq!(log.disk_write_count(), 1);
 
         let _ = fs::remove_file(path);
@@ -1516,45 +1482,36 @@ mod tests {
 
     #[test]
     fn cluster_identity_round_trip_and_bind_preserves_pinned_entity_id_node_tag() {
-        let dir = tempfile::tempdir().expect("invariant: create temp dir");
-        assert_eq!(
-            load_cluster_identity(dir.path()).expect("invariant: clean boot load"),
-            None
-        );
+        let dir = tempfile::tempdir().expect("");
+        assert_eq!(load_cluster_identity(dir.path()).expect(""), None);
 
         let initial = sample_cluster_identity("cluster-prod", "node-1", 7, ClusterMemberKind::Data);
-        let bound = bind_or_verify_cluster_identity(dir.path(), &initial)
-            .expect("invariant: initial bind succeeds");
+        let bound = bind_or_verify_cluster_identity(dir.path(), &initial).expect("");
         assert_eq!(bound, initial);
 
-        let raw_json = fs::read_to_string(cluster_identity_path(dir.path()))
-            .expect("invariant: read persisted identity json");
+        let raw_json = fs::read_to_string(cluster_identity_path(dir.path())).expect("");
         assert!(raw_json.contains("\"member_kind\": \"data\""));
 
-        let reloaded = load_cluster_identity(dir.path())
-            .expect("invariant: reload persisted identity")
-            .expect("invariant: identity exists after bind");
+        let reloaded = load_cluster_identity(dir.path()).expect("").expect("");
         assert_eq!(reloaded, initial);
         let restart_candidate =
             sample_cluster_identity("cluster-prod", "node-1", 42, ClusterMemberKind::Data);
-        let rebound = bind_or_verify_cluster_identity(dir.path(), &restart_candidate)
-            .expect("invariant: idempotent bind succeeds");
+        let rebound = bind_or_verify_cluster_identity(dir.path(), &restart_candidate).expect("");
         assert_eq!(rebound.entity_id_node_tag, 7);
         assert_eq!(rebound, initial);
-        let witness_dir = tempfile::tempdir().expect("invariant: create witness temp dir");
+        let witness_dir = tempfile::tempdir().expect("");
         let witness =
             sample_cluster_identity("cluster-prod", "witness-1", 3, ClusterMemberKind::Witness);
-        let witness_bound = bind_or_verify_cluster_identity(witness_dir.path(), &witness)
-            .expect("invariant: witness bind succeeds");
+        let witness_bound =
+            bind_or_verify_cluster_identity(witness_dir.path(), &witness).expect("");
         assert_eq!(witness_bound, witness);
-        let witness_json = fs::read_to_string(cluster_identity_path(witness_dir.path()))
-            .expect("invariant: read witness identity json");
+        let witness_json = fs::read_to_string(cluster_identity_path(witness_dir.path())).expect("");
         assert!(witness_json.contains("\"member_kind\": \"witness\""));
     }
 
     #[test]
     fn cluster_identity_validation_rejects_invalid_records() {
-        let dir = tempfile::tempdir().expect("invariant: create temp dir");
+        let dir = tempfile::tempdir().expect("");
 
         let zero_tag = sample_cluster_identity("cluster-a", "node-1", 0, ClusterMemberKind::Data);
         assert_eq!(
@@ -1623,10 +1580,9 @@ mod tests {
 
     #[test]
     fn cluster_identity_bind_rejects_mismatched_cluster_node_or_kind() {
-        let dir = tempfile::tempdir().expect("invariant: create temp dir");
+        let dir = tempfile::tempdir().expect("");
         let initial = sample_cluster_identity("cluster-a", "node-1", 3, ClusterMemberKind::Data);
-        bind_or_verify_cluster_identity(dir.path(), &initial)
-            .expect("invariant: initial bind succeeds");
+        bind_or_verify_cluster_identity(dir.path(), &initial).expect("");
 
         let wrong_cluster =
             sample_cluster_identity("cluster-b", "node-1", 3, ClusterMemberKind::Data);
@@ -1662,38 +1618,31 @@ mod tests {
                 }
             ))
         ));
-        assert_eq!(
-            load_cluster_identity(dir.path()).expect("invariant: reload after mismatch"),
-            Some(initial)
-        );
+        assert_eq!(load_cluster_identity(dir.path()).expect(""), Some(initial));
     }
 
     #[test]
     fn cluster_identity_torn_temp_and_crash_recovery_preserves_stable_identity() {
-        let dir = tempfile::tempdir().expect("invariant: create temp dir");
+        let dir = tempfile::tempdir().expect("");
         let initial = sample_cluster_identity("cluster-prod", "node-1", 5, ClusterMemberKind::Data);
-        persist_cluster_identity(dir.path(), &initial)
-            .expect("invariant: persist initial identity");
+        persist_cluster_identity(dir.path(), &initial).expect("");
         let orphan_tmp = dir.path().join(format!(
             "cluster-identity.99999.0.{CLUSTER_IDENTITY_TEMP_EXTENSION}"
         ));
-        fs::write(&orphan_tmp, b"{\"version\":1,\"cluster_id\":\"tru")
-            .expect("invariant: write orphan truncated temp file");
+        fs::write(&orphan_tmp, b"{\"version\":1,\"cluster_id\":\"tru").expect("");
 
-        let loaded = load_cluster_identity(dir.path())
-            .expect("invariant: orphan temp file does not disrupt load")
-            .expect("invariant: intact identity remains loadable");
+        let loaded = load_cluster_identity(dir.path()).expect("").expect("");
         assert_eq!(loaded, initial);
 
         let rebound = bind_or_verify_cluster_identity(
             dir.path(),
             &sample_cluster_identity("cluster-prod", "node-1", 88, ClusterMemberKind::Data),
         )
-        .expect("invariant: restart recovers stable identity despite orphan temp");
+        .expect("");
         assert_eq!(rebound.entity_id_node_tag, 5);
         let identity_path = cluster_identity_path(dir.path());
         let torn_bytes = b"{\"version\":1,\"cluster_id\":\"cluster-prod\",\"node_id\":\"no";
-        fs::write(&identity_path, torn_bytes).expect("invariant: write torn identity file");
+        fs::write(&identity_path, torn_bytes).expect("");
 
         let load_err = load_cluster_identity(dir.path())
             .expect_err("invariant: truncated identity file must fail closed");
@@ -1705,16 +1654,13 @@ mod tests {
             bind_err,
             ClusterIdentityBindError::Io(ref err) if err.kind() == io::ErrorKind::InvalidData
         ));
-        assert_eq!(
-            fs::read(&identity_path).expect("invariant: read torn identity bytes back"),
-            torn_bytes
-        );
+        assert_eq!(fs::read(&identity_path).expect(""), torn_bytes);
         let zero_tag_json = concat!(
             r#"{"version":1,"cluster_id":"cluster-prod","node_id":"node-1","#,
             r#""entity_id_node_tag":0,"member_kind":"data","failure_domains":{}}"#,
         )
         .as_bytes();
-        fs::write(&identity_path, zero_tag_json).expect("invariant: write zero-tag json");
+        fs::write(&identity_path, zero_tag_json).expect("");
         let invalid_load_err = load_cluster_identity(dir.path())
             .expect_err("invariant: zero entity_id_node_tag on disk must fail closed");
         assert_eq!(invalid_load_err.kind(), io::ErrorKind::InvalidData);

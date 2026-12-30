@@ -224,7 +224,7 @@ mod tests {
         let p = provider_openai();
         let b = default_buckets();
         let v = build(&fixture(&p, &b, &[], Determinism::default()));
-        let obj = v.as_object().expect("top-level object");
+        let obj = v.as_object().expect("");
         let keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
         assert_eq!(
             keys,
@@ -340,7 +340,7 @@ mod tests {
         let buckets = v.get("retrieval").and_then(|x| x.as_array()).unwrap();
         let vector = &buckets[1];
         let v_score = vector.get("min_score").and_then(|x| x.as_f64()).unwrap();
-        assert!((v_score - 0.7).abs() < 1e-6, "got {v_score}");
+        assert!((v_score - 0.7).abs() < 1e-6);
         let bm25 = &buckets[0];
         assert_eq!(bm25.get("min_score").and_then(|x| x.as_f64()), Some(0.0));
     }

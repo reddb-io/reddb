@@ -462,7 +462,7 @@ mod tests {
             DataType::Timestamp,
             DataType::TimestampMs,
         ] {
-            assert!(is_lossless_covering_data_type(allowed), "{allowed:?}");
+            assert!(is_lossless_covering_data_type(allowed));
         }
         for rejected in [
             DataType::Float,
@@ -475,7 +475,7 @@ mod tests {
             DataType::Array,
             DataType::Vector,
         ] {
-            assert!(!is_lossless_covering_data_type(rejected), "{rejected:?}");
+            assert!(!is_lossless_covering_data_type(rejected));
         }
         assert!(is_reserved_envelope_column("rid"));
         assert!(is_reserved_envelope_column("rtenant"));
@@ -512,7 +512,7 @@ mod tests {
                 is_historical_snapshot: false,
             },
         )
-        .expect("narrow covering index selected");
+        .expect("");
         assert_eq!(picked.name, "idx_z_narrow");
         assert_eq!(decision, IndexOnlyDecision::FullCover);
     }
@@ -551,15 +551,11 @@ mod tests {
         let mut buf = [0u8; 512];
         let mut decoded = Vec::new();
         for value in &lossless_values {
-            let key = value_to_canonical_key(value).expect("invariant: canonical key");
-            let written = encode_ordered_key(&key, &mut buf).expect("invariant: fits in scratch");
-            decode_lossless_ordered_tuple(&buf[..written], 1, &mut decoded)
-                .expect("invariant: lossless round-trip");
+            let key = value_to_canonical_key(value).expect("");
+            let written = encode_ordered_key(&key, &mut buf).expect("");
+            decode_lossless_ordered_tuple(&buf[..written], 1, &mut decoded).expect("");
             assert_eq!(decoded.as_slice(), std::slice::from_ref(value));
-            assert!(
-                value_sorts_alone_for_covering(value),
-                "expected value to sort alone: {value:?}"
-            );
+            assert!(value_sorts_alone_for_covering(value));
         }
         let tuple = vec![
             Value::text("proj\0alpha"),
@@ -570,11 +566,10 @@ mod tests {
         ];
         let mut len = 0usize;
         for value in &tuple {
-            let key = value_to_canonical_key(value).expect("invariant: canonical key");
-            len += encode_ordered_key(&key, &mut buf[len..]).expect("invariant: fits");
+            let key = value_to_canonical_key(value).expect("");
+            len += encode_ordered_key(&key, &mut buf[len..]).expect("");
         }
-        decode_lossless_ordered_tuple(&buf[..len], tuple.len(), &mut decoded)
-            .expect("invariant: composite tuple round-trip");
+        decode_lossless_ordered_tuple(&buf[..len], tuple.len(), &mut decoded).expect("");
         assert_eq!(decoded, tuple);
         assert!(
             decode_lossless_ordered_tuple(&buf[..len - 1], tuple.len(), &mut decoded).is_none()
@@ -594,12 +589,9 @@ mod tests {
         assert!(decode_lossless_ordered_tuple(&[6, b'a', b'b'], 1, &mut decoded).is_none());
 
         for float_val in [Value::Float(0.0), Value::Float(-0.0), Value::Float(1.5)] {
-            let key = value_to_canonical_key(&float_val).expect("invariant: finite float key");
-            let written = encode_ordered_key(&key, &mut buf).expect("invariant: fits");
-            assert!(
-                decode_lossless_ordered_tuple(&buf[..written], 1, &mut decoded).is_none(),
-                "float must fail closed: {float_val:?}"
-            );
+            let key = value_to_canonical_key(&float_val).expect("");
+            let written = encode_ordered_key(&key, &mut buf).expect("");
+            assert!(decode_lossless_ordered_tuple(&buf[..written], 1, &mut decoded).is_none());
             assert!(!value_sorts_alone_for_covering(&float_val));
         }
         assert!(!value_sorts_alone_for_covering(&Value::Float(f64::NAN)));

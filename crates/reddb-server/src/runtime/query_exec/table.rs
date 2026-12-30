@@ -6020,7 +6020,7 @@ mod tests {
     use reddb_types::Value;
 
     fn rt() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("in-memory runtime")
+        RedDBRuntime::in_memory().expect("")
     }
 
     #[test]
@@ -6028,9 +6028,9 @@ mod tests {
         use crate::storage::query::planner::QueryPlanner;
         let parsed =
             reddb_rql::modes::parse_multi("SELECT body.name AS name FROM docs WHERE body.n = 10")
-                .expect("document query");
+                .expect("");
         let QueryExpr::Table(mut query) = QueryPlanner::new().plan(parsed).optimized else {
-            panic!("expected a table query");
+            panic!();
         };
         let projections = super::effective_table_projections(&query);
         assert!(query
@@ -6038,7 +6038,7 @@ mod tests {
             .as_ref()
             .is_some_and(|e| e.index_hint.is_some()));
         for (graph, cross_refs) in [(false, false), (true, false), (false, true)] {
-            let expand = query.expand.as_mut().expect("optimizer hint");
+            let expand = query.expand.as_mut().expect("");
             expand.graph = graph;
             expand.cross_refs = cross_refs;
             assert_eq!(
@@ -6075,8 +6075,7 @@ mod tests {
                     .iter()
                     .copied()
                     .map(Value::Integer)
-                    .collect::<Vec<_>>(),
-                "{sql}",
+                    .collect::<Vec<_>>()
             );
         };
 
@@ -6149,7 +6148,7 @@ mod tests {
                 &format!("SELECT * FROM page_point WHERE entity_id = $1 {window}"),
                 std::slice::from_ref(eid),
             );
-            assert_eq!(result.result.records.len(), count, "{window}");
+            assert_eq!(result.result.records.len(), count);
         }
     }
 
@@ -6185,7 +6184,7 @@ mod tests {
             for (limit, offset) in [(0, 0), (1, 0), (5, 3), (5, 200), (100, 3)] {
                 let query = format!("{sql} LIMIT {limit} OFFSET {offset}");
                 let actual = values(runtime.exec(&query).result);
-                assert_eq!(actual, expected.iter().skip(offset).take(limit).cloned().collect::<Vec<_>>(), "{query}");
+                assert_eq!(actual, expected.iter().skip(offset).take(limit).cloned().collect::<Vec<_>>());
             }
         }
     }
@@ -6196,14 +6195,14 @@ mod tests {
         use reddb_engine::storage::collection_read::PagedCollection;
         use std::collections::BTreeMap;
         use std::sync::Arc;
-        let directory = tempfile::tempdir().expect("SQL fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("cold-sql.rdb"))
             .with_memory_budget(128 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
-        let runtime = RedDBRuntime::with_options(options).expect("paged runtime");
+            .expect("");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         exec(
             &runtime,
             "CREATE TABLE cold_rows (id INTEGER, cohort INTEGER, payload TEXT)",
@@ -6245,7 +6244,7 @@ mod tests {
                     })
                     .collect(),
             )
-            .expect("bulk SQL fixture");
+            .expect("");
         exec(
             &runtime,
             "CREATE INDEX cold_rows_id ON cold_rows (id) USING HASH",
@@ -6276,15 +6275,10 @@ mod tests {
             vec![4096, 4096, 1, 1]
         );
         let store = runtime.db().store();
-        store.persist().expect("durable base");
-        let manager = store.get_collection("cold_rows").expect("rows");
-        let root = store
-            .collection_root_page("cold_rows")
-            .expect("published root");
-        let tree = Arc::new(BTree::with_root(
-            Arc::clone(store.pager().expect("pager")),
-            root,
-        ));
+        store.persist().expect("");
+        let manager = store.get_collection("cold_rows").expect("");
+        let root = store.collection_root_page("cold_rows").expect("");
+        let tree = Arc::new(BTree::with_root(Arc::clone(store.pager().expect("")), root));
         manager.install_backing(
             Arc::new(PagedCollection::new(tree)),
             root,
@@ -6305,13 +6299,10 @@ mod tests {
                 ));
             }
         }
-        assert!(
-            mismatches.is_empty(),
-            "cold SQL paths differ: {mismatches:#?}"
-        );
+        assert!(mismatches.is_empty());
         let wide = "SELECT id, payload FROM cold_rows WHERE cohort >= 0 ORDER BY id";
         assert_eq!(observe(wide).len(), 4096);
-        let (base, _) = manager.current_backing_overlay().expect("cold generation");
+        let (base, _) = manager.current_backing_overlay().expect("");
         manager.install_backing(
             base,
             root,
@@ -6319,12 +6310,10 @@ mod tests {
             4096,
             manager.count() as u64,
         );
-        assert!(observe(queries[1]) == expected[1], "narrow read lost rows");
+        assert!(observe(queries[1]) == expected[1]);
         runtime.invalidate_result_cache();
-        let error = runtime
-            .execute_query(wide)
-            .expect_err("a late disk decode error must not publish the successful prefix");
-        assert!(error.to_string().contains("read memory limit"), "{error}");
+        let error = runtime.exec_err(wide);
+        assert!(error.to_string().contains("read memory limit"));
     }
 
     #[test]
@@ -6352,11 +6341,11 @@ mod tests {
             ("SELECT seq AS n FROM invoices WHERE segment = 2 ORDER BY n DESC LIMIT 1", 4),
         ] {
             let result = runtime.execute_query(sql).expect(sql);
-            assert_eq!(result.result.records.len(), 1, "{sql}");
+            assert_eq!(result.result.records.len(), 1);
             let row = &result.result.records[0];
-            assert_eq!(row.get("n"), Some(&Value::Integer(expected)), "{sql}");
+            assert_eq!(row.get("n"), Some(&Value::Integer(expected)));
             for hidden in ["*", "score", "segment", "note", "metadata", "red_entity_type"] {
-                assert!(row.get(hidden).is_none(), "{sql}: {hidden}");
+                assert!(row.get(hidden).is_none());
             }
         }
     }
@@ -6377,7 +6366,7 @@ mod tests {
                 .db()
                 .store()
                 .get_collection("projected_scan")
-                .expect("manager");
+                .expect("");
             let schema = std::sync::Arc::new(vec!["id".into(), "cohort".into(), "payload".into()]);
             for id in 1..=4096 {
                 let mut entity = UnifiedEntity::table_row(
@@ -6401,14 +6390,14 @@ mod tests {
                     RowData::with_names(values, schema.as_ref().clone())
                 };
                 entity.data = EntityData::Row(row);
-                manager.insert(entity).expect("row");
+                manager.insert(entity).expect("");
             }
             assert_eq!(manager.stats().sealed_count, 0);
             let sql = "SELECT id FROM projected_scan WHERE cohort >= 0";
             runtime.exec(sql);
             runtime.invalidate_result_cache();
             let (result, allocations) = measure_allocations(|| runtime.execute_query(sql));
-            let result = result.expect("projected scan");
+            let result = result.expect("");
             assert_eq!(result.result.records.len(), 4096);
             let ids: std::collections::BTreeSet<_> = result
                 .result
@@ -6416,7 +6405,7 @@ mod tests {
                 .iter()
                 .map(|row| match row.get("id") {
                     Some(Value::Integer(id)) => *id,
-                    other => panic!("integer id: {other:?}"),
+                    other => panic!("{other:?}"),
                 })
                 .collect();
             assert_eq!(ids, (1..=4096).collect());
@@ -6436,7 +6425,7 @@ mod tests {
             runtime.exec(aliased);
             runtime.invalidate_result_cache();
             let (answer, alias_cost) = measure_allocations(|| runtime.execute_query(aliased));
-            let rows = answer.expect("aliased projection").result.records;
+            let rows = answer.expect("").result.records;
             assert_eq!(rows.len(), 2);
             for row in &rows {
                 assert_eq!(row.get("bucket"), Some(&Value::Integer(0)));
@@ -6453,14 +6442,12 @@ mod tests {
         for columnar in [false, true] {
             let (baseline, alias_baseline) = observe(0, columnar);
             let (measured, alias_measured) = observe(8192, columnar);
-            assert!(alias_measured.allocated_bytes <= alias_baseline.allocated_bytes + 1024 * 1024,
-                "alias with hidden order key copied the payload: {alias_baseline:?} -> {alias_measured:?}");
+            assert!(alias_measured.allocated_bytes <= alias_baseline.allocated_bytes + 1024 * 1024);
             eprintln!(
                 "projected scan allocation bytes (columnar={columnar}): {} -> {}",
                 baseline.allocated_bytes, measured.allocated_bytes
             );
-            assert!(measured.allocated_bytes <= baseline.allocated_bytes + 1024 * 1024,
-                "unreturned payloads must not be cloned before projection: {baseline:?} -> {measured:?}");
+            assert!(measured.allocated_bytes <= baseline.allocated_bytes + 1024 * 1024);
         }
     }
 
@@ -6498,7 +6485,7 @@ mod tests {
                         .db()
                         .store()
                         .get_collection("indexed_projection")
-                        .expect("manager");
+                        .expect("");
                     let schema = std::sync::Arc::new(vec![
                         "id".into(),
                         "cohort".into(),
@@ -6527,11 +6514,10 @@ mod tests {
                         } else {
                             RowData::with_names(values, schema.as_ref().clone())
                         });
-                        manager.insert(entity).expect("row");
+                        manager.insert(entity).expect("");
                     }
                     for (number, definition) in indexes.iter().enumerate() {
-                        let (column, method) =
-                            definition.split_once(" USING ").expect("index definition");
+                        let (column, method) = definition.split_once(" USING ").expect("");
                         exec(&runtime, &format!("CREATE INDEX projection_{number} ON indexed_projection ({column}) USING {method}"));
                         assert!(runtime
                             .index_store_ref()
@@ -6542,7 +6528,7 @@ mod tests {
                     runtime.exec(&sql);
                     runtime.invalidate_result_cache();
                     let (result, allocations) = measure_allocations(|| runtime.execute_query(&sql));
-                    let result = result.expect("indexed projection");
+                    let result = result.expect("");
                     let actual: Vec<_> = result
                         .result
                         .records
@@ -6551,7 +6537,7 @@ mod tests {
                             assert!(row.get("payload").is_none());
                             match row.get("id") {
                                 Some(Value::Integer(id)) => *id,
-                                other => panic!("integer id: {other:?}"),
+                                other => panic!("{other:?}"),
                             }
                         })
                         .collect();
@@ -6580,10 +6566,7 @@ mod tests {
                 }
             }
         }
-        assert!(
-            regressions.is_empty(),
-            "unreturned indexed payloads were cloned: {regressions:#?}"
-        );
+        assert!(regressions.is_empty());
     }
 
     #[test]
@@ -6599,7 +6582,7 @@ mod tests {
             .db()
             .store()
             .get_collection("index_window")
-            .expect("manager");
+            .expect("");
         for id in 1..=4 {
             let mut entity =
                 UnifiedEntity::table_row(EntityId::new(1_000_000 + id), "index_window", id, vec![]);
@@ -6607,9 +6590,9 @@ mod tests {
                 vec![Value::Integer(id as i64), Value::Blob(vec![7; 8192])],
                 vec!["id".into(), "payload".into()],
             ));
-            manager.insert(entity).expect("row");
+            manager.insert(entity).expect("");
             if id == 2 {
-                manager.force_seal().expect("sealed prefix");
+                manager.force_seal().expect("");
             }
         }
         assert_eq!(manager.stats().sealed_count, 1);
@@ -6618,7 +6601,7 @@ mod tests {
         let ids = |records: Vec<crate::storage::query::unified::UnifiedRecord>| {
             records
                 .into_iter()
-                .map(|record| record.get("id").cloned().expect("id"))
+                .map(|record| record.get("id").cloned().expect(""))
                 .collect::<Vec<_>>()
         };
         let records = super::indexed_table_records(
@@ -6629,23 +6612,20 @@ mod tests {
             usize::MAX,
             |_| Ok(true),
         )
-        .expect("all candidates")
-        .expect("candidate set is valid");
+        .expect("")
+        .expect("");
         assert_eq!(ids(records), [2, 4, 1, 3].map(Value::Integer));
         let dangling = [EntityId::new(1_000_099)];
-        assert!(
-            super::indexed_table_records(
-                &runtime.db(),
-                "index_window",
-                &dangling,
-                &columns,
-                usize::MAX,
-                |_| Ok(true),
-            )
-            .expect("classify missing candidate")
-            .is_none(),
-            "a missing physical candidate must invalidate the index result"
-        );
+        assert!(super::indexed_table_records(
+            &runtime.db(),
+            "index_window",
+            &dangling,
+            &columns,
+            usize::MAX,
+            |_| Ok(true),
+        )
+        .expect("")
+        .is_none());
         let mut visited = Vec::new();
         let records = super::indexed_table_records(
             &runtime.db(),
@@ -6658,8 +6638,8 @@ mod tests {
                 Ok(entity.id.raw() % 2 == 1)
             },
         )
-        .expect("filtered prefix")
-        .expect("candidate set is valid");
+        .expect("")
+        .expect("");
         assert_eq!(ids(records), vec![Value::Integer(1)]);
         assert_eq!(visited, vec![1_000_002, 1_000_004, 1_000_001]);
         let result = super::indexed_table_records(
@@ -6678,20 +6658,17 @@ mod tests {
                 }
             },
         );
-        assert!(
-            result.is_err(),
-            "a predicate failure must reject the accepted prefix"
-        );
+        assert!(result.is_err());
         let zero = super::indexed_table_records(
             &runtime.db(),
             "index_window",
             &candidates,
             &columns,
             0,
-            |_| panic!("LIMIT 0 must not evaluate candidates"),
+            |_| panic!(),
         )
-        .expect("zero window")
-        .expect("zero window is authoritative");
+        .expect("")
+        .expect("");
         assert!(zero.is_empty());
     }
 
@@ -6717,9 +6694,7 @@ mod tests {
             &runtime,
             "UPDATE gone SET v = v + 2000 WHERE id >= 400 AND id < 500",
         );
-        runtime
-            .rebuild_runtime_indexes_for_table("gone")
-            .expect("rebuild");
+        runtime.rebuild_runtime_indexes_for_table("gone").expect("");
         let read = |sql: &str| {
             runtime.invalidate_result_cache();
             ROW_VERSION_WALKS.with(|walks| walks.set(0));
@@ -6744,12 +6719,12 @@ mod tests {
         assert_eq!(ids, live[100..]);
         assert_eq!(walks, 1);
         let (ids, walks) = read("SELECT id FROM gone WHERE v >= 1000 AND v < 2000");
-        assert!(ids.is_empty(), "{ids:?}");
+        assert!(ids.is_empty());
         assert_eq!(walks, 1);
         let (ids, walks) = read("SELECT id FROM gone WHERE v >= 0 AND v < 5000 LIMIT 150");
         assert_eq!(ids.len(), 150);
-        assert!(ids.iter().all(|id| live.contains(id)), "{ids:?}");
-        assert!((1..=2).contains(&walks), "{walks} walks");
+        assert!(ids.iter().all(|id| live.contains(id)));
+        assert!((1..=2).contains(&walks));
     }
 
     #[test]
@@ -6770,15 +6745,11 @@ mod tests {
                     "INSERT INTO {table} (id, org_id, payload) VALUES ('db-1', 'org-a', 'before')"
                 ),
             );
-            let manager = runtime
-                .db()
-                .store()
-                .get_collection(table)
-                .expect("table manager");
+            let manager = runtime.db().store().get_collection(table).expect("");
             let old = manager
                 .query_all(|entity| entity.xmax == 0)
                 .pop()
-                .expect("original physical version");
+                .expect("");
 
             exec(
                 &runtime,
@@ -6787,22 +6758,22 @@ mod tests {
             let current = manager
                 .query_all(|entity| entity.xmax == 0)
                 .pop()
-                .expect("current physical version");
-            assert_ne!(old.id, current.id, "UPDATE must create an MVCC version");
+                .expect("");
+            assert_ne!(old.id, current.id);
             assert_eq!(old.logical_id(), current.logical_id());
 
             let key = crate::runtime::index_store::value_to_bytes(&Value::text("org-a"));
             let index = runtime
                 .index_store_ref()
                 .find_index_for_column(table, "org_id")
-                .expect("registered index");
+                .expect("");
             match method {
                 "HASH" => {
                     assert!(runtime
                         .index_store_ref()
                         .hash
                         .remove(table, index.hash_lookup_name().as_ref(), &key, current.id,)
-                        .expect("remove current HASH posting"));
+                        .expect(""));
                     runtime
                         .index_store_ref()
                         .hash
@@ -6812,7 +6783,7 @@ mod tests {
                             key.clone(),
                             old.id,
                         )
-                        .expect("install stale HASH posting");
+                        .expect("");
                 }
                 "BTREE" => {
                     runtime.index_store_ref().sorted.delete_one(
@@ -6835,7 +6806,7 @@ mod tests {
                 runtime
                     .index_store_ref()
                     .hash_lookup(table, index.hash_lookup_name().as_ref(), &key)
-                    .expect("read injected HASH posting")
+                    .expect("")
                     .iter()
                     .copied()
                     .collect::<Vec<_>>()
@@ -6847,11 +6818,11 @@ mod tests {
                         table,
                         "org_id",
                         crate::runtime::index_store::value_to_sorted_key(&Value::text("org-a"))
-                            .expect("ordered key"),
+                            .expect(""),
                     )
-                    .expect("read injected BTREE posting")
+                    .expect("")
             };
-            assert_eq!(candidates, vec![old.id], "{method} stale fixture");
+            assert_eq!(candidates, vec![old.id]);
             let resolved = super::indexed_table_records(
                 &runtime.db(),
                 table,
@@ -6860,14 +6831,10 @@ mod tests {
                 usize::MAX,
                 |_| Ok(true),
             )
-            .expect("resolve stale posting")
-            .expect("stale physical posting retains a logical identity");
-            assert_eq!(resolved.len(), 1, "{method} logical head");
-            assert_eq!(
-                resolved[0].get("payload"),
-                Some(&Value::text("after")),
-                "{method} stale posting resolves to current payload"
-            );
+            .expect("")
+            .expect("");
+            assert_eq!(resolved.len(), 1);
+            assert_eq!(resolved[0].get("payload"), Some(&Value::text("after")));
 
             runtime.invalidate_result_cache();
             let sql = if method == "HASH" {
@@ -6876,15 +6843,10 @@ mod tests {
                 format!("SELECT payload FROM {table} WHERE org_id >= 'org-a'")
             };
             let result = runtime.exec(&sql);
-            assert_eq!(
-                result.result.records.len(),
-                1,
-                "{method} returned {result:?}"
-            );
+            assert_eq!(result.result.records.len(), 1);
             assert_eq!(
                 result.result.records[0].get("payload"),
-                Some(&Value::text("after")),
-                "{method} must follow the posting's logical identity"
+                Some(&Value::text("after"))
             );
         }
     }
@@ -6911,23 +6873,23 @@ mod tests {
                 .db()
                 .store()
                 .get_collection(table)
-                .expect("table manager")
+                .expect("")
                 .query_all(|entity| entity.xmax == 0)
                 .pop()
-                .expect("current row");
+                .expect("");
             let dangling = EntityId::new(current.id.raw().saturating_add(1_000_000));
             let key = crate::runtime::index_store::value_to_bytes(&Value::text("org-a"));
             let index = runtime
                 .index_store_ref()
                 .find_index_for_column(table, "org_id")
-                .expect("registered index");
+                .expect("");
             match method {
                 "HASH" => {
                     assert!(runtime
                         .index_store_ref()
                         .hash
                         .remove(table, index.hash_lookup_name().as_ref(), &key, current.id,)
-                        .expect("remove current HASH posting"));
+                        .expect(""));
                     runtime
                         .index_store_ref()
                         .hash
@@ -6937,7 +6899,7 @@ mod tests {
                             key.clone(),
                             dangling,
                         )
-                        .expect("install dangling HASH posting");
+                        .expect("");
                 }
                 "BTREE" => {
                     runtime.index_store_ref().sorted.delete_one(
@@ -6960,7 +6922,7 @@ mod tests {
                 runtime
                     .index_store_ref()
                     .hash_lookup(table, index.hash_lookup_name().as_ref(), &key)
-                    .expect("read injected HASH posting")
+                    .expect("")
                     .iter()
                     .copied()
                     .collect::<Vec<_>>()
@@ -6972,24 +6934,21 @@ mod tests {
                         table,
                         "org_id",
                         crate::runtime::index_store::value_to_sorted_key(&Value::text("org-a"))
-                            .expect("ordered key"),
+                            .expect(""),
                     )
-                    .expect("read injected BTREE posting")
+                    .expect("")
             };
-            assert_eq!(candidates, vec![dangling], "{method} corruption fixture");
-            assert!(
-                super::indexed_table_records(
-                    &runtime.db(),
-                    table,
-                    &candidates,
-                    &["payload".to_string()],
-                    usize::MAX,
-                    |_| Ok(true),
-                )
-                .expect("classify dangling posting")
-                .is_none(),
-                "{method} dangling posting must invalidate the candidate set"
-            );
+            assert_eq!(candidates, vec![dangling]);
+            assert!(super::indexed_table_records(
+                &runtime.db(),
+                table,
+                &candidates,
+                &["payload".to_string()],
+                usize::MAX,
+                |_| Ok(true),
+            )
+            .expect("")
+            .is_none());
 
             runtime.invalidate_result_cache();
             let sql = if method == "HASH" {
@@ -6998,15 +6957,10 @@ mod tests {
                 format!("SELECT payload FROM {table} WHERE org_id >= 'org-a'")
             };
             let result = runtime.exec(&sql);
-            assert_eq!(
-                result.result.records.len(),
-                1,
-                "{method} returned {result:?}"
-            );
+            assert_eq!(result.result.records.len(), 1);
             assert_eq!(
                 result.result.records[0].get("payload"),
-                Some(&Value::text("present")),
-                "{method} dangling posting must not become an authoritative miss"
+                Some(&Value::text("present"))
             );
         }
     }
@@ -7024,7 +6978,7 @@ mod tests {
             .db()
             .store()
             .get_collection("compact_index")
-            .expect("manager");
+            .expect("");
         manager.set_column_schema_if_empty(vec!["id".into(), "tenant_id".into(), "payload".into()]);
         let mut entity =
             UnifiedEntity::table_row(EntityId::new(1_000_001), "compact_index", 1, vec![]);
@@ -7033,15 +6987,15 @@ mod tests {
             Value::text("tenant-a"),
             Value::Blob(vec![7; 8192]),
         ]));
-        manager.insert(entity).expect("compact row");
+        manager.insert(entity).expect("");
         manager
             .get_with(EntityId::new(1_000_001), |entity| {
                 let EntityData::Row(row) = &entity.data else {
-                    panic!("row")
+                    panic!()
                 };
                 assert!(row.named.is_none() && row.schema.is_none());
             })
-            .expect("resident raw row");
+            .expect("");
         let candidates = [EntityId::new(1_000_001)];
         for columns in [vec![], vec!["id".into(), "tenant".into(), "payload".into()]] {
             let records = super::indexed_table_records(
@@ -7052,8 +7006,8 @@ mod tests {
                 usize::MAX,
                 |_| Ok(true),
             )
-            .expect("schema-restored projection")
-            .expect("candidate set is valid");
+            .expect("")
+            .expect("");
             assert_eq!(records.len(), 1);
             assert_eq!(records[0].get("id"), Some(&Value::Integer(1)));
             assert_eq!(records[0].get("tenant"), Some(&Value::text("tenant-a")));
@@ -7085,13 +7039,13 @@ mod tests {
 
     #[test]
     fn document_rid_lookup_survives_paged_checkpoint_and_reopen() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("documents.rdb");
         let open = || {
             RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
             )
-            .expect("runtime")
+            .expect("")
         };
         let runtime = open();
         exec(&runtime, "CREATE DOCUMENT point_docs");
@@ -7102,13 +7056,13 @@ mod tests {
         let rows = runtime.exec("SELECT rid FROM point_docs");
         let rid = match rows.result.records[0].get("rid") {
             Some(Value::UnsignedInteger(rid)) => *rid,
-            Some(Value::Integer(rid)) => u64::try_from(*rid).expect("non-negative RID"),
-            other => panic!("expected a native RID, got {other:?}"),
+            Some(Value::Integer(rid)) => u64::try_from(*rid).expect(""),
+            other => panic!("{other:?}"),
         };
         let assert_point_reads = |runtime: &RedDBRuntime| {
             for key in [rid.to_string(), format!("'{rid}'")] {
                 let result = runtime.exec(&format!("SELECT seq FROM point_docs WHERE rid = {key}"));
-                assert_eq!(result.result.records.len(), 1, "RID {key}");
+                assert_eq!(result.result.records.len(), 1);
                 assert_eq!(
                     result.result.records[0].get("seq"),
                     Some(&Value::Integer(1))
@@ -7121,8 +7075,8 @@ mod tests {
         };
         assert_point_reads(&runtime);
         let store = runtime.db().store();
-        store.persist().expect("checkpoint");
-        let manager = store.get_collection("point_docs").expect("documents");
+        store.persist().expect("");
+        let manager = store.get_collection("point_docs").expect("");
         assert!(manager.has_backing());
         assert!(manager.query_all(|_| true).is_empty());
         assert_point_reads(&runtime);
@@ -7134,20 +7088,18 @@ mod tests {
 
     #[test]
     fn sql_hash_equality_uses_registered_candidates_before_and_after_reopen() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("indexed.rdb");
         let sql = "SELECT seq, item FROM indexed WHERE seq = 42";
-        let parsed = reddb_rql::parser::parse(sql).expect("parse").query;
+        let parsed = reddb_rql::parser::parse(sql).expect("").query;
         let QueryExpr::Table(query) = parsed else {
-            panic!("table query")
+            panic!()
         };
-        let filter = reddb_rql::sql_lowering::effective_table_filter(&query).expect("filter");
-        let (column, bytes) =
-            super::super::helpers::extract_index_candidate(&filter).expect("index candidate");
+        let filter = reddb_rql::sql_lowering::effective_table_filter(&query).expect("");
+        let (column, bytes) = super::super::helpers::extract_index_candidate(&filter).expect("");
         assert_eq!(column, "seq");
         for reopen in [false, true] {
-            let runtime =
-                RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+            let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
             if !reopen {
                 runtime.exec("CREATE TABLE indexed (seq INTEGER, item TEXT, unused TEXT)");
                 runtime.exec("INSERT INTO indexed (seq, item, unused) VALUES (42, 'answer', 'unreturned'), (43, 'other', 'unreturned')");
@@ -7156,26 +7108,22 @@ mod tests {
             let index = runtime
                 .index_store_ref()
                 .find_index_for_column("indexed", &column)
-                .expect("registered index");
+                .expect("");
             let candidates = runtime
                 .index_store_ref()
                 .hash_lookup("indexed", index.hash_lookup_name().as_ref(), &bytes)
-                .expect("lookup");
-            assert_eq!(candidates.len(), 1, "reopen={reopen}, filter={filter:?}");
+                .expect("");
+            assert_eq!(candidates.len(), 1);
             let _ = super::take_last_segment_scan_stats();
             let records = super::execute_runtime_canonical_table_query_indexed(
                 &runtime.db(),
                 &query,
                 Some(runtime.index_store_ref()),
             )
-            .expect("indexed SQL kernel");
+            .expect("");
             assert_eq!(records.len(), 1);
             assert_eq!(records[0].get("item"), Some(&Value::text("answer")));
-            assert_eq!(
-                super::take_last_segment_scan_stats().segments_scanned,
-                0,
-                "point lookup should not scan; reopen={reopen}"
-            );
+            assert_eq!(super::take_last_segment_scan_stats().segments_scanned, 0);
             let missing = runtime.exec("SELECT item FROM indexed WHERE seq = 99");
             assert!(missing.result.records.is_empty());
         }
@@ -7193,9 +7141,8 @@ mod tests {
         );
         for (literal, expected) in [("10.0", 1), ("10.5", 0)] {
             let sql = format!("SELECT name FROM numbers WHERE n = {literal}");
-            let QueryExpr::Table(query) = reddb_rql::modes::parse_multi(&sql).expect("parse")
-            else {
-                panic!("table query");
+            let QueryExpr::Table(query) = reddb_rql::modes::parse_multi(&sql).expect("") else {
+                panic!();
             };
             HASH_INDEX_SEARCHES.set(0);
             let _ = super::take_last_segment_scan_stats();
@@ -7204,9 +7151,9 @@ mod tests {
                 &query,
                 Some(runtime.index_store_ref()),
             )
-            .expect("execute");
-            assert_eq!(rows.len(), expected, "{sql}");
-            assert_eq!(HASH_INDEX_SEARCHES.get(), expected, "{sql}");
+            .expect("");
+            assert_eq!(rows.len(), expected);
+            assert_eq!(HASH_INDEX_SEARCHES.get(), expected);
             if expected == 1 {
                 assert_eq!(rows[0].get("name"), Some(&Value::text("ten")));
                 assert_eq!(super::take_last_segment_scan_stats().segments_scanned, 0);
@@ -7227,18 +7174,18 @@ mod tests {
             "CREATE INDEX events_tier ON events (body.service.tier)",
         );
         let sql = "SELECT body.level AS severity FROM events WHERE body.service.tier = 'edge'";
-        let QueryExpr::Table(query) = reddb_rql::modes::parse_multi(sql).expect("parse") else {
-            panic!("table query");
+        let QueryExpr::Table(query) = reddb_rql::modes::parse_multi(sql).expect("") else {
+            panic!();
         };
-        let filter = super::super::bound_table_filter(&runtime.db(), &query).expect("filter");
+        let filter = super::super::bound_table_filter(&runtime.db(), &query).expect("");
         let rows = super::try_execute_indexed_document_projection(
             &runtime.db(),
             &query,
             &filter,
             runtime.index_store_ref(),
         )
-        .expect("lookup")
-        .expect("index candidates");
+        .expect("")
+        .expect("");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("severity"), Some(&Value::text("error")));
     }
@@ -7256,15 +7203,15 @@ mod tests {
             ({"name":"other","n":11})"#,
         );
         let sql = "SELECT body.name AS name FROM mixed_numbers WHERE body.n = 10";
-        let QueryExpr::Table(query) = reddb_rql::modes::parse_multi(sql).expect("parse") else {
-            panic!("table query");
+        let QueryExpr::Table(query) = reddb_rql::modes::parse_multi(sql).expect("") else {
+            panic!();
         };
         let collect_names = |rows: &[super::UnifiedRecord]| {
             let mut names: Vec<String> = rows
                 .iter()
                 .map(|r| match r.get("name") {
                     Some(Value::Text(s)) => s.to_string(),
-                    other => panic!("expected text name, got {other:?}"),
+                    other => panic!("{other:?}"),
                 })
                 .collect();
             names.sort();
@@ -7275,36 +7222,29 @@ mod tests {
             &query,
             Some(runtime.index_store_ref()),
         )
-        .expect("unindexed canonical query");
+        .expect("");
         assert_eq!(collect_names(&before), vec!["flt", "int", "txt"]);
 
         exec(
             &runtime,
             "CREATE INDEX mixed_numbers_n ON mixed_numbers (body.n)",
         );
-        let filter = super::super::bound_table_filter(&runtime.db(), &query).expect("filter");
-        assert!(
-            super::try_execute_indexed_document_projection(
-                &runtime.db(),
-                &query,
-                &filter,
-                runtime.index_store_ref(),
-            )
-            .expect("document numeric hash lookup")
-            .is_none(),
-            "schemaless document numeric hash lookup must fail closed for heterogeneous types"
-        );
+        let filter = super::super::bound_table_filter(&runtime.db(), &query).expect("");
+        assert!(super::try_execute_indexed_document_projection(
+            &runtime.db(),
+            &query,
+            &filter,
+            runtime.index_store_ref(),
+        )
+        .expect("")
+        .is_none());
         let after = super::execute_runtime_canonical_table_query_indexed(
             &runtime.db(),
             &query,
             Some(runtime.index_store_ref()),
         )
-        .expect("indexed canonical query");
-        assert_eq!(
-            collect_names(&after),
-            vec!["flt", "int", "txt"],
-            "indexed document lookup must keep heterogeneous numeric/text matches"
-        );
+        .expect("");
+        assert_eq!(collect_names(&after), vec!["flt", "int", "txt"]);
 
         exec(&runtime, "CREATE DOCUMENT aliased_events");
         exec(
@@ -7321,7 +7261,7 @@ mod tests {
             .execute_query(
                 "SELECT body.level AS severity FROM aliased_events AS body WHERE body.service.tier = 'edge'",
             )
-            .expect("body alias query");
+            .expect("");
         assert_eq!(aliased.result.records.len(), 1);
         assert_eq!(
             aliased.result.records[0].get("severity"),
@@ -7381,7 +7321,7 @@ mod tests {
             r"a\_%",
             "\u{10ffff}%",
         ] {
-            assert!(candidates("label", pattern).is_none(), "{pattern}");
+            assert!(candidates("label", pattern).is_none());
         }
         assert!(candidates("id", "1%").is_none());
         assert!(candidates("label", "user1038%").is_some());
@@ -7394,16 +7334,10 @@ mod tests {
         exec(&rt, "INSERT INTO where_errors (id) VALUES (1)");
 
         let overflow = rt.exec_err("SELECT id FROM where_errors WHERE 9223372036854775807 + 1 > 0");
-        assert!(
-            overflow.to_string().contains("numeric overflow"),
-            "unexpected overflow error: {overflow}"
-        );
+        assert!(overflow.to_string().contains("numeric overflow"));
 
         let division = rt.exec_err("SELECT id FROM where_errors WHERE 1 / 0 > 0");
-        assert!(
-            division.to_string().contains("division by zero"),
-            "unexpected division error: {division}"
-        );
+        assert!(division.to_string().contains("division by zero"));
     }
 
     #[test]
@@ -7425,12 +7359,12 @@ mod tests {
             );
         }
         let error = rt.exec_err("SELECT name FROM sparse_values WHERE n / 0 > 0");
-        assert!(error.to_string().contains("division by zero"), "{error}");
+        assert!(error.to_string().contains("division by zero"));
 
         exec(&rt, "CREATE TABLE strict_values (n INT)");
         exec(&rt, "INSERT INTO strict_values (n) VALUES (1)");
         let error = rt.exec_err("SELECT n FROM strict_values WHERE missing + 1 > 1");
-        assert!(error.to_string().contains("unknown column"), "{error}");
+        assert!(error.to_string().contains("unknown column"));
     }
 
     #[test]
@@ -7447,7 +7381,7 @@ mod tests {
             assert_eq!(result.result.records[0].get("id"), Some(&Value::Integer(2)));
         }
         let error = rt.exec_err("SELECT id FROM nullable_values WHERE n / 0 > 0");
-        assert!(error.to_string().contains("division by zero"), "{error}");
+        assert!(error.to_string().contains("division by zero"));
     }
 
     fn rid(rt: &RedDBRuntime, table: &str, id: i64) -> u64 {
@@ -7455,7 +7389,7 @@ mod tests {
         match result.result.records[0].get("rid") {
             Some(Value::UnsignedInteger(id)) => *id,
             Some(Value::Integer(id)) => *id as u64,
-            other => panic!("expected rid, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -7467,7 +7401,7 @@ mod tests {
             .iter()
             .map(|record| match record.get(column) {
                 Some(Value::Text(value)) => value.to_string(),
-                other => panic!("expected text column {column}, got {other:?}"),
+                other => panic!("{column} {other:?}"),
             })
             .collect()
     }
@@ -7497,7 +7431,7 @@ mod tests {
                 EntityId::new(stale_id),
                 &[("status".to_string(), Value::text("gone".to_string()))],
             )
-            .expect("force stale index entry");
+            .expect("");
 
         let indexed = text_values(
             &rt,
@@ -7549,17 +7483,17 @@ mod tests {
             .map(|row| {
                 let number = |name| match row.get(name) {
                     Some(Value::Integer(n)) => *n,
-                    value => panic!("{sql}: unexpected {name} {value:?}"),
+                    value => panic!("{sql} {name} {value:?}"),
                 };
                 let logical_id = match row.get("rid") {
                     Some(Value::UnsignedInteger(n)) => *n,
-                    Some(Value::Integer(n)) => u64::try_from(*n).expect("positive rid"),
-                    value => panic!("{sql}: unexpected rid {value:?}"),
+                    Some(Value::Integer(n)) => u64::try_from(*n).expect(""),
+                    value => panic!("{sql} {value:?}"),
                 };
                 (number("id"), logical_id, number("amount"))
             })
             .collect();
-        assert_eq!(actual.as_slice(), expected.as_slice(), "{sql}");
+        assert_eq!(actual.as_slice(), expected.as_slice());
     }
 
     fn check_b127_rid_reads(rt: &RedDBRuntime, id: i64, logical_id: u64, amount: i64) {
@@ -7608,24 +7542,21 @@ mod tests {
         let original = rid(&rt, "b127_items", 1);
         exec(&rt, "UPDATE b127_items SET amount = 99 WHERE id = 1");
         exec(&rt, "VACUUM b127_items");
-        let manager = rt.db().store().get_collection("b127_items").expect("items");
+        let manager = rt.db().store().get_collection("b127_items").expect("");
         assert!(!manager.has_backing());
-        assert!(
-            !manager.bloom_may_contain_key(&original.to_le_bytes()),
-            "the old physical version must have been reclaimed"
-        );
+        assert!(!manager.bloom_may_contain_key(&original.to_le_bytes()));
         check_b127_rid_reads(&rt, 1, original, 99);
         clear_current_connection_id();
     }
 
     #[test]
     fn b127_paged_logical_rids_with_resident_overlay() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("rows.rdb");
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
         )
-        .expect("paged runtime");
+        .expect("");
         set_current_connection_id(51271);
         exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
         exec(
@@ -7644,8 +7575,8 @@ mod tests {
             .map(|id| (id, rid(&rt, "b127_items", id)))
             .collect::<Vec<_>>();
         let original = rid(&rt, "b127_items", 17);
-        rt.db().store().persist().expect("checkpoint");
-        let manager = rt.db().store().get_collection("b127_items").expect("items");
+        rt.db().store().persist().expect("");
+        let manager = rt.db().store().get_collection("b127_items").expect("");
         assert!(manager.has_backing());
         exec(&rt, "UPDATE b127_items SET amount = 99 WHERE id = 1");
         assert!(manager.has_backing());
@@ -7703,12 +7634,7 @@ mod tests {
                     child.env(super::UNIVERSAL_SCAN_ONCE_ENV, "1");
                 }
                 let output = child.output().unwrap();
-                assert!(
-                    output.status.success(),
-                    "{mode}: {}{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
+                assert!(output.status.success());
             }
             return None;
         };
@@ -7778,7 +7704,7 @@ mod tests {
 
         let keeps_indexes = |sql: &str| {
             let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query else {
-                panic!("expected table query: {sql}");
+                panic!("{sql}");
             };
             super::canonical_table_indexes(&runtime.db(), &query, Some(store)).is_some()
         };
@@ -7789,11 +7715,11 @@ mod tests {
             "SELECT * FROM race_docs WHERE marker = 'match'",
             "SELECT * FROM unrelated WHERE code = 'seven'",
         ] {
-            assert!(keeps_indexes(sql), "{sql}");
+            assert!(keeps_indexes(sql));
         }
         let sql = "SELECT * FROM unrelated WHERE code = 'seven'";
         let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query else {
-            panic!("expected table query");
+            panic!();
         };
         for ddl in [
             None,
@@ -7811,7 +7737,7 @@ mod tests {
             let publishing = store.begin_indexed_mutation("unrelated");
             assert!(attempt().is_none());
             drop(publishing);
-            let rows = attempt().expect("named read stays retryable").unwrap();
+            let rows = attempt().expect("").unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].get("id"), Some(&Value::Integer(7)));
         }
@@ -7829,11 +7755,7 @@ mod tests {
             SCAN_RACE.set(Some((runtime.clone(), next, 0)));
             let result = runtime.execute_query(sql);
             let (_, _, passes) = SCAN_RACE.take().unwrap();
-            assert_eq!(
-                passes,
-                if enabled { 1 } else { 2 },
-                "inserting document {next}"
-            );
+            assert_eq!(passes, if enabled { 1 } else { 2 });
             let mut seen = result
                 .unwrap()
                 .result
@@ -7841,7 +7763,7 @@ mod tests {
                 .iter()
                 .map(|row| match row.get("seq") {
                     Some(Value::Integer(seq)) => *seq,
-                    other => panic!("expected document sequence, got {other:?}"),
+                    other => panic!("{other:?}"),
                 })
                 .collect::<Vec<_>>();
             seen.sort_unstable();
@@ -7864,7 +7786,7 @@ mod tests {
         );
         let sql = "SELECT * FROM race_items WHERE marker = 'match'";
         let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query else {
-            panic!("expected a table query")
+            panic!()
         };
         let (mut snapshot, _retention) = runtime.native_read_snapshot().unwrap();
         snapshot.requires_index_fallback = false;
@@ -7874,7 +7796,7 @@ mod tests {
         let publication = store.begin_indexed_mutation("race_items");
         assert!(attempt().is_none());
         drop(publication);
-        let rows = attempt().expect("retry should use the index").unwrap();
+        let rows = attempt().expect("").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("id"), Some(&Value::Integer(1)));
     }
@@ -7907,7 +7829,7 @@ mod tests {
         };
         let sql = "SELECT * FROM items WHERE marker = 'match'";
         let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query else {
-            panic!("expected a table query")
+            panic!()
         };
         let db = runtime.db();
         let store = runtime.index_store_ref();
@@ -7927,18 +7849,18 @@ mod tests {
         let rows = || runtime.exec(sql).result.records.len();
 
         transaction("BEGIN");
-        assert_eq!(by_index(&snapshot().0), Some(1), "nothing changed yet");
+        assert_eq!(by_index(&snapshot().0), Some(1));
         transaction("UPDATE others SET marker = 'changed' WHERE id = 1");
-        assert_eq!(by_index(&snapshot().0), Some(1), "another table changed");
+        assert_eq!(by_index(&snapshot().0), Some(1));
         let earlier = snapshot();
         transaction("SAVEPOINT s");
         transaction("UPDATE items SET marker = 'changed' WHERE id = 1");
         assert_eq!(by_index(&earlier.0), None);
         assert_eq!(by_index(&snapshot().0), None);
-        assert_eq!(rows(), 1, "the change is not committed");
+        assert_eq!(rows(), 1);
         transaction("ROLLBACK TO SAVEPOINT s");
         assert_eq!(by_index(&earlier.0), None);
-        assert_eq!(by_index(&snapshot().0), Some(1), "the change is undone");
+        assert_eq!(by_index(&snapshot().0), Some(1));
         let running = snapshot();
         let change = std::sync::Mutex::new(Some(transaction.clone()));
         *store.mutation_hook.lock() = Some(std::sync::Arc::new(move |table: &str, phase| {
@@ -7950,11 +7872,11 @@ mod tests {
         }));
         assert_eq!(by_index(&running.0), None);
         *store.mutation_hook.lock() = None;
-        assert_eq!(rows(), 1, "the change is not committed");
+        assert_eq!(rows(), 1);
         transaction("COMMIT");
         assert_eq!(rows(), 0);
         assert_eq!(by_index(&snapshot().0), Some(0));
-        assert_eq!(by_index(&earlier.0), None, "it still sees the old value");
+        assert_eq!(by_index(&earlier.0), None);
     }
 
     #[test]
@@ -7995,7 +7917,7 @@ mod tests {
         };
         let by_key = |sql: &str, context: &crate::runtime::impl_core::SnapshotContext| {
             let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query else {
-                panic!("expected a table query")
+                panic!()
             };
             super::try_row_by_unique_key(&db, &query, store, context).map(|rows| {
                 (rows.iter())
@@ -8022,10 +7944,10 @@ mod tests {
                 "SELECT * FROM items WHERE id = 3",
             ] {
                 let found = by_key(sql, context);
-                assert!(found.is_none() || found == old, "{sql}: {found:?}");
+                assert!(found.is_none() || found == old);
                 let rows = runtime.exec(sql).result.records;
-                assert_eq!(rows.len(), 1, "{sql}");
-                assert_eq!(rows[0].get("marker"), Some(&Value::text("old")), "{sql}");
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].get("marker"), Some(&Value::text("old")));
             }
             assert_eq!(
                 by_key("SELECT * FROM items WHERE code = 'z'", context),
@@ -8041,7 +7963,7 @@ mod tests {
         let sql = "SELECT * FROM items WHERE id = 1";
         assert_eq!(by_key(sql, &snapshot().0), new);
         let found = by_key(sql, &earlier.0);
-        assert!(found.is_none() || found == old, "{found:?}");
+        assert!(found.is_none() || found == old);
         assert_eq!(
             by_key("SELECT * FROM items WHERE id = 3", &snapshot().0),
             None
@@ -8050,7 +7972,7 @@ mod tests {
             "SELECT * FROM items WHERE id = 3",
             "SELECT * FROM items WHERE code = 'b'",
         ] {
-            assert!(runtime.exec(sql).result.records.is_empty(), "{sql}");
+            assert!(runtime.exec(sql).result.records.is_empty());
         }
         transaction("BEGIN");
         transaction("UPDATE items SET marker = 'open' WHERE id = 2");
@@ -8065,7 +7987,7 @@ mod tests {
 
     fn number_by_key(runtime: &RedDBRuntime, sql: &str) -> Option<Vec<Option<Value>>> {
         let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query else {
-            panic!("expected a table query")
+            panic!()
         };
         let (mut context, _retention) = runtime.native_read_snapshot().unwrap();
         let hides = context
@@ -8103,7 +8025,7 @@ mod tests {
                     send.send(found).unwrap();
                 });
                 let found = answer.recv_timeout(std::time::Duration::from_secs(30));
-                let found = found.expect("the read waits for the write");
+                let found = found.expect("");
                 phases.lock().unwrap().push((phase, found));
             }
         }));
@@ -8116,27 +8038,24 @@ mod tests {
         let row = |n: i64| Some(vec![Some(Value::Integer(n))]);
         assert!(!while_deleting.is_empty() && !while_moving.is_empty());
         for (phase, [deleted, other, none]) in &while_deleting {
-            assert!(
-                deleted.is_none() || *deleted == row(10),
-                "{phase:?} {deleted:?}"
-            );
-            assert!(other.is_none() || *other == row(20), "{phase:?} {other:?}");
-            assert_eq!(*none, None, "{phase:?}");
+            assert!(deleted.is_none() || *deleted == row(10));
+            assert!(other.is_none() || *other == row(20));
+            assert_eq!(*none, None);
         }
         assert!(while_deleting.iter().any(|(phase, [deleted, ..])| {
             *phase == MutationTestPhase::DeleteVisibilityCommitted && deleted.is_none()
         }));
         for (phase, [deleted, from, to]) in &while_moving {
-            assert_eq!(*deleted, None, "{phase:?}");
-            assert!(from.is_none() || *from == row(20), "{phase:?} {from:?}");
-            assert!(to.is_none() || *to == row(20), "{phase:?} {to:?}");
-            assert!(from.is_none() || to.is_none(), "{phase:?}: one row twice");
+            assert_eq!(*deleted, None);
+            assert!(from.is_none() || *from == row(20));
+            assert!(to.is_none() || *to == row(20));
+            assert!(from.is_none() || to.is_none());
         }
         for (id, expected) in [(1, None), (2, None), (3, row(30)), (9, row(20))] {
             let sql = format!("SELECT * FROM items WHERE id = {id}");
-            assert_eq!(number_by_key(&runtime, &sql), expected, "{sql}");
+            assert_eq!(number_by_key(&runtime, &sql), expected);
             let rows = runtime.exec(&sql).result.records;
-            assert_eq!(rows.len(), usize::from(expected.is_some()), "{sql}");
+            assert_eq!(rows.len(), usize::from(expected.is_some()));
         }
     }
 
@@ -8177,7 +8096,7 @@ mod tests {
                 for (id, expected) in [(1, 1), (2, 0), (3, 1), (4, 0)] {
                     let sql = format!("SELECT * FROM {table} WHERE id = {id}");
                     let rows = runtime.exec(&sql).result.records;
-                    assert_eq!(rows.len(), expected, "{when}: {sql}");
+                    assert_eq!(rows.len(), expected);
                 }
             }
             clear_current_auth_identity();
@@ -8230,7 +8149,7 @@ mod tests {
             for (id, expected) in [(1, 1), (2, 0), (3, 0)] {
                 let sql = format!("SELECT * FROM notes WHERE id = {id}");
                 let rows = runtime.exec(&sql).result.records;
-                assert_eq!(rows.len(), expected, "{when}: {sql}");
+                assert_eq!(rows.len(), expected);
             }
             clear_current_auth_identity();
         };
@@ -8248,13 +8167,13 @@ mod tests {
 
     #[test]
     fn b127_universal_filters_match_direct_reads_across_checkpoint_and_vacuum() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("universal.rdb");
         let open = || {
             let rt = RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
             )
-            .expect("paged runtime");
+            .expect("");
             exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
             rt
         };
@@ -8274,23 +8193,11 @@ mod tests {
                 for sql in [&direct, &global] {
                     let result = rt.execute_query(sql).expect(sql);
                     let rows = &result.result.records;
-                    assert_eq!(
-                        rows.len(),
-                        usize::from(passport != "ABSENT"),
-                        "{phase}: {sql}"
-                    );
+                    assert_eq!(rows.len(), usize::from(passport != "ABSENT"));
                     if let Some(row) = rows.first() {
-                        assert_eq!(
-                            row.get("passport"),
-                            Some(&Value::text(passport)),
-                            "{phase}: {sql}"
-                        );
+                        assert_eq!(row.get("passport"), Some(&Value::text(passport)));
                         if sql == &global {
-                            assert_eq!(
-                                row.get("rcollection"),
-                                Some(&Value::text(collection)),
-                                "{phase}: {sql}"
-                            );
+                            assert_eq!(row.get("rcollection"), Some(&Value::text(collection)));
                         }
                     }
                 }
@@ -8311,19 +8218,17 @@ mod tests {
             exec(&rt, sql);
         }
         verify(&rt, "resident");
-        rt.db().store().persist().expect("checkpoint");
+        rt.db().store().persist().expect("");
         drop(rt);
 
         let rt = open();
         for collection in ["articles", "social", "flex_items", "metrics"] {
-            assert!(
-                rt.db()
-                    .store()
-                    .get_collection(collection)
-                    .expect(collection)
-                    .has_backing(),
-                "expected paged backing for {collection}"
-            );
+            assert!(rt
+                .db()
+                .store()
+                .get_collection(collection)
+                .expect(collection)
+                .has_backing());
         }
         verify(&rt, "reopened");
         exec(
@@ -8337,7 +8242,7 @@ mod tests {
         exec(&rt, "UPDATE flex_items SET price = 33 WHERE id = 101");
         exec(&rt, "VACUUM");
         verify(&rt, "vacuum");
-        rt.db().store().persist().expect("checkpoint after vacuum");
+        rt.db().store().persist().expect("");
         drop(rt);
         verify(&open(), "second reopen");
     }
@@ -8353,10 +8258,10 @@ mod tests {
                 "SELECT * WHERE passport = 'KEPT'",
             ] {
                 let result = rt.execute_query(sql).expect(sql);
-                assert_eq!(result.result.records.len(), 1, "{sql}");
+                assert_eq!(result.result.records.len(), 1);
                 let row = &result.result.records[0];
-                assert_eq!(row.get("id"), Some(&Value::Integer(1)), "{sql}");
-                assert_eq!(row.get("passport"), Some(&Value::text("KEPT")), "{sql}");
+                assert_eq!(row.get("id"), Some(&Value::Integer(1)));
+                assert_eq!(row.get("passport"), Some(&Value::text("KEPT")));
             }
         };
         check();
@@ -8387,11 +8292,11 @@ mod tests {
         );
 
         let query = match reddb_rql::parser::parse("SELECT * WHERE passport = 'ABC123123'")
-            .expect("parse")
+            .expect("")
             .query
         {
             QueryExpr::Table(query) => query,
-            other => panic!("expected table query, got {other:?}"),
+            other => panic!("{other:?}"),
         };
         let filter = Filter::Compare {
             field: FieldRef::column("", "passport"),
@@ -8399,8 +8304,7 @@ mod tests {
             value: Value::text("ABC123123"),
         };
         let candidates =
-            super::universal_candidate_collections_for_filter(&rt.db(), &query, &filter)
-                .expect("plain attribute filter should produce candidates");
+            super::universal_candidate_collections_for_filter(&rt.db(), &query, &filter).expect("");
 
         for expected in [
             "travelers",
@@ -8410,10 +8314,7 @@ mod tests {
             "embeddings",
             "jobs",
         ] {
-            assert!(
-                candidates.iter().any(|name| name == expected),
-                "missing {expected} from {candidates:?}"
-            );
+            assert!(candidates.iter().any(|name| name == expected));
         }
         assert!(!candidates.iter().any(|name| name == "pets"));
 
@@ -8456,9 +8357,8 @@ mod tests {
             ("item = 'b'", 1),
         ] {
             let sql = format!("SELECT item FROM searched_once WHERE {condition}");
-            let QueryExpr::Table(query) = reddb_rql::parser::parse(&sql).expect("parse").query
-            else {
-                panic!("table query")
+            let QueryExpr::Table(query) = reddb_rql::parser::parse(&sql).expect("").query else {
+                panic!()
             };
             HASH_INDEX_SEARCHES.set(0);
             let records = super::execute_runtime_canonical_table_query_indexed(
@@ -8467,8 +8367,8 @@ mod tests {
                 Some(rt.index_store_ref()),
             )
             .expect(&sql);
-            assert_eq!(records.len(), rows, "{sql}");
-            assert_eq!(HASH_INDEX_SEARCHES.get(), 1, "{sql}");
+            assert_eq!(records.len(), rows);
+            assert_eq!(HASH_INDEX_SEARCHES.get(), 1);
         }
     }
 
@@ -8487,18 +8387,17 @@ mod tests {
             &rt,
             &format!("INSERT INTO pk_big (id, label) VALUES {values}"),
         );
-        let key = super::super::helpers::hash_lookup_key(&Value::BigInt(12))
-            .expect("BIGINT must produce a hash lookup key");
+        let key = super::super::helpers::hash_lookup_key(&Value::BigInt(12)).expect("");
         assert_eq!(key.as_ref(), &12_i64.to_le_bytes());
         let idx = rt
             .index_store_ref()
             .find_hash_index_for_column("pk_big", "id")
-            .expect("BIGINT PRIMARY KEY must register a hash index");
+            .expect("");
         let hits = rt
             .index_store_ref()
             .hash_lookup("pk_big", idx.hash_lookup_name().as_ref(), key.as_ref())
-            .expect("hash lookup");
-        assert_eq!(hits.len(), 1, "BIGINT PK hash lookup must find exact row");
+            .expect("");
+        assert_eq!(hits.len(), 1);
         let hit = rt.exec("SELECT id, label FROM pk_big WHERE id = 12");
         assert_eq!(hit.result.records.len(), 1);
         assert_eq!(hit.result.records[0].get("id"), Some(&Value::BigInt(12)));
@@ -8527,7 +8426,7 @@ mod tests {
 
     #[test]
     fn parameterized_between_and_in_use_indexes_and_match_literal_results() {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         rt.exec(
             "CREATE TABLE page_items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL, title TEXT NOT NULL)",
         );
@@ -8595,7 +8494,7 @@ mod tests {
         let rt = RedDBRuntime::with_options(
             RedDBOptions::in_memory().with_memory_budget(32 * 1024 * 1024),
         )
-        .expect("runtime");
+        .expect("");
         for sql in [
             "CREATE TABLE skew_and (id INT PRIMARY KEY, rare INT, common INT, score INT, tag TEXT)",
             "CREATE INDEX idx_skew_rare ON skew_and (rare) USING HASH",
@@ -8629,7 +8528,7 @@ mod tests {
                 .iter()
                 .map(|r| match r.get("id") {
                     Some(Value::Integer(v)) => *v,
-                    other => panic!("expected Integer id, got {other:?}"),
+                    other => panic!("{other:?}"),
                 })
                 .collect()
         };
@@ -8653,8 +8552,7 @@ mod tests {
         assert_eq!(
             rt.memory_accounting()
                 .used_bytes(crate::storage::memory_pools::MemoryPool::QueryBuffers),
-            0,
-            "all candidate workspaces must be released"
+            0
         );
     }
 
@@ -8664,14 +8562,14 @@ mod tests {
         if crate::ran_with_test_env(&[]) {
             return;
         }
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(dir.path().join("topk.rdb"))
                 .with_memory_budget(64 * 1024 * 1024)
                 .with_bounded_disk_residency(true)
                 .with_auto_checkpoint(0),
         )
-        .expect("runtime");
+        .expect("");
         exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
         exec(
             &rt,
@@ -8690,7 +8588,7 @@ mod tests {
                 ),
             );
         }
-        rt.checkpoint().expect("checkpoint non-null base");
+        rt.checkpoint().expect("");
         let check = |device: i64, order: &str, null_first: bool| {
             let sql = format!(
                 "SELECT ts, metric_val FROM ht_chrono WHERE device_id = {device} ORDER BY ts {order} LIMIT 10"
@@ -8708,16 +8606,8 @@ mod tests {
                 } else {
                     rows[rank - usize::from(null_first)]
                 };
-                assert_eq!(
-                    record.get("metric_val"),
-                    Some(&Value::Integer(expected)),
-                    "{sql} rank {rank}"
-                );
-                assert_eq!(
-                    record.get("ts") == Some(&Value::Null),
-                    is_null,
-                    "{sql} rank {rank}"
-                );
+                assert_eq!(record.get("metric_val"), Some(&Value::Integer(expected)));
+                assert_eq!(record.get("ts") == Some(&Value::Null), is_null);
             }
         };
         let before = ht_cache::telemetry_snapshot();
@@ -8734,7 +8624,7 @@ mod tests {
         );
         for checkpoint in [false, true] {
             if checkpoint {
-                rt.checkpoint().expect("checkpoint NULL");
+                rt.checkpoint().expect("");
             }
             for (order, first) in [
                 ("DESC", true),
@@ -8749,26 +8639,22 @@ mod tests {
                 after.topk_admitted
             );
         }
-        let manager = rt
-            .db()
-            .store()
-            .get_collection("ht_chrono")
-            .expect("hypertable");
+        let manager = rt.db().store().get_collection("ht_chrono").expect("");
         manager
             .try_with_pinned_backing(|view| {
                 assert_eq!(view.total_entities(), 2601);
                 let mut learner = ht_cache::HypertableFenceLearner::new("ts");
                 let mut cursor = view.source().cursor()?;
                 for _ in 0..2600 {
-                    let record = cursor.next_record(usize::MAX)?.expect("base row");
+                    let record = cursor.next_record(usize::MAX)?.expect("");
                     learner.observe(&view.decode_base_record(&record, usize::MAX)?);
                 }
-                let partial = learner.finish_in_range(2600, 2601).expect("partial fence");
+                let partial = learner.finish_in_range(2600, 2601).expect("");
                 ht_cache::store_cached_fence("ht_chrono", "ts", view, partial, true);
                 Ok(())
             })
-            .expect("read backing")
-            .expect("paged base");
+            .expect("")
+            .expect("");
         check(7, "DESC", true);
         assert_eq!(
             ht_cache::telemetry_snapshot().topk_admitted,
@@ -8778,7 +8664,7 @@ mod tests {
 
     #[test]
     fn b107_desc_nulls_first_last_and_default_plain_topk_btree_group_window_and_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b107_desc_nulls.rdb");
         let opts = crate::RedDBOptions::persistent(&db_path)
             .with_memory_budget(64 * 1024 * 1024)
@@ -8788,7 +8674,7 @@ mod tests {
         let verify_all = |rt: &crate::runtime::RedDBRuntime, phase: &str| {
             let single = |sql: &str, col: &str| -> Value {
                 let res = rt.execute_query(sql).expect(sql);
-                assert_eq!(res.result.records.len(), 1, "{phase}: {sql}");
+                assert_eq!(res.result.records.len(), 1);
                 res.result.records[0]
                     .get(col)
                     .cloned()
@@ -8807,48 +8693,42 @@ mod tests {
                     "SELECT amount FROM b107_orders ORDER BY amount DESC NULLS LAST LIMIT 1",
                     "amount"
                 ),
-                Value::BigInt(23),
-                "{phase}: DESC NULLS LAST LIMIT 1"
+                Value::BigInt(23)
             );
             assert_eq!(
                 single(
                     "SELECT amount FROM b107_orders ORDER BY amount DESC NULLS FIRST LIMIT 1",
                     "amount"
                 ),
-                Value::Null,
-                "{phase}: DESC NULLS FIRST LIMIT 1"
+                Value::Null
             );
             assert_eq!(
                 single(
                     "SELECT amount FROM b107_orders ORDER BY amount DESC LIMIT 1",
                     "amount"
                 ),
-                Value::Null,
-                "{phase}: DESC default (NULLS FIRST) LIMIT 1"
+                Value::Null
             );
             assert_eq!(
                 single(
                     "SELECT amount FROM b107_orders ORDER BY amount ASC NULLS LAST LIMIT 1",
                     "amount"
                 ),
-                Value::BigInt(10),
-                "{phase}: ASC NULLS LAST LIMIT 1"
+                Value::BigInt(10)
             );
             assert_eq!(
                 single(
                     "SELECT amount FROM b107_orders ORDER BY amount ASC LIMIT 1",
                     "amount"
                 ),
-                Value::BigInt(10),
-                "{phase}: ASC default (NULLS LAST) LIMIT 1"
+                Value::BigInt(10)
             );
             assert_eq!(
                 single(
                     "SELECT amount FROM b107_orders ORDER BY amount ASC NULLS FIRST LIMIT 1",
                     "amount"
                 ),
-                Value::Null,
-                "{phase}: ASC NULLS FIRST LIMIT 1"
+                Value::Null
             );
             assert_eq!(
                 col_vals(
@@ -8860,8 +8740,7 @@ mod tests {
                     Value::BigInt(18),
                     Value::BigInt(10),
                     Value::Null
-                ],
-                "{phase}: full DESC NULLS LAST"
+                ]
             );
             assert_eq!(
                 col_vals(
@@ -8873,40 +8752,35 @@ mod tests {
                     Value::BigInt(23),
                     Value::BigInt(18),
                     Value::BigInt(10)
-                ],
-                "{phase}: full DESC NULLS FIRST"
+                ]
             );
             assert_eq!(
                 col_vals(
                     "SELECT amount FROM b107_big ORDER BY amount DESC NULLS LAST LIMIT 2",
                     "amount"
                 ),
-                vec![Value::BigInt(560), Value::BigInt(550)],
-                "{phase}: big Top-K DESC NULLS LAST"
+                vec![Value::BigInt(560), Value::BigInt(550)]
             );
             assert_eq!(
                 col_vals(
                     "SELECT amount FROM b107_big ORDER BY amount DESC NULLS FIRST LIMIT 2",
                     "amount"
                 ),
-                vec![Value::Null, Value::Null],
-                "{phase}: big Top-K DESC NULLS FIRST"
+                vec![Value::Null, Value::Null]
             );
             assert_eq!(
                 col_vals(
                     "SELECT amount FROM b107_big ORDER BY amount ASC NULLS LAST LIMIT 2",
                     "amount"
                 ),
-                vec![Value::BigInt(10), Value::BigInt(20)],
-                "{phase}: big Top-K ASC NULLS LAST"
+                vec![Value::BigInt(10), Value::BigInt(20)]
             );
             assert_eq!(
                 col_vals(
                     "SELECT amount FROM b107_big ORDER BY amount ASC NULLS FIRST LIMIT 2",
                     "amount"
                 ),
-                vec![Value::Null, Value::Null],
-                "{phase}: big Top-K ASC NULLS FIRST"
+                vec![Value::Null, Value::Null]
             );
             let grp_last = rt.exec(
                 "SELECT bucket, SUM(amount) AS s FROM b107_orders \
@@ -8917,8 +8791,7 @@ mod tests {
                     grp_last.result.records[0].get("bucket"),
                     grp_last.result.records[0].get("s")
                 ),
-                (Some(&Value::Integer(2)), Some(&Value::Integer(33))),
-                "{phase}: GROUP BY SUM DESC NULLS LAST"
+                (Some(&Value::Integer(2)), Some(&Value::Integer(33)))
             );
 
             let grp_alias_last = rt.exec(
@@ -8930,8 +8803,7 @@ mod tests {
                     grp_alias_last.result.records[0].get("bucket"),
                     grp_alias_last.result.records[0].get("s")
                 ),
-                (Some(&Value::Integer(2)), Some(&Value::Integer(33))),
-                "{phase}: GROUP BY alias DESC NULLS LAST"
+                (Some(&Value::Integer(2)), Some(&Value::Integer(33)))
             );
 
             let grp_first = rt.exec(
@@ -8943,8 +8815,7 @@ mod tests {
                     grp_first.result.records[0].get("bucket"),
                     grp_first.result.records[0].get("s")
                 ),
-                (Some(&Value::Integer(1)), Some(&Value::Null)),
-                "{phase}: GROUP BY SUM DESC NULLS FIRST"
+                (Some(&Value::Integer(1)), Some(&Value::Null))
             );
             assert_eq!(
                 col_vals(
@@ -8952,8 +8823,7 @@ mod tests {
                      GROUP BY grp ORDER BY grp DESC NULLS LAST",
                     "grp"
                 ),
-                vec![Value::Integer(20), Value::Integer(10), Value::Null],
-                "{phase}: GROUP BY key DESC NULLS LAST"
+                vec![Value::Integer(20), Value::Integer(10), Value::Null]
             );
             assert_eq!(
                 col_vals(
@@ -8961,8 +8831,7 @@ mod tests {
                      GROUP BY grp ORDER BY grp DESC NULLS FIRST",
                     "grp"
                 ),
-                vec![Value::Null, Value::Integer(20), Value::Integer(10)],
-                "{phase}: GROUP BY key DESC NULLS FIRST"
+                vec![Value::Null, Value::Integer(20), Value::Integer(10)]
             );
             let win_last = rt.exec(
                 "SELECT doc_id, ROW_NUMBER() OVER (ORDER BY amount DESC NULLS LAST) AS rn \
@@ -8981,8 +8850,7 @@ mod tests {
                     Value::Integer(4),
                     Value::Integer(3),
                     Value::Integer(1)
-                ],
-                "{phase}: window DESC NULLS LAST"
+                ]
             );
             let win_first = rt.exec(
                 "SELECT doc_id, ROW_NUMBER() OVER (ORDER BY amount DESC NULLS FIRST) AS rn \
@@ -9001,12 +8869,11 @@ mod tests {
                     Value::Integer(2),
                     Value::Integer(4),
                     Value::Integer(3)
-                ],
-                "{phase}: window DESC NULLS FIRST"
+                ]
             );
         };
         {
-            let rt = crate::runtime::RedDBRuntime::with_options(opts.clone()).expect("open");
+            let rt = crate::runtime::RedDBRuntime::with_options(opts.clone()).expect("");
             rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             rt.exec(
                 "CREATE TABLE b107_orders (doc_id INT PRIMARY KEY, score INT, bucket INT, amount BIGINT)",
@@ -9043,11 +8910,11 @@ mod tests {
 
             verify_all(&rt, "resident_btree");
 
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().expect("");
             verify_all(&rt, "backed_btree");
         }
         {
-            let rt = crate::runtime::RedDBRuntime::with_options(opts).expect("reopen");
+            let rt = crate::runtime::RedDBRuntime::with_options(opts).expect("");
             rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             verify_all(&rt, "reopen_btree");
         }
@@ -9055,7 +8922,7 @@ mod tests {
 
     #[test]
     fn b107_standalone_order_by_output_alias_and_source_col_resident_filtered_and_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b107_alias_order.rdb");
         let opts = crate::RedDBOptions::persistent(&db_path)
             .with_memory_budget(64 * 1024 * 1024)
@@ -9071,7 +8938,7 @@ mod tests {
                     .map(|r| match r.get("doc_id") {
                         Some(Value::Integer(n)) => *n,
                         other => {
-                            panic!("{phase}: expected Integer doc_id for `{sql}`, got {other:?}")
+                            panic!("{phase} {sql} {other:?}")
                         }
                     })
                     .collect()
@@ -9080,13 +8947,11 @@ mod tests {
                 doc_ids(
                     "SELECT doc_id, score FROM b107_docs ORDER BY score DESC, doc_id ASC LIMIT 2"
                 ),
-                vec![2, 4],
-                "{phase}: plain ORDER BY score DESC"
+                vec![2, 4]
             );
             assert_eq!(
                 doc_ids("SELECT doc_id FROM b107_docs ORDER BY score DESC, doc_id ASC LIMIT 2"),
-                vec![2, 4],
-                "{phase}: non-projected ORDER BY score DESC"
+                vec![2, 4]
             );
             let src_res = rt.exec(
                 "SELECT doc_id, score AS ord_score FROM b107_docs \
@@ -9095,18 +8960,15 @@ mod tests {
             assert_eq!(src_res.result.columns, vec!["doc_id", "ord_score"]);
             assert_eq!(
                 src_res.result.records[0].get("doc_id"),
-                Some(&Value::Integer(2)),
-                "{phase}: source col row 0"
+                Some(&Value::Integer(2))
             );
             assert_eq!(
                 src_res.result.records[0].get("ord_score"),
-                Some(&Value::Integer(40)),
-                "{phase}: source col ord_score 0"
+                Some(&Value::Integer(40))
             );
             assert_eq!(
                 src_res.result.records[1].get("doc_id"),
-                Some(&Value::Integer(4)),
-                "{phase}: source col row 1"
+                Some(&Value::Integer(4))
             );
             let alias_res = rt.exec(
                 "SELECT doc_id, score AS ord_score FROM b107_docs \
@@ -9115,23 +8977,19 @@ mod tests {
             assert_eq!(alias_res.result.columns, vec!["doc_id", "ord_score"]);
             assert_eq!(
                 alias_res.result.records[0].get("doc_id"),
-                Some(&Value::Integer(2)),
-                "{phase}: output alias row 0"
+                Some(&Value::Integer(2))
             );
             assert_eq!(
                 alias_res.result.records[0].get("ord_score"),
-                Some(&Value::Integer(40)),
-                "{phase}: output alias ord_score 0"
+                Some(&Value::Integer(40))
             );
             assert_eq!(
                 alias_res.result.records[1].get("doc_id"),
-                Some(&Value::Integer(4)),
-                "{phase}: output alias row 1"
+                Some(&Value::Integer(4))
             );
             assert_eq!(
                 alias_res.result.records[1].get("ord_score"),
-                Some(&Value::Integer(30)),
-                "{phase}: output alias ord_score 1"
+                Some(&Value::Integer(30))
             );
             let filt_res = rt.exec(
                 "SELECT doc_id, score AS ord_score FROM b107_docs \
@@ -9140,13 +8998,11 @@ mod tests {
             assert_eq!(filt_res.result.columns, vec!["doc_id", "ord_score"]);
             assert_eq!(
                 filt_res.result.records[0].get("doc_id"),
-                Some(&Value::Integer(2)),
-                "{phase}: filtered output alias row 0"
+                Some(&Value::Integer(2))
             );
             assert_eq!(
                 filt_res.result.records[1].get("doc_id"),
-                Some(&Value::Integer(4)),
-                "{phase}: filtered output alias row 1"
+                Some(&Value::Integer(4))
             );
             let null_alias_res = rt.exec(
                 "SELECT doc_id, amount AS ord_amt FROM b107_docs \
@@ -9154,13 +9010,11 @@ mod tests {
             );
             assert_eq!(
                 null_alias_res.result.records[0].get("doc_id"),
-                Some(&Value::Integer(2)),
-                "{phase}: nullable output alias DESC NULLS LAST"
+                Some(&Value::Integer(2))
             );
             assert_eq!(
                 null_alias_res.result.records[0].get("ord_amt"),
-                Some(&Value::BigInt(23)),
-                "{phase}: nullable output alias value"
+                Some(&Value::BigInt(23))
             );
             let expr_res = rt.exec(
                 "SELECT doc_id, score + 1 AS ord_score FROM b107_docs \
@@ -9168,17 +9022,15 @@ mod tests {
             );
             assert_eq!(
                 expr_res.result.records[0].get("doc_id"),
-                Some(&Value::Integer(2)),
-                "{phase}: computed alias row 0"
+                Some(&Value::Integer(2))
             );
             assert_eq!(
                 expr_res.result.records[1].get("doc_id"),
-                Some(&Value::Integer(4)),
-                "{phase}: computed alias row 1"
+                Some(&Value::Integer(4))
             );
         };
         {
-            let rt = crate::runtime::RedDBRuntime::with_options(opts.clone()).expect("open");
+            let rt = crate::runtime::RedDBRuntime::with_options(opts.clone()).expect("");
             rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             rt.exec(
                 "CREATE TABLE b107_docs (doc_id INT PRIMARY KEY, score INT, bucket INT, amount BIGINT)",
@@ -9193,11 +9045,11 @@ mod tests {
             rt.exec("CREATE INDEX idx_b107_score ON b107_docs (score) USING BTREE");
             verify_alias_queries(&rt, "resident_btree");
 
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().expect("");
             verify_alias_queries(&rt, "backed_btree");
         }
         {
-            let rt = crate::runtime::RedDBRuntime::with_options(opts).expect("reopen");
+            let rt = crate::runtime::RedDBRuntime::with_options(opts).expect("");
             rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             verify_alias_queries(&rt, "reopen_btree");
         }

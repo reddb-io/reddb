@@ -32,16 +32,10 @@ fn test_parse_simple_select() {
 
 fn assert_unsupported_token(input: &str, token: &str) {
     let err = parse(input).unwrap_err();
-    assert!(
-        err.to_string().contains(&format!(
-            "token {token} is recognized but not supported in this position"
-        )),
-        "{err}"
-    );
-    assert!(
-        !err.to_string().contains("expected:"),
-        "unsupported-token errors must not render an expected list: {err}"
-    );
+    assert!(err.to_string().contains(&format!(
+        "token {token} is recognized but not supported in this position"
+    )));
+    assert!(!err.to_string().contains("expected:"));
     assert!(matches!(
         err.kind,
         ParseErrorKind::UnsupportedToken { token: ref found } if found == token
@@ -117,7 +111,7 @@ fn test_parse_create_graph_document_and_collection_forms() {
         crate::ast::AlterOperation::AddSigner { pubkey } => {
             assert_eq!(*pubkey, [0x44u8; 32]);
         }
-        other => panic!("expected AddSigner, got {other:?}"),
+        other => panic!("{other:?}"),
     }
     let pk_rev = "55".repeat(32);
     let alter = parse_as!(
@@ -128,7 +122,7 @@ fn test_parse_create_graph_document_and_collection_forms() {
         crate::ast::AlterOperation::RevokeSigner { pubkey } => {
             assert_eq!(*pubkey, [0x55u8; 32]);
         }
-        other => panic!("expected RevokeSigner, got {other:?}"),
+        other => panic!("{other:?}"),
     }
     assert!(parse("ALTER COLLECTION sc ADD SIGNER 'deadbeef'").is_err());
     let chain = parse_as!(
@@ -153,7 +147,7 @@ fn test_parse_create_graph_document_and_collection_forms() {
         ..
     }) = hll
     else {
-        panic!("Expected CreateHll");
+        panic!();
     };
     assert_eq!(name, "h");
     assert_eq!(precision, 14);
@@ -171,7 +165,7 @@ fn test_parse_alter_collection_set_unset_retention() {
         } => {
             assert_eq!(*duration_ms, 7 * 86_400_000);
         }
-        other => panic!("expected SetRetention, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 
     let alter = parse_as!("ALTER COLLECTION events SET RETENTION 30 m", AlterTable);
@@ -182,7 +176,7 @@ fn test_parse_alter_collection_set_unset_retention() {
         } => {
             assert_eq!(*duration_ms, 30 * 60_000);
         }
-        other => panic!("expected SetRetention, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 
     let alter = parse_as!("ALTER COLLECTION events UNSET RETENTION", AlterTable);
@@ -300,17 +294,17 @@ fn test_parse_aggregate_keywords_as_column_identifiers() {
 #[test]
 fn insert_on_conflict_do_select_round_trips() {
     let sql = "INSERT INTO users (email) VALUES ('ada@example.com') ON CONFLICT (email) DO SELECT RETURNING rid, email";
-    let query = parse(sql).expect("parse DO SELECT");
+    let query = parse(sql).expect("");
     let QueryExpr::Insert(insert) = &query else {
-        panic!("expected INSERT");
+        panic!();
     };
     assert_eq!(
-        insert.on_conflict.as_ref().expect("conflict clause").action,
+        insert.on_conflict.as_ref().expect("").action,
         crate::ast::OnConflictAction::DoSelect
     );
     let rendered = crate::renderer::render(&query);
     assert_eq!(rendered, sql);
-    parse(&rendered).expect("reparse DO SELECT");
+    parse(&rendered).expect("");
 }
 
 #[test]
@@ -330,7 +324,7 @@ fn insert_on_conflict_do_select_requires_target_returning_and_single_row() {
         ),
     ] {
         let error = parse(sql).expect_err("invalid DO SELECT");
-        assert!(error.to_string().contains(expected), "{error}");
+        assert!(error.to_string().contains(expected));
     }
 }
 
@@ -379,7 +373,7 @@ fn insert_on_conflict_do_update_preserves_excluded_assignments() {
         action: crate::ast::OnConflictAction::DoUpdate { assignments, .. },
     }) = insert.on_conflict
     else {
-        panic!("expected DO UPDATE conflict clause");
+        panic!();
     };
 
     assert_eq!(target, ["email"]);
@@ -404,7 +398,7 @@ fn insert_on_conflict_do_update_accepts_a_bound_parameter() {
         action: crate::ast::OnConflictAction::DoUpdate { assignments, .. },
     }) = insert.on_conflict
     else {
-        panic!("expected DO UPDATE conflict clause");
+        panic!();
     };
 
     assert_eq!(target, ["id"]);
@@ -428,7 +422,7 @@ fn test_parse_arithmetic_projection_sub() {
     let tq = parse_as!("SELECT a - b FROM t", Table);
     assert_eq!(tq.columns.len(), 1);
     let Projection::Function(name, args) = &tq.columns[0] else {
-        panic!("expected arithmetic Function, got {:?}", tq.columns[0]);
+        panic!("{:?}", tq.columns[0]);
     };
     assert_eq!(name, "SUB");
     assert_eq!(args.len(), 2);
@@ -438,7 +432,7 @@ fn test_parse_arithmetic_projection_sub() {
 fn test_parse_arithmetic_projection_chain() {
     let tq = parse_as!("SELECT a - b - c FROM t", Table);
     let Projection::Function(name, args) = &tq.columns[0] else {
-        panic!("expected Function");
+        panic!();
     };
     assert_eq!(name, "SUB");
     assert!(matches!(&args[0], Projection::Function(n, _) if n == "SUB"));
@@ -449,7 +443,7 @@ fn test_parse_cast_column_to_text() {
     let tq = parse_as!("SELECT CAST(age AS TEXT) FROM users", Table);
     assert_eq!(tq.columns.len(), 1);
     let Projection::Function(name, args) = &tq.columns[0] else {
-        panic!("Expected Function, got {:?}", tq.columns[0]);
+        panic!("{:?}", tq.columns[0]);
     };
     assert_eq!(name, "CAST");
     assert_eq!(args.len(), 2);
@@ -467,21 +461,17 @@ fn test_parse_cast_column_to_text() {
 fn test_parse_cast_with_alias() {
     let tq = parse_as!("SELECT CAST(score AS INT) AS score_int FROM matches", Table);
     let Projection::Function(name, args) = &tq.columns[0] else {
-        panic!("Expected Function");
+        panic!();
     };
     assert_eq!(name, "CAST:score_int");
-    assert!(
-        matches!(&args[1], Projection::Column(c) if c == "TYPE:INT" || c == "TYPE:INTEGER"),
-        "unexpected type arg: {:?}",
-        &args[1]
-    );
+    assert!(matches!(&args[1], Projection::Column(c) if c == "TYPE:INT" || c == "TYPE:INTEGER"));
 }
 
 #[test]
 fn test_parse_cast_literal_integer() {
     let tq = parse_as!("SELECT CAST(42 AS TEXT) FROM users", Table);
     let Projection::Function(name, args) = &tq.columns[0] else {
-        panic!("Expected Function");
+        panic!();
     };
     assert_eq!(name, "CAST");
     assert!(matches!(&args[0], Projection::Column(c) if c == "LIT:42"));
@@ -492,7 +482,7 @@ fn test_parse_cast_literal_integer() {
 fn test_parse_money_scalar_function() {
     let tq = parse_as!("SELECT MONEY('BTC 0.125') FROM wallets", Table);
     let Projection::Function(name, args) = &tq.columns[0] else {
-        panic!("Expected Function");
+        panic!();
     };
     assert_eq!(name, "MONEY");
     assert_eq!(args.len(), 1);
@@ -505,7 +495,7 @@ fn test_parse_between_with_column_bounds() {
         Table
     );
     let Some(Filter::And(left, right)) = tq.filter else {
-        panic!("Expected AND of CompareFields, got {:?}", tq.filter);
+        panic!("{:?}", tq.filter);
     };
     let Filter::CompareFields {
         op: op_lo,
@@ -513,7 +503,7 @@ fn test_parse_between_with_column_bounds() {
         ..
     } = &*left
     else {
-        panic!("Expected CompareFields on lower bound");
+        panic!();
     };
     let Filter::CompareFields {
         op: op_hi,
@@ -521,15 +511,15 @@ fn test_parse_between_with_column_bounds() {
         ..
     } = &*right
     else {
-        panic!("Expected CompareFields on upper bound");
+        panic!();
     };
     assert_eq!(*op_lo, CompareOp::Ge);
     assert_eq!(*op_hi, CompareOp::Le);
     let FieldRef::TableColumn { column: lo_col, .. } = lo else {
-        panic!("lower bound not a column ref");
+        panic!();
     };
     let FieldRef::TableColumn { column: hi_col, .. } = hi else {
-        panic!("upper bound not a column ref");
+        panic!();
     };
     assert_eq!(lo_col, "min_temp");
     assert_eq!(hi_col, "max_temp");
@@ -538,10 +528,7 @@ fn test_parse_between_with_column_bounds() {
 #[test]
 fn test_parse_between_literal_bounds_preserved() {
     let tq = parse_as!("SELECT * FROM sensors WHERE temp BETWEEN 10 AND 20", Table);
-    assert!(
-        matches!(tq.filter, Some(Filter::Between { .. })),
-        "literal BETWEEN must stay on the classic variant"
-    );
+    assert!(matches!(tq.filter, Some(Filter::Between { .. })));
 }
 
 #[test]
@@ -551,7 +538,7 @@ fn test_parse_between_mixed_bounds() {
         Table
     );
     let Some(Filter::And(left, right)) = tq.filter else {
-        panic!("Expected AND for mixed bounds");
+        panic!();
     };
     assert!(matches!(
         &*left,
@@ -573,11 +560,11 @@ fn test_parse_between_mixed_bounds() {
 fn test_parse_compare_rhs_bare_identifier_uses_compare_fields() {
     let tq = parse_as!("SELECT * FROM sensors WHERE temp = max_temp", Table);
     let Some(Filter::CompareFields { op, right, .. }) = tq.filter else {
-        panic!("Expected CompareFields, got {:?}", tq.filter);
+        panic!("{:?}", tq.filter);
     };
     assert_eq!(op, CompareOp::Eq);
     let FieldRef::TableColumn { table, column } = right else {
-        panic!("Expected table column rhs");
+        panic!();
     };
     assert!(table.is_empty());
     assert_eq!(column, "max_temp");
@@ -586,10 +573,7 @@ fn test_parse_compare_rhs_bare_identifier_uses_compare_fields() {
 #[test]
 fn test_parse_compare_rhs_column_expression_stays_compare_expr() {
     let tq = parse_as!("SELECT * FROM sensors WHERE temp = max_temp + 1", Table);
-    assert!(
-        matches!(tq.filter, Some(Filter::CompareExpr { .. })),
-        "column arithmetic rhs must stay on CompareExpr"
-    );
+    assert!(matches!(tq.filter, Some(Filter::CompareExpr { .. })));
 }
 
 #[test]
@@ -599,13 +583,13 @@ fn test_parse_compare_rhs_current_timestamp_expression_stays_compare_expr() {
         Table
     );
     let Some(Filter::CompareExpr { rhs, .. }) = tq.filter else {
-        panic!("Expected CompareExpr, got {:?}", tq.filter);
+        panic!("{:?}", tq.filter);
     };
     let Expr::BinaryOp { lhs, .. } = rhs else {
-        panic!("Expected binary timestamp expression");
+        panic!();
     };
     let Expr::FunctionCall { name, args, .. } = *lhs else {
-        panic!("Expected CURRENT_TIMESTAMP function call");
+        panic!();
     };
     assert_eq!(name, "CURRENT_TIMESTAMP");
     assert!(args.is_empty());
@@ -615,7 +599,7 @@ fn test_parse_compare_rhs_current_timestamp_expression_stays_compare_expr() {
 fn test_parse_cast_lowercase_keyword() {
     let tq = parse_as!("SELECT cast(age as float) FROM users", Table);
     let Projection::Function(name, args) = &tq.columns[0] else {
-        panic!("Expected Function");
+        panic!();
     };
     assert_eq!(name, "CAST");
     assert!(matches!(&args[1], Projection::Column(c) if c == "TYPE:FLOAT"));
@@ -643,7 +627,7 @@ fn test_parse_table_function_single_arg() {
             assert_eq!(args, vec!["g".to_string()]);
             assert!(named_args.is_empty());
         }
-        other => panic!("expected TableSource::Function, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -661,7 +645,7 @@ fn test_parse_table_function_multiple_args() {
             assert_eq!(args, vec!["g".to_string(), "h".to_string()]);
             assert!(named_args.is_empty());
         }
-        other => panic!("expected TableSource::Function, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -675,18 +659,14 @@ fn test_parse_red_diff_tvf_with_string_commitish_args() {
             assert_eq!(name, "red.diff");
             assert_eq!(args, vec!["a".to_string(), "b".to_string()]);
         }
-        other => panic!("expected TableSource::Function, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
 #[test]
 fn test_parse_table_function_rejects_zero_args() {
     let err = parse("SELECT * FROM components()").unwrap_err();
-    assert!(
-        err.message.contains("requires at least one argument"),
-        "unexpected message: {}",
-        err.message
-    );
+    assert!(err.message.contains("requires at least one argument"));
 }
 
 #[test]
@@ -783,7 +763,7 @@ fn test_parse_select_any_document_path_projection() {
             assert_eq!(table, "payload");
             assert_eq!(column, "name");
         }
-        other => panic!("Expected field projection, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -796,7 +776,7 @@ fn test_parse_select_any_nested_document_path_projection() {
             assert_eq!(table, "payload");
             assert_eq!(column, "owner.name");
         }
-        other => panic!("Expected field projection, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -832,10 +812,10 @@ fn test_parse_select_any_with_capabilities_in() {
     if let QueryExpr::Table(tq) = query {
         match tq.filter {
             Some(Filter::In { .. }) => {}
-            _ => panic!("Expected IN filter"),
+            _ => panic!(),
         }
     } else {
-        panic!("Expected TableQuery");
+        panic!();
     }
 }
 
@@ -884,7 +864,7 @@ fn test_parse_select_table_alias_nested_document_path_projection() {
             assert_eq!(table, "d");
             assert_eq!(column, "payload.owner.name");
         }
-        other => panic!("Expected field projection, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -907,7 +887,7 @@ fn test_parse_where_and_or() {
     );
     match tq.filter {
         Some(Filter::And(_, _)) => {}
-        _ => panic!("Expected AND filter"),
+        _ => panic!(),
     }
 }
 
@@ -916,7 +896,7 @@ fn test_parse_where_between() {
     let tq = parse_as!("SELECT * FROM hosts WHERE port BETWEEN 80 AND 443", Table);
     match tq.filter {
         Some(Filter::Between { .. }) => {}
-        _ => panic!("Expected BETWEEN filter"),
+        _ => panic!(),
     }
 }
 
@@ -930,7 +910,7 @@ fn test_parse_where_in() {
         Some(Filter::In { values, .. }) => {
             assert_eq!(values.len(), 2);
         }
-        _ => panic!("Expected IN filter"),
+        _ => panic!(),
     }
 }
 
@@ -939,7 +919,7 @@ fn test_parse_where_like() {
     let tq = parse_as!("SELECT * FROM hosts WHERE hostname LIKE '%server%'", Table);
     match tq.filter {
         Some(Filter::Like { .. }) => {}
-        _ => panic!("Expected LIKE filter"),
+        _ => panic!(),
     }
 }
 
@@ -949,9 +929,9 @@ fn test_parse_where_not_like() {
     match tq.filter {
         Some(Filter::Not(inner)) => match *inner {
             Filter::Like { .. } => {}
-            other => panic!("Expected NOT(LIKE), got NOT({other:?})"),
+            other => panic!("{other:?}"),
         },
-        other => panic!("Expected NOT(LIKE) filter, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -961,9 +941,9 @@ fn test_parse_where_not_in() {
     match tq.filter {
         Some(Filter::Not(inner)) => match *inner {
             Filter::In { .. } => {}
-            other => panic!("Expected NOT(IN), got NOT({other:?})"),
+            other => panic!("{other:?}"),
         },
-        other => panic!("Expected NOT(IN) filter, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -979,11 +959,11 @@ fn not_between_is_the_negation_of_between() {
         let filter = |condition: &str| {
             let sql = format!("SELECT * FROM t1 WHERE {condition}");
             match parse(&sql).unwrap_or_else(|error| panic!("{sql}: {error}")) {
-                QueryExpr::Table(table) => format!("{:?}", table.filter.expect("filter")),
+                QueryExpr::Table(table) => format!("{:?}", table.filter.expect("")),
                 other => panic!("{sql}: {other:?}"),
             }
         };
-        assert_eq!(filter(infix), filter(prefix), "{infix}");
+        assert_eq!(filter(infix), filter(prefix));
     }
     assert!(parse("SELECT * FROM t1 WHERE a NOT 3").is_err());
     assert!(parse("SELECT * FROM t1 WHERE a NOT BETWEEN 1").is_err());
@@ -1050,16 +1030,10 @@ fn test_parse_match_limit_zero() {
 #[test]
 fn test_parse_match_limit_rejects_negative_and_non_integer() {
     let negative = parse("MATCH (n) RETURN n LIMIT -1").unwrap_err();
-    assert!(
-        negative.to_string().contains("MATCH LIMIT"),
-        "negative LIMIT error should name MATCH LIMIT, got {negative}"
-    );
+    assert!(negative.to_string().contains("MATCH LIMIT"));
 
     let non_integer = parse("MATCH (n) RETURN n LIMIT nope").unwrap_err();
-    assert!(
-        non_integer.to_string().contains("integer"),
-        "non-integer LIMIT error should mention integer, got {non_integer}"
-    );
+    assert!(non_integer.to_string().contains("integer"));
 }
 
 #[test]
@@ -1070,7 +1044,7 @@ fn test_parse_path_query() {
         assert_eq!(pq.via.len(), 1);
         assert_eq!(pq.via[0], "auth_access");
     } else {
-        panic!("Expected PathQuery");
+        panic!();
     }
 }
 
@@ -1082,10 +1056,10 @@ fn test_parse_join_query() {
         assert!(matches!(*jq.left, QueryExpr::Table(_)));
         match jq.right.as_ref() {
             QueryExpr::Graph(gq) => assert_eq!(gq.alias.as_deref(), Some("g")),
-            _ => panic!("Expected GraphQuery"),
+            _ => panic!(),
         }
     } else {
-        panic!("Expected JoinQuery");
+        panic!();
     }
 }
 
@@ -1096,11 +1070,11 @@ fn test_parse_join_with_universal_left_alias() {
     if let QueryExpr::Join(jq) = query {
         match &*jq.left {
             QueryExpr::Table(tq) => assert_eq!(tq.alias.as_deref(), Some("a")),
-            _ => panic!("Expected left table"),
+            _ => panic!(),
         }
         assert!(matches!(*jq.right, QueryExpr::Graph(_)));
     } else {
-        panic!("Expected JoinQuery");
+        panic!();
     }
 }
 
@@ -1114,10 +1088,10 @@ fn test_parse_join_with_universal_right_alias() {
                 assert_eq!(tq.table, "ANY");
                 assert_eq!(tq.alias.as_deref(), Some("a"));
             }
-            _ => panic!("Expected right table"),
+            _ => panic!(),
         }
     } else {
-        panic!("Expected JoinQuery");
+        panic!();
     }
 }
 
@@ -1133,11 +1107,11 @@ fn test_parse_join_with_all_keyword() {
                 assert_eq!(tq.table, "all");
                 assert_eq!(tq.alias.as_deref(), Some("a"));
             }
-            _ => panic!("Expected right table"),
+            _ => panic!(),
         }
         assert!(jq.filter.is_some());
     } else {
-        panic!("Expected JoinQuery");
+        panic!();
     }
 }
 
@@ -1213,15 +1187,15 @@ fn test_parse_select_led_table_join_variants() {
     ];
 
     for (sql, expected) in cases {
-        let query = parse(sql).unwrap_or_else(|err| panic!("failed to parse {sql}: {err}"));
+        let query = parse(sql).unwrap_or_else(|err| panic!("{sql} {err}"));
         let QueryExpr::Join(join) = query else {
-            panic!("expected SELECT-led JOIN for {sql}");
+            panic!("{sql}");
         };
-        assert_eq!(join.join_type, expected, "wrong join type for {sql}");
-        assert_eq!(join.return_items.len(), 2, "wrong return items for {sql}");
-        assert_eq!(join.return_.len(), 2, "wrong projections for {sql}");
+        assert_eq!(join.join_type, expected);
+        assert_eq!(join.return_items.len(), 2);
+        assert_eq!(join.return_.len(), 2);
         let QueryExpr::Table(left) = join.left.as_ref() else {
-            panic!("expected table left side for {sql}");
+            panic!("{sql}");
         };
         assert!(left.select_items.is_empty());
         assert!(left.columns.is_empty());
@@ -1259,7 +1233,7 @@ fn test_parse_inner_join_on_keeps_every_condition() {
                     column: other_column,
                 },
             ) => format!("{table}.{column}={other}.{other_column}"),
-            other => panic!("unexpected key {other:?}"),
+            other => panic!("{other:?}"),
         }
     };
     let total = Some(Filter::Compare {
@@ -1274,9 +1248,9 @@ fn test_parse_inner_join_on_keeps_every_condition() {
         "(u.id = o.user_id AND o.total = 50)",
         "(u.id = o.user_id) AND (o.total = 50)",
     ] {
-        assert_eq!(join(on).join_type, JoinType::Inner, "{on}");
-        assert_eq!(key(on), "u.id=o.user_id", "{on}");
-        assert_eq!(join(on).filter, total, "{on}");
+        assert_eq!(join(on).join_type, JoinType::Inner);
+        assert_eq!(key(on), "u.id=o.user_id");
+        assert_eq!(join(on).filter, total);
     }
     assert_eq!(join("u.id = o.user_id").filter, None);
     let on = "u.id = u.boss AND o.user_id = u.id";
@@ -1297,12 +1271,12 @@ fn test_parse_inner_join_on_keeps_every_condition() {
         "1 = 1",
         "TRUE",
     ] {
-        assert_eq!(join(on).join_type, JoinType::Cross, "{on}");
-        assert!(join(on).filter.is_some(), "{on}");
+        assert_eq!(join(on).join_type, JoinType::Cross);
+        assert!(join(on).filter.is_some());
     }
     let sql = "u.id = o.user_id AND o.total = 50 WHERE u.id = 1";
     let Some(Filter::And(first, _)) = join(sql).filter else {
-        panic!("expected both conditions");
+        panic!();
     };
     assert_eq!(Some(*first), total);
 }
@@ -1319,7 +1293,7 @@ fn test_parse_join_on_refuses_a_value_as_join_key() {
         "FROM hosts h JOIN GRAPH (n:Host) ON 2 = n.id",
     ] {
         let error = parse(sql).expect_err(sql).to_string();
-        assert!(error.contains("not a value"), "{sql}: {error}");
+        assert!(error.contains("not a value"));
     }
 }
 
@@ -1333,12 +1307,12 @@ fn test_parse_join_vector_query() {
         assert!(matches!(*jq.left, QueryExpr::Table(_)));
         match jq.right.as_ref() {
             QueryExpr::Vector(vq) => assert_eq!(vq.alias.as_deref(), Some("sim")),
-            _ => panic!("Expected VectorQuery"),
+            _ => panic!(),
         }
         assert_eq!(jq.limit, None);
         assert_eq!(jq.return_.len(), 2);
     } else {
-        panic!("Expected JoinQuery");
+        panic!();
     }
 }
 
@@ -1350,7 +1324,7 @@ fn test_parse_vector_search_join_graph() {
         Join
     );
     let QueryExpr::Vector(vector) = join.left.as_ref() else {
-        panic!("expected vector source");
+        panic!();
     };
     assert_eq!(vector.alias.as_deref(), Some("sim"));
     assert_eq!(vector.k, 5);
@@ -1377,10 +1351,10 @@ fn test_parse_join_vector_query_with_implicit_alias() {
     if let QueryExpr::Join(jq) = query {
         match jq.right.as_ref() {
             QueryExpr::Vector(vq) => assert_eq!(vq.alias.as_deref(), Some("sim")),
-            _ => panic!("Expected VectorQuery"),
+            _ => panic!(),
         }
     } else {
-        panic!("Expected JoinQuery");
+        panic!();
     }
 }
 
@@ -1394,12 +1368,12 @@ fn test_parse_join_path_query() {
         assert!(matches!(*jq.left, QueryExpr::Table(_)));
         match jq.right.as_ref() {
             QueryExpr::Path(pq) => assert_eq!(pq.alias.as_deref(), Some("p")),
-            _ => panic!("Expected PathQuery"),
+            _ => panic!(),
         }
         assert!(jq.filter.is_some());
         assert_eq!(jq.return_.len(), 2);
     } else {
-        panic!("Expected JoinQuery");
+        panic!();
     }
 }
 
@@ -1412,10 +1386,10 @@ fn test_parse_join_path_query_with_implicit_alias() {
     if let QueryExpr::Join(jq) = query {
         match jq.right.as_ref() {
             QueryExpr::Path(pq) => assert_eq!(pq.alias.as_deref(), Some("p")),
-            _ => panic!("Expected PathQuery"),
+            _ => panic!(),
         }
     } else {
-        panic!("Expected JoinQuery");
+        panic!();
     }
 }
 
@@ -1429,11 +1403,11 @@ fn test_parse_join_hybrid_query() {
         assert!(matches!(*jq.left, QueryExpr::Table(_)));
         match jq.right.as_ref() {
             QueryExpr::Hybrid(hq) => assert_eq!(hq.alias.as_deref(), Some("hy")),
-            _ => panic!("Expected HybridQuery"),
+            _ => panic!(),
         }
         assert_eq!(jq.return_.len(), 2);
     } else {
-        panic!("Expected JoinQuery");
+        panic!();
     }
 }
 
@@ -1446,10 +1420,10 @@ fn test_parse_join_hybrid_query_with_implicit_alias() {
     if let QueryExpr::Join(jq) = query {
         match jq.right.as_ref() {
             QueryExpr::Hybrid(hq) => assert_eq!(hq.alias.as_deref(), Some("h")),
-            _ => panic!("Expected HybridQuery"),
+            _ => panic!(),
         }
     } else {
-        panic!("Expected JoinQuery");
+        panic!();
     }
 }
 
@@ -1466,7 +1440,7 @@ fn test_parse_simple_vector_query() {
             assert_eq!(v.len(), 3);
             assert!((v[0] - 0.1).abs() < 0.001);
         }
-        _ => panic!("Expected literal vector"),
+        _ => panic!(),
     }
 }
 
@@ -1479,10 +1453,10 @@ fn test_parse_vector_query_with_text() {
         assert_eq!(vq.k, 5);
         match vq.query_vector {
             VectorSource::Text(t) => assert_eq!(t, "remote code execution"),
-            _ => panic!("Expected text source"),
+            _ => panic!(),
         }
     } else {
-        panic!("Expected VectorQuery");
+        panic!();
     }
 }
 
@@ -1505,15 +1479,15 @@ fn test_parse_vector_query_with_subquery() {
                     assert_eq!(inner.k, 1);
                     match inner.query_vector {
                         VectorSource::Literal(vector) => assert_eq!(vector, vec![1.0, 0.0]),
-                        other => panic!("expected literal inner vector, got {other:?}"),
+                        other => panic!("{other:?}"),
                     }
                 }
-                other => panic!("expected inner vector query, got {other:?}"),
+                other => panic!("{other:?}"),
             },
-            other => panic!("expected subquery source, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     } else {
-        panic!("Expected VectorQuery");
+        panic!();
     }
 }
 
@@ -1529,10 +1503,10 @@ fn test_parse_vector_query_with_filter() {
                 assert_eq!(field, "source");
                 assert_eq!(value, MetadataValue::String("nmap".into()));
             }
-            _ => panic!("Expected Eq filter"),
+            _ => panic!(),
         }
     } else {
-        panic!("Expected VectorQuery");
+        panic!();
     }
 }
 
@@ -1543,7 +1517,7 @@ fn test_parse_vector_query_with_metric() {
     if let QueryExpr::Vector(vq) = query {
         assert_eq!(vq.metric, Some(DistanceMetric::Cosine));
     } else {
-        panic!("Expected VectorQuery");
+        panic!();
     }
 }
 
@@ -1564,7 +1538,7 @@ fn test_parse_vector_query_full() {
         assert!(vq.include_vectors);
         assert!(vq.include_metadata);
     } else {
-        panic!("Expected VectorQuery");
+        panic!();
     }
 }
 
@@ -1585,7 +1559,7 @@ fn test_parse_hybrid_query() {
         );
         assert_eq!(hq.limit, Some(50));
     } else {
-        panic!("Expected HybridQuery");
+        panic!();
     }
 }
 
@@ -1603,7 +1577,7 @@ fn test_parse_hybrid_with_graph() {
         assert_eq!(hq.vector.collection, "service_vectors");
         assert!(matches!(hq.fusion, FusionStrategy::RRF { k: 60 }));
     } else {
-        panic!("Expected HybridQuery");
+        panic!();
     }
 }
 
@@ -1637,7 +1611,7 @@ fn test_parse_fusion_strategies() {
             assert!((structured_weight - 0.3).abs() < 0.01);
             assert!((vector_weight - 0.7).abs() < 0.01);
         } else {
-            panic!("Expected Union fusion");
+            panic!();
         }
     }
 }
@@ -1701,7 +1675,7 @@ fn test_parse_insert_multi_row() {
         assert_eq!(iq.values[1].len(), 2);
         assert_eq!(iq.values[2].len(), 2);
     } else {
-        panic!("Expected InsertQuery");
+        panic!();
     }
 }
 
@@ -1710,11 +1684,11 @@ fn test_parse_insert_returning_star() {
     let query =
         parse("INSERT INTO hosts (ip, hostname) VALUES ('10.0.0.1', 'web01') RETURNING *").unwrap();
     if let QueryExpr::Insert(iq) = query {
-        let items = iq.returning.as_ref().expect("RETURNING parsed");
+        let items = iq.returning.as_ref().expect("");
         assert_eq!(items.len(), 1);
         assert!(matches!(items[0], crate::ast::ReturningItem::All));
     } else {
-        panic!("Expected InsertQuery");
+        panic!();
     }
 }
 
@@ -1725,25 +1699,25 @@ fn test_parse_insert_returning_columns() {
     )
     .unwrap();
     if let QueryExpr::Insert(iq) = query {
-        let items = iq.returning.as_ref().expect("RETURNING parsed");
+        let items = iq.returning.as_ref().expect("");
         assert_eq!(items.len(), 2);
         match &items[0] {
             crate::ast::ReturningItem::Column(c) => assert_eq!(c, "ip"),
-            other => panic!("expected column, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         match &items[1] {
             crate::ast::ReturningItem::Column(c) => assert_eq!(c, "hostname"),
-            other => panic!("expected column, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     } else {
-        panic!("Expected InsertQuery");
+        panic!();
     }
 }
 
 #[test]
 fn test_parse_insert_bare_returning_errors() {
     let err = parse("INSERT INTO hosts (ip) VALUES ('10.0.0.1') RETURNING");
-    assert!(err.is_err(), "bare RETURNING must require * or column list");
+    assert!(err.is_err());
 }
 
 #[test]
@@ -1754,10 +1728,7 @@ fn test_parse_returning_expression_reports_not_yet_supported() {
         "DELETE FROM hosts RETURNING name || '!'",
     ] {
         let err = parse(sql).expect_err(sql);
-        assert!(
-            err.to_string().contains("NOT_YET_SUPPORTED"),
-            "{sql} got {err:?}"
-        );
+        assert!(err.to_string().contains("NOT_YET_SUPPORTED"));
     }
 }
 
@@ -1767,7 +1738,7 @@ fn test_parse_update_returning_star() {
         "UPDATE hosts SET hostname = 'x' WHERE ip = '10.0.0.1' RETURNING *",
         Update
     );
-    let items = uq.returning.as_ref().expect("RETURNING parsed");
+    let items = uq.returning.as_ref().expect("");
     assert_eq!(items.len(), 1);
     assert!(matches!(items[0], crate::ast::ReturningItem::All));
 }
@@ -1777,17 +1748,17 @@ fn test_parse_update_returning_columns() {
     let query =
         parse("UPDATE hosts SET hostname = 'x' WHERE id = 1 RETURNING id, hostname").unwrap();
     if let QueryExpr::Update(uq) = query {
-        let items = uq.returning.as_ref().expect("RETURNING parsed");
+        let items = uq.returning.as_ref().expect("");
         assert_eq!(items.len(), 2);
     } else {
-        panic!("Expected UpdateQuery");
+        panic!();
     }
 }
 
 #[test]
 fn test_parse_delete_returning_star() {
     let dq = parse_as!("DELETE FROM hosts WHERE id = 1 RETURNING *", Delete);
-    let items = dq.returning.as_ref().expect("RETURNING parsed");
+    let items = dq.returning.as_ref().expect("");
     assert_eq!(items.len(), 1);
     assert!(matches!(items[0], crate::ast::ReturningItem::All));
 }
@@ -1798,7 +1769,7 @@ fn test_parse_delete_returning_columns() {
         "DELETE FROM hosts WHERE id = 1 RETURNING id, hostname",
         Delete
     );
-    let items = dq.returning.as_ref().expect("RETURNING parsed");
+    let items = dq.returning.as_ref().expect("");
     assert_eq!(items.len(), 2);
 }
 
@@ -1821,7 +1792,7 @@ fn test_parse_insert_mixed_types() {
             reddb_types::types::Value::Boolean(true)
         ));
     } else {
-        panic!("Expected InsertQuery");
+        panic!();
     }
 }
 
@@ -1836,7 +1807,7 @@ fn test_parse_insert_with_password_literal_constructor() {
             reddb_types::types::Value::Password("@@plain@@MyP@ss123".to_string())
         );
     } else {
-        panic!("Expected InsertQuery");
+        panic!();
     }
 }
 
@@ -1850,7 +1821,7 @@ fn test_parse_insert_with_secret_literal_constructor() {
             reddb_types::types::Value::Secret(b"@@plain@@sk_live_abc".to_vec())
         );
     } else {
-        panic!("Expected InsertQuery");
+        panic!();
     }
 }
 
@@ -1859,13 +1830,13 @@ fn quoted_gateway_providers_preserve_identity_in_ai_clauses() {
     let insert = parse_as!(
         "INSERT INTO docs (body) VALUES ('hello') WITH AUTO EMBED (body) USING 'red-router' MODEL 'Provider/Embedding'",
         Insert);
-    let auto_embed = insert.auto_embed.expect("auto embed");
+    let auto_embed = insert.auto_embed.expect("");
     assert_eq!(auto_embed.provider, "red-router");
     assert_eq!(auto_embed.model.as_deref(), Some("Provider/Embedding"));
     let QueryExpr::SearchCommand(crate::ast::SearchCommand::Similar { provider, .. }) =
-        parse("SEARCH SIMILAR TEXT 'hello' COLLECTION docs USING 'openai-compat'").expect("search")
+        parse("SEARCH SIMILAR TEXT 'hello' COLLECTION docs USING 'openai-compat'").expect("")
     else {
-        panic!("expected similar search")
+        panic!()
     };
     assert_eq!(provider.as_deref(), Some("openai-compat"));
 }
@@ -1878,7 +1849,7 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
     let insert = parse_as!(
         "INSERT INTO docs (id, body) VALUES (1, 'hello') WITH AUTO EMBED (body) USING ollama MODEL 'nomic-embed-text'",
         Insert);
-    let auto_embed = insert.auto_embed.expect("auto embed config");
+    let auto_embed = insert.auto_embed.expect("");
     assert_eq!(auto_embed.fields, vec!["body"]);
     assert_eq!(auto_embed.provider, "ollama");
     assert_eq!(auto_embed.model.as_deref(), Some("nomic-embed-text"));
@@ -1887,7 +1858,7 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
         "INSERT INTO docs (body) VALUES ('hello') WITH AUTO EMBED (body)",
         Insert
     );
-    let auto_embed = insert.auto_embed.expect("auto embed config");
+    let auto_embed = insert.auto_embed.expect("");
     assert_eq!(auto_embed.provider, "");
     assert_eq!(auto_embed.model, None);
 
@@ -1980,15 +1951,9 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
     assert!(!ask.explain);
 
     let err = parse("ASK 'who owns passport FDD-12313?' AS RQL").unwrap_err();
-    assert!(
-        err.to_string().contains("AS RQL was removed") && err.to_string().contains("PLAN"),
-        "AS RQL must reject with a didactic error naming PLAN, got: {err}"
-    );
+    assert!(err.to_string().contains("AS RQL was removed") && err.to_string().contains("PLAN"));
     let err = parse("ASK 'list travelers' EXECUTE").unwrap_err();
-    assert!(
-        err.to_string().contains("EXECUTE was removed") && err.to_string().contains("PLAN"),
-        "EXECUTE must reject with a didactic error naming PLAN, got: {err}"
-    );
+    assert!(err.to_string().contains("EXECUTE was removed") && err.to_string().contains("PLAN"));
 
     let ask = parse_as!(
         "EXPLAIN ASK 'q' USING openai LIMIT 3 MIN_SCORE 0.7 DEPTH 2",
@@ -2022,7 +1987,7 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
         "ASK 'q' CACHE TTL '5m' NOCACHE",
         "ASK 'q' NOCACHE CACHE TTL '5m'",
     ] {
-        assert!(parse(sql).is_err(), "{sql}");
+        assert!(parse(sql).is_err());
     }
 }
 
@@ -2050,7 +2015,7 @@ fn test_parse_dml_literal_value_array_and_object_branches() {
     .unwrap();
     let value = parser.parse_literal_value().unwrap();
     let Value::Json(bytes) = value else {
-        panic!("Expected Value::Json");
+        panic!();
     };
     let parsed: reddb_types::json::Value = reddb_types::json::from_slice(&bytes).unwrap();
     assert_eq!(parsed.get("quoted").and_then(|v| v.as_str()), Some("text"));
@@ -2103,15 +2068,15 @@ fn test_parse_update_graph_markers_stay_others_removed() {
         ),
     ] {
         let update = parse_as!(sql, Update);
-        assert_eq!(update.target, expected, "{sql}");
+        assert_eq!(update.target, expected);
     }
 
     for marker in ["DOCUMENTS", "ROWS", "KV"] {
         let sql = format!("UPDATE docs {marker} SET status = 'published'");
         let err = parse(&sql).unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains(marker), "{msg}");
-        assert!(msg.contains("has been removed"), "{msg}");
+        assert!(msg.contains(marker));
+        assert!(msg.contains("has been removed"));
     }
 }
 
@@ -2120,7 +2085,7 @@ fn test_parse_update_dotted_path_target_round_trips_unmarked() {
     let sql = "UPDATE docs SET profile.address.city = 'Lisbon' WHERE name = 'ada'";
     let query = parse(sql).unwrap();
     let QueryExpr::Update(update) = &query else {
-        panic!("Expected UpdateQuery");
+        panic!();
     };
 
     assert_eq!(update.target, crate::ast::UpdateTarget::Rows);
@@ -2134,7 +2099,7 @@ fn explain_insert_round_trips_as_plan_only_wrapper() {
     let sql = "EXPLAIN INSERT INTO audit (id, note) VALUES (1, 'planned')";
     let query = parse(sql).unwrap();
     let QueryExpr::Explain(explain) = &query else {
-        panic!("Expected Explain wrapper");
+        panic!();
     };
     assert!(matches!(explain.inner.as_ref(), QueryExpr::Insert(_)));
     assert_eq!(crate::renderer::render(&query), sql);
@@ -2145,7 +2110,7 @@ fn explain_update_round_trips_as_plan_only_wrapper() {
     let sql = "EXPLAIN UPDATE audit SET note = 'planned' WHERE id = 1";
     let query = parse(sql).unwrap();
     let QueryExpr::Explain(explain) = &query else {
-        panic!("Expected Explain wrapper");
+        panic!();
     };
     assert!(matches!(explain.inner.as_ref(), QueryExpr::Update(_)));
     assert_eq!(crate::renderer::render(&query), sql);
@@ -2156,7 +2121,7 @@ fn explain_delete_round_trips_as_plan_only_wrapper() {
     let sql = "EXPLAIN DELETE FROM audit WHERE id = 1";
     let query = parse(sql).unwrap();
     let QueryExpr::Explain(explain) = &query else {
-        panic!("Expected Explain wrapper");
+        panic!();
     };
     assert!(matches!(explain.inner.as_ref(), QueryExpr::Delete(_)));
     assert_eq!(crate::renderer::render(&query), sql);
@@ -2188,7 +2153,7 @@ fn test_parse_update_multiple_assignments() {
         assert_eq!(uq.assignments[2].0, "active");
         assert!(uq.filter.is_some());
     } else {
-        panic!("Expected UpdateQuery");
+        panic!();
     }
 }
 
@@ -2213,7 +2178,7 @@ fn test_parse_set_secret() {
         assert_eq!(key, "mycompany.stripe.key");
         assert_eq!(value, reddb_types::types::Value::Text("sk_live".into()));
     } else {
-        panic!("Expected SetSecret");
+        panic!();
     }
 }
 
@@ -2223,7 +2188,7 @@ fn test_parse_delete_secret() {
     if let QueryExpr::DeleteSecret { key } = query {
         assert_eq!(key, "mycompany.stripe.key");
     } else {
-        panic!("Expected DeleteSecret");
+        panic!();
     }
 }
 
@@ -2233,7 +2198,7 @@ fn test_parse_show_secret_prefix() {
     if let QueryExpr::ShowSecrets { prefix } = query {
         assert_eq!(prefix.as_deref(), Some("mycompany.stripe"));
     } else {
-        panic!("Expected ShowSecrets");
+        panic!();
     }
 }
 
@@ -2243,7 +2208,7 @@ fn test_parse_show_secrets_all() {
     if let QueryExpr::ShowSecrets { prefix } = query {
         assert!(prefix.is_none());
     } else {
-        panic!("Expected ShowSecrets");
+        panic!();
     }
 }
 
@@ -2320,7 +2285,7 @@ fn test_parse_typed_show_desugars_to_red_collections_model_filter() {
                 }) if column == "model" && value.as_ref() == model
             ));
         } else {
-            panic!("Expected Table for {input}");
+            panic!("{input}");
         }
     }
     for (input, model, profile) in [
@@ -2352,7 +2317,7 @@ fn test_parse_typed_show_desugars_to_red_collections_model_filter() {
                     )
             ));
         } else {
-            panic!("Expected Table for {input}");
+            panic!("{input}");
         }
     }
 }
@@ -2375,11 +2340,7 @@ fn test_parse_show_queues_desugars_to_red_queues_select() {
 fn test_parse_show_queues_including_internal_omits_internal_filter() {
     let tq = parse_as!("SHOW QUEUES INCLUDING INTERNAL", Table);
     assert_eq!(tq.table, "red.queues");
-    assert!(
-        tq.filter.is_none(),
-        "INCLUDING INTERNAL must not add an internal filter, got: {:?}",
-        tq.filter
-    );
+    assert!(tq.filter.is_none());
 }
 
 #[test]
@@ -2388,14 +2349,14 @@ fn test_parse_show_branches_and_tags_desugar_to_vcs_virtual_tables() {
     if let QueryExpr::Table(tq) = branches {
         assert_eq!(tq.table, "red.branches");
     } else {
-        panic!("Expected Table for SHOW BRANCHES");
+        panic!();
     }
 
     let tags = parse("SHOW TAGS").unwrap();
     if let QueryExpr::Table(tq) = tags {
         assert_eq!(tq.table, "red.tags");
     } else {
-        panic!("Expected Table for SHOW TAGS");
+        panic!();
     }
 }
 
@@ -2428,7 +2389,7 @@ fn test_parse_describe_desugars_to_red_describe_select() {
                 }) if column == "collection" && value.as_ref() == "users"
             ));
         } else {
-            panic!("Expected Table for {input}");
+            panic!("{input}");
         }
     }
 }
@@ -2457,7 +2418,7 @@ fn test_parse_show_indices_desugars_to_red_indices_select() {
             assert!(tq.select_items.is_empty());
             assert!(tq.filter.is_none());
         } else {
-            panic!("Expected Table");
+            panic!();
         }
     }
 }
@@ -2477,7 +2438,7 @@ fn test_parse_show_indices_on_desugars_with_collection_filter() {
                 }) if column == "table" && value.as_ref() == "users"
             ));
         } else {
-            panic!("Expected Table");
+            panic!();
         }
     }
 }
@@ -2597,7 +2558,7 @@ fn test_parse_zrank_desugars_to_rank_of() {
             assert_eq!(rank.ranking, "top_players");
             assert_eq!(rank.entity_id, 42);
         }
-        other => panic!("Expected RankOf, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -2610,7 +2571,7 @@ fn test_parse_zrange_withscores_desugars_to_rank_range() {
             assert_eq!(range.lo, 2);
             assert_eq!(range.hi, 4);
         }
-        other => panic!("Expected RankRange, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -2638,7 +2599,7 @@ fn test_parse_dollar_secret_reference_projection() {
             assert_eq!(name, "__SECRET_REF:secret_value");
             assert_eq!(args.len(), 1);
         }
-        other => panic!("Expected secret projection function, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -2649,10 +2610,7 @@ fn test_parse_dollar_secret_reference_filter() {
         Table
     );
     assert_eq!(tq.table, "tokens");
-    assert!(
-        matches!(tq.filter, Some(Filter::CompareExpr { .. })),
-        "secret reference RHS must parse as CompareExpr"
-    );
+    assert!(matches!(tq.filter, Some(Filter::CompareExpr { .. })));
 }
 
 #[test]
@@ -2666,7 +2624,7 @@ fn test_parse_dollar_config_reference_projection() {
             assert_eq!(name, "CONFIG:provider");
             assert_eq!(args.len(), 1);
         }
-        other => panic!("Expected config projection function, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -2757,7 +2715,7 @@ fn test_parse_create_table_full() {
         assert_eq!(ct.columns[3].name, "bio");
         assert_eq!(ct.columns[3].compress, Some(3));
     } else {
-        panic!("Expected CreateTableQuery");
+        panic!();
     }
 }
 
@@ -2772,7 +2730,7 @@ fn test_parse_create_table_with_enum() {
         );
         assert_eq!(ct.default_ttl_ms, None);
     } else {
-        panic!("Expected CreateTableQuery");
+        panic!();
     }
 }
 
@@ -2843,13 +2801,9 @@ fn an_event_filter_keeps_its_text() {
                 },
                 other => panic!("{other:?}"),
             };
-            assert_eq!(subscription.target_queue, "q", "{sql}");
-            assert_eq!(subscription.where_filter.as_deref(), Some(filter), "{sql}");
-            assert_eq!(
-                subscription.all_tenants,
-                clauses.contains("TENANTS"),
-                "{sql}"
-            );
+            assert_eq!(subscription.target_queue, "q");
+            assert_eq!(subscription.where_filter.as_deref(), Some(filter));
+            assert_eq!(subscription.all_tenants, clauses.contains("TENANTS"));
             assert_eq!(
                 subscription.redact_fields.len(),
                 clauses.contains("REDACT") as usize
@@ -2883,7 +2837,7 @@ fn test_parse_events_backfill() {
 fn test_parse_events_backfill_status_stub() {
     let query = parse("EVENTS BACKFILL STATUS users").unwrap();
     let QueryExpr::EventsBackfillStatus { collection } = query else {
-        panic!("Expected EventsBackfillStatus");
+        panic!();
     };
     assert_eq!(collection, "users");
 }
@@ -2935,28 +2889,19 @@ fn test_parse_create_graph_without_analytics_has_empty_config() {
 #[test]
 fn test_parse_create_graph_with_analytics_rejects_unknown_output() {
     let err = parse("CREATE GRAPH g WITH ANALYTICS (pagerank)").unwrap_err();
-    assert!(
-        err.to_string().contains("unknown analytics output"),
-        "expected unknown-output error, got: {err}"
-    );
+    assert!(err.to_string().contains("unknown analytics output"));
 }
 
 #[test]
 fn test_parse_create_graph_with_analytics_rejects_unknown_option() {
     let err = parse("CREATE GRAPH g WITH ANALYTICS (communities (damping = 0.85))").unwrap_err();
-    assert!(
-        err.to_string().contains("unknown analytics option"),
-        "expected unknown-option error, got: {err}"
-    );
+    assert!(err.to_string().contains("unknown analytics option"));
 }
 
 #[test]
 fn test_parse_create_graph_with_analytics_rejects_duplicate_output() {
     let err = parse("CREATE GRAPH g WITH ANALYTICS (components, components)").unwrap_err();
-    assert!(
-        err.to_string().contains("duplicate analytics output"),
-        "expected duplicate-output error, got: {err}"
-    );
+    assert!(err.to_string().contains("duplicate analytics output"));
 }
 
 #[test]
@@ -2979,7 +2924,7 @@ fn test_parse_alter_graph_add_analytics() {
             assert_eq!(views[1].output, AnalyticsOutput::Centrality);
             assert_eq!(views[1].algorithm, None);
         }
-        other => panic!("expected AddAnalytics, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -3010,10 +2955,7 @@ fn test_parse_alter_graph_drop_analytics_keyword_output() {
 #[test]
 fn test_parse_alter_graph_drop_analytics_rejects_unknown_output() {
     let err = parse("ALTER GRAPH g DROP ANALYTICS pagerank").unwrap_err();
-    assert!(
-        err.to_string().contains("unknown analytics output"),
-        "expected unknown-output error, got: {err}"
-    );
+    assert!(err.to_string().contains("unknown analytics output"));
 }
 
 #[test]
@@ -3092,7 +3034,7 @@ fn test_parse_polymorphic_drop_models() {
                 assert_eq!(query.name, name);
                 assert_eq!(query.if_exists, if_exists);
             }
-            (other, _) => panic!("unexpected parse result for {sql}: {other:?}"),
+            (other, _) => panic!("{sql} {other:?}"),
         }
     }
 }
@@ -3169,7 +3111,7 @@ fn test_parse_alter_table_add_column() {
             assert_eq!(col.data_type, "TEXT");
             assert!(col.not_null);
         }
-        _ => panic!("Expected AddColumn"),
+        _ => panic!(),
     }
 }
 
@@ -3182,7 +3124,7 @@ fn test_parse_alter_table_drop_column() {
         crate::ast::AlterOperation::DropColumn(name) => {
             assert_eq!(name, "old_field");
         }
-        _ => panic!("Expected DropColumn"),
+        _ => panic!(),
     }
 }
 
@@ -3199,7 +3141,7 @@ fn test_parse_alter_table_rename_column() {
             assert_eq!(from, "old_name");
             assert_eq!(to, "new_name");
         }
-        _ => panic!("Expected RenameColumn"),
+        _ => panic!(),
     }
 }
 
@@ -3213,7 +3155,7 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
     .unwrap();
     let legacy = legacy_parser.parse_create_table_query().unwrap();
     let QueryExpr::CreateTable(table) = legacy else {
-        panic!("Expected CreateTableQuery");
+        panic!();
     };
     assert_eq!(table.name, "legacy");
     assert_eq!(table.context_index_fields, vec!["body"]);
@@ -3250,10 +3192,7 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
     assert_eq!(table.columns[4].default.as_deref(), Some("null"));
 
     let table = parse_as!("CREATE TABLE events (id INT) PARTITION BY HASH (id) APPEND ONLY TENANT BY (metadata.tenant)", CreateTable);
-    assert_eq!(
-        table.partition_by.expect("partition").kind,
-        PartitionKind::Hash
-    );
+    assert_eq!(table.partition_by.expect("").kind, PartitionKind::Hash);
     assert!(table.append_only);
     assert_eq!(table.tenant_by.as_deref(), Some("METADATA.tenant"));
 
@@ -3298,7 +3237,7 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
             assert_eq!(subscription.target_queue, "audit_log");
             assert_eq!(subscription.ops_filter, vec![SubscriptionOperation::Delete]);
         }
-        other => panic!("expected EnableEvents, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 
     let query = parse("ALTER TABLE users DISABLE EVENTS").unwrap();
@@ -3337,7 +3276,7 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
         "ALTER TABLE users SET OTHER = true",
         "ALTER TABLE users UNKNOWN action",
     ] {
-        assert!(parse(sql).is_err(), "{sql}");
+        assert!(parse(sql).is_err());
     }
 }
 
@@ -3366,7 +3305,7 @@ fn test_parse_insert_node() {
         assert_eq!(ins.values.len(), 1);
         assert_eq!(ins.values[0].len(), 3);
     } else {
-        panic!("Expected InsertQuery with Node entity type");
+        panic!();
     }
 }
 
@@ -3384,7 +3323,7 @@ fn test_parse_insert_edge() {
         assert!(ins.columns[2].eq_ignore_ascii_case("to"));
         assert!(ins.columns[3].eq_ignore_ascii_case("weight"));
     } else {
-        panic!("Expected InsertQuery with Edge entity type");
+        panic!();
     }
 }
 
@@ -3410,10 +3349,10 @@ fn test_parse_insert_vector() {
                     ]
                 );
             }
-            other => panic!("Expected Array value, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     } else {
-        panic!("Expected InsertQuery with Vector entity type");
+        panic!();
     }
 }
 
@@ -3439,7 +3378,7 @@ fn test_parse_insert_kv() {
         assert!(ins.columns[0].eq_ignore_ascii_case("key"));
         assert!(ins.columns[1].eq_ignore_ascii_case("value"));
     } else {
-        panic!("Expected InsertQuery with Kv entity type");
+        panic!();
     }
 }
 
@@ -3457,7 +3396,7 @@ fn test_parse_insert_vector_array_literal() {
                 ]
             );
         }
-        other => panic!("Expected Array value, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -3476,7 +3415,7 @@ fn test_parse_graph_neighborhood_defaults() {
         assert_eq!(direction, "outgoing");
         assert_eq!(edge_labels, None);
     } else {
-        panic!("Expected GraphCommand::Neighborhood");
+        panic!();
     }
 }
 
@@ -3495,7 +3434,7 @@ fn test_parse_graph_neighborhood_with_options() {
         assert!(direction.eq_ignore_ascii_case("both"));
         assert_eq!(edge_labels, None);
     } else {
-        panic!("Expected GraphCommand::Neighborhood");
+        panic!();
     }
 }
 
@@ -3517,7 +3456,7 @@ fn test_parse_graph_neighborhood_edges_in() {
             Some(vec!["EATS".to_string(), "KILLS".to_string()])
         );
     } else {
-        panic!("Expected GraphCommand::Neighborhood");
+        panic!();
     }
 }
 
@@ -3537,7 +3476,7 @@ fn test_parse_graph_shortest_path() {
         assert_eq!(algorithm, "dijkstra");
         assert_eq!(direction, "outgoing");
     } else {
-        panic!("Expected GraphCommand::ShortestPath");
+        panic!();
     }
 }
 
@@ -3548,7 +3487,7 @@ fn test_parse_graph_shortest_path_astar() {
     {
         assert_eq!(algorithm, "astar");
     } else {
-        panic!("Expected GraphCommand::ShortestPath");
+        panic!();
     }
 }
 
@@ -3559,7 +3498,7 @@ fn test_parse_graph_shortest_path_bellman_ford() {
     {
         assert_eq!(algorithm, "bellman_ford");
     } else {
-        panic!("Expected GraphCommand::ShortestPath");
+        panic!();
     }
 }
 
@@ -3580,7 +3519,7 @@ fn test_parse_graph_traverse() {
         assert!(direction.eq_ignore_ascii_case("incoming"));
         assert_eq!(edge_labels, None);
     } else {
-        panic!("Expected GraphCommand::Traverse");
+        panic!();
     }
 }
 
@@ -3602,7 +3541,7 @@ fn test_parse_graph_traverse_docs_form() {
         assert!(direction.eq_ignore_ascii_case("outgoing"));
         assert_eq!(edge_labels, None);
     } else {
-        panic!("Expected GraphCommand::Traverse");
+        panic!();
     }
 }
 
@@ -3624,7 +3563,7 @@ fn test_parse_graph_traverse_edges_in() {
         assert_eq!(direction, "outgoing");
         assert_eq!(edge_labels, Some(vec!["EATS".to_string()]));
     } else {
-        panic!("Expected GraphCommand::Traverse");
+        panic!();
     }
 }
 
@@ -3642,7 +3581,7 @@ fn test_parse_graph_shortest_path_docs_form() {
         assert_eq!(target, "charlie");
         assert_eq!(algorithm, "dijkstra");
     } else {
-        panic!("Expected GraphCommand::ShortestPath");
+        panic!();
     }
 }
 
@@ -3656,7 +3595,7 @@ fn test_parse_graph_centrality() {
         assert_eq!(algorithm, "pagerank");
         assert_eq!(limit, None);
     } else {
-        panic!("Expected GraphCommand::Centrality");
+        panic!();
     }
 }
 
@@ -3670,7 +3609,7 @@ fn test_parse_graph_centrality_default() {
         assert_eq!(algorithm, "degree");
         assert_eq!(limit, None);
     } else {
-        panic!("Expected GraphCommand::Centrality with default algorithm");
+        panic!();
     }
 }
 
@@ -3684,7 +3623,7 @@ fn test_parse_graph_centrality_with_limit() {
         assert_eq!(algorithm, "degree");
         assert_eq!(limit, Some(10));
     } else {
-        panic!("Expected GraphCommand::Centrality with LIMIT");
+        panic!();
     }
 
     let query = parse("GRAPH CENTRALITY ALGORITHM pagerank LIMIT 5").unwrap();
@@ -3695,7 +3634,7 @@ fn test_parse_graph_centrality_with_limit() {
         assert_eq!(algorithm, "pagerank");
         assert_eq!(limit, Some(5));
     } else {
-        panic!("Expected GraphCommand::Centrality with algorithm+limit");
+        panic!();
     }
 }
 
@@ -3703,13 +3642,13 @@ fn test_parse_graph_centrality_with_limit() {
 fn test_parse_graph_centrality_negative_limit_errors() {
     let err = parse("GRAPH CENTRALITY LIMIT -1").unwrap_err();
     let msg = format!("{}", err);
-    assert!(msg.contains("expected: integer"), "unexpected error: {msg}");
+    assert!(msg.contains("expected: integer"));
 
     let query = parse("GRAPH CENTRALITY LIMIT 0").unwrap();
     if let QueryExpr::GraphCommand(crate::ast::GraphCommand::Centrality { limit, .. }) = query {
         assert_eq!(limit, Some(0));
     } else {
-        panic!("Expected GraphCommand::Centrality LIMIT 0");
+        panic!();
     }
 }
 
@@ -3725,7 +3664,7 @@ fn test_parse_graph_community() {
         assert_eq!(algorithm, "louvain");
         assert_eq!(max_iterations, 50);
     } else {
-        panic!("Expected GraphCommand::Community");
+        panic!();
     }
 }
 
@@ -3737,7 +3676,7 @@ fn test_parse_graph_components() {
         assert_eq!(mode, "strong");
         assert_eq!(limit, None);
     } else {
-        panic!("Expected GraphCommand::Components");
+        panic!();
     }
 }
 
@@ -3747,7 +3686,7 @@ fn test_parse_graph_cycles() {
     if let QueryExpr::GraphCommand(crate::ast::GraphCommand::Cycles { max_length }) = query {
         assert_eq!(max_length, 5);
     } else {
-        panic!("Expected GraphCommand::Cycles");
+        panic!();
     }
 }
 
@@ -3785,7 +3724,7 @@ fn test_parse_graph_properties_with_source() {
         QueryExpr::GraphCommand(crate::ast::GraphCommand::Properties { source: Some(s) }) => {
             assert_eq!(s, "cinderella")
         }
-        other => panic!("expected Properties {{ source: Some(\"cinderella\") }}, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 
     let numeric = parse("GRAPH PROPERTIES '177'").unwrap();
@@ -3793,7 +3732,7 @@ fn test_parse_graph_properties_with_source() {
         QueryExpr::GraphCommand(crate::ast::GraphCommand::Properties { source: Some(s) }) => {
             assert_eq!(s, "177")
         }
-        other => panic!("expected numeric source, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -3815,7 +3754,7 @@ fn test_parse_search_similar() {
         assert_eq!(limit, 5);
         assert!((min_score - 0.8).abs() < 0.01);
     } else {
-        panic!("Expected SearchCommand::Similar");
+        panic!();
     }
 }
 
@@ -3829,7 +3768,7 @@ fn test_parse_search_similar_defaults() {
         assert_eq!(limit, 10);
         assert!((min_score).abs() < 0.01);
     } else {
-        panic!("Expected SearchCommand::Similar");
+        panic!();
     }
 }
 
@@ -3850,7 +3789,7 @@ fn test_parse_search_text() {
         assert_eq!(limit, 20);
         assert!(fuzzy);
     } else {
-        panic!("Expected SearchCommand::Text");
+        panic!();
     }
 }
 
@@ -3870,7 +3809,7 @@ fn test_parse_search_text_minimal() {
         assert_eq!(limit, 10);
         assert!(!fuzzy);
     } else {
-        panic!("Expected SearchCommand::Text");
+        panic!();
     }
 }
 
@@ -3892,7 +3831,7 @@ fn test_parse_search_hybrid() {
         assert_eq!(collection, "data");
         assert_eq!(limit, 15);
     } else {
-        panic!("Expected SearchCommand::Hybrid");
+        panic!();
     }
 }
 
@@ -3906,7 +3845,7 @@ fn test_parse_search_hybrid_text_only() {
         assert!(vector.is_none());
         assert_eq!(q.unwrap(), "query");
     } else {
-        panic!("Expected SearchCommand::Hybrid");
+        panic!();
     }
 }
 
@@ -3920,7 +3859,7 @@ fn test_parse_search_hybrid_vector_only() {
         assert!(vector.is_some());
         assert!(q.is_none());
     } else {
-        panic!("Expected SearchCommand::Hybrid");
+        panic!();
     }
 }
 
@@ -3945,7 +3884,7 @@ fn test_parse_search_multimodal() {
         assert_eq!(collection, Some("people".to_string()));
         assert_eq!(limit, 20);
     } else {
-        panic!("Expected SearchCommand::Multimodal");
+        panic!();
     }
 }
 
@@ -3963,7 +3902,7 @@ fn test_parse_search_multimodal_defaults() {
         assert_eq!(collection, None);
         assert_eq!(limit, 25);
     } else {
-        panic!("Expected SearchCommand::Multimodal");
+        panic!();
     }
 }
 
@@ -3985,7 +3924,7 @@ fn test_parse_search_index_defaults() {
         assert_eq!(limit, 25);
         assert!(exact);
     } else {
-        panic!("Expected SearchCommand::Index");
+        panic!();
     }
 }
 
@@ -4008,7 +3947,7 @@ fn test_parse_search_index_with_collection_limit_fuzzy() {
         assert_eq!(limit, 20);
         assert!(!exact);
     } else {
-        panic!("Expected SearchCommand::Index");
+        panic!();
     }
 }
 
@@ -4030,7 +3969,7 @@ fn test_parse_search_context_defaults() {
         assert_eq!(limit, 25);
         assert_eq!(depth, 1);
     } else {
-        panic!("Expected SearchCommand::Context");
+        panic!();
     }
 }
 
@@ -4054,7 +3993,7 @@ fn test_parse_search_context_with_field_collection_limit_depth() {
         assert_eq!(limit, 50);
         assert_eq!(depth, 2);
     } else {
-        panic!("Expected SearchCommand::Context");
+        panic!();
     }
 }
 
@@ -4086,7 +4025,7 @@ fn test_parse_group_by_with_having() {
         assert!(tq.having.is_some());
         assert!(!tq.order_by.is_empty());
     } else {
-        panic!("Expected TableQuery");
+        panic!();
     }
 }
 
@@ -4119,16 +4058,14 @@ fn test_parse_group_by_time_bucket() {
             Projection::Function(name, args) if name == "AVG:avg_value" && args.len() == 1 => {
                 &args[0]
             }
-            other => panic!("Expected AVG:avg_value function, got {:?}", other),
+            other => panic!("{:?}", other),
         };
         assert!(
             matches!(avg_col, Projection::Column(c) if c == "value")
-                || matches!(avg_col, Projection::Field(f, _) if matches!(f, FieldRef::TableColumn { column, .. } if column == "value")),
-            "unexpected avg arg: {:?}",
-            avg_col
+                || matches!(avg_col, Projection::Field(f, _) if matches!(f, FieldRef::TableColumn { column, .. } if column == "value"))
         );
     } else {
-        panic!("Expected TableQuery");
+        panic!();
     }
 }
 
@@ -4145,9 +4082,9 @@ fn test_parse_keyword_field_reference_in_where() {
                 assert!(table.is_empty());
                 assert_eq!(column, "metric");
             }
-            other => panic!("expected table-column field ref, got {other:?}"),
+            other => panic!("{other:?}"),
         },
-        other => panic!("expected compare filter, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -4183,7 +4120,7 @@ fn test_parse_insert_with_metadata() {
         assert_eq!(iq.with_metadata[0].0, "priority");
         assert_eq!(iq.with_metadata[1].0, "level");
     } else {
-        panic!("Expected InsertQuery");
+        panic!();
     }
 }
 
@@ -4198,7 +4135,7 @@ fn test_parse_insert_with_ttl_and_metadata() {
         assert_eq!(iq.with_metadata.len(), 1);
         assert_eq!(iq.with_metadata[0].0, "source");
     } else {
-        panic!("Expected InsertQuery");
+        panic!();
     }
 }
 
@@ -4210,7 +4147,7 @@ fn test_parse_insert_with_expires_at() {
         assert_eq!(iq.expires_at_ms, Some(1735689600000));
         assert_eq!(iq.ttl_ms, None);
     } else {
-        panic!("Expected InsertQuery");
+        panic!();
     }
 }
 
@@ -4234,7 +4171,7 @@ fn test_parse_update_with_metadata() {
         assert_eq!(uq.with_metadata.len(), 1);
         assert_eq!(uq.with_metadata[0].0, "role");
     } else {
-        panic!("Expected UpdateQuery");
+        panic!();
     }
 }
 
@@ -4246,7 +4183,7 @@ fn test_parse_update_with_expires_at() {
     if let QueryExpr::Update(uq) = query {
         assert_eq!(uq.expires_at_ms, Some(1735689600000));
     } else {
-        panic!("Expected UpdateQuery");
+        panic!();
     }
 }
 
@@ -4259,7 +4196,7 @@ fn test_parse_select_with_expand_graph() {
         assert!(expand.graph);
         assert_eq!(expand.graph_depth, 2);
     } else {
-        panic!("Expected TableQuery");
+        panic!();
     }
 }
 
@@ -4295,7 +4232,7 @@ fn test_parse_create_table_with_context_index() {
             vec!["cpf".to_string(), "email".to_string()]
         );
     } else {
-        panic!("Expected CreateTableQuery");
+        panic!();
     }
 }
 
@@ -4308,7 +4245,7 @@ fn test_parse_create_table_with_ttl_and_context_index() {
         assert_eq!(ct.default_ttl_ms, Some(86_400_000));
         assert_eq!(ct.context_index_fields, vec!["token".to_string()]);
     } else {
-        panic!("Expected CreateTableQuery");
+        panic!();
     }
 }
 
@@ -4326,7 +4263,7 @@ fn test_parse_insert_with_inline_json_object() {
             assert_eq!(parsed.get("level").and_then(|v| v.as_str()), Some("info"));
             assert_eq!(parsed.get("msg").and_then(|v| v.as_str()), Some("hello"));
         }
-        other => panic!("Expected Value::Json, got {:?}", other),
+        other => panic!("{:?}", other),
     }
 }
 
@@ -4345,10 +4282,10 @@ fn test_parse_insert_with_nested_json() {
                 assert_eq!(meta.get("x").and_then(|v| v.as_f64()), Some(100.0));
                 assert_eq!(meta.get("y").and_then(|v| v.as_f64()), Some(200.0));
             }
-            other => panic!("Expected Value::Json, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     } else {
-        panic!("Expected InsertQuery");
+        panic!();
     }
 }
 
@@ -4364,10 +4301,10 @@ fn test_parse_insert_json_with_colon_separator() {
                 assert_eq!(parsed.get("host").and_then(|v| v.as_str()), Some("srv1"));
                 assert_eq!(parsed.get("port").and_then(|v| v.as_f64()), Some(8080.0));
             }
-            other => panic!("Expected Value::Json, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     } else {
-        panic!("Expected InsertQuery");
+        panic!();
     }
 }
 
@@ -4393,7 +4330,7 @@ fn test_parse_create_timeseries_with_downsample() {
             vec!["1h:5m:avg".to_string(), "1d:1h:max".to_string()]
         );
     } else {
-        panic!("Expected CreateTimeSeriesQuery");
+        panic!();
     }
 }
 
@@ -4421,7 +4358,7 @@ fn test_parse_timeseries_duration_downsample_and_hypertable_forms() {
         "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d' TTL '2h' RETENTION 7 day",
         CreateTimeSeries
     );
-    let hypertable = ts.hypertable.expect("hypertable ddl");
+    let hypertable = ts.hypertable.expect("");
     assert_eq!(hypertable.time_column, "ts");
     assert_eq!(hypertable.chunk_interval_ns, 86_400_000_000_000);
     assert_eq!(hypertable.default_ttl_ns, Some(7_200_000_000_000));
@@ -4442,7 +4379,7 @@ fn test_parse_timeseries_duration_downsample_and_hypertable_forms() {
         "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL 42",
         "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL 'nope'",
     ] {
-        assert!(parse(sql).is_err(), "{sql}");
+        assert!(parse(sql).is_err());
     }
 }
 
@@ -4471,17 +4408,14 @@ fn test_parse_create_timeseries_with_session_clause() {
         "CREATE TIMESERIES events WITH SESSION_KEY user_id RETENTION 1 d",
         "CREATE TIMESERIES events WITH RETENTION 1 d",
     ] {
-        assert!(parse(sql).is_err(), "{sql} should not parse");
+        assert!(parse(sql).is_err());
     }
     for sql in [
         "CREATE TABLE events (id INTEGER) WITH SESSION_KEY user_id SESSION_GAP 30 m",
         "CREATE QUEUE jobs WITH SESSION_KEY user_id SESSION_GAP 30 m",
         "CREATE COLLECTION rooms KIND blockchain WITH SESSION_KEY user_id SESSION_GAP 30 m",
     ] {
-        assert!(
-            parse(sql).is_err(),
-            "{sql} should not parse on non-timeseries"
-        );
+        assert!(parse(sql).is_err());
     }
 }
 
@@ -4551,11 +4485,9 @@ fn test_parse_create_queue_with_dlq_and_attempts() {
 #[test]
 fn test_parse_create_queue_with_events_rejected() {
     let err = parse("CREATE QUEUE tasks WITH EVENTS").expect_err("queue events must fail");
-    assert!(
-        err.to_string()
-            .contains("queues cannot have event subscriptions"),
-        "{err}"
-    );
+    assert!(err
+        .to_string()
+        .contains("queues cannot have event subscriptions"));
 }
 
 #[test]
@@ -4640,7 +4572,7 @@ fn test_parse_queue_control_and_group_command_forms() {
 
     let err = parse("QUEUE MOVE FROM failed_jobs TO jobs WHERE attempts >= 3")
         .expect_err("filtered queue move requires a limit");
-    assert!(err.to_string().contains("LIMIT"), "{err}");
+    assert!(err.to_string().contains("LIMIT"));
 
     let query = parse(
         "SELECT id, payload, attempts, last_error, enqueued_at FROM QUEUE failed_jobs WHERE attempts >= 3 LIMIT 50",
@@ -4736,7 +4668,7 @@ fn test_parse_queue_control_and_group_command_forms() {
         "QUEUE ACK tasks GROUP workers",
         "QUEUE UNKNOWN tasks",
     ] {
-        assert!(parse(sql).is_err(), "{sql}");
+        assert!(parse(sql).is_err());
     }
 }
 
@@ -4782,7 +4714,7 @@ fn test_parse_queue_read_wait_clause() {
         "QUEUE POP tasks COUNT 2 WAIT 5s",
         "QUEUE PEEK tasks COUNT 2 WAIT 5s",
     ] {
-        assert!(parse(sql).is_err(), "{sql} should not parse");
+        assert!(parse(sql).is_err());
     }
 }
 
@@ -4809,7 +4741,7 @@ fn test_parse_queue_ack_nack_delivery_id_forms() {
         ),
     ];
     for (rql, expected_group, expected_message, expected_delivery) in cases {
-        let parsed = parse(rql).unwrap_or_else(|err| panic!("parse {rql:?}: {err:?}"));
+        let parsed = parse(rql).unwrap_or_else(|err| panic!("{rql:?} {err:?}"));
         match parsed {
             QueryExpr::QueueCommand(QueueCommand::Ack {
                 queue,
@@ -4817,20 +4749,12 @@ fn test_parse_queue_ack_nack_delivery_id_forms() {
                 message_id,
                 delivery_id,
             }) => {
-                assert_eq!(queue, "tasks", "queue mismatch for {rql:?}");
-                assert_eq!(Some(group.as_str()), *expected_group, "group {rql:?}");
-                assert_eq!(
-                    Some(message_id.as_str()),
-                    *expected_message,
-                    "message_id {rql:?}",
-                );
-                assert_eq!(
-                    delivery_id.as_deref(),
-                    *expected_delivery,
-                    "delivery_id {rql:?}",
-                );
+                assert_eq!(queue, "tasks");
+                assert_eq!(Some(group.as_str()), *expected_group);
+                assert_eq!(Some(message_id.as_str()), *expected_message);
+                assert_eq!(delivery_id.as_deref(), *expected_delivery);
             }
-            other => panic!("expected QueueCommand::Ack for {rql:?}, got {other:?}"),
+            other => panic!("{rql:?} {other:?}"),
         }
     }
     let parsed = parse("QUEUE NACK tasks WITH delivery_id = 'xyz'").unwrap();
@@ -4859,7 +4783,7 @@ fn test_parse_queue_push() {
             reddb_types::types::Value::text("hello world".to_string())
         );
     } else {
-        panic!("Expected QueueCommand::Push");
+        panic!();
     }
 }
 
@@ -4870,8 +4794,8 @@ fn test_parse_queue_push_inline_json_literal() {
         assert_eq!(queue, "tasks");
         match value {
             reddb_types::types::Value::Json(bytes) => {
-                let json: reddb_types::json::Value = reddb_types::json::from_slice(&bytes)
-                    .expect("queue payload json should decode");
+                let json: reddb_types::json::Value =
+                    reddb_types::json::from_slice(&bytes).expect("");
                 assert_eq!(
                     json.get("job").and_then(reddb_types::json::Value::as_str),
                     Some("hello")
@@ -4882,10 +4806,10 @@ fn test_parse_queue_push_inline_json_literal() {
                     Some(3)
                 );
             }
-            other => panic!("Expected JSON queue payload, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     } else {
-        panic!("Expected QueueCommand::Push");
+        panic!();
     }
 }
 
@@ -4896,7 +4820,7 @@ fn test_parse_queue_pop() {
         assert_eq!(queue, "tasks");
         assert_eq!(count, 1);
     } else {
-        panic!("Expected QueueCommand::Pop");
+        panic!();
     }
 }
 
@@ -4906,28 +4830,28 @@ fn test_parse_queue_alias_sides() {
     if let QueryExpr::QueueCommand(QueueCommand::Push { side, .. }) = lpush {
         assert_eq!(side, crate::ast::QueueSide::Left);
     } else {
-        panic!("Expected QueueCommand::Push");
+        panic!();
     }
 
     let rpush = parse("QUEUE RPUSH tasks 'right'").unwrap();
     if let QueryExpr::QueueCommand(QueueCommand::Push { side, .. }) = rpush {
         assert_eq!(side, crate::ast::QueueSide::Right);
     } else {
-        panic!("Expected QueueCommand::Push");
+        panic!();
     }
 
     let lpop = parse("QUEUE LPOP tasks").unwrap();
     if let QueryExpr::QueueCommand(QueueCommand::Pop { side, .. }) = lpop {
         assert_eq!(side, crate::ast::QueueSide::Left);
     } else {
-        panic!("Expected QueueCommand::Pop");
+        panic!();
     }
 
     let rpop = parse("QUEUE RPOP tasks").unwrap();
     if let QueryExpr::QueueCommand(QueueCommand::Pop { side, .. }) = rpop {
         assert_eq!(side, crate::ast::QueueSide::Right);
     } else {
-        panic!("Expected QueueCommand::Pop");
+        panic!();
     }
 }
 
@@ -4938,7 +4862,7 @@ fn test_parse_queue_pending() {
         assert_eq!(queue, "tasks");
         assert_eq!(group, "workers");
     } else {
-        panic!("Expected QueueCommand::Pending");
+        panic!();
     }
 }
 
@@ -4957,7 +4881,7 @@ fn test_parse_queue_claim() {
         assert_eq!(consumer, "worker2");
         assert_eq!(min_idle_ms, 60000);
     } else {
-        panic!("Expected QueueCommand::Claim");
+        panic!();
     }
 }
 
@@ -4976,7 +4900,7 @@ fn test_parse_create_tree() {
         assert_eq!(tree.root.properties.len(), 1);
         assert_eq!(tree.root.properties[0].0, "name");
     } else {
-        panic!("Expected CreateTreeQuery");
+        panic!();
     }
 }
 
@@ -5004,7 +4928,7 @@ fn test_parse_tree_insert() {
         assert_eq!(node.metadata.len(), 1);
         assert_eq!(position, TreePosition::First);
     } else {
-        panic!("Expected TreeCommand::Insert");
+        panic!();
     }
 }
 
@@ -5021,7 +4945,7 @@ fn test_parse_tree_rebalance_dry_run() {
         assert_eq!(tree_name, "org");
         assert!(dry_run);
     } else {
-        panic!("Expected TreeCommand::Rebalance");
+        panic!();
     }
 }
 
@@ -5069,7 +4993,7 @@ fn test_parse_search_spatial_radius() {
         assert_eq!(collection, "sites");
         assert_eq!(limit, 50);
     } else {
-        panic!("Expected SearchCommand::SpatialRadius");
+        panic!();
     }
 }
 
@@ -5089,7 +5013,7 @@ fn test_parse_hll_commands() {
         assert_eq!(name, "visitors");
         assert_eq!(elements, vec!["user1", "user2"]);
     } else {
-        panic!("Expected HllAdd");
+        panic!();
     }
 
     let query = parse("HLL COUNT visitors").unwrap();
@@ -5313,7 +5237,7 @@ fn test_parse_iam_policy_forms() {
         "SIMULATE alice ON SELECT ON table:public.orders",
         "SIMULATE alice ACTION SELECT ON 'missing-colon'",
     ] {
-        assert!(parse(sql).is_err(), "{sql}");
+        assert!(parse(sql).is_err());
     }
 }
 
@@ -5338,7 +5262,7 @@ fn test_parse_auth_error_forms() {
         "SIMULATE alice ACTION SELECT ON table public.orders",
         "SIMULATE alice ACTION 42 ON table:public.orders",
     ] {
-        assert!(parse(sql).is_err(), "{sql}");
+        assert!(parse(sql).is_err());
     }
 }
 
@@ -5398,10 +5322,7 @@ fn test_parse_migration_forms() {
 
     let err = parse("CREATE MIGRATION m4 BATCH 0 ROWS AS UPDATE accounts SET done = true")
         .expect_err("BATCH 0 ROWS must be rejected");
-    assert!(
-        err.to_string().contains("positive BATCH size"),
-        "unexpected error: {err}"
-    );
+    assert!(err.to_string().contains("positive BATCH size"));
 
     for sql in [
         "APPLY m2",
@@ -5409,7 +5330,7 @@ fn test_parse_migration_forms() {
         "APPLY MIGRATION * FOR TENANT 42",
         "CREATE MIGRATION m4 DEPENDS m3 AS SELECT 1",
     ] {
-        assert!(parse(sql).is_err(), "{sql}");
+        assert!(parse(sql).is_err());
     }
 }
 
@@ -5610,7 +5531,7 @@ fn test_parse_probabilistic_command_matrix() {
         "CREATE BLOOM seen",
         "DROP BLOOM seen",
     ] {
-        assert!(parse(sql).is_err(), "{sql}");
+        assert!(parse(sql).is_err());
     }
 }
 
@@ -5634,57 +5555,51 @@ fn test_parse_transaction_control() {
         QueryExpr::TransactionControl(TxnControl::Begin(None))
     ));
     for s in ["COMMIT", "COMMIT WORK", "COMMIT TRANSACTION"] {
-        assert!(
-            matches!(
-                parse(s).unwrap(),
-                QueryExpr::TransactionControl(TxnControl::Commit)
-            ),
-            "failed for {s}"
-        );
+        assert!(matches!(
+            parse(s).unwrap(),
+            QueryExpr::TransactionControl(TxnControl::Commit)
+        ));
     }
     for s in ["ROLLBACK", "ROLLBACK WORK", "ROLLBACK TRANSACTION"] {
-        assert!(
-            matches!(
-                parse(s).unwrap(),
-                QueryExpr::TransactionControl(TxnControl::Rollback)
-            ),
-            "failed for {s}"
-        );
+        assert!(matches!(
+            parse(s).unwrap(),
+            QueryExpr::TransactionControl(TxnControl::Rollback)
+        ));
     }
     if let QueryExpr::TransactionControl(TxnControl::Savepoint(name)) =
         parse("SAVEPOINT sp1").unwrap()
     {
         assert_eq!(name, "sp1");
     } else {
-        panic!("Expected Savepoint");
+        panic!();
     }
     if let QueryExpr::TransactionControl(TxnControl::ReleaseSavepoint(name)) =
         parse("RELEASE SAVEPOINT sp1").unwrap()
     {
         assert_eq!(name, "sp1");
     } else {
-        panic!("Expected ReleaseSavepoint");
+        panic!();
     }
     if let QueryExpr::TransactionControl(TxnControl::ReleaseSavepoint(name)) =
         parse("RELEASE sp2").unwrap()
     {
         assert_eq!(name, "sp2");
     } else {
-        panic!("Expected ReleaseSavepoint");
+        panic!();
     }
     if let QueryExpr::TransactionControl(TxnControl::RollbackToSavepoint(name)) =
         parse("ROLLBACK TO SAVEPOINT sp1").unwrap()
     {
         assert_eq!(name, "sp1");
     } else {
-        panic!("Expected RollbackToSavepoint");
+        panic!();
     }
     if let QueryExpr::TransactionControl(TxnControl::RollbackToSavepoint(name)) =
         parse("ROLLBACK TO sp3").unwrap()
     {
         assert_eq!(name, "sp3");
     } else {
-        panic!("Expected RollbackToSavepoint");
+        panic!();
     }
 }
 
@@ -5695,7 +5610,7 @@ fn test_parse_maintenance_commands() {
         assert_eq!(target, None);
         assert!(!full);
     } else {
-        panic!("Expected Vacuum");
+        panic!();
     }
     if let QueryExpr::MaintenanceCommand(Mc::Vacuum { target, full }) =
         parse("VACUUM users").unwrap()
@@ -5703,7 +5618,7 @@ fn test_parse_maintenance_commands() {
         assert_eq!(target, Some("users".to_string()));
         assert!(!full);
     } else {
-        panic!("Expected Vacuum");
+        panic!();
     }
     if let QueryExpr::MaintenanceCommand(Mc::Vacuum { target, full }) =
         parse("VACUUM FULL").unwrap()
@@ -5711,7 +5626,7 @@ fn test_parse_maintenance_commands() {
         assert_eq!(target, None);
         assert!(full);
     } else {
-        panic!("Expected Vacuum FULL");
+        panic!();
     }
     if let QueryExpr::MaintenanceCommand(Mc::Vacuum { target, full }) =
         parse("VACUUM FULL users").unwrap()
@@ -5719,17 +5634,17 @@ fn test_parse_maintenance_commands() {
         assert_eq!(target, Some("users".to_string()));
         assert!(full);
     } else {
-        panic!("Expected Vacuum FULL users");
+        panic!();
     }
     if let QueryExpr::MaintenanceCommand(Mc::Analyze { target }) = parse("ANALYZE").unwrap() {
         assert_eq!(target, None);
     } else {
-        panic!("Expected Analyze");
+        panic!();
     }
     if let QueryExpr::MaintenanceCommand(Mc::Analyze { target }) = parse("ANALYZE users").unwrap() {
         assert_eq!(target, Some("users".to_string()));
     } else {
-        panic!("Expected Analyze users");
+        panic!();
     }
 }
 
@@ -5739,27 +5654,27 @@ fn test_parse_schema_and_sequence_ddl() {
         assert_eq!(q.name, "app");
         assert!(!q.if_not_exists);
     } else {
-        panic!("Expected CreateSchema");
+        panic!();
     }
     if let QueryExpr::CreateSchema(q) = parse("CREATE SCHEMA IF NOT EXISTS app").unwrap() {
         assert_eq!(q.name, "app");
         assert!(q.if_not_exists);
     } else {
-        panic!("Expected CreateSchema IF NOT EXISTS");
+        panic!();
     }
     if let QueryExpr::DropSchema(q) = parse("DROP SCHEMA app").unwrap() {
         assert_eq!(q.name, "app");
         assert!(!q.if_exists);
         assert!(!q.cascade);
     } else {
-        panic!("Expected DropSchema");
+        panic!();
     }
     if let QueryExpr::DropSchema(q) = parse("DROP SCHEMA IF EXISTS app CASCADE").unwrap() {
         assert_eq!(q.name, "app");
         assert!(q.if_exists);
         assert!(q.cascade);
     } else {
-        panic!("Expected DropSchema IF EXISTS CASCADE");
+        panic!();
     }
     if let QueryExpr::CreateSequence(q) = parse("CREATE SEQUENCE s1").unwrap() {
         assert_eq!(q.name, "s1");
@@ -5767,7 +5682,7 @@ fn test_parse_schema_and_sequence_ddl() {
         assert_eq!(q.increment, 1);
         assert!(!q.if_not_exists);
     } else {
-        panic!("Expected CreateSequence");
+        panic!();
     }
     if let QueryExpr::CreateSequence(q) =
         parse("CREATE SEQUENCE s1 START WITH 100 INCREMENT BY 5").unwrap()
@@ -5776,25 +5691,25 @@ fn test_parse_schema_and_sequence_ddl() {
         assert_eq!(q.start, 100);
         assert_eq!(q.increment, 5);
     } else {
-        panic!("Expected CreateSequence with START/INCREMENT");
+        panic!();
     }
     if let QueryExpr::CreateSequence(q) = parse("CREATE SEQUENCE s1 INCREMENT 3 START 10").unwrap()
     {
         assert_eq!(q.start, 10);
         assert_eq!(q.increment, 3);
     } else {
-        panic!("Expected CreateSequence reversed order");
+        panic!();
     }
     if let QueryExpr::CreateSequence(q) = parse("CREATE SEQUENCE IF NOT EXISTS s1").unwrap() {
         assert!(q.if_not_exists);
     } else {
-        panic!("Expected CreateSequence IF NOT EXISTS");
+        panic!();
     }
     if let QueryExpr::DropSequence(q) = parse("DROP SEQUENCE s1").unwrap() {
         assert_eq!(q.name, "s1");
         assert!(!q.if_exists);
     } else {
-        panic!("Expected DropSequence");
+        panic!();
     }
     let q = parse_as!("DROP SEQUENCE IF EXISTS s1", DropSequence);
     assert!(q.if_exists);
@@ -5808,7 +5723,7 @@ fn test_parse_copy_from_csv() {
         assert!(!q.has_header);
         assert_eq!(q.delimiter, None);
     } else {
-        panic!("Expected CopyFrom");
+        panic!();
     }
     if let QueryExpr::CopyFrom(q) =
         parse("COPY users FROM '/tmp/u.csv' DELIMITER ';' HEADER").unwrap()
@@ -5817,7 +5732,7 @@ fn test_parse_copy_from_csv() {
         assert_eq!(q.delimiter, Some(';'));
         assert!(q.has_header);
     } else {
-        panic!("Expected CopyFrom with short options");
+        panic!();
     }
     if let QueryExpr::CopyFrom(q) =
         parse("COPY users FROM '/tmp/u.csv' WITH (FORMAT = csv, HEADER = true, DELIMITER = ',')")
@@ -5826,7 +5741,7 @@ fn test_parse_copy_from_csv() {
         assert_eq!(q.delimiter, Some(','));
         assert!(q.has_header);
     } else {
-        panic!("Expected CopyFrom with WITH block");
+        panic!();
     }
 }
 
@@ -5842,17 +5757,17 @@ fn test_parse_view_ddl() {
         if let QueryExpr::Table(tq) = *q.query {
             assert_eq!(tq.table, "users");
         } else {
-            panic!("Expected Table body");
+            panic!();
         }
     } else {
-        panic!("Expected CreateView");
+        panic!();
     }
     if let QueryExpr::CreateView(q) = parse("CREATE OR REPLACE VIEW v AS SELECT id FROM t").unwrap()
     {
         assert!(q.or_replace);
         assert!(!q.materialized);
     } else {
-        panic!("Expected CreateView OR REPLACE");
+        panic!();
     }
     if let QueryExpr::CreateView(q) =
         parse("CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT id FROM t").unwrap()
@@ -5860,20 +5775,20 @@ fn test_parse_view_ddl() {
         assert!(q.materialized);
         assert!(q.if_not_exists);
     } else {
-        panic!("Expected CreateView MATERIALIZED IF NOT EXISTS");
+        panic!();
     }
     if let QueryExpr::DropView(q) = parse("DROP VIEW v").unwrap() {
         assert_eq!(q.name, "v");
         assert!(!q.materialized);
         assert!(!q.if_exists);
     } else {
-        panic!("Expected DropView");
+        panic!();
     }
     if let QueryExpr::DropView(q) = parse("DROP MATERIALIZED VIEW IF EXISTS mv").unwrap() {
         assert!(q.materialized);
         assert!(q.if_exists);
     } else {
-        panic!("Expected DropView MATERIALIZED IF EXISTS");
+        panic!();
     }
     let q = parse_as!("REFRESH MATERIALIZED VIEW mv", RefreshMaterializedView);
     assert_eq!(q.name, "mv");
@@ -5887,38 +5802,35 @@ fn test_parse_create_materialized_view_refresh_every() {
         assert!(q.materialized);
         assert_eq!(q.refresh_every_ms, Some(5_000));
     } else {
-        panic!("Expected CreateView with REFRESH EVERY 5 s");
+        panic!();
     }
     if let QueryExpr::CreateView(q) =
         parse("CREATE MATERIALIZED VIEW mv AS SELECT id FROM t REFRESH EVERY 250 ms").unwrap()
     {
         assert_eq!(q.refresh_every_ms, Some(250));
     } else {
-        panic!("Expected CreateView with REFRESH EVERY 250 ms");
+        panic!();
     }
     if let QueryExpr::CreateView(q) =
         parse("CREATE MATERIALIZED VIEW mv AS SELECT id FROM t REFRESH EVERY 2 m").unwrap()
     {
         assert_eq!(q.refresh_every_ms, Some(120_000));
     } else {
-        panic!("Expected CreateView with REFRESH EVERY 2 m");
+        panic!();
     }
     let err = parse("CREATE VIEW v AS SELECT id FROM t REFRESH EVERY 5 s");
-    assert!(
-        err.is_err(),
-        "REFRESH EVERY on non-materialized view should error: {err:?}"
-    );
+    assert!(err.is_err());
     let err = parse("CREATE MATERIALIZED VIEW mv AS SELECT id FROM t REFRESH EVERY");
-    assert!(err.is_err(), "missing duration should error: {err:?}");
+    assert!(err.is_err());
     let err = parse("CREATE MATERIALIZED VIEW mv AS SELECT id FROM t REFRESH 5 s");
-    assert!(err.is_err(), "REFRESH without EVERY should error: {err:?}");
+    assert!(err.is_err());
     if let QueryExpr::CreateView(q) =
         parse("CREATE MATERIALIZED VIEW mv AS SELECT id FROM t").unwrap()
     {
         assert!(q.materialized);
         assert_eq!(q.refresh_every_ms, None);
     } else {
-        panic!("Expected CreateView without REFRESH EVERY");
+        panic!();
     }
 }
 
@@ -5929,11 +5841,11 @@ fn test_parse_partitioning_ddl() {
         parse("CREATE TABLE events (id INT, ts INT) PARTITION BY RANGE (ts)").unwrap()
     {
         assert_eq!(t.name, "events");
-        let spec = t.partition_by.expect("partition_by should be set");
+        let spec = t.partition_by.expect("");
         assert_eq!(spec.kind, PartitionKind::Range);
         assert_eq!(spec.column, "ts");
     } else {
-        panic!("Expected CreateTable with PARTITION BY RANGE");
+        panic!();
     }
     if let QueryExpr::CreateTable(t) =
         parse("CREATE TABLE logs (region TEXT) PARTITION BY LIST (region)").unwrap()
@@ -5942,7 +5854,7 @@ fn test_parse_partitioning_ddl() {
         assert_eq!(spec.kind, PartitionKind::List);
         assert_eq!(spec.column, "region");
     } else {
-        panic!("Expected LIST partition");
+        panic!();
     }
     if let QueryExpr::CreateTable(t) =
         parse("CREATE TABLE shards (uid INT) PARTITION BY HASH (uid)").unwrap()
@@ -5950,7 +5862,7 @@ fn test_parse_partitioning_ddl() {
         let spec = t.partition_by.unwrap();
         assert_eq!(spec.kind, PartitionKind::Hash);
     } else {
-        panic!("Expected HASH partition");
+        panic!();
     }
     if let QueryExpr::AlterTable(q) =
         parse("ALTER TABLE events ATTACH PARTITION events_2024 FOR VALUES FROM (2024) TO (2025)")
@@ -5963,10 +5875,10 @@ fn test_parse_partitioning_ddl() {
                 assert!(bound.contains("FROM"));
                 assert!(bound.contains("TO"));
             }
-            other => panic!("Expected AttachPartition, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     } else {
-        panic!("Expected AlterTable");
+        panic!();
     }
     if let QueryExpr::AlterTable(q) =
         parse("ALTER TABLE events DETACH PARTITION events_2024").unwrap()
@@ -5975,10 +5887,10 @@ fn test_parse_partitioning_ddl() {
             AlterOperation::DetachPartition { child } => {
                 assert_eq!(child, "events_2024");
             }
-            other => panic!("Expected DetachPartition, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     } else {
-        panic!("Expected AlterTable");
+        panic!();
     }
 }
 
@@ -5993,7 +5905,7 @@ fn test_parse_row_level_security_ddl() {
         assert_eq!(q.action, None);
         assert_eq!(q.role, None);
     } else {
-        panic!("Expected CreatePolicy");
+        panic!();
     }
     if let QueryExpr::CreatePolicy(q) =
         parse("CREATE POLICY readonly ON t FOR SELECT TO analytics USING (public = 1)").unwrap()
@@ -6001,19 +5913,19 @@ fn test_parse_row_level_security_ddl() {
         assert_eq!(q.action, Some(PolicyAction::Select));
         assert_eq!(q.role.as_deref(), Some("analytics"));
     } else {
-        panic!("Expected CreatePolicy with action + role");
+        panic!();
     }
     if let QueryExpr::DropPolicy(q) = parse("DROP POLICY owner_only ON users").unwrap() {
         assert_eq!(q.name, "owner_only");
         assert_eq!(q.table, "users");
         assert!(!q.if_exists);
     } else {
-        panic!("Expected DropPolicy");
+        panic!();
     }
     if let QueryExpr::DropPolicy(q) = parse("DROP POLICY IF EXISTS p ON t").unwrap() {
         assert!(q.if_exists);
     } else {
-        panic!("Expected DropPolicy IF EXISTS");
+        panic!();
     }
     if let QueryExpr::AlterTable(q) = parse("ALTER TABLE users ENABLE ROW LEVEL SECURITY").unwrap()
     {
@@ -6022,7 +5934,7 @@ fn test_parse_row_level_security_ddl() {
             AlterOperation::EnableRowLevelSecurity
         ));
     } else {
-        panic!("Expected ENABLE ROW LEVEL SECURITY");
+        panic!();
     }
     if let QueryExpr::AlterTable(q) = parse("ALTER TABLE users DISABLE ROW LEVEL SECURITY").unwrap()
     {
@@ -6031,7 +5943,7 @@ fn test_parse_row_level_security_ddl() {
             AlterOperation::DisableRowLevelSecurity
         ));
     } else {
-        panic!("Expected DISABLE ROW LEVEL SECURITY");
+        panic!();
     }
 }
 
@@ -6046,7 +5958,7 @@ fn test_parse_fdw_ddl() {
         assert_eq!(q.options[0].0, "base_path");
         assert_eq!(q.options[0].1, "/data");
     } else {
-        panic!("Expected CreateServer");
+        panic!();
     }
     if let QueryExpr::CreateServer(q) =
         parse("CREATE SERVER IF NOT EXISTS s2 FOREIGN DATA WRAPPER csv OPTIONS (a 'x', b 'y')")
@@ -6055,20 +5967,20 @@ fn test_parse_fdw_ddl() {
         assert!(q.if_not_exists);
         assert_eq!(q.options.len(), 2);
     } else {
-        panic!("Expected CreateServer IF NOT EXISTS");
+        panic!();
     }
     if let QueryExpr::DropServer(q) = parse("DROP SERVER mycsv").unwrap() {
         assert_eq!(q.name, "mycsv");
         assert!(!q.if_exists);
         assert!(!q.cascade);
     } else {
-        panic!("Expected DropServer");
+        panic!();
     }
     if let QueryExpr::DropServer(q) = parse("DROP SERVER IF EXISTS mycsv CASCADE").unwrap() {
         assert!(q.if_exists);
         assert!(q.cascade);
     } else {
-        panic!("Expected DropServer IF EXISTS CASCADE");
+        panic!();
     }
     if let QueryExpr::CreateForeignTable(q) = parse(
         "CREATE FOREIGN TABLE users (id INT, name TEXT) SERVER mycsv OPTIONS (path 'users.csv')",
@@ -6083,7 +5995,7 @@ fn test_parse_fdw_ddl() {
         assert_eq!(q.options.len(), 1);
         assert_eq!(q.options[0].0, "path");
     } else {
-        panic!("Expected CreateForeignTable");
+        panic!();
     }
     let q = parse_as!("DROP FOREIGN TABLE IF EXISTS users", DropForeignTable);
     assert_eq!(q.name, "users");
@@ -6104,10 +6016,7 @@ fn cte_single_with_single_reference() {
          SELECT count(*) FROM active",
     )
     .unwrap();
-    let with = parsed
-        .with_clause
-        .as_ref()
-        .expect("with_clause should be Some");
+    let with = parsed.with_clause.as_ref().expect("");
     assert_eq!(with.ctes.len(), 1);
     assert_eq!(with.ctes[0].name, "active");
     assert!(with.ctes[0].columns.is_empty());
@@ -6120,7 +6029,7 @@ fn cte_chained_definitions() {
     let parsed =
         super::parse("WITH a AS (SELECT * FROM t1), b AS (SELECT * FROM a) SELECT * FROM b")
             .unwrap();
-    let with = parsed.with_clause.expect("with_clause should be Some");
+    let with = parsed.with_clause.expect("");
     assert_eq!(with.ctes.len(), 2);
     assert_eq!(with.ctes[0].name, "a");
     assert_eq!(with.ctes[1].name, "b");
@@ -6130,7 +6039,7 @@ fn cte_chained_definitions() {
 fn cte_with_column_aliases() {
     let parsed =
         super::parse("WITH x(a, b) AS (SELECT id, name FROM users) SELECT * FROM x").unwrap();
-    let with = parsed.with_clause.expect("with_clause should be Some");
+    let with = parsed.with_clause.expect("");
     assert_eq!(with.ctes.len(), 1);
     assert_eq!(with.ctes[0].name, "x");
     assert_eq!(with.ctes[0].columns, vec!["a".to_string(), "b".to_string()]);
@@ -6140,7 +6049,7 @@ fn cte_with_column_aliases() {
 fn cte_recursive_marker_propagates() {
     let parsed =
         super::parse("WITH RECURSIVE walk AS (SELECT * FROM nodes) SELECT * FROM walk").unwrap();
-    let with = parsed.with_clause.expect("with_clause should be Some");
+    let with = parsed.with_clause.expect("");
     assert!(with.has_recursive);
     assert!(with.ctes[0].recursive);
 }
@@ -6154,7 +6063,7 @@ fn dos_limit_input_too_large_is_structured() {
     };
     let err = super::Parser::with_limits("SELECT * FROM users WHERE x = 1", limits)
         .err()
-        .expect("oversized input must error");
+        .expect("");
     assert!(matches!(
         err.kind,
         super::ParseErrorKind::InputTooLarge {
@@ -6174,18 +6083,14 @@ fn dos_limit_identifier_too_long_is_structured() {
     let err = super::Parser::with_limits("SELECT * FROM userstable_long_identifier_name", limits)
         .and_then(|mut p| p.parse())
         .err()
-        .expect("oversized ident must error");
-    assert!(
-        matches!(
-            err.kind,
-            super::ParseErrorKind::IdentifierTooLong {
-                limit_name: "max_identifier_chars",
-                ..
-            }
-        ),
-        "kind: {:?}",
-        err.kind
-    );
+        .expect("");
+    assert!(matches!(
+        err.kind,
+        super::ParseErrorKind::IdentifierTooLong {
+            limit_name: "max_identifier_chars",
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -6196,8 +6101,8 @@ fn dos_limit_recursion_depth_is_structured() {
         ..ParserLimits::default()
     };
     let nested = format!("SELECT {}1{} FROM t", "(".repeat(50), ")".repeat(50));
-    let mut parser = super::Parser::with_limits(&nested, limits).expect("ctor ok");
-    let err = parser.parse().err().expect("deep nesting must error");
+    let mut parser = super::Parser::with_limits(&nested, limits).expect("");
+    let err = parser.parse().err().expect("");
     assert!(matches!(
         err.kind,
         super::ParseErrorKind::DepthLimit {
@@ -6215,8 +6120,8 @@ fn dos_limit_token_budget_is_structured() {
         ..ParserLimits::default()
     };
     let input = format!("SELECT a{} FROM t", " + a".repeat(16));
-    let mut parser = super::Parser::with_limits(&input, limits).expect("ctor ok");
-    let err = parser.parse().err().expect("token budget must error");
+    let mut parser = super::Parser::with_limits(&input, limits).expect("");
+    let err = parser.parse().err().expect("");
     assert!(matches!(
         err.kind,
         super::ParseErrorKind::TokenLimit {
@@ -6235,7 +6140,7 @@ fn dos_limit_token_budget_counts_rows_and_list_items_one_at_a_time() {
     };
     let parse = |sql: &str| {
         super::Parser::with_limits(sql, limits)
-            .expect("ctor ok")
+            .expect("")
             .parse_with_cte()
             .map_err(|error| error.kind)
     };
@@ -6269,8 +6174,7 @@ fn dos_limit_token_budget_counts_rows_and_list_items_one_at_a_time() {
             Some(super::ParseErrorKind::TokenLimit {
                 limit_name: "max_tokens",
                 value: 24,
-            }),
-            "{sql}"
+            })
         );
     }
 }
@@ -6325,20 +6229,14 @@ fn dos_limit_flat_operator_chain_hits_default_token_budget() {
         "SELECT a{} FROM t",
         " + a".repeat(super::ParserLimits::default().max_tokens)
     );
-    let err = super::parse(&input)
-        .err()
-        .expect("flat operator chain must hit token budget");
-    assert!(
-        matches!(
-            err.kind,
-            super::ParseErrorKind::TokenLimit {
-                limit_name: "max_tokens",
-                ..
-            }
-        ),
-        "kind: {:?}",
-        err.kind
-    );
+    let err = super::parse(&input).err().expect("");
+    assert!(matches!(
+        err.kind,
+        super::ParseErrorKind::TokenLimit {
+            limit_name: "max_tokens",
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -6347,20 +6245,14 @@ fn fuzz_regression_sql_oom_shape_hits_default_token_budget() {
         "SELECT secreany.pay5{} FROM t",
         " / tmpa + r".repeat(super::ParserLimits::default().max_tokens)
     );
-    let err = super::parse(&input)
-        .err()
-        .expect("fuzzed flat SQL shape must hit token budget");
-    assert!(
-        matches!(
-            err.kind,
-            super::ParseErrorKind::TokenLimit {
-                limit_name: "max_tokens",
-                ..
-            }
-        ),
-        "kind: {:?}",
-        err.kind
-    );
+    let err = super::parse(&input).err().expect("");
+    assert!(matches!(
+        err.kind,
+        super::ParseErrorKind::TokenLimit {
+            limit_name: "max_tokens",
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -6368,34 +6260,24 @@ fn fuzz_regression_migration_body_token_budget_is_not_swallowed() {
     let body = "SELECT\nKV(INSERTCATESE, ApTLTEttt, ETOPOLOGICALSORT, "
         .repeat(super::ParserLimits::default().max_tokens);
     let input = format!("CREATE MIGRATION m AS {body}");
-    let err = super::parse(&input)
-        .err()
-        .expect("long migration body must hit token budget");
-    assert!(
-        matches!(
-            err.kind,
-            super::ParseErrorKind::TokenLimit {
-                limit_name: "max_tokens",
-                ..
-            }
-        ),
-        "kind: {:?}",
-        err.kind
-    );
+    let err = super::parse(&input).err().expect("");
+    assert!(matches!(
+        err.kind,
+        super::ParseErrorKind::TokenLimit {
+            limit_name: "max_tokens",
+            ..
+        }
+    ));
 }
 
 fn decode_hex_fixture(hex: &str) -> Vec<u8> {
     let hex = hex.trim();
-    assert_eq!(hex.len() % 2, 0, "hex fixture must contain whole bytes");
+    assert_eq!(hex.len() % 2, 0);
     hex.as_bytes()
         .chunks_exact(2)
         .map(|chunk| {
-            let hi = (chunk[0] as char)
-                .to_digit(16)
-                .expect("hex fixture contains only hex digits");
-            let lo = (chunk[1] as char)
-                .to_digit(16)
-                .expect("hex fixture contains only hex digits");
+            let hi = (chunk[0] as char).to_digit(16).expect("");
+            let lo = (chunk[1] as char).to_digit(16).expect("");
             ((hi << 4) | lo) as u8
         })
         .collect()
@@ -6408,8 +6290,8 @@ fn fuzz_regression_issue_2099_migration_seeds_terminate() {
         include_str!("fuzz_seeds/issue_2099_migration_2.hex"),
     ] {
         let bytes = decode_hex_fixture(seed);
-        let raw = std::str::from_utf8(&bytes).expect("reported fuzz seed is UTF-8");
-        let (prefix_byte, tail) = bytes.split_first().expect("reported seed is nonempty");
+        let raw = std::str::from_utf8(&bytes).expect("");
+        let (prefix_byte, tail) = bytes.split_first().expect("");
         let prefixes = [
             "CREATE MIGRATION ",
             "APPLY MIGRATION ",
@@ -6419,10 +6301,10 @@ fn fuzz_regression_issue_2099_migration_seeds_terminate() {
         let prefixed = format!(
             "{}{}",
             prefixes[usize::from(*prefix_byte) % prefixes.len()],
-            std::str::from_utf8(tail).expect("reported seed tail is UTF-8")
+            std::str::from_utf8(tail).expect("")
         );
         for input in [prefixed.as_str(), raw] {
-            assert!(super::parse(input).is_err(), "malformed issue #2099 seed");
+            assert!(super::parse(input).is_err());
         }
     }
 }
@@ -6430,16 +6312,16 @@ fn fuzz_regression_issue_2099_migration_seeds_terminate() {
 #[test]
 fn fuzz_regression_issue_1479_migration_seed_terminates() {
     let bytes = decode_hex_fixture(include_str!("fuzz_seeds/issue_1479_migration_parser.hex"));
-    let raw = std::str::from_utf8(&bytes).expect("fuzz seed is utf-8");
+    let raw = std::str::from_utf8(&bytes).expect("");
 
-    let (prefix_byte, tail) = raw.as_bytes().split_first().expect("non-empty fuzz seed");
+    let (prefix_byte, tail) = raw.as_bytes().split_first().expect("");
     let prefixes = [
         "CREATE MIGRATION ",
         "APPLY MIGRATION ",
         "ROLLBACK MIGRATION ",
         "EXPLAIN MIGRATION ",
     ];
-    let tail = std::str::from_utf8(tail).expect("fuzz seed tail is utf-8");
+    let tail = std::str::from_utf8(tail).expect("");
     let prefixed = format!(
         "{}{}",
         prefixes[*prefix_byte as usize % prefixes.len()],
@@ -6453,22 +6335,16 @@ fn fuzz_regression_issue_1479_migration_seed_terminates() {
 #[test]
 fn fuzz_regression_issue_1479_sql_seed_terminates() {
     let bytes = decode_hex_fixture(include_str!("fuzz_seeds/issue_1479_sql_parser.hex"));
-    let input = std::str::from_utf8(&bytes).expect("fuzz seed is utf-8");
+    let input = std::str::from_utf8(&bytes).expect("");
 
-    let err = super::parse(input)
-        .err()
-        .expect("fuzz seed must hit a bounded parser error");
-    assert!(
-        matches!(
-            err.kind,
-            super::ParseErrorKind::DepthLimit {
-                limit_name: "max_depth",
-                value: 16,
-            }
-        ),
-        "kind: {:?}",
-        err.kind
-    );
+    let err = super::parse(input).err().expect("");
+    assert!(matches!(
+        err.kind,
+        super::ParseErrorKind::DepthLimit {
+            limit_name: "max_depth",
+            value: 16,
+        }
+    ));
 }
 
 #[test]
@@ -6483,20 +6359,14 @@ fn fuzz_regression_nested_select_kv_shape_hits_default_depth_limit() {
         input.push_str("))");
     }
 
-    let err = super::parse(&input)
-        .err()
-        .expect("nested SELECT/KV fuzz shape must hit recursion depth");
-    assert!(
-        matches!(
-            err.kind,
-            super::ParseErrorKind::DepthLimit {
-                limit_name: "max_depth",
-                ..
-            }
-        ),
-        "kind: {:?}",
-        err.kind
-    );
+    let err = super::parse(&input).err().expect("");
+    assert!(matches!(
+        err.kind,
+        super::ParseErrorKind::DepthLimit {
+            limit_name: "max_depth",
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -6510,7 +6380,7 @@ fn dos_limit_no_panic_on_pathological_input() {
     let _ = super::parse(&format!("SELECT {} FROM t", big));
 
     let huge = "a".repeat(2 * 1024 * 1024);
-    let err = super::parse(&huge).err().expect("must reject");
+    let err = super::parse(&huge).err().expect("");
     assert!(matches!(
         err.kind,
         super::ParseErrorKind::InputTooLarge { .. }
@@ -6521,9 +6391,9 @@ fn parse_on_large_stack(sql: String) -> Result<(), String> {
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(move || super::parse(&sql).map(drop).map_err(|error| error.message))
-        .expect("parser thread")
+        .expect("")
         .join()
-        .expect("parser")
+        .expect("")
 }
 
 #[test]
@@ -6601,14 +6471,14 @@ fn joins_are_limited_along_one_way_through_the_query() {
     ] {
         parse_on_large_stack(allowed).unwrap_or_else(|error| panic!("{name}: {error}"));
         let error = parse_on_large_stack(refused).expect_err(name);
-        assert!(error.contains("at most 256 joins"), "{name}: {error}");
+        assert!(error.contains("at most 256 joins"));
     }
     let wide = select(200);
     for sql in [
         format!("{wide} UNION ALL {wide} UNION ALL {wide}"),
         format!("WITH a AS ({wide}), b AS ({wide}) {wide}"),
     ] {
-        parse_on_large_stack(sql.clone()).unwrap_or_else(|error| panic!("{error}"));
+        parse_on_large_stack(sql.clone()).expect("");
     }
 }
 
@@ -6622,32 +6492,28 @@ fn dos_limit_chained_not_in_where_does_not_overflow_stack() {
                 sql.push_str("NOT ");
             }
             sql.push_str("x");
-            let err = super::parse(&sql).err().expect("must error, not panic");
-            assert!(
-                matches!(
-                    err.kind,
-                    super::ParseErrorKind::DepthLimit {
-                        limit_name: "max_depth",
-                        ..
-                    }
-                ),
-                "expected DepthLimit, got: {:?}",
-                err.kind
-            );
+            let err = super::parse(&sql).err().expect("");
+            assert!(matches!(
+                err.kind,
+                super::ParseErrorKind::DepthLimit {
+                    limit_name: "max_depth",
+                    ..
+                }
+            ));
         })
-        .expect("spawn deep-NOT thread");
-    handle.join().expect("deep-NOT thread must not panic");
+        .expect("");
+    handle.join().expect("");
 }
 
 #[test]
 fn doc_form_queue_push_raw_json_literal() {
     let q = parse(r#"QUEUE PUSH tasks {"job":"process","id":123}"#).unwrap();
     let QueryExpr::QueueCommand(QueueCommand::Push { queue, value, .. }) = q else {
-        panic!("expected Push");
+        panic!();
     };
     assert_eq!(queue, "tasks");
     let reddb_types::types::Value::Json(bytes) = value else {
-        panic!("expected Value::Json, got {value:?}");
+        panic!("{value:?}");
     };
     let v: reddb_types::json::Value = reddb_types::json::from_slice(&bytes).unwrap();
     assert_eq!(v.get("job").and_then(|x| x.as_str()), Some("process"));
@@ -6679,7 +6545,7 @@ fn doc_form_queue_push_raw_json_with_priority_suffix() {
         priority, value, ..
     }) = q
     else {
-        panic!("expected Push");
+        panic!();
     };
     assert_eq!(priority, Some(10));
     assert!(matches!(value, reddb_types::types::Value::Json(_)));
@@ -6689,7 +6555,7 @@ fn doc_form_queue_push_raw_json_with_priority_suffix() {
 fn queue_push_accepts_ordering_key_suffix() {
     let q = parse("QUEUE PUSH tasks 'job-1' KEY 'customer-42'").unwrap();
     let QueryExpr::QueueCommand(QueueCommand::Push { key, .. }) = q else {
-        panic!("expected Push");
+        panic!();
     };
     assert_eq!(key.as_deref(), Some("customer-42"));
 }
@@ -6698,7 +6564,7 @@ fn queue_push_accepts_ordering_key_suffix() {
 fn queue_push_accepts_dedup_suffix_and_queue_window_ddl() {
     let q = parse("QUEUE PUSH tasks 'job-1' DEDUP 'retry-42'").unwrap();
     let QueryExpr::QueueCommand(QueueCommand::Push { dedup_key, .. }) = q else {
-        panic!("expected Push");
+        panic!();
     };
     assert_eq!(dedup_key.as_deref(), Some("retry-42"));
 
@@ -6716,11 +6582,9 @@ fn queue_push_rejects_key_with_delayed_availability() {
         "QUEUE PUSH tasks 'job-1' AVAILABLE AT 1735689600000 KEY 'customer-42'",
     ] {
         let err = parse(sql).expect_err("KEY plus delayed availability must fail");
-        assert!(
-            err.to_string()
-                .contains("QUEUE PUSH KEY cannot be combined with DELAY / AVAILABLE AT"),
-            "{sql}: {err}"
-        );
+        assert!(err
+            .to_string()
+            .contains("QUEUE PUSH KEY cannot be combined with DELAY / AVAILABLE AT"));
     }
 }
 
@@ -6730,10 +6594,7 @@ fn doc_form_insert_document_with_raw_json_literal_in_values() {
         parse(r#"INSERT INTO logs DOCUMENT VALUES ({"level":"warn","ip":"10.0.0.1"})"#).unwrap();
     match q {
         QueryExpr::Insert(_) => {}
-        other => panic!(
-            "expected Insert/InsertDocument, got: {:?}",
-            std::mem::discriminant(&other)
-        ),
+        other => panic!("{:?}", std::mem::discriminant(&other)),
     }
 }
 
@@ -6782,7 +6643,7 @@ fn test_parse_kv_put_bare_key() {
         assert_eq!(ttl_ms, None);
         assert!(!if_not_exists);
     } else {
-        panic!("expected KvCommand::Put");
+        panic!();
     }
 }
 
@@ -6796,7 +6657,7 @@ fn test_parse_kv_put_dotted_key() {
         assert_eq!(collection, "sessions");
         assert_eq!(key, "abc123");
     } else {
-        panic!("expected KvCommand::Put");
+        panic!();
     }
 }
 
@@ -6804,14 +6665,8 @@ fn test_parse_kv_put_dotted_key() {
 fn test_parse_kv_unquoted_colon_key_suggests_quoting() {
     let err = parse("KV GET characters:hansel").expect_err("unquoted colon key should fail");
     let message = err.to_string();
-    assert!(
-        message.contains("quote"),
-        "expected quoting guidance, got {message}"
-    );
-    assert!(
-        message.contains("'characters:hansel'"),
-        "expected exact quoted key suggestion, got {message}"
-    );
+    assert!(message.contains("quote"));
+    assert!(message.contains("'characters:hansel'"));
 }
 
 #[test]
@@ -6837,8 +6692,7 @@ fn test_parse_kv_put_expire_units() {
     ] {
         let q = parse(sql).unwrap();
         assert!(
-            matches!(q, QueryExpr::KvCommand(KvCommand::Put { ttl_ms: Some(ms), .. }) if ms == expected_ms),
-            "failed for {sql}: expected {expected_ms} ms"
+            matches!(q, QueryExpr::KvCommand(KvCommand::Put { ttl_ms: Some(ms), .. }) if ms == expected_ms)
         );
     }
 }
@@ -6869,7 +6723,7 @@ fn test_parse_kv_put_with_tags() {
         assert_eq!(key, "blob");
         assert_eq!(tags, vec!["user:42".to_string(), "org:7".to_string()]);
     } else {
-        panic!("expected KvCommand::Put");
+        panic!();
     }
 }
 
@@ -6880,7 +6734,7 @@ fn test_parse_kv_invalidate_tags() {
         assert_eq!(collection, "sessions");
         assert_eq!(tags, vec!["user:42".to_string(), "org:7".to_string()]);
     } else {
-        panic!("expected KvCommand::InvalidateTags");
+        panic!();
     }
 }
 
@@ -6894,7 +6748,7 @@ fn test_parse_kv_get_bare_key() {
         assert_eq!(collection, "kv_default");
         assert_eq!(key, "name");
     } else {
-        panic!("expected KvCommand::Get");
+        panic!();
     }
 }
 
@@ -6908,7 +6762,7 @@ fn test_parse_kv_get_dotted_key() {
         assert_eq!(collection, "sessions");
         assert_eq!(key, "abc123");
     } else {
-        panic!("expected KvCommand::Get");
+        panic!();
     }
 }
 
@@ -6928,7 +6782,7 @@ fn test_parse_watch_bare_key() {
         assert!(!prefix);
         assert_eq!(from_lsn, None);
     } else {
-        panic!("expected KvCommand::Watch");
+        panic!();
     }
 }
 
@@ -6948,7 +6802,7 @@ fn test_parse_kv_watch_dotted_key() {
         assert!(!prefix);
         assert_eq!(from_lsn, None);
     } else {
-        panic!("expected KvCommand::Watch");
+        panic!();
     }
 }
 
@@ -6968,7 +6822,7 @@ fn test_parse_kv_watch_prefix() {
         assert!(prefix);
         assert_eq!(from_lsn, None);
     } else {
-        panic!("expected KvCommand::Watch");
+        panic!();
     }
 }
 
@@ -6988,7 +6842,7 @@ fn test_parse_kv_watch_collection_prefix_from_lsn() {
         assert!(prefix);
         assert_eq!(from_lsn, Some(42));
     } else {
-        panic!("expected KvCommand::Watch");
+        panic!();
     }
 }
 
@@ -7002,7 +6856,7 @@ fn test_parse_kv_delete_bare_key() {
         assert_eq!(collection, "kv_default");
         assert_eq!(key, "name");
     } else {
-        panic!("expected KvCommand::Delete");
+        panic!();
     }
 }
 
@@ -7016,7 +6870,7 @@ fn test_parse_kv_delete_dotted_key() {
         assert_eq!(collection, "sessions");
         assert_eq!(key, "abc123");
     } else {
-        panic!("expected KvCommand::Delete");
+        panic!();
     }
 }
 
@@ -7055,7 +6909,7 @@ fn test_parse_kv_incr_bare_key_default_by() {
         assert_eq!(by, 1);
         assert_eq!(ttl_ms, None);
     } else {
-        panic!("expected KvCommand::Incr");
+        panic!();
     }
 }
 
@@ -7073,7 +6927,7 @@ fn test_parse_kv_incr_dotted_key_with_by() {
         assert_eq!(key, "page_views");
         assert_eq!(by, 5);
     } else {
-        panic!("expected KvCommand::Incr");
+        panic!();
     }
 }
 
@@ -7087,7 +6941,7 @@ fn test_kv_counter_step_preserves_integer_precision() {
             ("0", 1),
             ("-2", 1),
         ] {
-            let query = parse(&format!("KV {verb} hits BY {literal}")).expect("valid step");
+            let query = parse(&format!("KV {verb} hits BY {literal}")).expect("");
             assert!(
                 matches!(query, QueryExpr::KvCommand(KvCommand::Incr { by, .. }) if by == sign * magnitude)
             );
@@ -7114,7 +6968,7 @@ fn test_parse_kv_decr_bare_key() {
     if let QueryExpr::KvCommand(KvCommand::Incr { by, .. }) = q {
         assert_eq!(by, -1);
     } else {
-        panic!("expected KvCommand::Incr (DECR sugar)");
+        panic!();
     }
 }
 
@@ -7124,7 +6978,7 @@ fn test_parse_kv_decr_with_by() {
     if let QueryExpr::KvCommand(KvCommand::Incr { by, .. }) = q {
         assert_eq!(by, -3);
     } else {
-        panic!("expected KvCommand::Incr with by=-3");
+        panic!();
     }
 }
 
@@ -7144,7 +6998,7 @@ fn test_parse_put_config() {
         assert_eq!(value, Value::Boolean(true));
         assert_eq!(value_type, None);
     } else {
-        panic!("expected ConfigCommand::Put");
+        panic!();
     }
 }
 
@@ -7164,7 +7018,7 @@ fn test_parse_rotate_config() {
         assert_eq!(value, Value::text("v2"));
         assert_eq!(value_type, Some(ConfigValueType::String));
     } else {
-        panic!("expected ConfigCommand::Rotate");
+        panic!();
     }
 }
 
@@ -7184,7 +7038,7 @@ fn test_parse_put_config_with_schema_type() {
         assert_eq!(value, Value::Boolean(true));
         assert_eq!(value_type, Some(ConfigValueType::Bool));
     } else {
-        panic!("expected ConfigCommand::Put");
+        panic!();
     }
 }
 
@@ -7193,7 +7047,7 @@ fn test_parse_config_secret_ref_and_resolve() {
     let q = parse("PUT CONFIG app api_key = SECRET_REF(vault, secrets.api_key)").unwrap();
     if let QueryExpr::ConfigCommand(ConfigCommand::Put { value, .. }) = q {
         let Value::Json(bytes) = value else {
-            panic!("expected secret ref to parse as structured JSON");
+            panic!();
         };
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["type"], "secret_ref");
@@ -7201,7 +7055,7 @@ fn test_parse_config_secret_ref_and_resolve() {
         assert_eq!(json["collection"], "secrets");
         assert_eq!(json["key"], "api_key");
     } else {
-        panic!("expected ConfigCommand::Put");
+        panic!();
     }
 
     assert!(matches!(
@@ -7264,13 +7118,10 @@ fn test_parse_config_kv_only_operations_as_invalid_operation() {
         "ADD CONFIG app member",
         "INVALIDATE CONFIG app feature_flag",
     ] {
-        assert!(
-            matches!(
-                parse(sql).unwrap(),
-                QueryExpr::ConfigCommand(ConfigCommand::InvalidVolatileOperation { .. })
-            ),
-            "{sql}"
-        );
+        assert!(matches!(
+            parse(sql).unwrap(),
+            QueryExpr::ConfigCommand(ConfigCommand::InvalidVolatileOperation { .. })
+        ));
     }
 }
 
@@ -7288,7 +7139,7 @@ fn test_parse_vault_put_uses_vault_model() {
         assert_eq!(collection, "secrets");
         assert_eq!(key, "api_key");
     } else {
-        panic!("expected Vault KvCommand::Put");
+        panic!();
     }
 }
 
@@ -7305,7 +7156,7 @@ fn test_parse_unseal_vault_command() {
         assert_eq!(key, "api_key");
         assert_eq!(version, None);
     } else {
-        panic!("expected Vault KvCommand::Reveal");
+        panic!();
     }
 }
 
@@ -7417,11 +7268,7 @@ fn dos_expr_paren_nesting_depth_exceeded() {
     let close: String = ")".repeat(200);
     let sql = format!("SELECT * FROM t WHERE x = {}1{}", open, close);
     let err = parse(&sql).expect_err("expected depth-limit error for expression nesting");
-    assert!(
-        err.to_string().contains("max_depth"),
-        "expected depth error mentioning 'max_depth', got: {}",
-        err
-    );
+    assert!(err.to_string().contains("max_depth"));
 }
 
 #[test]
@@ -7429,7 +7276,7 @@ fn dos_expr_paren_nesting_at_cap_passes() {
     let open: String = "(".repeat(10);
     let close: String = ")".repeat(10);
     let sql = format!("SELECT * FROM t WHERE x = {}1{}", open, close);
-    parse(&sql).expect("10 levels of paren nesting must parse");
+    parse(&sql).expect("");
 }
 
 #[test]
@@ -7437,18 +7284,14 @@ fn dos_filter_not_nesting_depth_exceeded() {
     let nots: String = "NOT ".repeat(200);
     let sql = format!("SELECT * FROM t WHERE {}x = 1", nots);
     let err = parse(&sql).expect_err("expected depth-limit error for NOT nesting");
-    assert!(
-        err.to_string().contains("max_depth"),
-        "expected depth error mentioning 'max_depth', got: {}",
-        err
-    );
+    assert!(err.to_string().contains("max_depth"));
 }
 
 #[test]
 fn dos_filter_not_nesting_at_cap_passes() {
     let nots: String = "NOT ".repeat(5);
     let sql = format!("SELECT * FROM t WHERE {}x = 1", nots);
-    parse(&sql).expect("5 levels of NOT nesting must parse");
+    parse(&sql).expect("");
 }
 
 #[test]
@@ -7459,17 +7302,13 @@ fn dos_subquery_nesting_depth_exceeded() {
     }
     let sql = format!("SELECT ({}) FROM t", inner);
     let err = parse(&sql).expect_err("expected depth-limit error for subquery nesting");
-    assert!(
-        err.to_string().contains("max_depth"),
-        "expected depth error mentioning 'max_depth', got: {}",
-        err
-    );
+    assert!(err.to_string().contains("max_depth"));
 }
 
 #[test]
 fn dos_subquery_nesting_at_cap_passes() {
     let sql = "SELECT (SELECT (SELECT 1 FROM t) FROM t) FROM t";
-    parse(sql).expect("3 levels of subquery nesting must parse");
+    parse(sql).expect("");
 }
 
 #[test]
@@ -7479,7 +7318,7 @@ fn test_parse_canonical_vault_reveal_and_secret_namespaces() {
         "REVEAL VAULT app.api.token VERSION 2",
     ] {
         assert!(
-            matches!(parse(sql).expect("reveal"), QueryExpr::KvCommand(KvCommand::Reveal { collection, key, version: Some(2) }) if collection == "app" && key == "api.token")
+            matches!(parse(sql).expect(""), QueryExpr::KvCommand(KvCommand::Reveal { collection, key, version: Some(2) }) if collection == "app" && key == "api.token")
         );
     }
     for (reference, expected_path) in [
@@ -7491,19 +7330,18 @@ fn test_parse_canonical_vault_reveal_and_secret_namespaces() {
     ] {
         let query = parse_as!(&format!("SELECT {reference} AS value"), Table);
         let Projection::Function(name, args) = &query.columns[0] else {
-            panic!("secret reference function");
+            panic!();
         };
         assert_eq!(name, "__SECRET_REF:value");
         assert!(
-            matches!(&args[0], Projection::Column(path) if path == &format!("LIT:{expected_path}")),
-            "{reference}: {args:?}"
+            matches!(&args[0], Projection::Column(path) if path == &format!("LIT:{expected_path}"))
         );
     }
 }
 
 #[test]
 fn queue_ack_batch_is_bounded_and_keeps_single_ack_syntax() {
-    let query = parse("QUEUE ACK tasks BATCH GROUP workers ('one', 'two')").expect("batch");
+    let query = parse("QUEUE ACK tasks BATCH GROUP workers ('one', 'two')").expect("");
     assert!(
         matches!(query, QueryExpr::QueueCommand(QueueCommand::AckBatch { queue, group, message_ids })
         if queue == "tasks" && group == "workers" && message_ids == ["one", "two"])
@@ -7521,14 +7359,14 @@ fn queue_ack_batch_is_bounded_and_keeps_single_ack_syntax() {
     ))
     .is_err());
     assert!(matches!(
-        parse("QUEUE ACK tasks GROUP workers 'one'").expect("legacy"),
+        parse("QUEUE ACK tasks GROUP workers 'one'").expect(""),
         QueryExpr::QueueCommand(QueueCommand::Ack { .. })
     ));
 }
 
 #[test]
 fn queue_push_batch_is_bounded_and_keeps_single_push_syntax() {
-    let query = parse("QUEUE PUSH tasks BATCH ('one', 'two', 'three')").expect("batch");
+    let query = parse("QUEUE PUSH tasks BATCH ('one', 'two', 'three')").expect("");
     assert!(matches!(
         query,
         QueryExpr::QueueCommand(QueueCommand::PushBatch { queue, values, side, .. })
@@ -7536,7 +7374,7 @@ fn queue_push_batch_is_bounded_and_keeps_single_push_syntax() {
             && side == crate::ast::QueueSide::Right
             && values == [Value::text("one"), Value::text("two"), Value::text("three")]
     ));
-    let lbatch = parse("QUEUE LPUSH tasks BATCH ('a', 'b') KEY 'k1'").expect("lpush batch");
+    let lbatch = parse("QUEUE LPUSH tasks BATCH ('a', 'b') KEY 'k1'").expect("");
     assert!(matches!(
         lbatch,
         QueryExpr::QueueCommand(QueueCommand::PushBatch { side, key, .. })
@@ -7547,13 +7385,13 @@ fn queue_push_batch_is_bounded_and_keeps_single_push_syntax() {
         "QUEUE PUSH tasks BATCH ('one',)",
         "QUEUE PUSH tasks BATCH ('one', 'two') DEDUP 'dup1'",
     ] {
-        assert!(parse(bad).is_err(), "expected parse error for: {bad}");
+        assert!(parse(bad).is_err());
     }
     let vals = vec!["'x'"; 256].join(",");
     assert!(parse(&format!("QUEUE PUSH tasks BATCH ({vals})")).is_ok());
     assert!(parse(&format!("QUEUE PUSH tasks BATCH ({vals}, 'extra')")).is_err());
     assert!(matches!(
-        parse("QUEUE PUSH tasks 'BATCH'").expect("single literal BATCH"),
+        parse("QUEUE PUSH tasks 'BATCH'").expect(""),
         QueryExpr::QueueCommand(QueueCommand::Push { value, .. }) if value == Value::text("BATCH")
     ));
 }
@@ -7561,13 +7399,12 @@ fn queue_push_batch_is_bounded_and_keeps_single_push_syntax() {
 #[test]
 fn queue_lease_durability_ddl_parses_for_create_and_alter() {
     use crate::ast::QueueLeaseDurability;
-    let def = parse("CREATE QUEUE q_default").expect("default");
+    let def = parse("CREATE QUEUE q_default").expect("");
     assert!(matches!(
         def,
         QueryExpr::CreateQueue(cq) if cq.lease_durability == QueueLeaseDurability::Durable
     ));
-    let vol = parse("CREATE QUEUE q_fast LEASE_DURABILITY VOLATILE MAX_ATTEMPTS 5")
-        .expect("volatile create");
+    let vol = parse("CREATE QUEUE q_fast LEASE_DURABILITY VOLATILE MAX_ATTEMPTS 5").expect("");
     assert!(matches!(
         vol,
         QueryExpr::CreateQueue(cq)
@@ -7575,7 +7412,7 @@ fn queue_lease_durability_ddl_parses_for_create_and_alter() {
             && cq.lease_durability == QueueLeaseDurability::Volatile
             && cq.max_attempts == 5
     ));
-    let alt = parse("ALTER QUEUE q_fast SET LEASE_DURABILITY DURABLE").expect("alter durable");
+    let alt = parse("ALTER QUEUE q_fast SET LEASE_DURABILITY DURABLE").expect("");
     assert!(matches!(
         alt,
         QueryExpr::AlterQueue(aq)
@@ -7626,18 +7463,15 @@ fn queue_group_seek_ddl_parses_all_targets() {
             QueueGroupSeekTarget::Position(9_223_372_036_854_775_817),
         ),
     ] {
-        let parsed = parse(sql).unwrap_or_else(|e| panic!("failed to parse `{sql}`: {e}"));
-        assert!(
-            matches!(
-                parsed,
-                QueryExpr::QueueCommand(QueueCommand::GroupSeek {
-                    ref queue,
-                    ref group,
-                    target,
-                }) if queue == "events" && group == "analytics" && target == expected
-            ),
-            "unexpected AST for `{sql}`: {parsed:?}"
-        );
+        let parsed = parse(sql).unwrap_or_else(|e| panic!("{sql} {e}"));
+        assert!(matches!(
+            parsed,
+            QueryExpr::QueueCommand(QueueCommand::GroupSeek {
+                ref queue,
+                ref group,
+                target,
+            }) if queue == "events" && group == "analytics" && target == expected
+        ));
     }
     assert!(parse("QUEUE GROUP SEEK events analytics TO OFFSET -1").is_err());
     assert!(parse("QUEUE GROUP SEEK events analytics TO POSITION -5").is_err());
@@ -7661,15 +7495,11 @@ fn hash_is_a_column_in_dex_migrations_and_queries() {
     assert_eq!(row.columns, ["email", "hash"]);
 
     let query = parse_as!("SELECT hash FROM password WHERE hash IS NOT NULL", Table);
-    assert!(
-        matches!(
-            &query.columns[0],
-            Projection::Field(FieldRef::TableColumn { table, column }, _)
-                if table.is_empty() && column == "hash"
-        ),
-        "{:?}",
-        query.columns
-    );
+    assert!(matches!(
+        &query.columns[0],
+        Projection::Field(FieldRef::TableColumn { table, column }, _)
+            if table.is_empty() && column == "hash"
+    ));
 
     for sql in [
         "UPDATE password SET hash = 'v' WHERE email = 'a'",
@@ -7712,7 +7542,7 @@ fn dex_utf8_bytea_default_is_a_literal() {
         AlterTable
     );
     let [crate::ast::AlterOperation::AddColumn(column)] = alter.operations.as_slice() else {
-        panic!("expected column")
+        panic!()
     };
     assert_eq!(column.default.as_deref(), Some("[]"));
     assert!(!column.default_current_timestamp);
@@ -7721,6 +7551,6 @@ fn dex_utf8_bytea_default_is_a_literal() {
         "CREATE TABLE t (col BYTEA DEFAULT convert_to(data,'UTF8'))",
         "CREATE TABLE t (col INT DEFAULT convert_to('1','UTF8'))",
     ] {
-        assert!(parse(sql).is_err(), "{sql}");
+        assert!(parse(sql).is_err());
     }
 }

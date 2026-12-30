@@ -15,8 +15,8 @@ fn open(directory: &Path) -> RedDBRuntime {
         RedDBOptions::persistent(directory.join("data.rdb"))
             .with_durability_mode(DurabilityMode::WalDurableGrouped),
     )
-    .expect("runtime");
-    run(&rt, 1, "SELECT 1").expect("first statement");
+    .expect("");
+    run(&rt, 1, "SELECT 1").expect("");
     rt
 }
 
@@ -53,10 +53,7 @@ fn ask(rt: &RedDBRuntime, connection: u64, sql: &str) -> Receiver<Answer> {
 #[track_caller]
 fn silent(answer: &Receiver<Answer>) {
     let heard = answer.recv_timeout(Duration::from_millis(300));
-    assert!(
-        matches!(heard, Err(RecvTimeoutError::Timeout)),
-        "an answer before the flush: {heard:?}"
-    );
+    assert!(matches!(heard, Err(RecvTimeoutError::Timeout)));
 }
 
 fn rows(rt: &RedDBRuntime, collection: &str) -> usize {
@@ -70,7 +67,7 @@ fn wait_for_rows(rt: &RedDBRuntime, collection: &str, wanted: usize) {
     while rows(rt, collection) != wanted {
         assert!(
             Instant::now() < end,
-            "{collection} has {} rows, not {wanted}",
+            "{collection} {} {wanted}",
             rows(rt, collection)
         );
         std::thread::sleep(Duration::from_millis(1));
@@ -79,11 +76,11 @@ fn wait_for_rows(rt: &RedDBRuntime, collection: &str, wanted: usize) {
 
 #[test]
 fn other_writes_go_on_while_a_queue_command_waits_for_the_disk() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let rt = open(directory.path());
-    run(&rt, 1, "CREATE QUEUE q").expect("queue");
-    run(&rt, 1, "CREATE TABLE other (id INTEGER)").expect("table");
-    run(&rt, 1, "INSERT INTO other (id) VALUES (1)").expect("first row");
+    run(&rt, 1, "CREATE QUEUE q").expect("");
+    run(&rt, 1, "CREATE TABLE other (id INTEGER)").expect("");
+    run(&rt, 1, "INSERT INTO other (id) VALUES (1)").expect("");
     let store = rt.db().store();
     let disk = store.test_hold_wal();
     let push = ask(&rt, 2, "QUEUE PUSH q 'a'");
@@ -97,7 +94,7 @@ fn other_writes_go_on_while_a_queue_command_waits_for_the_disk() {
     }
     drop(disk);
     for answer in [push, insert, second] {
-        answer.recv_timeout(LONG).expect("answer").expect("stored");
+        answer.recv_timeout(LONG).expect("").expect("");
     }
     drop((store, rt));
     let rt = open(directory.path());
@@ -106,9 +103,9 @@ fn other_writes_go_on_while_a_queue_command_waits_for_the_disk() {
 
 #[test]
 fn a_repeated_push_waits_for_the_first_one() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let rt = open(directory.path());
-    run(&rt, 1, "CREATE QUEUE q").expect("queue");
+    run(&rt, 1, "CREATE QUEUE q").expect("");
     let store = rt.db().store();
     let disk = store.test_hold_wal();
     let push = "QUEUE PUSH q 'a' DEDUP 'key'";
@@ -119,19 +116,19 @@ fn a_repeated_push_waits_for_the_first_one() {
     silent(&first);
     drop(disk);
     for answer in [first, second] {
-        answer.recv_timeout(LONG).expect("answer").expect("stored");
+        answer.recv_timeout(LONG).expect("").expect("");
     }
     assert_eq!(rows(&rt, "q"), 1);
 }
 
 #[test]
 fn an_answer_about_a_removed_message_waits_for_the_removal() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let rt = open(directory.path());
-    run(&rt, 1, "CREATE QUEUE q").expect("queue");
-    run(&rt, 1, "QUEUE GROUP CREATE q g").expect("group");
-    run(&rt, 1, "QUEUE PUSH q 'a'").expect("push");
-    let read = run(&rt, 1, "QUEUE READ q GROUP g CONSUMER c COUNT 1").expect("read");
+    run(&rt, 1, "CREATE QUEUE q").expect("");
+    run(&rt, 1, "QUEUE GROUP CREATE q g").expect("");
+    run(&rt, 1, "QUEUE PUSH q 'a'").expect("");
+    let read = run(&rt, 1, "QUEUE READ q GROUP g CONSUMER c COUNT 1").expect("");
     let ack = format!("QUEUE ACK q WITH delivery_id = '{}'", read[0]);
     let store = rt.db().store();
     let disk = store.test_hold_wal();
@@ -145,26 +142,26 @@ fn an_answer_about_a_removed_message_waits_for_the_removal() {
     silent(&pop);
     silent(&read);
     drop(disk);
-    first.recv_timeout(LONG).expect("answer").expect("removed");
+    first.recv_timeout(LONG).expect("").expect("");
     for empty in [pop, read] {
-        let answer = empty.recv_timeout(LONG).expect("answer");
-        assert_eq!(answer.expect("empty"), Vec::<String>::new());
+        let answer = empty.recv_timeout(LONG).expect("");
+        assert_eq!(answer.expect(""), Vec::<String>::new());
     }
-    let second = second.recv_timeout(LONG).expect("answer");
-    assert!(second.is_err(), "{second:?}");
+    let second = second.recv_timeout(LONG).expect("");
+    assert!(second.is_err());
 }
 
 #[test]
 fn an_empty_pop_waits_for_a_removal_not_yet_in_the_log() {
     use crate::storage::unified::store::RowPublication;
 
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let rt = open(directory.path());
-    run(&rt, 1, "CREATE QUEUE q").expect("queue");
-    run(&rt, 1, "QUEUE POP q").expect("seed queue indexes");
-    run(&rt, 1, "QUEUE PUSH q 'a'").expect("push");
+    run(&rt, 1, "CREATE QUEUE q").expect("");
+    run(&rt, 1, "QUEUE POP q").expect("");
+    run(&rt, 1, "QUEUE PUSH q 'a'").expect("");
     let store = rt.db().store();
-    let queue = store.get_collection("q").expect("queue");
+    let queue = store.get_collection("q").expect("");
     let id = queue.scan(None, |_| true)[0].id;
     let removal = RowPublication {
         deletes: vec![("q".to_owned(), id)],
@@ -180,21 +177,21 @@ fn an_empty_pop_waits_for_a_removal_not_yet_in_the_log() {
             pending = Some(pop);
             store.append_deferred_store_wal_actions(actions)
         })
-        .expect("removal");
-    let pop = pending.expect("pop").recv_timeout(LONG).expect("answer");
-    assert!(pop.expect("empty").is_empty());
+        .expect("");
+    let pop = pending.expect("").recv_timeout(LONG).expect("");
+    assert!(pop.expect("").is_empty());
 }
 
 #[test]
 fn empty_answers_and_known_groups_wait_for_the_disk() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let rt = open(directory.path());
-    run(&rt, 1, "CREATE QUEUE q").expect("queue");
-    run(&rt, 1, "CREATE QUEUE target").expect("queue");
-    run(&rt, 1, "QUEUE GROUP CREATE q g").expect("group");
-    run(&rt, 1, "CREATE QUEUE fast WORK LEASE_DURABILITY VOLATILE").expect("queue");
-    run(&rt, 1, "QUEUE GROUP CREATE fast g").expect("group");
-    run(&rt, 1, "QUEUE PUSH q 'a'").expect("push");
+    run(&rt, 1, "CREATE QUEUE q").expect("");
+    run(&rt, 1, "CREATE QUEUE target").expect("");
+    run(&rt, 1, "QUEUE GROUP CREATE q g").expect("");
+    run(&rt, 1, "CREATE QUEUE fast WORK LEASE_DURABILITY VOLATILE").expect("");
+    run(&rt, 1, "QUEUE GROUP CREATE fast g").expect("");
+    run(&rt, 1, "QUEUE PUSH q 'a'").expect("");
     let store = rt.db().store();
     let disk = store.test_hold_wal();
     let pop = ask(&rt, 2, "QUEUE POP q");
@@ -214,22 +211,22 @@ fn empty_answers_and_known_groups_wait_for_the_disk() {
     silent(&pop);
     for (sql, answer) in &others {
         let heard = answer.try_recv();
-        assert!(heard.is_err(), "{sql} answered before the flush: {heard:?}");
+        assert!(heard.is_err());
     }
     drop(disk);
-    pop.recv_timeout(LONG).expect("answer").expect("popped");
+    pop.recv_timeout(LONG).expect("").expect("");
     for (sql, answer) in others {
         let answer = answer.recv_timeout(LONG).expect(sql);
-        assert_eq!(answer.expect(sql), Vec::<String>::new(), "{sql}");
+        assert_eq!(answer.expect(sql), Vec::<String>::new());
     }
 }
 
 #[test]
 fn a_purge_that_finds_nothing_waits_for_the_removal() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let rt = open(directory.path());
-    run(&rt, 1, "CREATE QUEUE q").expect("queue");
-    run(&rt, 1, "QUEUE PUSH q 'a'").expect("push");
+    run(&rt, 1, "CREATE QUEUE q").expect("");
+    run(&rt, 1, "QUEUE PUSH q 'a'").expect("");
     let store = rt.db().store();
     let disk = store.test_hold_wal();
     let pop = ask(&rt, 2, "QUEUE POP q");
@@ -239,15 +236,15 @@ fn a_purge_that_finds_nothing_waits_for_the_removal() {
     silent(&pop);
     drop(disk);
     for answer in [pop, purge] {
-        answer.recv_timeout(LONG).expect("answer").expect("done");
+        answer.recv_timeout(LONG).expect("").expect("");
     }
 }
 
 #[test]
 fn clients_that_wait_for_the_disk_do_not_start_new_groups() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let rt = open(directory.path());
-    run(&rt, 1, "CREATE QUEUE q").expect("queue");
+    run(&rt, 1, "CREATE QUEUE q").expect("");
     let store = rt.db().store();
     let disk = store.test_hold_wal();
     let pushes: Vec<_> = (0..16)
@@ -260,16 +257,16 @@ fn clients_that_wait_for_the_disk_do_not_start_new_groups() {
     assert_eq!(store.test_row_groups(), groups);
     drop(disk);
     for push in pushes {
-        push.recv_timeout(LONG).expect("answer").expect("stored");
+        push.recv_timeout(LONG).expect("").expect("");
     }
 }
 
 #[test]
 fn a_message_taken_while_its_push_waits_does_not_come_back() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let rt = open(directory.path());
-    run(&rt, 1, "CREATE QUEUE q").expect("queue");
-    run(&rt, 1, "QUEUE GROUP CREATE q g").expect("group");
+    run(&rt, 1, "CREATE QUEUE q").expect("");
+    run(&rt, 1, "QUEUE GROUP CREATE q g").expect("");
     let store = rt.db().store();
     let disk = store.test_hold_wal();
     let push = ask(&rt, 2, "QUEUE PUSH q 'a'");
@@ -278,27 +275,27 @@ fn a_message_taken_while_its_push_waits_does_not_come_back() {
     wait_for_rows(&rt, "q", 0);
     drop(disk);
     for answer in [push, pop] {
-        answer.recv_timeout(LONG).expect("answer").expect("done");
+        answer.recv_timeout(LONG).expect("").expect("");
     }
     let count = |sql: &str| {
         let answer = rt.execute_query(sql);
         answer.expect(sql).result.records.len()
     };
-    run(&rt, 1, "QUEUE PUSH q 'b'").expect("push");
+    run(&rt, 1, "QUEUE PUSH q 'b'").expect("");
     assert_eq!(count("QUEUE POP q"), 1);
     assert_eq!(count("QUEUE POP q"), 0);
-    run(&rt, 1, "QUEUE PUSH q 'c'").expect("push");
+    run(&rt, 1, "QUEUE PUSH q 'c'").expect("");
     assert_eq!(count("QUEUE READ q GROUP g CONSUMER c COUNT 5"), 1);
     assert_eq!(count("QUEUE READ q GROUP g CONSUMER c COUNT 5"), 0);
 }
 
 #[test]
 fn a_failed_flush_stops_all_writes_and_a_restart_removes_the_message() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let rt = open(directory.path());
-    run(&rt, 1, "CREATE QUEUE q").expect("queue");
-    run(&rt, 1, "CREATE TABLE other (id INTEGER)").expect("table");
-    run(&rt, 1, "QUEUE PUSH q 'kept'").expect("push");
+    run(&rt, 1, "CREATE QUEUE q").expect("");
+    run(&rt, 1, "CREATE TABLE other (id INTEGER)").expect("");
+    run(&rt, 1, "QUEUE PUSH q 'kept'").expect("");
     rt.db().store().test_fail_wal_flush_after(1);
     run(&rt, 1, "QUEUE PUSH q 'lost'").expect_err("no flush");
     run(&rt, 1, "QUEUE PUSH q 'later'").expect_err("no log");
@@ -307,17 +304,17 @@ fn a_failed_flush_stops_all_writes_and_a_restart_removes_the_message() {
     drop(rt);
     let rt = open(directory.path());
     assert_eq!((rows(&rt, "q"), rows(&rt, "other")), (1, 0));
-    run(&rt, 1, "QUEUE PUSH q 'new'").expect("push");
+    run(&rt, 1, "QUEUE PUSH q 'new'").expect("");
 }
 
 #[test]
 fn many_clients_keep_what_they_were_told() {
     const CLIENTS: u64 = 8;
     const EACH: u64 = 40;
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let rt = open(directory.path());
-    run(&rt, 1, "CREATE QUEUE q").expect("queue");
-    run(&rt, 1, "QUEUE GROUP CREATE q g").expect("group");
+    run(&rt, 1, "CREATE QUEUE q").expect("");
+    run(&rt, 1, "QUEUE GROUP CREATE q g").expect("");
     let acked: usize = std::thread::scope(|scope| {
         let clients: Vec<_> = (0..CLIENTS)
             .map(|client| {
@@ -327,14 +324,14 @@ fn many_clients_keep_what_they_were_told() {
                     for n in 0..EACH {
                         let key = client / 2 * EACH + n;
                         let push = format!("QUEUE PUSH q '{key}' DEDUP '{key}'");
-                        run(rt, client + 2, &push).expect("push");
+                        run(rt, client + 2, &push).expect("");
                         if n % 8 == client {
-                            rt.checkpoint().expect("checkpoint");
+                            rt.checkpoint().expect("");
                         }
                         let read = format!("QUEUE READ q GROUP g CONSUMER c{client} COUNT 1");
-                        for delivery in run(rt, client + 2, &read).expect("read") {
+                        for delivery in run(rt, client + 2, &read).expect("") {
                             let ack = format!("QUEUE ACK q WITH delivery_id = '{delivery}'");
-                            run(rt, client + 2, &ack).expect("ack");
+                            run(rt, client + 2, &ack).expect("");
                             acked += 1;
                         }
                     }
@@ -344,7 +341,7 @@ fn many_clients_keep_what_they_were_told() {
             .collect();
         clients
             .into_iter()
-            .map(|client| client.join().expect("client"))
+            .map(|client| client.join().expect(""))
             .sum()
     });
     let left = (CLIENTS / 2 * EACH) as usize - acked;

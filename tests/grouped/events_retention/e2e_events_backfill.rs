@@ -10,10 +10,8 @@ fn read_event_payloads(rt: &RedDBRuntime, queue: &str, count: u64) -> Vec<serde_
         .records
         .into_iter()
         .map(|record| match record.get("payload") {
-            Some(Value::Json(bytes)) => {
-                serde_json::from_slice(bytes).expect("event payload should be valid JSON")
-            }
-            other => panic!("expected Json payload, got {other:?}"),
+            Some(Value::Json(bytes)) => serde_json::from_slice(bytes).expect(""),
+            other => panic!("{other:?}"),
         })
         .collect()
 }
@@ -23,7 +21,7 @@ fn queue_len(rt: &RedDBRuntime, queue: &str) -> u64 {
     match result.result.records[0].get("len") {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) => *value as u64,
-        other => panic!("expected queue len integer, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -122,8 +120,5 @@ fn backfill_respects_tenant_scope() {
         payloads[0]["after"]["name"],
         serde_json::Value::String("Alice".into())
     );
-    assert!(
-        rt.db().collection_contract("globex__audit").is_none(),
-        "backfill under acme must not create a globex queue"
-    );
+    assert!(rt.db().collection_contract("globex__audit").is_none());
 }

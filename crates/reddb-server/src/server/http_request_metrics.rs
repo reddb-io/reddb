@@ -155,7 +155,7 @@ mod tests {
             .iter()
             .filter(|(l, _)| l.route == "/query" && l.status == "2xx")
             .collect();
-        assert_eq!(query_2xx.len(), 1, "all 2xx codes must share one series");
+        assert_eq!(query_2xx.len(), 1);
         assert_eq!(query_2xx[0].1, 5);
     }
 

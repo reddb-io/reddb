@@ -1009,7 +1009,7 @@ mod tests {
                 }
             }
         }
-        assert!(wrong.is_empty(), "{}", wrong.join(" || "));
+        assert!(wrong.is_empty());
     }
 
     #[test]

@@ -677,7 +677,7 @@ mod tests {
     use crate::cluster::cross_range::ReadFanoutBudget;
 
     fn bounds(lower: RangeBound, upper: RangeBound) -> RangeBounds {
-        RangeBounds::new(lower, upper).expect("invariant: test range bounds are strictly ordered")
+        RangeBounds::new(lower, upper).expect("")
     }
 
     fn cut(
@@ -711,8 +711,7 @@ mod tests {
             cut(10, ap_bounds.clone(), 1, 15, "ap-south", "ap-1"),
             cut(20, eu_bounds.clone(), 4, 15, "eu-west", "eu-1"),
         ];
-        let outcome = verify_exact_partition_coverage(&RangeBounds::full(), &served)
-            .expect("invariant: exact composite tiling succeeds");
+        let outcome = verify_exact_partition_coverage(&RangeBounds::full(), &served).expect("");
         assert_eq!(outcome.catalog_version, 15);
         assert_eq!(outcome.verified_range_ids, vec![10, 20, 30]);
         assert_eq!(outcome.cut_count, 3);
@@ -796,7 +795,7 @@ mod tests {
             &[ap_v10.clone(), eu_v10, us_v10.clone()],
             &[ap_v11, eu_lower_v11.clone(), eu_upper_v11.clone(), us_v11],
         )
-        .expect("invariant: valid reconciliation plan");
+        .expect("");
 
         assert_eq!(plan.original_catalog_version, 10);
         assert_eq!(plan.updated_catalog_version, 11);
@@ -813,7 +812,7 @@ mod tests {
                 &[ap_v10, us_v10],
                 &[eu_lower_v11, eu_upper_v11],
             )
-            .expect("invariant: reconciled preserved + retried cuts tile exactly once");
+            .expect("");
         assert_eq!(verified.catalog_version, 11);
         assert_eq!(verified.verified_range_ids, vec![1, 2, 4, 3]);
     }
@@ -876,7 +875,7 @@ mod tests {
             regions,
             omitted,
         )
-        .expect("invariant: allow_partial=true returns explicit partial report");
+        .expect("");
 
         assert!(report.is_partial());
         assert!(!report.is_complete());
@@ -888,9 +887,7 @@ mod tests {
         let payload = report.to_json_value();
         assert_eq!(payload["completeness"], json!("partial"));
         assert_eq!(payload["catalog_version"], json!(19));
-        let eu_obj = payload["regions"]["eu-west"]
-            .as_object()
-            .expect("invariant: missing region serializes as object");
+        let eu_obj = payload["regions"]["eu-west"].as_object().expect("");
         assert_eq!(eu_obj.get("status"), Some(&json!("missing")));
         assert_eq!(
             eu_obj.get("reason"),
@@ -901,9 +898,7 @@ mod tests {
         assert!(!eu_obj.contains_key("rows"));
         assert!(!eu_obj.contains_key("total"));
 
-        let omitted_json = payload["omitted_partitions"]
-            .as_array()
-            .expect("invariant: omitted_partitions is a JSON array");
+        let omitted_json = payload["omitted_partitions"].as_array().expect("");
         assert_eq!(omitted_json.len(), 2);
         assert_eq!(omitted_json[0]["range_id"], json!(21));
         assert_eq!(omitted_json[1]["range_id"], json!(22));
@@ -920,8 +915,8 @@ mod tests {
                 max_event_ts_ns: Some(42),
             },
         );
-        let report = build_scatter_report(false, 7, complete_regions.clone(), Vec::new())
-            .expect("invariant: complete scatter succeeds with allow_partial=false");
+        let report =
+            build_scatter_report(false, 7, complete_regions.clone(), Vec::new()).expect("");
         assert!(report.is_complete());
         assert_eq!(report.to_json_value()["completeness"], json!("complete"));
         let omitted = vec![OmittedPartition {
@@ -930,8 +925,7 @@ mod tests {
             region: "sa-east".to_owned(),
             reason: "rpc timeout".to_owned(),
         }];
-        let partial = build_scatter_report(true, 8, complete_regions, omitted)
-            .expect("invariant: allow_partial=true returns partial report");
+        let partial = build_scatter_report(true, 8, complete_regions, omitted).expect("");
         assert_eq!(
             partial.regions.get("sa-east"),
             Some(&RegionFreshnessStatus::Missing {

@@ -11,12 +11,12 @@ fn physical_rows(runtime: &RedDBRuntime, table: &str) -> usize {
         .db()
         .store()
         .get_collection(table)
-        .expect("fixture collection exists")
+        .expect("")
         .try_for_each_physical_with_metadata(|_, _| {
             count += 1;
             true
         })
-        .expect("count resident and checkpointed versions");
+        .expect("");
     count
 }
 
@@ -26,10 +26,7 @@ fn await_history_reclamation(runtime: &RedDBRuntime, table: &str, maximum: usize
         std::thread::sleep(Duration::from_millis(20));
     }
     let physical = physical_rows(runtime, table);
-    assert!(
-        physical <= maximum,
-        "idle maintenance retained {physical} versions, expected <= {maximum}"
-    );
+    assert!(physical <= maximum);
 }
 
 fn value(runtime: &RedDBRuntime, connection: u64) -> String {
@@ -37,15 +34,15 @@ fn value(runtime: &RedDBRuntime, connection: u64) -> String {
     set_current_connection_id(connection);
     let result = runtime.execute_query("SELECT n FROM reader_rows WHERE id = 1");
     clear_current_connection_id();
-    result.expect("read row").result.records[0]
+    result.expect("").result.records[0]
         .get("n")
-        .expect("value exists")
+        .expect("")
         .to_string()
 }
 
 #[test]
 fn fixed_logical_data_does_not_retain_every_update_forever() {
-    let runtime = RedDBRuntime::in_memory().expect("in-memory runtime opens");
+    let runtime = RedDBRuntime::in_memory().expect("");
     runtime.exec("CREATE TABLE churn_rows (id INTEGER, n INTEGER)");
     let values = (0..128)
         .map(|id| format!("({id}, 0)"))
@@ -55,26 +52,16 @@ fn fixed_logical_data_does_not_retain_every_update_forever() {
     for _ in 0..10 {
         runtime.exec("UPDATE churn_rows SET n = n + 1");
     }
-    let manager = runtime
-        .db()
-        .store()
-        .get_collection("churn_rows")
-        .expect("churn table exists");
+    let manager = runtime.db().store().get_collection("churn_rows").expect("");
     let deadline = Instant::now() + Duration::from_secs(15);
     while manager.query_all(|_| true).len() > 256 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
     let physical = manager.query_all(|_| true).len();
-    assert!(
-        physical <= 256,
-        "128 live rows retained {physical} physical versions after idle maintenance"
-    );
+    assert!(physical <= 256);
     let result = runtime.exec("SELECT COUNT(*) AS total FROM churn_rows WHERE n = 10");
     assert_eq!(
-        result.result.records[0]
-            .get("total")
-            .expect("count exists")
-            .to_string(),
+        result.result.records[0].get("total").expect("").to_string(),
         "128"
     );
 }
@@ -82,34 +69,30 @@ fn fixed_logical_data_does_not_retain_every_update_forever() {
 #[test]
 fn automatic_reclamation_preserves_an_active_snapshot_reader() {
     use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-    let runtime = RedDBRuntime::in_memory().expect("runtime opens");
+    let runtime = RedDBRuntime::in_memory().expect("");
     runtime.exec("CREATE TABLE reader_rows (id INTEGER, n INTEGER)");
     runtime.exec("INSERT INTO reader_rows (id, n) VALUES (1, 0)");
     set_current_connection_id(42);
     let result = runtime.execute_query("BEGIN ISOLATION LEVEL SNAPSHOT");
     clear_current_connection_id();
-    result.expect("reader begins");
+    result.expect("");
     assert_eq!(value(&runtime, 42), "0");
     for _ in 0..20 {
         runtime.exec("UPDATE reader_rows SET n = n + 1 WHERE id = 1");
     }
     std::thread::sleep(Duration::from_millis(600));
-    assert_eq!(
-        value(&runtime, 42),
-        "0",
-        "background cleanup changed reader visibility"
-    );
+    assert_eq!(value(&runtime, 42), "0");
     set_current_connection_id(42);
     let result = runtime.execute_query("COMMIT");
     clear_current_connection_id();
-    result.expect("reader completes");
+    result.expect("");
     await_history_reclamation(&runtime, "reader_rows", 1);
     assert_eq!(value(&runtime, 1), "20");
 }
 
 #[test]
 fn disabled_collector_preserves_history_and_can_resume() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime opens");
+    let runtime = RedDBRuntime::in_memory().expect("");
     runtime.exec("SET CONFIG runtime.mvcc.autovacuum.enabled = false");
     runtime.exec("CREATE TABLE reader_rows (id INTEGER, n INTEGER)");
     runtime.exec("INSERT INTO reader_rows (id, n) VALUES (1, 0)");
@@ -123,11 +106,10 @@ fn disabled_collector_preserves_history_and_can_resume() {
 
 #[test]
 fn indexed_rows_survive_reclamation_checkpoint_and_reopen() {
-    let directory = tempfile::tempdir().expect("fixture directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("reclaimed.rdb");
     {
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime opens");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         runtime.exec("CREATE TABLE reader_rows (id INTEGER, n INTEGER)");
         runtime.exec("CREATE INDEX reader_rows_id ON reader_rows (id)");
         runtime.exec("INSERT INTO reader_rows (id, n) VALUES (1, 0)");
@@ -136,10 +118,9 @@ fn indexed_rows_survive_reclamation_checkpoint_and_reopen() {
         }
         await_history_reclamation(&runtime, "reader_rows", 1);
         assert_eq!(value(&runtime, 1), "20");
-        runtime.flush().expect("checkpoint reclaimed state");
+        runtime.flush().expect("");
     }
-    let restored =
-        RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen checkpoint");
+    let restored = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     assert_eq!(value(&restored, 1), "20");
     assert_eq!(physical_rows(&restored, "reader_rows"), 1);
 }
@@ -147,7 +128,7 @@ fn indexed_rows_survive_reclamation_checkpoint_and_reopen() {
 #[test]
 fn aborted_indexed_writes_remain_invisible_and_the_key_can_be_reused() {
     use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-    let runtime = RedDBRuntime::in_memory().expect("runtime opens");
+    let runtime = RedDBRuntime::in_memory().expect("");
     runtime.exec("CREATE TABLE reader_rows (id INTEGER, n INTEGER)");
     runtime.exec("CREATE UNIQUE INDEX reader_rows_id ON reader_rows (id)");
     set_current_connection_id(42);
@@ -155,7 +136,7 @@ fn aborted_indexed_writes_remain_invisible_and_the_key_can_be_reused() {
     runtime.exec("INSERT INTO reader_rows (id, n) VALUES (1, 99)");
     let result = runtime.execute_query("ROLLBACK");
     clear_current_connection_id();
-    result.expect("rollback insert");
+    result.expect("");
     await_history_reclamation(&runtime, "reader_rows", 0);
     assert!(runtime
         .exec("SELECT n FROM reader_rows WHERE id = 1")
@@ -168,7 +149,7 @@ fn aborted_indexed_writes_remain_invisible_and_the_key_can_be_reused() {
     runtime.exec("UPDATE reader_rows SET id = 2, n = 8 WHERE id = 1");
     let result = runtime.execute_query("ROLLBACK");
     clear_current_connection_id();
-    result.expect("rollback indexed update");
+    result.expect("");
     await_history_reclamation(&runtime, "reader_rows", 1);
     assert_eq!(value(&runtime, 1), "7");
     assert!(runtime

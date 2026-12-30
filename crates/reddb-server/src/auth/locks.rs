@@ -102,8 +102,8 @@ mod tests {
     fn try_acquire_and_release() {
         let locks = AdvisoryLocks::new();
         assert!(locks.try_acquire(1, 100));
-        assert!(!locks.try_acquire(1, 200), "other conn cannot steal");
-        assert!(locks.try_acquire(1, 100), "same conn is reentrant");
+        assert!(!locks.try_acquire(1, 200));
+        assert!(locks.try_acquire(1, 100));
         assert!(locks.release(1, 100));
         assert!(!locks.is_held(1));
     }
@@ -130,13 +130,13 @@ mod tests {
         std::thread::scope(|scope| {
             let waiting = scope.spawn(|| locks.acquire(1, 200, || goes_on.load(Ordering::Acquire)));
             std::thread::sleep(AdvisoryLocks::ASK_EVERY * 2);
-            assert!(!waiting.is_finished(), "another connection has the lock");
+            assert!(!waiting.is_finished());
             goes_on.store(false, Ordering::Release);
-            assert!(!waiting.join().expect("waiting thread"));
+            assert!(!waiting.join().expect(""));
         });
         assert_eq!(locks.release_all(100), 1);
-        assert!(!locks.is_held(1), "nobody waits for it any more");
-        assert!(locks.acquire(1, 200, || false), "a free lock needs no wait");
+        assert!(!locks.is_held(1));
+        assert!(locks.acquire(1, 200, || false));
     }
 
     #[test]

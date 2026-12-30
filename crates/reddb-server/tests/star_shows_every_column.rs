@@ -25,7 +25,7 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
 }
 
 fn start() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     run(&runtime, "CREATE TABLE t (id INT, a TEXT)");
     run(&runtime, "CREATE DOCUMENT d");
     run(&runtime, "CREATE TABLE o (id INT)");
@@ -93,11 +93,11 @@ fn a_column_of_one_row_is_in_the_answer() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }
 
 fn tables_with_a_rare_column(count: usize) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for table in (0..count).map(|number| format!("t{number}")) {
         run(
             &runtime,
@@ -142,7 +142,7 @@ fn a_declared_column_that_few_rows_fill_is_in_the_answer() {
         for condition in ["", " WHERE 1 = 1"] {
             let sql = format!("SELECT * FROM {table}{condition}");
             let answer = runtime.execute_query(&sql).expect(&sql).result;
-            assert_eq!(answer.records.len(), 22, "{sql}");
+            assert_eq!(answer.records.len(), 22);
             let listed = |name: &str| answer.columns.iter().filter(|c| *c == name).count();
             let home = answer
                 .records
@@ -154,7 +154,7 @@ fn a_declared_column_that_few_rows_fill_is_in_the_answer() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }
 
 #[test]
@@ -165,12 +165,8 @@ fn a_column_without_a_value_in_the_answer_is_not_listed() {
         "SELECT * FROM d WHERE id < 10",
     ] {
         let answer = runtime.execute_query(sql).expect(sql).result;
-        assert_eq!(answer.records.len(), 10, "{sql}");
-        assert!(
-            !answer.columns.iter().any(|column| column == "rare"),
-            "{sql}: {:?}",
-            answer.columns
-        );
+        assert_eq!(answer.records.len(), 10);
+        assert!(!answer.columns.iter().any(|column| column == "rare"));
     }
 }
 
@@ -179,11 +175,7 @@ fn names_that_begin_with_an_underscore_stay_out() {
     let runtime = start();
     for sql in ["SELECT * FROM t", "SELECT * FROM d"] {
         let answer = runtime.execute_query(sql).expect(sql).result;
-        assert!(
-            !answer.columns.iter().any(|column| column.starts_with('_')),
-            "{sql}: {:?}",
-            answer.columns
-        );
+        assert!(!answer.columns.iter().any(|column| column.starts_with('_')));
     }
 }
 
@@ -192,33 +184,33 @@ fn assert_rare_columns(way: &str, sql: &str, answer: &str) {
         serde_json::from_str(answer).unwrap_or_else(|error| panic!("{way}: {error}: {answer}"));
     let result = answer.get("result").unwrap_or(&answer);
     for name in ["home", "note", "plain", "id"] {
-        let columns = result["columns"].as_array().expect("columns").iter();
+        let columns = result["columns"].as_array().expect("").iter();
         let times = columns.filter(|column| *column == name).count();
-        assert_eq!(times, 1, "{way}: {sql}: {name} in {}", result["columns"]);
+        assert_eq!(times, 1);
     }
-    let records = result["records"].as_array().expect("records");
-    assert_eq!(records.len(), 22, "{way}: {sql}");
+    let records = result["records"].as_array().expect("");
+    assert_eq!(records.len(), 22);
     let homes = records.iter().filter(|record| {
         let values = record.get("values").unwrap_or(record);
         values["home"].is_object()
     });
-    assert_eq!(homes.count(), 2, "{way}: {sql}");
+    assert_eq!(homes.count(), 2);
 }
 
 fn ask_over_http(address: SocketAddr, sql: &str) -> String {
     let body = serde_json::json!({ "query": sql }).to_string();
-    let mut stream = TcpStream::connect(address).expect("connect");
+    let mut stream = TcpStream::connect(address).expect("");
     write!(
         stream,
         "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
-    .expect("request");
+    .expect("");
     let mut answer = String::new();
-    stream.read_to_string(&mut answer).expect("answer");
-    let (head, body) = answer.split_once("\r\n\r\n").expect("a body");
-    assert!(head.starts_with("HTTP/1.1 200"), "{answer}");
+    stream.read_to_string(&mut answer).expect("");
+    let (head, body) = answer.split_once("\r\n\r\n").expect("");
+    assert!(head.starts_with("HTTP/1.1 200"));
     body.to_owned()
 }
 
@@ -227,8 +219,8 @@ async fn exchange(
     frame: Frame,
     expected: MessageKind,
 ) -> Frame {
-    write_frame_async(stream, &frame).await.expect("send");
-    let answer = read_frame_async(stream).await.expect("answer");
+    write_frame_async(stream, &frame).await.expect("");
+    let answer = read_frame_async(stream).await.expect("");
     let text = String::from_utf8_lossy(&answer.payload);
     assert_eq!(answer.kind, expected, "{text}");
     answer
@@ -243,8 +235,8 @@ async fn every_interface_lists_the_column() {
         })
         .collect();
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let address = listener.local_addr().expect("address");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let address = listener.local_addr().expect("");
     let _http = RedDBServer::new(runtime.clone()).serve_in_background_on(listener);
     let asked = sqls.clone();
     tokio::task::spawn_blocking(move || {
@@ -253,19 +245,19 @@ async fn every_interface_lists_the_column() {
         }
     })
     .await
-    .expect("HTTP");
+    .expect("");
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let address = listener.local_addr().expect("address");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let address = listener.local_addr().expect("");
     let server = RedDBGrpcServer::with_options(
         runtime.clone(),
         GrpcServerOptions::default(),
         Arc::new(AuthStore::new(AuthConfig::default())),
     );
-    tokio::spawn(async move { server.serve_on(listener).await.expect("gRPC server") });
+    tokio::spawn(async move { server.serve_on(listener).await.expect("") });
     let mut client = RedDbClient::connect(format!("http://{address}"))
         .await
-        .expect("gRPC client");
+        .expect("");
     for sql in &sqls {
         let request = QueryRequest {
             query: sql.clone(),
@@ -274,33 +266,31 @@ async fn every_interface_lists_the_column() {
         let answer = client.query(request).await.expect(sql).into_inner();
         for name in ["home", "note"] {
             let times = answer.columns.iter().filter(|column| *column == name);
-            assert_eq!(times.count(), 1, "gRPC: {sql}: {:?}", answer.columns);
+            assert_eq!(times.count(), 1);
         }
         assert_rare_columns("gRPC", sql, &answer.result_json);
     }
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind");
-    let address = listener.local_addr().expect("address");
+        .expect("");
+    let address = listener.local_addr().expect("");
     let served = Arc::new(runtime.clone());
     tokio::spawn(async move {
         let _ = reddb_server::wire::redwire::start_redwire_listener_on(listener, served).await;
     });
-    let mut stream = tokio::net::TcpStream::connect(address)
-        .await
-        .expect("connect");
+    let mut stream = tokio::net::TcpStream::connect(address).await.expect("");
     let version = [REDWIRE_MAGIC, MAX_KNOWN_MINOR_VERSION];
-    stream.write_all(&version).await.expect("version");
-    let hello = build_client_hello_frame(1, ["anonymous"], 0, Some("test")).expect("hello");
+    stream.write_all(&version).await.expect("");
+    let hello = build_client_hello_frame(1, ["anonymous"], 0, Some("test")).expect("");
     exchange(&mut stream, hello, MessageKind::HelloAck).await;
     let login = build_auth_response_frame(2, build_auth_response_anonymous_payload());
-    exchange(&mut stream, login.expect("login"), MessageKind::AuthOk).await;
+    exchange(&mut stream, login.expect(""), MessageKind::AuthOk).await;
     for (number, sql) in sqls.iter().enumerate() {
-        let question = encode_query_with_params(sql, &[]).expect("question");
+        let question = encode_query_with_params(sql, &[]).expect("");
         let question = build_query_with_params_frame(3 + number as u64, question);
-        let answer = exchange(&mut stream, question.expect("frame"), MessageKind::Result).await;
-        let answer = String::from_utf8(answer.payload.to_vec()).expect("JSON");
+        let answer = exchange(&mut stream, question.expect(""), MessageKind::Result).await;
+        let answer = String::from_utf8(answer.payload.to_vec()).expect("");
         assert_rare_columns("RedWire", sql, &answer);
     }
 }
@@ -325,7 +315,7 @@ fn joined(runtime: &RedDBRuntime, sql: &str) -> Vec<[Option<i64>; 4]> {
 #[test]
 fn a_join_of_more_tables_has_the_values_of_each() {
     for matching in [1, 2, 20] {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         for sql in [
             "CREATE TABLE a (id INT, an INT)",
             "CREATE TABLE b (id INT, a_id INT, bn INT)",
@@ -412,24 +402,24 @@ fn a_join_of_more_tables_has_the_values_of_each() {
                 expect([true, true, true, false], false),
             ),
         ] {
-            assert_eq!(joined(&runtime, &sql), expected, "{matching}: {sql}");
+            assert_eq!(joined(&runtime, &sql), expected);
         }
         let sql = "SELECT x.an AS p, y.an AS q, z.an AS r FROM a x \
                    JOIN b l ON l.a_id = x.id JOIN a y ON y.id = l.id JOIN a z ON z.id = y.id";
         let same: Vec<_> = (1..=matching)
             .map(|id| [Some(100 + id), Some(100 + id), Some(100 + id), None])
             .collect();
-        assert_eq!(joined(&runtime, sql), same, "{matching}: {sql}");
+        assert_eq!(joined(&runtime, sql), same);
 
         let sql = format!("SELECT * {three} JOIN e ON e.c_id = c.id");
         let answer = runtime.execute_query(&sql).expect(&sql).result;
-        assert_eq!(answer.records.len() as i64, matching, "{sql}");
+        assert_eq!(answer.records.len() as i64, matching);
         for name in ["an", "bn", "cn", "en"] {
-            assert!(answer.columns.iter().any(|column| column == name), "{sql}");
+            assert!(answer.columns.iter().any(|column| column == name));
             let has = |row: &reddb_server::storage::query::UnifiedRecord| {
                 matches!(row.get(name), Some(Value::Integer(_)))
             };
-            assert!(answer.records.iter().all(has), "{matching}: {sql}: {name}");
+            assert!(answer.records.iter().all(has));
         }
     }
 }

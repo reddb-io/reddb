@@ -991,7 +991,7 @@ mod tests {
         ];
         let config = ClusterConfig::new("cluster", "a", "127.0.0.1:5001", "", "", peers);
         let supervisor = SupervisorNode::new_data(
-            RedDBRuntime::in_memory().expect("runtime"),
+            RedDBRuntime::in_memory().expect(""),
             crate::replication::supervisor::SupervisorConfig::from_failover_profile(
                 "a",
                 "127.0.0.1:5001",
@@ -1004,7 +1004,7 @@ mod tests {
 
     fn range(rf: usize, mirrors: &[&str]) -> RangeOwnership {
         RangeOwnership::establish(
-            CollectionId::new("orders").expect("collection"),
+            CollectionId::new("orders").expect(""),
             RangeId::new(1),
             ShardKeyMode::Hash,
             RangeBounds::full(),
@@ -1189,13 +1189,13 @@ mod tests {
                 .targets(&coord, &range(rf, mirrors), CommitPolicy::Quorum)
                 .map(|(_, needed)| needed)
         };
-        assert_eq!(required(1, &[]).expect("owner is enough"), 0);
+        assert_eq!(required(1, &[]).expect(""), 0);
         for rf in [2, 3] {
             assert!(matches!(
                 required(rf, &[]),
                 Err(RedDBError::Query(msg)) if msg == MIRROR_QUORUM_UNAVAILABLE
             ));
-            assert_eq!(required(rf, &["b"]).expect("two copies"), 1);
+            assert_eq!(required(rf, &["b"]).expect(""), 1);
         }
         for invalid in [
             "missing",
@@ -1206,9 +1206,9 @@ mod tests {
             "self-slash",
             "witness",
         ] {
-            assert!(required(4, &["b", invalid]).is_err(), "{invalid}");
+            assert!(required(4, &["b", invalid]).is_err());
         }
-        assert_eq!(required(4, &["b", "c"]).expect("three copies"), 2);
+        assert_eq!(required(4, &["b", "c"]).expect(""), 2);
     }
 
     #[test]
@@ -1256,9 +1256,7 @@ mod tests {
             (CommitPolicy::Quorum, 1),
             (CommitPolicy::RemoteWal, 1),
         ] {
-            let (addrs, needed) = state
-                .targets(&coord, &range, policy)
-                .expect("enough hot copies");
+            let (addrs, needed) = state.targets(&coord, &range, policy).expect("");
             assert_eq!(addrs, ["http://127.0.0.1:5002"]);
             assert_eq!(needed, expected);
         }
@@ -1369,7 +1367,7 @@ mod tests {
             &domains,
             Some("zone"),
         )
-        .expect("draining mirror c must be evacuated to d");
+        .expect("");
         assert_eq!(req.replace_mirror_id, "c");
         assert_eq!(req.target_node_id, "d");
         assert_eq!(
@@ -1388,15 +1386,15 @@ mod tests {
         let mut catalog = ShardOwnershipCatalog::new();
         for name in ["orders", "events", "metrics", "logs"] {
             let range = RangeOwnership::establish(
-                CollectionId::new(name).expect("collection"),
+                CollectionId::new(name).expect(""),
                 RangeId::new(1),
                 ShardKeyMode::Hash,
-                RangeBounds::new(RangeBound::Min, RangeBound::Max).expect("bounds"),
+                RangeBounds::new(RangeBound::Min, RangeBound::Max).expect(""),
                 node_identity_for_id("a"),
                 ["b", "c"].map(node_identity_for_id),
                 PlacementMetadata::with_replication_factor(3),
             );
-            catalog.apply_update(range).expect("place");
+            catalog.apply_update(range).expect("");
         }
         let mut attempted = BTreeMap::new();
         let domains = FailureDomains::default();
@@ -1420,12 +1418,12 @@ mod tests {
             &domains,
             None,
         )
-        .expect("filtered mirror move");
+        .expect("");
         assert_eq!(req.collection, "orders");
         assert_eq!(req.target_node_id, "d");
         let old = catalog
             .range(updated.collection(), updated.range_id())
-            .expect("orders");
+            .expect("");
         assert_eq!(updated.owner(), old.owner());
         assert_eq!(updated.epoch(), old.epoch());
         assert_eq!(updated.version().value(), old.version().value() + 1);
@@ -1448,7 +1446,7 @@ mod tests {
             None
         )
         .is_none());
-        catalog.apply_update(updated).expect("swap");
+        catalog.apply_update(updated).expect("");
         assert!(next_mirror_move(
             &catalog,
             &peers,
@@ -1527,12 +1525,12 @@ mod tests {
         let epoch = initial_range.epoch().value();
         let ver = initial_range.version().value();
         let term = 1u64;
-        let target_addr = coord.peer_info("c").expect("peer c").grpc_addr;
+        let target_addr = coord.peer_info("c").expect("").grpc_addr;
         coord
             .catalog
             .write()
             .apply_update(initial_range.clone())
-            .expect("install range");
+            .expect("");
 
         let base_lsn = 10u64;
         let current_lsn = Arc::new(AtomicU64::new(base_lsn));
@@ -1560,13 +1558,13 @@ mod tests {
                 .catalog
                 .read()
                 .range(&CollectionId::new("orders").unwrap(), RangeId::new(1))
-                .expect("range")
+                .expect("")
                 .clone();
             let (targets, needed) = state
                 .targets(coord, &cur_range, CommitPolicy::Quorum)
-                .expect("quorum targets");
+                .expect("");
             if targets.iter().any(|addr| addr == t_addr) {
-                assert_eq!(needed, 2, "joint pending state must require old+new acks");
+                assert_eq!(needed, 2);
                 let mut q = fifo.lock();
                 for rec in &batch {
                     q.push(rec.lsn);
@@ -1598,7 +1596,7 @@ mod tests {
                                 &[frag.as_slice()],
                                 usize::MAX,
                             );
-                        for rec in decode_change_batch_binary(&framed).expect("decode frag") {
+                        for rec in decode_change_batch_binary(&framed).expect("") {
                             q.push(rec.lsn);
                         }
                     }
@@ -1631,7 +1629,7 @@ mod tests {
                                 &[frag.as_slice()],
                                 usize::MAX,
                             );
-                            for rec in decode_change_batch_binary(&framed).expect("decode frag") {
+                            for rec in decode_change_batch_binary(&framed).expect("") {
                                 q.push(rec.lsn);
                             }
                         }
@@ -1710,17 +1708,16 @@ mod tests {
             c.expect_and_decide(Step::new(0, Point::BeforeVisibility, 0), Decision::Continue)?;
             Ok(())
         })
-        .expect("scripted B-33b run");
+        .expect("");
 
         assert_eq!(final_lsn, 87);
         assert!(promoted);
-        B33bBackfillOracle::verify(10, final_lsn, &delivered, promoted, false)
-            .expect("B-33b oracle must hold across convergence + cutover + post-pending write");
+        B33bBackfillOracle::verify(10, final_lsn, &delivered, promoted, false).expect("");
         let trace = ctrl.trace("b33b_scripted_ok");
         let mut replay_ctrl = ChannelSimController::new(trace.config.clone());
         let (rep_delivered, rep_promoted, rep_final) =
             run_b33b_two_actor_cutover(&mut replay_ctrl, |c| c.replay_recorded(&trace.decisions))
-                .expect("authoritative replay of B-33b trace");
+                .expect("");
         assert_eq!(rep_delivered, delivered);
         assert_eq!(rep_promoted, promoted);
         assert_eq!(rep_final, final_lsn);
@@ -1746,17 +1743,11 @@ mod tests {
                 }
                 Ok(())
             })
-            .unwrap_or_else(|err| panic!("seed {seed} failed: {err}"));
-            assert!(promoted, "seed {seed}: clean cutover must promote");
+            .unwrap_or_else(|err| panic!("{seed} {err}"));
+            assert!(promoted);
             assert_eq!(final_lsn, 87);
-            B33bBackfillOracle::verify(10, final_lsn, &delivered, promoted, false).unwrap_or_else(
-                |err| {
-                    panic!(
-                        "seed {seed} violated B-33b oracle: {err}\n{}",
-                        ctrl.trace("oracle failure")
-                    )
-                },
-            );
+            B33bBackfillOracle::verify(10, final_lsn, &delivered, promoted, false)
+                .unwrap_or_else(|err| panic!("{seed} {err} {}", ctrl.trace("oracle failure")));
         }
     }
 
@@ -1770,7 +1761,7 @@ mod tests {
             .catalog
             .write()
             .apply_update(initial_range.clone())
-            .expect("install range");
+            .expect("");
         let partial: Vec<ChangeRecord> = (15..=20)
             .map(|lsn| make_b33b_change_record(epoch, term, lsn))
             .collect();
@@ -1779,38 +1770,22 @@ mod tests {
             .recovery_wal
             .lock()
             .delta_after("orders", 1, epoch, term, 10, 20);
-        assert!(
-            delta.is_none(),
-            "truncated RecoveryWal missing 11..=14 must return None and force reset/retry"
-        );
-        B33bBackfillOracle::verify(10, 20, &[], false, true)
-            .expect("explicit reset/retry without promotion satisfies oracle");
+        assert!(delta.is_none());
+        B33bBackfillOracle::verify(10, 20, &[], false, true).expect("");
         let transferred =
             initial_range.transfer_to(node_identity_for_id("b"), [node_identity_for_id("a")]);
-        coord
-            .catalog
-            .write()
-            .apply_update(transferred)
-            .expect("transfer owner");
+        coord.catalog.write().apply_update(transferred).expect("");
         let observed = coord
             .catalog
             .read()
             .range(&CollectionId::new("orders").unwrap(), RangeId::new(1))
             .cloned();
-        assert_ne!(
-            observed.as_ref(),
-            Some(&initial_range),
-            "changed owner must invalidate stale cutover placement"
-        );
-        B33bBackfillOracle::verify(10, 20, &[], false, true)
-            .expect("owner change abort without promotion satisfies oracle");
+        assert_ne!(observed.as_ref(), Some(&initial_range));
+        B33bBackfillOracle::verify(10, 20, &[], false, true).expect("");
         let broken_tail: Vec<u64> = (11..=20).filter(|&lsn| lsn != 13).collect();
         let err = B33bBackfillOracle::verify(10, 20, &broken_tail, true, false)
             .expect_err("negative control: skipped tail record lsn=13 MUST trip B-33b oracle");
-        assert!(
-            err.contains("non-contiguous tail") || err.contains("gap"),
-            "unexpected oracle error: {err}"
-        );
+        assert!(err.contains("non-contiguous tail") || err.contains("gap"));
     }
 
     #[tokio::test]
@@ -1843,7 +1818,7 @@ mod tests {
 
     #[test]
     fn transfer_drain_guard_aborts_cleanly_before_cutover_without_on_disk_fence() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("owner.rdb");
         let coord = coordinator();
         let current = range(3, &["b", "c"]);
@@ -1857,8 +1832,7 @@ mod tests {
             .targets(&coord, &current, CommitPolicy::Quorum)
             .is_ok());
 
-        let drain_guard =
-            RangeWriteState::begin_transfer_drain(&lock, version).expect("begin transfer drain");
+        let drain_guard = RangeWriteState::begin_transfer_drain(&lock, version).expect("");
         assert!(RangeWriteState::begin_transfer_drain(&lock, version).is_err());
 
         {
@@ -1879,7 +1853,7 @@ mod tests {
         }
         assert!(coord.handoff_fences.lock().is_empty());
         assert!(reddb_file::control_store::load_range_handoffs(&path)
-            .expect("load empty handoffs")
+            .expect("")
             .is_empty());
         drop(drain_guard);
         {
@@ -1893,10 +1867,9 @@ mod tests {
         }
         assert!(coord.handoff_fences.lock().is_empty());
         assert!(reddb_file::control_store::load_range_handoffs(&path)
-            .expect("load empty handoffs after abort")
+            .expect("")
             .is_empty());
-        let stale_guard =
-            RangeWriteState::begin_transfer_drain(&lock, version).expect("re-begin drain");
+        let stale_guard = RangeWriteState::begin_transfer_drain(&lock, version).expect("");
         let newer = current.update_replicas(current.hot_mirror_replicas().to_vec());
         let newer_version = newer.version().value();
         assert!(newer_version > version);
@@ -1905,8 +1878,7 @@ mod tests {
             assert!(state.targets(&coord, &newer, CommitPolicy::Quorum).is_ok());
             assert!(state.transfer_draining.is_none());
         }
-        let newer_guard =
-            RangeWriteState::begin_transfer_drain(&lock, newer_version).expect("newer drain");
+        let newer_guard = RangeWriteState::begin_transfer_drain(&lock, newer_version).expect("");
         drop(stale_guard);
         assert_eq!(lock.lock().transfer_draining, Some(newer_version));
         drop(newer_guard);
@@ -1915,7 +1887,7 @@ mod tests {
 
     #[test]
     fn handoff_fence_survives_crash_and_prunes_when_superseded() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("owner.rdb");
         let old = range(3, &["b", "c"]);
         let name = old.collection().as_str();
@@ -1923,17 +1895,14 @@ mod tests {
         let version = old.version().value();
         let source = coordinator();
         let lock = source.range_write_lock(name, id);
-        let mut drain_guard =
-            RangeWriteState::begin_transfer_drain(&lock, version).expect("begin drain");
+        let mut drain_guard = RangeWriteState::begin_transfer_drain(&lock, version).expect("");
         {
             let mut state = lock.lock();
-            let revision = state.handoff_revision().expect("no pending acks");
-            state
-                .fence_handoff(version, revision, 42, 42)
-                .expect("fence handoff");
+            let revision = state.handoff_revision().expect("");
+            state.fence_handoff(version, revision, 42, 42).expect("");
             source
                 .persist_handoff_fence(&path, name, id, version)
-                .expect("persist handoff fence");
+                .expect("");
         }
         drain_guard.disarm();
         assert!(lock.lock().transfer_draining.is_none());
@@ -1951,16 +1920,14 @@ mod tests {
         drop(lock);
         drop(source);
         let recovered = coordinator();
-        recovered
-            .restore_handoff_fences(&path)
-            .expect("restore handoff fences");
+        recovered.restore_handoff_fences(&path).expect("");
         assert!(!recovered
             .clear_handoff_fence_if_superseded(&path, name, id, version)
-            .expect("equal version must not prune"));
+            .expect(""));
         if version > 0 {
             assert!(!recovered
                 .clear_handoff_fence_if_superseded(&path, name, id, version - 1)
-                .expect("older version must not prune"));
+                .expect(""));
         }
         {
             let lock = recovered.range_write_lock(name, id);
@@ -1983,13 +1950,13 @@ mod tests {
         assert!(back_on_a.version().value() > version);
         assert!(recovered
             .clear_handoff_fence_if_superseded(&path, name, id, back_on_a.version().value())
-            .expect("superseded fence must prune"));
+            .expect(""));
         assert!(!recovered
             .clear_handoff_fence_if_superseded(&path, name, id, back_on_a.version().value())
-            .expect("repeat prune is idempotent"));
+            .expect(""));
         assert!(recovered.handoff_fences.lock().is_empty());
         assert!(reddb_file::control_store::load_range_handoffs(&path)
-            .expect("load pruned handoffs")
+            .expect("")
             .is_empty());
         assert!(recovered
             .range_write_lock(name, id)
@@ -1998,25 +1965,23 @@ mod tests {
             .is_ok());
         drop(recovered);
         let reopened = coordinator();
-        reopened
-            .restore_handoff_fences(&path)
-            .expect("restore pruned handoffs");
+        reopened.restore_handoff_fences(&path).expect("");
         assert!(reopened.handoff_fences.lock().is_empty());
         assert!(reopened.range_write_lock(name, id).lock().handoff.is_none());
         drop(reopened);
         {
-            let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(&path))
-                .expect("persistent runtime");
+            let rt =
+                RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(&path)).expect("");
             let wired = coordinator();
             let _ = wired.runtime.set(rt);
             wired
                 .persist_handoff_fence(&path, name, id, version)
-                .expect("persist active fence");
+                .expect("");
             wired.range_write_lock(name, id).lock().handoff = Some((version, Instant::now()));
             wired.resolve_handoff(&old);
             assert_eq!(
                 reddb_file::control_store::load_range_handoffs(&path)
-                    .expect("load active fence")
+                    .expect("")
                     .get(name)
                     .and_then(|entries| entries.get(&id))
                     .copied(),
@@ -2024,11 +1989,11 @@ mod tests {
             );
             wired.resolve_handoff(&back_on_a);
             assert!(reddb_file::control_store::load_range_handoffs(&path)
-                .expect("load fence pruned by resolve_handoff")
+                .expect("")
                 .is_empty());
             wired
                 .persist_handoff_fence(&path, name, id, version)
-                .expect("re-persist fence");
+                .expect("");
             wired.range_write_lock(name, id).lock().handoff = Some((version, Instant::now()));
             assert!(wired
                 .range_write_lock(name, id)
@@ -2036,7 +2001,7 @@ mod tests {
                 .targets(&wired, &back_on_a, CommitPolicy::Quorum)
                 .is_ok());
             assert!(reddb_file::control_store::load_range_handoffs(&path)
-                .expect("load fence pruned by targets")
+                .expect("")
                 .is_empty());
         }
     }
@@ -2056,38 +2021,26 @@ mod tests {
 
         let mut cx = Context::from_waker(Waker::noop());
         let mut drained = std::pin::pin!(notify.notified());
-        assert!(
-            drained.as_mut().poll(&mut cx).is_pending(),
-            "ack_drained must remain pending while 2 acks are in flight"
-        );
+        assert!(drained.as_mut().poll(&mut cx).is_pending());
         drop(ack1);
         assert_eq!(state.awaiting_acks_count(), 1);
-        assert!(
-            drained.as_mut().poll(&mut cx).is_pending(),
-            "ack_drained must remain pending while 1 ack is still in flight"
-        );
+        assert!(drained.as_mut().poll(&mut cx).is_pending());
         drop(ack2);
         assert_eq!(state.awaiting_acks_count(), 0);
-        assert!(
-            drained.as_mut().poll(&mut cx).is_ready(),
-            "ack_drained must fire immediately when final PendingRangeAck drops"
-        );
+        assert!(drained.as_mut().poll(&mut cx).is_ready());
         let ack3 = state.await_ack();
         assert_eq!(state.awaiting_acks_count(), 1);
         let notified = notify.notified();
         tokio::pin!(notified);
-        assert!(
-            !notified.as_mut().enable(),
-            "previous drain must not leave a stale permit"
-        );
+        assert!(!notified.as_mut().enable());
         let releaser = tokio::spawn(async move {
             tokio::task::yield_now().await;
             drop(ack3);
         });
         tokio::time::timeout(Duration::from_secs(2), notified)
             .await
-            .expect("ack_drained must wake waiter when final ack drops");
-        releaser.await.expect("releaser task");
+            .expect("");
+        releaser.await.expect("");
         assert_eq!(state.awaiting_acks_count(), 0);
     }
 
@@ -2099,13 +2052,13 @@ mod tests {
             .catalog
             .write()
             .apply_update(current.clone())
-            .expect("install range");
+            .expect("");
         let term = coord.supervisor.current_term();
-        let target_addr = coord.peer_info("c").expect("peer c").grpc_addr;
+        let target_addr = coord.peer_info("c").expect("").grpc_addr;
         let (sent, synced_lsn) = coord
             .catch_up_target_via_recovery_wal(&current, "c", &target_addr, term, 0, 0)
             .await
-            .expect("already converged");
+            .expect("");
         assert_eq!((sent, synced_lsn), (0, 0));
         assert!(coord
             .catch_up_target_via_recovery_wal(
@@ -2130,11 +2083,7 @@ mod tests {
             .await
             .is_err());
         let bumped = current.update_replicas(current.hot_mirror_replicas().to_vec());
-        coord
-            .catalog
-            .write()
-            .apply_update(bumped)
-            .expect("bump catalog");
+        coord.catalog.write().apply_update(bumped).expect("");
         assert!(coord
             .catch_up_target_via_recovery_wal(
                 &current,
@@ -2276,10 +2225,10 @@ mod tests {
         ));
         let (admitted, has_handoff, has_drain) =
             run_transfer_drain_two_actor_sim(&mut abort_ctrl, |c| script(c, Decision::FailIo))
-                .expect("abort sim");
-        assert!(admitted, "writer admission must recover after drain abort");
-        assert!(!has_handoff, "abort must not install durable handoff");
-        assert!(!has_drain, "abort must clear transfer_draining");
+                .expect("");
+        assert!(admitted);
+        assert!(!has_handoff);
+        assert!(!has_drain);
 
         let abort_trace = abort_ctrl.trace("transfer_drain_abort_ok");
         let mut abort_replay = ChannelSimController::new(abort_trace.config.clone());
@@ -2287,7 +2236,7 @@ mod tests {
             run_transfer_drain_two_actor_sim(&mut abort_replay, |c| {
                 c.replay_recorded(&abort_trace.decisions)
             })
-            .expect("abort replay"),
+            .expect(""),
             (true, false, false)
         );
         let mut cutover_ctrl = ChannelSimController::new(SimConfig::new(
@@ -2297,9 +2246,9 @@ mod tests {
         ));
         let (admitted, has_handoff, has_drain) =
             run_transfer_drain_two_actor_sim(&mut cutover_ctrl, |c| script(c, Decision::Continue))
-                .expect("cutover sim");
-        assert!(!admitted, "durable handoff must continue rejecting writes");
-        assert!(has_handoff, "cutover must retain durable handoff fence");
-        assert!(!has_drain, "disarm must clear transfer_draining");
+                .expect("");
+        assert!(!admitted);
+        assert!(has_handoff);
+        assert!(!has_drain);
     }
 }

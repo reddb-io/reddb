@@ -1166,7 +1166,7 @@ mod tests {
     }
 
     fn assert_agg_rows_identical(expected: &[AggregateRow], actual: &[AggregateRow]) {
-        assert_eq!(expected.len(), actual.len(), "group count mismatch");
+        assert_eq!(expected.len(), actual.len());
         for (e, a) in expected.iter().zip(actual.iter()) {
             assert_eq!(e.key, a.key);
             assert_eq!(e.results.len(), a.results.len());

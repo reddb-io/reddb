@@ -119,15 +119,15 @@ mod tests {
             let mut segment = GrowingSegment::new(1, "graph");
             segment
                 .bulk_insert((1..=1025).map(|id| node(id, 10)).collect())
-                .expect("history");
+                .expect("");
             if maximum_id {
-                segment.insert(node(u64::MAX, 10)).expect("maximum ID");
+                segment.insert(node(u64::MAX, 10)).expect("");
             }
             let expected = candidates(&segment, GraphEntityKind::Node, 10);
             let keys = [EntityId::new(9), EntityId::new(10), EntityId::new(11)];
             let mut cursor = segment
                 .graph_index_cursor(GraphEntityKind::Node, &keys, &mut || true)
-                .expect("cursor");
+                .expect("");
             let mut actual = Vec::new();
             let mut work = 0;
             let mut batches = 0;
@@ -146,15 +146,13 @@ mod tests {
                 assert!(actual.len() - before <= SCAN_BATCH_SIZE);
                 batches += 1;
                 if batches == 1 && !maximum_id {
-                    segment
-                        .insert(node(2000, 10))
-                        .expect("append above opened bound");
-                    segment.seal().expect("seal between batches");
+                    segment.insert(node(2000, 10)).expect("");
+                    segment.seal().expect("");
                 }
             }
             assert_eq!(actual, expected);
             assert_eq!(batches, 5);
-            assert!(work <= expected.len() + 10, "no prefix rescans: {work}");
+            assert!(work <= expected.len() + 10);
         }
     }
 
@@ -163,12 +161,12 @@ mod tests {
         let mut segment = GrowingSegment::new(1, "graph");
         segment
             .bulk_insert((1..=1024).map(|id| node(id, 10)).collect())
-            .expect("first key");
-        segment.insert(node(2000, 20)).expect("later key");
+            .expect("");
+        segment.insert(node(2000, 20)).expect("");
         let keys = [EntityId::new(10), EntityId::new(20)];
         let mut cursor = segment
             .graph_index_cursor(GraphEntityKind::Node, &keys, &mut || true)
-            .expect("capture all keys");
+            .expect("");
         let mut actual = Vec::new();
         assert!(segment.graph_index_batch(
             GraphEntityKind::Node,
@@ -177,9 +175,7 @@ mod tests {
             &mut || true,
             &mut |id| actual.push(id.raw())
         ));
-        segment
-            .insert(node(3000, 20))
-            .expect("append to unopened key");
+        segment.insert(node(3000, 20)).expect("");
         while !cursor.finished(&keys) {
             assert!(segment.graph_index_batch(
                 GraphEntityKind::Node,
@@ -199,35 +195,27 @@ mod tests {
             UnifiedEntity::graph_edge(EntityId::new(50), "step", "010", "20", 1.0, HashMap::new());
         segment
             .bulk_insert(vec![node(10, 10), node(20, 10), edge])
-            .expect("mixed bulk with gaps");
+            .expect("");
         assert_eq!(candidates(&segment, GraphEntityKind::Node, 10), [10, 20]);
         assert_eq!(candidates(&segment, GraphEntityKind::Edge, 10), [50]);
         assert_eq!(candidates(&segment, GraphEntityKind::Edge, 20), [50]);
-        segment.seal().expect("seal");
+        segment.seal().expect("");
         let mut hidden = node(20, 10);
         hidden.set_xmax(99);
         segment
             .force_update_with_metadata(&hidden, &[], None)
-            .expect("retain history");
-        assert_eq!(
-            candidates(&segment, GraphEntityKind::Node, 10),
-            [10, 20],
-            "index does not discard snapshot candidates"
-        );
+            .expect("");
+        assert_eq!(candidates(&segment, GraphEntityKind::Node, 10), [10, 20]);
         let replacement =
             UnifiedEntity::graph_edge(EntityId::new(50), "step", "30", "30", 1.0, HashMap::new());
         segment
             .force_update_with_metadata(&replacement, &[], None)
-            .expect("structural replacement");
+            .expect("");
         assert!(candidates(&segment, GraphEntityKind::Edge, 10).is_empty());
-        assert_eq!(
-            candidates(&segment, GraphEntityKind::Edge, 30),
-            [50],
-            "self-loop once"
-        );
+        assert_eq!(candidates(&segment, GraphEntityKind::Edge, 30), [50]);
         segment
             .force_update_with_metadata(&node(20, 30), &[], None)
-            .expect("logical identity replacement");
+            .expect("");
         assert_eq!(candidates(&segment, GraphEntityKind::Node, 10), [10]);
         assert_eq!(candidates(&segment, GraphEntityKind::Node, 30), [20]);
         assert!(segment.force_delete(EntityId::new(10)));
@@ -242,9 +230,9 @@ mod tests {
     #[test]
     fn unrestricted_mutation_rebuild_is_cancellable_and_accounted() {
         let mut segment = GrowingSegment::new(1, "graph");
-        segment.insert(node(10, 10)).expect("node");
-        segment.insert(node(20, 20)).expect("node");
-        *segment.get_mut(EntityId::new(10)).expect("mutable node") = node(10, 30);
+        segment.insert(node(10, 10)).expect("");
+        segment.insert(node(20, 20)).expect("");
+        *segment.get_mut(EntityId::new(10)).expect("") = node(10, 30);
         let unindexed_bytes = segment.memory_bytes();
         let mut work = 0;
         let mut returned = 0;
@@ -260,17 +248,11 @@ mod tests {
                 true
             }
         ));
-        assert_eq!(
-            returned, 0,
-            "a stopped rebuild publishes no partial results"
-        );
+        assert_eq!(returned, 0);
         assert_eq!(candidates(&segment, GraphEntityKind::Node, 30), [10]);
         assert!(candidates(&segment, GraphEntityKind::Node, 10).is_empty());
-        assert!(
-            segment.memory_bytes() > unindexed_bytes,
-            "rebuilt graph index is accounted"
-        );
-        segment.delete(EntityId::new(10)).expect("physical delete");
+        assert!(segment.memory_bytes() > unindexed_bytes);
+        segment.delete(EntityId::new(10)).expect("");
         assert!(candidates(&segment, GraphEntityKind::Node, 30).is_empty());
     }
 
@@ -280,8 +262,8 @@ mod tests {
         let id = EntityId::new(10);
         segment
             .insert(UnifiedEntity::vector(id, "mixed", vec![1.0]))
-            .expect("vector");
-        segment.update(node(10, 20)).expect("vector to node");
+            .expect("");
+        segment.update(node(10, 20)).expect("");
         assert_eq!(candidates(&segment, GraphEntityKind::Node, 20), [10]);
         segment
             .update(UnifiedEntity::graph_edge(
@@ -292,13 +274,13 @@ mod tests {
                 1.0,
                 HashMap::new(),
             ))
-            .expect("node to edge");
+            .expect("");
         assert!(candidates(&segment, GraphEntityKind::Node, 20).is_empty());
         assert_eq!(candidates(&segment, GraphEntityKind::Edge, 20), [10]);
         assert_eq!(candidates(&segment, GraphEntityKind::Edge, 30), [10]);
         segment
             .update(UnifiedEntity::vector(id, "mixed", vec![2.0]))
-            .expect("edge to vector");
+            .expect("");
         assert!(candidates(&segment, GraphEntityKind::Edge, 20).is_empty());
         assert!(candidates(&segment, GraphEntityKind::Edge, 30).is_empty());
     }

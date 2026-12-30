@@ -444,11 +444,7 @@ mod tests {
             resolved.execution_workers,
             plan.io_execution_workers.min(plan.http_max_handlers)
         );
-        assert!(
-            resolved.execution_workers >= 16,
-            "4-core node should comfortably admit 8+ concurrent clients without execution_queue_full, got {}",
-            resolved.execution_workers
-        );
+        assert!(resolved.execution_workers >= 16);
         assert!(resolved.max_handlers > resolved.execution_workers);
         let overridden = resolve_http_limits_with_plan(
             &HttpLimitsCliInput {

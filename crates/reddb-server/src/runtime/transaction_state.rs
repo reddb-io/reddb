@@ -43,7 +43,7 @@ mod tests {
             state.release_savepoint(1, "missing").err(),
             state.rollback_to_savepoint(1, "missing").err(),
         ] {
-            let native: RedDBError = error.expect("missing savepoint fails").into();
+            let native: RedDBError = error.expect("").into();
             assert!(
                 matches!(native, RedDBError::Query(message) if message == "savepoint missing does not exist")
             );

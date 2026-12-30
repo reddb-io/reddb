@@ -16,9 +16,9 @@ fn db_open(db: &support::TempDbFile) -> RedDBRuntime {
         RedDBOptions::persistent(db.path())
             .with_durability_mode(DurabilityMode::WalDurableGrouped)
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
-            .expect("primary-replica operational profile"),
+            .expect(""),
     )
-    .expect("persistent runtime")
+    .expect("")
 }
 
 fn db_wal_path(db: &support::TempDbFile) -> PathBuf {
@@ -60,28 +60,24 @@ fn truncate_wal_tail(path: &Path, bytes: u64) {
         .read(true)
         .write(true)
         .open(path)
-        .expect("open wal");
-    let mut records = WalReader::open(path).expect("open wal").iter();
+        .expect("");
+    let mut records = WalReader::open(path).expect("").iter();
     let mut end = None;
     while let Some(record) = records.next() {
-        if matches!(
-            record.expect("decode wal").1,
-            WalRecord::TxCommitBatch { .. }
-        ) {
+        if matches!(record.expect("").1, WalRecord::TxCommitBatch { .. }) {
             end = Some(records.next_record_lsn());
         }
     }
     drop(records);
-    file.set_len(end.expect("commit batch") - bytes)
-        .expect("truncate wal");
-    file.sync_all().expect("sync truncated wal");
+    file.set_len(end.expect("") - bytes).expect("");
+    file.sync_all().expect("");
 }
 
 fn wal_records(path: &Path) -> Vec<WalRecord> {
     WalReader::open(path)
-        .expect("open wal")
+        .expect("")
         .iter()
-        .map(|entry| entry.expect("valid wal record").1)
+        .map(|entry| entry.expect("").1)
         .collect()
 }
 
@@ -127,8 +123,7 @@ fn committed_explicit_transaction_recovers_all_mutations_idempotently() {
         set_current_connection_id(44103);
         assert_eq!(
             label_for_id(&rt, "txb_explicit", 1).as_deref(),
-            Some("updated"),
-            "replaying the committed transaction twice must be idempotent"
+            Some("updated")
         );
         assert!(!has_user_id(&rt, "txb_explicit", 2));
         clear_current_connection_id();
@@ -148,10 +143,10 @@ fn torn_explicit_transaction_commit_batch_recovers_no_partial_state() {
             &rt,
             "INSERT INTO txb_explicit_torn (id, label) VALUES (1, 'base'), (2, 'delete-me')",
         );
-        rt.checkpoint().expect("checkpoint stable prefix");
+        rt.checkpoint().expect("");
         clear_current_connection_id();
     }
-    std::fs::copy(db.path(), &stable_db_image).expect("copy stable db image");
+    std::fs::copy(db.path(), &stable_db_image).expect("");
     {
         let rt = db_open(&db);
         set_current_connection_id(44111);
@@ -169,7 +164,7 @@ fn torn_explicit_transaction_commit_batch_recovers_no_partial_state() {
         clear_current_connection_id();
     }
 
-    std::fs::copy(&stable_db_image, db.path()).expect("restore stable db image");
+    std::fs::copy(&stable_db_image, db.path()).expect("");
     let _ = std::fs::remove_file(&stable_db_image);
     truncate_wal_tail(&db_wal_path(&db), 1);
 
@@ -184,10 +179,7 @@ fn torn_explicit_transaction_commit_batch_recovers_no_partial_state() {
             label_for_id(&rt, "txb_explicit_torn", 2).as_deref(),
             Some("delete-me")
         );
-        assert!(
-            !has_user_id(&rt, "txb_explicit_torn", 3),
-            "torn commit batch must not expose inserted transaction rows"
-        );
+        assert!(!has_user_id(&rt, "txb_explicit_torn", 3));
         clear_current_connection_id();
     }
 }
@@ -226,23 +218,14 @@ fn explicit_transaction_writes_one_tx_commit_batch_for_staged_table_mutations() 
         .iter()
         .filter(|record| matches!(record, WalRecord::TxCommitBatch { .. }))
         .count();
-    assert!(
-        records.iter().any(|record| {
-            matches!(record, WalRecord::TxCommitBatch { actions, .. } if actions.len() >= 3)
-        }),
-        "all three mutations must share the same batch"
-    );
+    assert!(records.iter().any(|record| {
+        matches!(record, WalRecord::TxCommitBatch { actions, .. } if actions.len() >= 3)
+    }));
     let page_writes = records
         .iter()
         .filter(|record| matches!(record, WalRecord::PageWrite { .. }))
         .count();
 
-    assert_eq!(
-        transaction_batches, 1,
-        "explicit INSERT/UPDATE/DELETE should be staged into one commit batch"
-    );
-    assert_eq!(
-        page_writes, 0,
-        "explicit transaction WAL should not split staged table mutations into PageWrite records"
-    );
+    assert_eq!(transaction_batches, 1);
+    assert_eq!(page_writes, 0);
 }

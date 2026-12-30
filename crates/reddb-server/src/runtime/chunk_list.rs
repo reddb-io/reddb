@@ -108,7 +108,7 @@ mod tests {
     }
 
     fn hours() -> RedDBRuntime {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         run(
             &runtime,
             "CREATE HYPERTABLE t TIME_COLUMN ts CHUNK_INTERVAL '1h'",
@@ -122,26 +122,25 @@ mod tests {
     }
 
     fn copy(from: &Path, to: &Path) {
-        std::fs::create_dir(to).expect("directory");
-        for entry in std::fs::read_dir(from).expect("files") {
-            let entry = entry.expect("entry");
+        std::fs::create_dir(to).expect("");
+        for entry in std::fs::read_dir(from).expect("") {
+            let entry = entry.expect("");
             let target = to.join(entry.file_name());
-            if entry.file_type().expect("type").is_dir() {
+            if entry.file_type().expect("").is_dir() {
                 copy(&entry.path(), &target);
             } else {
-                std::fs::copy(entry.path(), target).expect("copy");
+                std::fs::copy(entry.path(), target).expect("");
             }
         }
     }
 
     #[test]
     fn a_time_range_finds_rows_that_came_after_the_last_checkpoint() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let live = directory.path().join("live");
-        std::fs::create_dir(&live).expect("directory");
+        std::fs::create_dir(&live).expect("");
         let open = |path: &Path| {
-            RedDBRuntime::with_options(RedDBOptions::persistent(path.join("data.rdb")))
-                .expect("runtime")
+            RedDBRuntime::with_options(RedDBOptions::persistent(path.join("data.rdb"))).expect("")
         };
         let runtime = open(&live);
         run(
@@ -164,7 +163,7 @@ mod tests {
             );
         };
         add(0);
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         add(3);
         let crashed = directory.path().join("crashed");
         copy(&live, &crashed);
@@ -173,22 +172,22 @@ mod tests {
             for day in [0, 3] {
                 let (from, to) = (START + day * DAY, START + (day + 1) * DAY);
                 let sql = format!("SELECT v FROM t WHERE ts >= {from} AND ts < {to}");
-                assert_eq!(found(runtime, &sql), 2, "{sql}");
+                assert_eq!(found(runtime, &sql), 2);
                 let sql =
                     format!("SELECT value FROM s WHERE timestamp >= {from} AND timestamp < {to}");
-                assert_eq!(found(runtime, &sql), 1, "{sql}");
+                assert_eq!(found(runtime, &sql), 1);
             }
             let sql = format!("SELECT v FROM t WHERE ts >= {}", START + 4 * DAY);
             assert_eq!(found(runtime, &sql), 0);
             for table in ["t", "s"] {
                 let hours: Vec<u64> = chunks(runtime, table).iter().map(|chunk| chunk.0).collect();
-                assert_eq!(hours, [0, 72], "{table}");
-                assert!(complete(runtime, table), "{table}");
+                assert_eq!(hours, [0, 72]);
+                assert!(complete(runtime, table));
             }
         };
         let runtime = open(&crashed);
         check(&runtime);
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         drop(runtime);
         check(&open(&crashed));
     }
@@ -216,17 +215,17 @@ mod tests {
         };
         crate::application::EntityUseCases::new(&runtime)
             .create_row(row(5))
-            .expect("row");
+            .expect("");
         runtime
             .create_rows_batch_count(CreateRowsBatchInput {
                 collection: "t".into(),
                 rows: vec![row(7), row(9)],
                 suppress_events: false,
             })
-            .expect("rows");
+            .expect("");
         for hour in [5, 7, 9] {
             let sql = format!("SELECT ts FROM t WHERE ts = {}", START + hour * HOUR);
-            assert_eq!(found(&runtime, &sql), 1, "{sql}");
+            assert_eq!(found(&runtime, &sql), 1);
         }
     }
 
@@ -240,8 +239,8 @@ mod tests {
             );
             assert!(!complete(&runtime, "t"));
             let sql = "SELECT v FROM t WHERE ts < 6000000000000000";
-            assert_eq!(found(&runtime, sql), 1, "{time}");
-            runtime.list_all_chunks("t", || false).expect("list");
+            assert_eq!(found(&runtime, sql), 1);
+            runtime.list_all_chunks("t", || false).expect("");
             assert!(!complete(&runtime, "t"));
         }
     }
@@ -258,7 +257,7 @@ mod tests {
             ),
         );
         let db = runtime.db();
-        let mut spec = db.hypertables().get("t").expect("spec");
+        let mut spec = db.hypertables().get("t").expect("");
         spec.chunks_complete = false;
         db.hypertables().drop_hypertable("t");
         db.hypertables().register(spec);
@@ -268,9 +267,9 @@ mod tests {
         assert_eq!(found(&runtime, &sql), 2);
         assert_eq!(runtime.tables_with_unlisted_chunks(), ["t"]);
 
-        runtime.list_all_chunks("t", || true).expect("stopped");
-        assert!(!complete(&runtime, "t"), "a shutdown came first");
-        runtime.list_all_chunks("t", || false).expect("list");
+        runtime.list_all_chunks("t", || true).expect("");
+        assert!(!complete(&runtime, "t"));
+        runtime.list_all_chunks("t", || false).expect("");
         assert!(complete(&runtime, "t"));
         assert_eq!(chunks(&runtime, "t"), [(0, 1), (5, 2)]);
         assert_eq!(found(&runtime, &sql), 2);

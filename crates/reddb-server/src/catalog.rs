@@ -1570,11 +1570,11 @@ mod observation_tests {
                 &[btree_index("idx_events_id", "ready")],
                 &[btree_index("idx_events_id", recovered_state)],
             );
-            let status = statuses.first().expect("index status");
-            assert_eq!(status.lifecycle_state, "ready", "{recovered_state}");
-            assert!(status.queryable, "{recovered_state}");
+            let status = statuses.first().expect("");
+            assert_eq!(status.lifecycle_state, "ready");
+            assert!(status.queryable);
             assert_eq!(status.artifact_state, crate::physical::ArtifactState::Ready);
-            assert!(!status.requires_rebuild, "{recovered_state}");
+            assert!(!status.requires_rebuild);
         }
     }
 
@@ -1582,7 +1582,7 @@ mod observation_tests {
     fn borrowed_catalog_preserves_models_counts_and_cross_references() {
         let store = UnifiedStore::new();
         for name in ["rows", "graph", "vectors", "mixed", "empty"] {
-            store.create_collection(name).expect("collection");
+            store.create_collection(name).expect("");
         }
         let mut row = UnifiedEntity::table_row(
             EntityId::new(1),
@@ -1596,31 +1596,31 @@ mod observation_tests {
             "graph",
             RefType::RowToNode,
         ));
-        store.insert("rows", row).expect("row");
+        store.insert("rows", row).expect("");
         store
             .insert(
                 "graph",
                 UnifiedEntity::graph_node(EntityId::new(2), "label", "type", HashMap::new()),
             )
-            .expect("node");
+            .expect("");
         store
             .insert(
                 "vectors",
                 UnifiedEntity::vector(EntityId::new(3), "vectors", vec![1.0, 0.0]),
             )
-            .expect("vector");
+            .expect("");
         store
             .insert(
                 "mixed",
                 UnifiedEntity::table_row(EntityId::new(4), "mixed", 4, vec![Value::Integer(4)]),
             )
-            .expect("mixed row");
+            .expect("");
         store
             .insert(
                 "mixed",
                 UnifiedEntity::vector(EntityId::new(5), "mixed", vec![0.0, 1.0]),
             )
-            .expect("mixed vector");
+            .expect("");
 
         let snapshot = snapshot_store("test", &store, None);
         assert_eq!(snapshot.summary.total_entities, 5);
@@ -1635,7 +1635,7 @@ mod observation_tests {
                 .collections
                 .iter()
                 .find(|item| item.name == name)
-                .expect("descriptor");
+                .expect("");
             assert_eq!(
                 (
                     descriptor.observed_model,

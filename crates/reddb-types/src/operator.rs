@@ -52,14 +52,14 @@ mod tests {
             BinOp::Gt,
             BinOp::Ge,
         ] {
-            assert_eq!(op.precedence(), 30, "{op:?}");
+            assert_eq!(op.precedence(), 30);
         }
         assert_eq!(BinOp::Concat.precedence(), 40);
         for op in [BinOp::Add, BinOp::Sub] {
-            assert_eq!(op.precedence(), 50, "{op:?}");
+            assert_eq!(op.precedence(), 50);
         }
         for op in [BinOp::Mul, BinOp::Div, BinOp::Mod] {
-            assert_eq!(op.precedence(), 60, "{op:?}");
+            assert_eq!(op.precedence(), 60);
         }
     }
 }

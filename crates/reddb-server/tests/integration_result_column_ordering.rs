@@ -37,65 +37,44 @@ fn rows_for(rt: &RedDBRuntime, sql: &str) -> Vec<Vec<String>> {
 
 #[test]
 fn groupby_column_and_row_ordering_is_stable_across_runs() {
-    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("");
     seed_groupby(&rt);
     let sql = "SELECT region, SUM(amount), SUM(units) FROM sales GROUP BY region";
 
     let first_cols = columns_for(&rt, sql);
     let first_rows = rows_for(&rt, sql);
-    assert!(
-        first_cols.len() >= 2,
-        "GROUP BY query should expose multiple result columns, got {first_cols:?}"
-    );
-    assert!(
-        !first_rows.is_empty(),
-        "GROUP BY query should return rows for the seeded data"
-    );
+    assert!(first_cols.len() >= 2);
+    assert!(!first_rows.is_empty());
 
     for run in 1..RUNS {
         let cols = columns_for(&rt, sql);
-        assert_eq!(
-            cols, first_cols,
-            "GROUP BY column ordering drifted on run {run}: first={first_cols:?} now={cols:?}"
-        );
+        assert_eq!(cols, first_cols);
         let rows = rows_for(&rt, sql);
-        assert_eq!(
-            rows, first_rows,
-            "GROUP BY row ordering drifted on run {run}: first={first_rows:?} now={rows:?}"
-        );
+        assert_eq!(rows, first_rows);
     }
 }
 
 #[test]
 fn multi_aggregate_column_ordering_is_stable_across_runs() {
-    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("");
     seed_groupby(&rt);
     let sql = "SELECT COUNT(*), SUM(amount), SUM(units), MIN(amount), MAX(amount) FROM sales";
     let first_cols = columns_for(&rt, sql);
     let first_rows = rows_for(&rt, sql);
 
     for run in 1..RUNS {
-        assert_eq!(
-            columns_for(&rt, sql),
-            first_cols,
-            "multi-aggregate column order drifted on run {run}"
-        );
-        assert_eq!(
-            rows_for(&rt, sql),
-            first_rows,
-            "multi-aggregate row order drifted on run {run}"
-        );
+        assert_eq!(columns_for(&rt, sql), first_cols);
+        assert_eq!(rows_for(&rt, sql), first_rows);
     }
 }
 
 #[test]
 fn select_star_after_reopen_keeps_declared_column_order() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let db_path = dir.path().join("ordering.rdb");
 
     {
-        let rt =
-            RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("runtime boots");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
         rt.exec("CREATE TABLE chapter_words (chapter TEXT, word TEXT, freq INTEGER)");
         rt.exec(
             "INSERT INTO chapter_words (chapter, word, freq) VALUES \
@@ -104,26 +83,19 @@ fn select_star_after_reopen_keeps_declared_column_order() {
         drop(rt);
     }
 
-    let rt2 =
-        RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("runtime reopens");
+    let rt2 = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
 
     let sql = "SELECT * FROM chapter_words";
     let first_cols = columns_for(&rt2, sql);
     for declared in ["chapter", "word", "freq"] {
-        assert!(
-            first_cols.iter().any(|c| c == declared),
-            "SELECT * dropped declared column {declared:?} after reopen (got {first_cols:?})"
-        );
+        assert!(first_cols.iter().any(|c| c == declared));
     }
     let first_rows = rows_for(&rt2, sql);
 
     for run in 1..RUNS {
         let cols = columns_for(&rt2, sql);
-        assert_eq!(
-            cols, first_cols,
-            "SELECT * column order drifted on run {run}: first={first_cols:?} now={cols:?}"
-        );
+        assert_eq!(cols, first_cols);
         let rows = rows_for(&rt2, sql);
-        assert_eq!(rows, first_rows, "SELECT * row order drifted on run {run}");
+        assert_eq!(rows, first_rows);
     }
 }

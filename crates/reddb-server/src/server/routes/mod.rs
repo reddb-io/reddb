@@ -141,10 +141,7 @@ mod tests {
             .map(|command| command.id)
             .collect();
 
-        assert_eq!(
-            unbound, STREAMING_SERVED_COMMANDS,
-            "every non-streaming command must bind a buffered handler"
-        );
+        assert_eq!(unbound, STREAMING_SERVED_COMMANDS);
     }
 
     #[test]
@@ -176,8 +173,8 @@ mod tests {
         ] {
             let matched = catalog
                 .find(method, path)
-                .unwrap_or_else(|| panic!("missing EC route {path}"));
-            assert_eq!(matched.spec.id, id, "unexpected id for {path}");
+                .unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(matched.spec.id, id);
             assert_eq!(
                 matched.params.get("collection").map(String::as_str),
                 Some("orders")
@@ -203,8 +200,8 @@ mod tests {
         ] {
             let matched = catalog
                 .find(RouteMethod::Post, path)
-                .unwrap_or_else(|| panic!("missing geo route {path}"));
-            assert_eq!(matched.spec.id, id, "unexpected id for {path}");
+                .unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(matched.spec.id, id);
         }
     }
 
@@ -219,7 +216,7 @@ mod tests {
         ] {
             let matched = catalog
                 .find(method, "/collections/orders/entities/42")
-                .unwrap_or_else(|| panic!("missing entity route for {id}"));
+                .unwrap_or_else(|| panic!("{id}"));
             assert_eq!(matched.spec.id, id);
             assert_eq!(
                 matched.params.get("collection").map(String::as_str),
@@ -234,7 +231,7 @@ mod tests {
         let catalog = build_discovered_route_catalog().unwrap();
         let bare = catalog
             .find(RouteMethod::Delete, "/collections/orders")
-            .expect("bare collection drop resolves");
+            .expect("");
         assert_eq!(bare.spec.id, "collections.drop");
         assert_eq!(
             bare.params.get("collection").map(String::as_str),
@@ -243,12 +240,12 @@ mod tests {
 
         let entity = catalog
             .find(RouteMethod::Delete, "/collections/orders/entities/7")
-            .expect("entity delete resolves");
+            .expect("");
         assert_eq!(entity.spec.id, "collections.entities.delete");
 
         let tree_drop = catalog
             .find(RouteMethod::Delete, "/collections/orders/trees/hierarchy")
-            .expect("tree drop resolves");
+            .expect("");
         assert_eq!(tree_drop.spec.id, "collections.trees.drop");
         assert_eq!(
             tree_drop.params.get("tree").map(String::as_str),
@@ -260,18 +257,18 @@ mod tests {
                 RouteMethod::Delete,
                 "/collections/orders/trees/hierarchy/nodes/3",
             )
-            .expect("tree node delete resolves");
+            .expect("");
         assert_eq!(tree_node.spec.id, "collections.trees.nodes.delete");
         assert_eq!(tree_node.params.get("node").map(String::as_str), Some("3"));
         let list = catalog.find(RouteMethod::Get, "/collections").unwrap();
         assert_eq!(list.spec.id, "collections.list");
         let documents = catalog
             .find(RouteMethod::Post, "/collections/orders/documents")
-            .expect("documents create resolves");
+            .expect("");
         assert_eq!(documents.spec.id, "collections.documents.create");
         let bulk_documents = catalog
             .find(RouteMethod::Post, "/collections/orders/bulk/documents")
-            .expect("bulk documents create resolves");
+            .expect("");
         assert_eq!(bulk_documents.spec.id, "collections.bulk.documents");
     }
 
@@ -282,7 +279,7 @@ mod tests {
         let auth_login = catalog
             .routes()
             .find(|route| route.id == "auth.login")
-            .expect("auth.login route is discovered");
+            .expect("");
         assert!(auth_login
             .aliases
             .iter()
@@ -291,7 +288,7 @@ mod tests {
         let query = catalog
             .routes()
             .find(|route| route.id == "query.execute")
-            .expect("query.execute route is discovered");
+            .expect("");
         assert!(query
             .aliases
             .iter()
@@ -300,7 +297,7 @@ mod tests {
         let prometheus = catalog
             .routes()
             .find(|route| route.id == "prometheus.query.get")
-            .expect("prometheus query route is discovered");
+            .expect("");
         assert!(prometheus
             .aliases
             .iter()
@@ -309,7 +306,7 @@ mod tests {
         let physical = catalog
             .routes()
             .find(|route| route.id == "physical.metadata")
-            .expect("physical metadata route is discovered");
+            .expect("");
         assert!(physical
             .aliases
             .iter()
@@ -318,7 +315,7 @@ mod tests {
         let graph_job = catalog
             .routes()
             .find(|route| route.id == "graph.jobs.queue")
-            .expect("graph job queue route is discovered");
+            .expect("");
         assert!(graph_job
             .aliases
             .iter()
@@ -358,10 +355,7 @@ mod tests {
             .map(|route| route.id)
             .collect();
 
-        assert!(
-            missing.is_empty(),
-            "stable product routes missing canonical /v1 entry: {missing:?}"
-        );
+        assert!(missing.is_empty());
     }
 
     #[test]
@@ -380,25 +374,17 @@ mod tests {
         ] {
             let matched = catalog
                 .find(RouteMethod::Get, path)
-                .unwrap_or_else(|| panic!("missing probe route {path}"));
-            assert!(
-                matched
-                    .spec
-                    .middlewares
-                    .contains(&RouteMiddleware::QuotaBypass),
-                "probe route {path} must bypass quota"
-            );
-        }
-
-        let capabilities = catalog
-            .find(RouteMethod::Get, "/capabilities")
-            .expect("missing capabilities route");
-        assert!(
-            capabilities
+                .unwrap_or_else(|| panic!("{path}"));
+            assert!(matched
                 .spec
                 .middlewares
-                .contains(&RouteMiddleware::QuotaGate),
-            "capabilities should remain quota-gated"
-        );
+                .contains(&RouteMiddleware::QuotaBypass));
+        }
+
+        let capabilities = catalog.find(RouteMethod::Get, "/capabilities").expect("");
+        assert!(capabilities
+            .spec
+            .middlewares
+            .contains(&RouteMiddleware::QuotaGate));
     }
 }

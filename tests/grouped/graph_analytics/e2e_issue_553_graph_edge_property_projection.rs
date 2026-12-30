@@ -8,7 +8,7 @@ use reddb_types::Value;
 fn text_value(row: &UnifiedRecord, column: &str) -> String {
     match row.get(column) {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text column {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -88,10 +88,7 @@ fn graph_match_missing_edge_property_projects_as_null() {
     );
     let row = only_record(&matched);
     let projected = row.get("r.evidence");
-    assert!(
-        matches!(projected, Some(Value::Null) | None),
-        "missing edge property must project as Null (got {projected:?})"
-    );
+    assert!(matches!(projected, Some(Value::Null) | None));
 }
 
 #[test]

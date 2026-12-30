@@ -64,12 +64,8 @@ fn synth_state(n: usize) -> VaultState {
 fn assert_states_eq(a: &VaultState, b: &VaultState) {
     assert_eq!(a.bootstrapped, b.bootstrapped);
     assert_eq!(a.master_secret, b.master_secret);
-    assert_eq!(a.users.len(), b.users.len(), "user count mismatch");
-    assert_eq!(
-        a.api_keys.len(),
-        b.api_keys.len(),
-        "api_keys count mismatch"
-    );
+    assert_eq!(a.users.len(), b.users.len());
+    assert_eq!(a.api_keys.len(), b.api_keys.len());
 
     for (l, r) in a.users.iter().zip(b.users.iter()) {
         assert_eq!(l.username, r.username);
@@ -112,20 +108,14 @@ fn vault_round_trip_5000_users() {
     let save_ms = save_t.elapsed().as_millis();
     let pages_after_save = pager.page_count().unwrap();
 
-    assert!(
-        pages_after_save > pages_before,
-        "page_count must grow when saving {} users (before={}, after={})",
-        state.users.len(),
-        pages_before,
-        pages_after_save
-    );
+    assert!(pages_after_save > pages_before);
     drop(vault);
     drop(pager);
     let pager = Pager::open(&db_path, PagerConfig::default()).unwrap();
     let vault = Vault::with_certificate(&pager, TEST_CERTIFICATE).unwrap();
 
     let load_t = Instant::now();
-    let loaded = vault.load(&pager).unwrap().expect("vault must load");
+    let loaded = vault.load(&pager).unwrap().expect("");
     let load_ms = load_t.elapsed().as_millis();
 
     assert_states_eq(&state, &loaded);
@@ -148,24 +138,17 @@ fn vault_grows_and_shrinks_monotonically() {
     let big = synth_state(2_000);
     vault.save(&pager, &big).unwrap();
     let pc_big = pager.page_count().unwrap();
-    assert!(
-        pc_big > pc_small,
-        "page_count should grow from small to big (small={pc_small}, big={pc_big})"
-    );
+    assert!(pc_big > pc_small);
 
-    let loaded_big = vault.load(&pager).unwrap().expect("must load big state");
+    let loaded_big = vault.load(&pager).unwrap().expect("");
     assert_states_eq(&big, &loaded_big);
     vault.save(&pager, &small).unwrap();
     let pc_small_again = pager.page_count().unwrap();
-    let loaded_small = vault.load(&pager).unwrap().expect("must load shrunk state");
+    let loaded_small = vault.load(&pager).unwrap().expect("");
     assert_states_eq(&small, &loaded_small);
     vault.save(&pager, &big).unwrap();
     let pc_big_again = pager.page_count().unwrap();
-    assert!(
-        pc_big_again <= pc_big + 1,
-        "page_count must not grow on second big save (was {pc_big}, now {pc_big_again}); \
-         freelist isn't reclaiming surplus chain pages"
-    );
+    assert!(pc_big_again <= pc_big + 1);
 
     eprintln!(
         "grow/shrink: small={pc_small} pages, big={pc_big} pages, small_again={pc_small_again} pages, big_again={pc_big_again} pages"
@@ -182,10 +165,7 @@ fn vault_single_user_fits_in_header_page() {
     vault.save(&pager, &state).unwrap();
 
     let pages_after = pager.page_count().unwrap();
-    assert_eq!(
-        pages_after, 67,
-        "one-user vault should not allocate any data pages; got page_count={pages_after}"
-    );
+    assert_eq!(pages_after, 67);
 
     let loaded = vault.load(&pager).unwrap().unwrap();
     assert_states_eq(&state, &loaded);

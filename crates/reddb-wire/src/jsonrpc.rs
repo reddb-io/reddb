@@ -314,7 +314,7 @@ mod tests {
         struct AwaitingReply;
         impl Read for AwaitingReply {
             fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-                panic!("client is waiting for the response")
+                panic!()
             }
         }
 
@@ -395,7 +395,7 @@ mod tests {
         struct AwaitingReply;
         impl Read for AwaitingReply {
             fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-                panic!("client is waiting for the response")
+                panic!()
             }
         }
 

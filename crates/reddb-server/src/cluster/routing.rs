@@ -672,7 +672,7 @@ mod tests {
             RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::SafePointOp);
         let decision =
             catalog.plan_route(&ident("CN=node-c"), &request, &RoutingPolicy::forwarding());
-        let hint = decision.hint().expect("non-owner carries a hint");
+        let hint = decision.hint().expect("");
         assert_eq!(hint.owner(), &ident("CN=node-a"));
         assert_eq!(hint.range_id(), RangeId::new(1));
         assert_eq!(hint.epoch(), OwnershipEpoch::initial());
@@ -691,7 +691,7 @@ mod tests {
                 assert_eq!(hint.owner(), &ident("CN=node-a"));
                 assert_eq!(hint.epoch(), OwnershipEpoch::initial());
             }
-            other => panic!("expected Forward, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -705,11 +705,11 @@ mod tests {
         let hint =
             match catalog.plan_route(&ident("CN=node-b"), &request, &RoutingPolicy::forwarding()) {
                 RouteDecision::Forward { hint } => hint,
-                other => panic!("expected Forward, got {other:?}"),
+                other => panic!("{other:?}"),
             };
         let admitted = catalog
             .admit_public_write(&ident("CN=node-a"), &orders, b"k", hint.epoch())
-            .expect("owner admits the forwarded write at the current epoch");
+            .expect("");
         assert_eq!(admitted.owner(), &ident("CN=node-a"));
     }
 
@@ -727,7 +727,7 @@ mod tests {
                 assert_eq!(reason, RedirectReason::Transaction);
                 assert_eq!(hint.owner(), &ident("CN=node-a"));
             }
-            other => panic!("expected Redirect(Transaction), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -740,7 +740,7 @@ mod tests {
 
         match catalog.plan_route(&ident("CN=node-b"), &request, &RoutingPolicy::forwarding()) {
             RouteDecision::Redirect { reason, .. } => assert_eq!(reason, RedirectReason::Streaming),
-            other => panic!("expected Redirect(Streaming), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -758,7 +758,7 @@ mod tests {
             RouteDecision::Redirect { reason, .. } => {
                 assert_eq!(reason, RedirectReason::ExplicitlyUnsafe)
             }
-            other => panic!("expected Redirect(ExplicitlyUnsafe), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -775,7 +775,7 @@ mod tests {
             RouteDecision::Redirect { reason, .. } => {
                 assert_eq!(reason, RedirectReason::LargePayload { len: 65, limit: 64 })
             }
-            other => panic!("expected Redirect(LargePayload), got {other:?}"),
+            other => panic!("{other:?}"),
         }
         let at_budget =
             RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::SafePointOp)
@@ -803,7 +803,7 @@ mod tests {
                 assert_eq!(hint.owner(), &ident("CN=node-a"));
                 assert_eq!(hint.epoch(), OwnershipEpoch::initial());
             }
-            other => panic!("expected Redirect(ForwardingDisabled), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -835,7 +835,7 @@ mod tests {
                 assert_eq!(reason, RedirectReason::Transaction);
                 hint
             }
-            other => panic!("expected Redirect, got {other:?}"),
+            other => panic!("{other:?}"),
         };
         assert_eq!(hint.owner(), &ident("CN=node-b"));
         assert_eq!(hint.epoch().value(), 2);
@@ -867,7 +867,7 @@ mod tests {
             &RoutingPolicy::forwarding(),
         ) {
             RouteDecision::Redirect { hint, reason } => (hint, reason),
-            other => panic!("expected Redirect, got {other:?}"),
+            other => panic!("{other:?}"),
         };
         let payload = hint.to_moved_redirect(Some(9), reason);
 
@@ -896,7 +896,7 @@ mod tests {
                 assert_eq!(hint.owner(), &ident("CN=node-b"));
                 assert_eq!(hint.epoch().value(), 2);
             }
-            other => panic!("expected Forward to new owner, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -918,7 +918,7 @@ mod tests {
                 assert_eq!(ctx.target_owner(), &ident("CN=node-a"));
                 "owner response"
             })
-            .expect("safe op forwards");
+            .expect("");
 
         assert_eq!(outcome.response(), &"owner response");
         assert_eq!(outcome.metadata().hop(), 1);
@@ -942,9 +942,7 @@ mod tests {
         assert!(matches!(decision, RouteDecision::Redirect { .. }));
 
         let err = ForwardCoordinator::new(RoutingPolicy::forwarding())
-            .execute(&decision, &request, 0, 50, |_| {
-                panic!("owner must not be called")
-            })
+            .execute(&decision, &request, 0, 50, |_| panic!())
             .expect_err("redirects are not forwarded");
         assert_eq!(err, ForwardError::NotForwarded);
     }
@@ -964,9 +962,7 @@ mod tests {
         );
 
         let hop_err = coordinator
-            .execute(&decision, &request, 1, 50, |_| {
-                panic!("owner must not be called")
-            })
+            .execute(&decision, &request, 1, 50, |_| panic!())
             .expect_err("second hop is rejected");
         assert_eq!(
             hop_err,
@@ -977,9 +973,7 @@ mod tests {
         );
 
         let budget_err = coordinator
-            .execute(&decision, &request, 0, 19, |_| {
-                panic!("owner must not be called")
-            })
+            .execute(&decision, &request, 0, 19, |_| panic!())
             .expect_err("under-budget hop is rejected");
         assert_eq!(
             budget_err,
@@ -1011,7 +1005,7 @@ mod tests {
             .execute(&decision, &request, 0, 50, |_| {
                 nested.execute(&decision, &request, 0, 50, |_| "unexpected")
             })
-            .expect("outer request holds the only forward slot");
+            .expect("");
         let inner = outcome.response();
         assert_eq!(
             inner.as_ref().expect_err("inner request sheds"),
@@ -1037,7 +1031,7 @@ mod tests {
             .plan_route(&ident("CN=node-b"), &request, &RoutingPolicy::forwarding())
             .hint()
             .cloned()
-            .expect("redirect carries a hint");
+            .expect("");
         let rendered = hint.to_string();
         assert!(rendered.contains("CN=node-a"));
         assert!(rendered.contains("epoch 1"));

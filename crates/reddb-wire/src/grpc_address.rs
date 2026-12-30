@@ -56,9 +56,9 @@ mod tests {
             "wss://db",
             "://db:55055",
         ] {
-            assert!(grpc_endpoint(address).is_err(), "{address}");
+            assert!(grpc_endpoint(address).is_err());
         }
         let refusal = grpc_endpoint("reds://user:secret@db:5050").unwrap_err();
-        assert!(!refusal.contains("secret"), "{refusal}");
+        assert!(!refusal.contains("secret"));
     }
 }

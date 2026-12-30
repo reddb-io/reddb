@@ -90,10 +90,7 @@ mod tests {
         let plaintext = b"page 1 contents";
         let frame = encrypt_page(&key(), 1, plaintext).unwrap();
         let err = decrypt_page(&key(), 2, &frame).unwrap_err();
-        assert!(
-            matches!(err, PageEnvelopeError::KeyMismatch(_)),
-            "got {err:?}"
-        );
+        assert!(matches!(err, PageEnvelopeError::KeyMismatch(_)));
     }
 
     #[test]

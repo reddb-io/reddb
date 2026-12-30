@@ -5,7 +5,7 @@ use reddb::application::VcsUseCases;
 use reddb::RedDBRuntime;
 
 fn rt() -> Arc<RedDBRuntime> {
-    Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"))
+    Arc::new(RedDBRuntime::in_memory().expect(""))
 }
 
 fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
@@ -18,7 +18,7 @@ fn collections_are_non_versioned_by_default() {
     rt.exec("CREATE TABLE sessions (id INT, user TEXT)");
     assert!(!vcs(&rt).is_versioned("sessions").unwrap());
     let list = vcs(&rt).list_versioned().unwrap();
-    assert!(list.is_empty(), "no user collection should be opted in");
+    assert!(list.is_empty());
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn opt_in_is_idempotent() {
         vcs(&rt).set_versioned("users", true).unwrap();
     }
     let list = vcs(&rt).list_versioned().unwrap();
-    assert_eq!(list, vec!["users".to_string()], "no duplicates: {:?}", list);
+    assert_eq!(list, vec!["users".to_string()]);
 }
 
 #[test]
@@ -75,10 +75,7 @@ fn as_of_errors_on_unversioned_table() {
 
     let err = rt.exec_err("SELECT * FROM sessions AS OF BRANCH 'main'");
     let msg = format!("{err}");
-    assert!(
-        msg.contains("versioned collection") || msg.contains("opted in"),
-        "got: {msg}"
-    );
+    assert!(msg.contains("versioned collection") || msg.contains("opted in"));
 }
 
 #[test]

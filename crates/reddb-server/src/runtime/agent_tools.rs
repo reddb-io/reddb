@@ -545,9 +545,9 @@ mod tests {
             FIND_FIELD_TOOL,
             QUERY_TOOL,
         ] {
-            assert!(definition(ToolSurface::Ask, name).is_some(), "ASK: {name}");
-            assert!(definition(ToolSurface::Mcp, name).is_some(), "MCP: {name}");
-            assert!(definition(ToolSurface::Acp, name).is_some(), "ACP: {name}");
+            assert!(definition(ToolSurface::Ask, name).is_some());
+            assert!(definition(ToolSurface::Mcp, name).is_some());
+            assert!(definition(ToolSurface::Acp, name).is_some());
         }
         assert!(definition(ToolSurface::Ask, FINAL_QUERY_TOOL).is_some());
         assert!(definition(ToolSurface::Mcp, FINAL_QUERY_TOOL).is_none());
@@ -566,7 +566,7 @@ mod tests {
             ]),
             ToolParseMode::AskNative,
         )
-        .expect("native tool call");
+        .expect("");
         assert!(matches!(
             call,
             RedToolCall::Query {
@@ -588,7 +588,7 @@ mod tests {
             ]),
             ToolParseMode::AskLegacy,
         )
-        .expect("legacy final tool call");
+        .expect("");
         assert!(matches!(
             call,
             RedToolCall::Query {

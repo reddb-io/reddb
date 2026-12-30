@@ -308,13 +308,13 @@ mod tests {
         let backend = D1Backend::new(D1Config::new("account", "database", "made-up"));
         let body = format!("{{\"sql\":\"{}\"}}", "private ".repeat(100_000));
         let (answer, seen) = curl::tests::with_stand_in("{}", || backend.exec_query(&body));
-        assert_eq!(answer.expect("answer"), "{}");
+        assert_eq!(answer.expect(""), "{}");
         assert!(seen.body == body);
         assert!(seen
             .input
             .contains("header = \"Authorization: Bearer made-up\"\n"));
         for secret in ["made-up", "private"] {
-            assert!(!seen.args.contains(secret), "{}", seen.args);
+            assert!(!seen.args.contains(secret));
         }
     }
 
@@ -347,7 +347,7 @@ mod tests {
             let data: Vec<u8> = (0..len).map(|i| (i * 37 + 13) as u8).collect();
             let encoded = base64_encode(&data);
             let decoded = base64_decode(&encoded).unwrap();
-            assert_eq!(decoded, data, "roundtrip failed for len={len}");
+            assert_eq!(decoded, data);
         }
     }
 

@@ -6,13 +6,13 @@ use runtime_ext::RuntimeTestExt;
 
 #[test]
 fn declared_columns_round_trip_with_native_values_after_insert_and_update() {
-    let directory = tempfile::tempdir().expect("temporary database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("declared.rdb");
     let open = || {
         let options = RedDBOptions::persistent(&path)
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-            .expect("paged profile");
-        RedDBRuntime::with_options(options).expect("open database")
+            .expect("");
+        RedDBRuntime::with_options(options).expect("")
     };
     {
         let db = open();
@@ -25,7 +25,7 @@ fn declared_columns_round_trip_with_native_values_after_insert_and_update() {
         assert!(db
             .execute_query("UPDATE assets SET token = 'invalid' WHERE id = 1")
             .is_err());
-        db.checkpoint().expect("persist the row and indexes");
+        db.checkpoint().expect("");
     }
     let db = open();
     for predicate in [
@@ -35,7 +35,7 @@ fn declared_columns_round_trip_with_native_values_after_insert_and_update() {
     ] {
         let sql = format!("SELECT id FROM assets WHERE {predicate}");
         let found = db.exec(&sql).result.records;
-        assert_eq!(found.len(), 1, "{predicate}");
+        assert_eq!(found.len(), 1);
     }
     let rows = db
         .exec("SELECT token, mac, amount, link FROM assets WHERE id = 1")
@@ -67,9 +67,9 @@ fn declared_columns_round_trip_with_native_values_after_insert_and_update() {
 
 #[test]
 fn a_vector_column_refuses_another_length_also_after_a_restart() {
-    let directory = tempfile::tempdir().expect("temporary database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("vectors.rdb");
-    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open");
+    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     let vector = |length: usize| Value::Vector(vec![0.5; length]);
     let check = |db: &RedDBRuntime| {
         for (column, expected) in [("e", 2), ("later", 3)] {
@@ -84,13 +84,11 @@ fn a_vector_column_refuses_another_length_also_after_a_restart() {
                 assert!(
                     error.contains(&format!(
                         "'{column}' in collection 'kb' is VECTOR({expected}), but the vector has 4 values"
-                    )),
-                    "{sql}: {error}"
-                );
+                    )));
             }
         }
         let rows = db.exec("SELECT e, later, free FROM kb").result.records;
-        assert_eq!(rows.len(), 1, "a refused INSERT stores nothing");
+        assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("e"), Some(&vector(2)));
         assert_eq!(rows[0].get("later"), Some(&vector(3)));
         assert_eq!(rows[0].get("free"), Some(&vector(5)));
@@ -108,25 +106,24 @@ fn a_vector_column_refuses_another_length_also_after_a_restart() {
             &[vector(2), vector(3), vector(5)],
         );
         check(&db);
-        db.checkpoint().expect("checkpoint");
+        db.checkpoint().expect("");
     }
     check(&open());
 }
 
 #[test]
 fn a_restore_keeps_a_vector_of_another_length() {
-    let db = RedDBRuntime::in_memory().expect("open");
+    let db = RedDBRuntime::in_memory().expect("");
     db.exec("CREATE TABLE kb (id INT, note TEXT, e VECTOR(2))");
     let old = Value::Vector(vec![0.5; 3]);
     let sql = "INSERT INTO kb (id, note, e) VALUES (1, 'old', NULL)";
-    let reddb_rql::ast::QueryExpr::Insert(mut row) =
-        reddb_rql::parser::parse(sql).expect("insert").query
+    let reddb_rql::ast::QueryExpr::Insert(mut row) = reddb_rql::parser::parse(sql).expect("").query
     else {
-        panic!("not an insert");
+        panic!();
     };
     row.value_exprs = Vec::new();
     row.values = vec![vec![Value::Integer(1), Value::text("old"), old.clone()]];
-    db.import_dump_row(row, false).expect("restored as it was");
+    db.import_dump_row(row, false).expect("");
     db.exec("UPDATE kb SET note = 'new' WHERE id = 1");
     let rows = db.exec("SELECT note, e FROM kb");
     let row = &rows.result.records[0];
@@ -138,9 +135,9 @@ fn a_restore_keeps_a_vector_of_another_length() {
 
 #[test]
 fn a_vector_column_accepts_a_written_list() {
-    let db = RedDBRuntime::in_memory().expect("runtime");
+    let db = RedDBRuntime::in_memory().expect("");
     let run = |sql: &str| db.execute_query(sql);
-    run("CREATE TABLE kb (id INT, e VECTOR(2))").expect("create");
+    run("CREATE TABLE kb (id INT, e VECTOR(2))").expect("");
     for (id, list) in [
         (1, "[0.5, -1.5]"),
         (2, "[1, 2]"),
@@ -151,14 +148,14 @@ fn a_vector_column_accepts_a_written_list() {
         let sql = format!("INSERT INTO kb (id, e) VALUES ({id}, {list})");
         run(&sql).expect(&sql);
     }
-    run("INSERT INTO kb (id, e) SELECT 6, [6, 7]").expect("select");
-    run("UPDATE kb SET e = [8, 9] WHERE id = 2").expect("update");
-    let rows = run("SELECT e FROM kb ORDER BY id").expect("rows");
+    run("INSERT INTO kb (id, e) SELECT 6, [6, 7]").expect("");
+    run("UPDATE kb SET e = [8, 9] WHERE id = 2").expect("");
+    let rows = run("SELECT e FROM kb ORDER BY id").expect("");
     let found: Vec<_> = rows
         .result
         .records
         .iter()
-        .map(|row| row.get("e").cloned().expect("e"))
+        .map(|row| row.get("e").cloned().expect(""))
         .collect();
     let expected = [
         [0.5, -1.5],
@@ -184,54 +181,54 @@ fn a_vector_column_accepts_a_written_list() {
             format!("INSERT INTO kb (id, e) VALUES (9, {wrong})"),
             format!("UPDATE kb SET e = {wrong} WHERE id = 1"),
         ] {
-            assert!(run(&sql).is_err(), "{sql}");
+            assert!(run(&sql).is_err());
         }
     }
-    let rows = run("SELECT e FROM kb ORDER BY id").expect("rows");
+    let rows = run("SELECT e FROM kb ORDER BY id").expect("");
     assert_eq!(rows.result.records.len(), 6);
     assert_eq!(rows.result.records[0].get("e"), Some(&expected[0]));
 
     for cast in ["CAST('[1,2,3]' AS VECTOR)", "CAST([1, 2, 3] AS VECTOR)"] {
         let rows = run(&format!("SELECT {cast} AS v")).expect(cast);
         let vector = Value::Vector(vec![1.0, 2.0, 3.0]);
-        assert_eq!(rows.result.records[0].get("v"), Some(&vector), "{cast}");
+        assert_eq!(rows.result.records[0].get("v"), Some(&vector));
     }
 }
 
 #[test]
 fn a_json_column_accepts_a_written_list() {
-    let db = RedDBRuntime::in_memory().expect("runtime");
+    let db = RedDBRuntime::in_memory().expect("");
     let run = |sql: &str| db.execute_query(sql);
-    run("CREATE TABLE t (id INT, j JSON)").expect("create");
+    run("CREATE TABLE t (id INT, j JSON)").expect("");
     let lists = [
         "[1, 2]",
         "[]",
         r#"[{"a": 1}, "x", null, true, [0.5, 9007199254740993]]"#,
     ];
     let read = |column: &str| {
-        let rows = run(&format!("SELECT {column} FROM t")).expect("rows");
-        rows.result.records[0].get(column).cloned().expect("value")
+        let rows = run(&format!("SELECT {column} FROM t")).expect("");
+        rows.result.records[0].get(column).cloned().expect("")
     };
     for list in lists {
-        run("DELETE FROM t").expect("empty");
+        run("DELETE FROM t").expect("");
         run(&format!(
             "INSERT INTO t (id, j) VALUES (1, JSON_PARSE('{list}'))"
         ))
         .expect(list);
         let expected = read("j");
-        assert!(matches!(expected, Value::Json(_)), "{list}: {expected:?}");
+        assert!(matches!(expected, Value::Json(_)));
         for sql in [
             format!("UPDATE t SET j = {list}"),
             format!("INSERT INTO t (id, j) VALUES (1, {list})"),
             format!("INSERT INTO t (id, j) SELECT 1, {list}"),
         ] {
             if sql.starts_with("UPDATE") {
-                run("UPDATE t SET j = NULL").expect("clear");
+                run("UPDATE t SET j = NULL").expect("");
             } else {
-                run("DELETE FROM t").expect("empty");
+                run("DELETE FROM t").expect("");
             }
             run(&sql).expect(&sql);
-            assert_eq!(read("j"), expected, "{sql}");
+            assert_eq!(read("j"), expected);
         }
     }
     assert!(run("INSERT INTO t (id, j) VALUES (2, '[1, 2]')").is_err());

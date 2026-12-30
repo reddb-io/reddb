@@ -267,11 +267,10 @@ fn checkpoint_and_recovery_crash_matrix() {
             std::env::var("REDDB_STORAGE_APOCALYPSE_DISK_RESIDENCY").as_deref() == Ok("1");
         let store =
             UnifiedStore::open_with_config(path, config_for_profile(grouped, disk_residency))
-                .expect("recover configured profile");
+                .expect("");
         assert_ne!(
             std::env::var("REDDB_STORAGE_APOCALYPSE_RECOVERY").unwrap(),
-            "1",
-            "recovery failpoint was not reached"
+            "1"
         );
         let generation = std::env::var("REDDB_STORAGE_APOCALYPSE_GENERATION")
             .unwrap()
@@ -279,7 +278,7 @@ fn checkpoint_and_recovery_crash_matrix() {
             .unwrap();
         replace_with_durable_wal(&store, generation);
         store.persist().unwrap();
-        panic!("checkpoint failpoint was not reached");
+        panic!();
     }
     run_checkpoint_crash_matrix(false, &[false, true]);
 }

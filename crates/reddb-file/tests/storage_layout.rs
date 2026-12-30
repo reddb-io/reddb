@@ -305,7 +305,7 @@ fn serde_config_defaults_to_standard_and_accepts_overrides() {
         overrides: LayoutOverrides,
     }
 
-    let default_cfg: Config = toml::from_str("").expect("empty config uses defaults");
+    let default_cfg: Config = toml::from_str("").expect("");
     assert_eq!(default_cfg.layout, StorageLayout::Standard);
     assert_eq!(default_cfg.overrides, LayoutOverrides::default());
 
@@ -318,7 +318,7 @@ dedicated_wal_dir = false
 dedicated_metrics_dir = true
 "#,
     )
-    .expect("layout config parses");
+    .expect("");
 
     let toggles = cfg.layout.expand(&cfg.overrides);
     assert!(!toggles.dedicated_wal_dir);

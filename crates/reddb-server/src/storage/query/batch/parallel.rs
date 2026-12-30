@@ -466,23 +466,15 @@ mod tests {
     }
 
     fn assert_rows_bit_identical(expected: &[AggregateRow], actual: &[AggregateRow]) {
-        assert_eq!(expected.len(), actual.len(), "group count mismatch");
+        assert_eq!(expected.len(), actual.len());
         for (e, a) in expected.iter().zip(actual.iter()) {
-            assert_eq!(e.key, a.key, "group key mismatch");
-            assert_eq!(e.results.len(), a.results.len(), "result arity mismatch");
+            assert_eq!(e.key, a.key);
+            assert_eq!(e.results.len(), a.results.len());
             for (er, ar) in e.results.iter().zip(a.results.iter()) {
                 assert_eq!(er.op, ar.op);
                 assert_eq!(er.column, ar.column);
-                assert_eq!(er.count, ar.count, "count mismatch for key {:?}", e.key);
-                assert_eq!(
-                    er.value.to_bits(),
-                    ar.value.to_bits(),
-                    "bit-identical mismatch for key {:?} op {:?}: expected {} vs actual {}",
-                    e.key,
-                    er.op,
-                    er.value,
-                    ar.value
-                );
+                assert_eq!(er.count, ar.count);
+                assert_eq!(er.value.to_bits(), ar.value.to_bits());
             }
         }
     }

@@ -7,21 +7,21 @@ use reddb_server::RedDBRuntime;
 use std::sync::Arc;
 
 fn runtime(setup: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     root(&runtime, setup);
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
-    store.create_user("clerk", "p", Role::Write).expect("user");
+    store.create_user("clerk", "p", Role::Write).expect("");
     let policy = r#"{"id":"clerk","version":1,"statements":[
         {"effect":"allow","actions":["select","insert","update","delete","graph:*"],
          "resources":["*"]},
         {"effect":"deny","actions":["select"],
          "resources":["column:denied_one.salary","column:denied_many.salary"]}]}"#;
     store
-        .put_policy(Policy::from_json_str(policy).expect("policy"))
-        .expect("store policy");
+        .put_policy(Policy::from_json_str(policy).expect(""))
+        .expect("");
     store
         .attach_policy(PrincipalRef::User(UserId::platform("clerk")), "clerk")
-        .expect("attach policy");
+        .expect("");
     store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     runtime.set_auth_store(store);
     runtime
@@ -96,7 +96,7 @@ fn a_position_does_not_reach_a_denied_or_masked_column() {
             format!("SELECT x.c1 FROM (SELECT id, c1 FROM {table}) x"),
         ] {
             if let Ok((records, _)) = clerk(&runtime, &sql) {
-                assert!(!records.contains("S3"), "{sql}: {records}");
+                assert!(!records.contains("S3"));
             }
         }
         for sql in [
@@ -108,10 +108,10 @@ fn a_position_does_not_reach_a_denied_or_masked_column() {
         ] {
             let [right, wrong] =
                 ["S3CRET", "S3NONE"].map(|guess| clerk(&runtime, &sql.replace("{}", guess)));
-            assert_eq!(right, wrong, "{sql}");
+            assert_eq!(right, wrong);
         }
         let (records, _) = clerk(&runtime, &format!("SELECT id, note FROM {table}")).expect(table);
-        assert!(!records.contains("hit"), "{table}: {records}");
+        assert!(!records.contains("hit"));
     }
 }
 
@@ -153,7 +153,7 @@ fn a_row_policy_on_a_numbered_column_tests_that_column() {
                 "SELECT name FROM t WHERE note = 'old'",
                 "SELECT name FROM (SELECT * FROM t) q",
             ] {
-                assert_eq!(names(&runtime, sql), visible, "{sql}: {what}");
+                assert_eq!(names(&runtime, sql), visible);
             }
             clerk(&runtime, &format!("UPDATE {update} SET note = 'new'")).expect(&what);
             clerk(
@@ -166,14 +166,10 @@ fn a_row_policy_on_a_numbered_column_tests_that_column() {
                 .into_iter()
                 .filter(|name| *name == "Acm" || !visible.contains(name))
                 .collect();
-            assert_eq!(
-                names(&runtime, "SELECT name FROM t"),
-                left,
-                "DELETE: {what}"
-            );
+            assert_eq!(names(&runtime, "SELECT name FROM t"), left);
             let changed = names(&runtime, "SELECT name FROM t WHERE note = 'new'");
             let expected: Vec<_> = visible.iter().filter(|name| **name == "Acm").collect();
-            assert!(changed.iter().eq(expected), "UPDATE: {what}: {changed:?}");
+            assert!(changed.iter().eq(expected));
         }
     }
 }

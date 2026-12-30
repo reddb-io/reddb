@@ -350,7 +350,7 @@ mod tests {
         assert!(matches!(err, RedDBError::QuotaExceeded(_)));
         assert_eq!(rescue.snapshot().statements_condemned_total, 1);
 
-        assert!(sibling_ok.join().expect("sibling thread"));
+        assert!(sibling_ok.join().expect(""));
         drop(guard_a);
         assert!(!is_current_statement_condemned());
         assert!(check_current_statement_not_condemned().is_ok());
@@ -368,18 +368,9 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
-            assert!(
-                after.calls_total > before.calls_total,
-                "OomRescue::release_reserve must invoke PMD-safe pagegive on Linux"
-            );
-            assert!(
-                after.pmd_splits_total > before.pmd_splits_total,
-                "4 MiB reserve release must split >= 1 full 2 MiB PMD at 1 MiB"
-            );
-            assert!(
-                after.bytes_advised_total >= before.bytes_advised_total + (2 * 1024 * 1024),
-                "expected >= 2 MiB advised back to Linux"
-            );
+            assert!(after.calls_total > before.calls_total);
+            assert!(after.pmd_splits_total > before.pmd_splits_total);
+            assert!(after.bytes_advised_total >= before.bytes_advised_total + (2 * 1024 * 1024));
         }
         #[cfg(not(target_os = "linux"))]
         {

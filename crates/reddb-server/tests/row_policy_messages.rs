@@ -19,7 +19,7 @@ const REMOVE_OWN: &[&str] = &[
 ];
 
 fn jobs(options: &str, protection: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     root(
         &runtime,
         &[
@@ -60,7 +60,7 @@ fn as_tenant(runtime: &RedDBRuntime, tenant: &str, sql: &str) -> RedDBResult<Run
 }
 
 fn owners(result: RedDBResult<RuntimeQueryResult>) -> Vec<&'static str> {
-    let result = result.expect("messages");
+    let result = result.expect("");
     result
         .result
         .records
@@ -73,7 +73,7 @@ fn owners(result: RedDBResult<RuntimeQueryResult>) -> Vec<&'static str> {
             match (payload.contains("globex"), payload.contains("acme")) {
                 (true, false) => "globex",
                 (false, true) => "acme",
-                _ => panic!("message without an owner: {payload}"),
+                _ => panic!("{payload}"),
             }
         })
         .collect()
@@ -96,17 +96,14 @@ fn delivered_to_globex(runtime: &RedDBRuntime) -> (String, String) {
         "globex",
         "QUEUE READ jobs GROUP workers CONSUMER g COUNT 5",
     )
-    .expect("read");
+    .expect("");
     assert_eq!(read.result.records.len(), 1);
     (field(&read, "message_id"), field(&read, "delivery_id"))
 }
 
 fn assert_denied<T: std::fmt::Debug>(result: RedDBResult<T>, verb: &str, target: &str) {
     let error = result.expect_err(target).to_string();
-    assert!(
-        error.contains(&format!("{verb} '{target}' denied by row-level security")),
-        "{error}"
-    );
+    assert!(error.contains(&format!("{verb} '{target}' denied by row-level security")));
 }
 
 #[test]
@@ -143,7 +140,7 @@ fn reads_skip_the_messages_of_another_tenant() {
 fn a_fanout_group_keeps_the_messages_that_one_consumer_may_not_see() {
     let runtime = jobs("FANOUT", TENANCY);
     let read = "QUEUE READ jobs GROUP workers CONSUMER c COUNT 5";
-    let own = as_tenant(&runtime, "acme", read).expect("read");
+    let own = as_tenant(&runtime, "acme", read).expect("");
     let delivery = field(&own, "delivery_id");
     assert_eq!(owners(Ok(own)), ["acme"]);
     as_tenant(
@@ -151,7 +148,7 @@ fn a_fanout_group_keeps_the_messages_that_one_consumer_may_not_see() {
         "acme",
         &format!("QUEUE ACK jobs WITH delivery_id = '{delivery}'"),
     )
-    .expect("ack");
+    .expect("");
     assert_eq!(owners(as_tenant(&runtime, "globex", read)), ["globex"]);
 }
 
@@ -166,7 +163,7 @@ fn removing_leaves_the_messages_of_another_tenant() {
         assert_eq!(stored(&runtime, "jobs"), ["globex"]);
 
         let runtime = jobs("MAX_ATTEMPTS 50", protection);
-        let purged = as_tenant(&runtime, "acme", "QUEUE PURGE jobs").expect("purge");
+        let purged = as_tenant(&runtime, "acme", "QUEUE PURGE jobs").expect("");
         assert_eq!(
             field(&purged, "message"),
             "1 messages purged from queue 'jobs'"
@@ -175,7 +172,7 @@ fn removing_leaves_the_messages_of_another_tenant() {
 
         let runtime = jobs("MAX_ATTEMPTS 50", protection);
         root(&runtime, &["CREATE QUEUE archive"]);
-        as_tenant(&runtime, "acme", "QUEUE MOVE FROM jobs TO archive LIMIT 10").expect("move");
+        as_tenant(&runtime, "acme", "QUEUE MOVE FROM jobs TO archive LIMIT 10").expect("");
         assert_eq!(stored(&runtime, "archive"), ["acme"]);
         assert_eq!(stored(&runtime, "jobs"), ["globex"]);
     }
@@ -185,13 +182,13 @@ fn removing_leaves_the_messages_of_another_tenant() {
 fn a_purge_keeps_the_delivery_of_a_hidden_message() {
     let runtime = jobs("MAX_ATTEMPTS 50", TENANCY);
     let (_, delivery) = delivered_to_globex(&runtime);
-    as_tenant(&runtime, "acme", "QUEUE PURGE jobs").expect("purge");
+    as_tenant(&runtime, "acme", "QUEUE PURGE jobs").expect("");
     as_tenant(
         &runtime,
         "globex",
         &format!("QUEUE ACK jobs WITH delivery_id = '{delivery}'"),
     )
-    .expect("the delivery is still pending");
+    .expect("");
     assert!(stored(&runtime, "jobs").is_empty());
 }
 
@@ -222,24 +219,24 @@ fn a_hidden_delivery_answers_like_an_unknown_one() {
                     .to_string()
                     .replace(handle, "?")
             };
-            assert_eq!(answer(hidden), answer(unknown), "{statement}");
+            assert_eq!(answer(hidden), answer(unknown));
         }
         let pending = "QUEUE PENDING jobs GROUP workers";
         let count = |tenant: &str| {
             as_tenant(&runtime, tenant, pending)
-                .expect("pending")
+                .expect("")
                 .result
                 .records
                 .len()
         };
         assert_eq!((count("acme"), count("globex")), (0, 1));
         let listed = as_tenant(&runtime, "acme", "SELECT * FROM red.queue_pending");
-        assert_eq!(listed.expect("view").result.records.len(), 0);
+        assert_eq!(listed.expect("").result.records.len(), 0);
         for statement in [
             format!("QUEUE EXTEND jobs WITH delivery_id = '{delivery}'"),
             format!("QUEUE ACK jobs WITH delivery_id = '{delivery}'"),
         ] {
-            as_tenant(&runtime, "globex", &statement).expect("the owner may");
+            as_tenant(&runtime, "globex", &statement).expect("");
         }
     }
 }
@@ -264,7 +261,7 @@ fn a_visible_message_that_may_not_be_removed_is_not_acknowledged() {
         "acme",
         "QUEUE READ jobs GROUP workers CONSUMER c COUNT 1",
     )
-    .expect("read");
+    .expect("");
     let (message, delivery) = (field(&read, "message_id"), field(&read, "delivery_id"));
     assert_eq!(owners(Ok(read)), ["globex"]);
     for statement in [
@@ -283,7 +280,7 @@ fn a_visible_message_that_may_not_be_removed_is_not_acknowledged() {
         "acme",
         &format!("QUEUE NACK jobs WITH delivery_id = '{delivery}'"),
     )
-    .expect("a nack removes nothing");
+    .expect("");
     assert_eq!(stored(&runtime, "jobs"), ["globex", "acme"]);
 }
 
@@ -327,7 +324,7 @@ fn a_push_without_the_tenant_field_gets_the_tenant_of_the_caller() {
         ["globex", "acme", "acme", "acme", "acme"]
     );
     let error = as_tenant(&runtime, "acme", "QUEUE PUSH jobs 'text'").expect_err("text");
-    assert!(error.to_string().contains("'payload.org'"), "{error}");
+    assert!(error.to_string().contains("'payload.org'"));
     let policy = jobs("MAX_ATTEMPTS 50", POLICY);
     as_tenant(&policy, "acme", "QUEUE PUSH jobs {n: 3}").expect_err("no owner");
 }
@@ -350,7 +347,7 @@ fn a_refused_move_leaves_every_message_in_the_source() {
     );
     assert_eq!(stored(&runtime, "jobs"), ["globex", "acme"]);
     assert!(stored(&runtime, "archive").is_empty());
-    as_tenant(&runtime, "acme", "QUEUE MOVE FROM jobs TO archive LIMIT 1").expect("move");
+    as_tenant(&runtime, "acme", "QUEUE MOVE FROM jobs TO archive LIMIT 1").expect("");
     assert_eq!(stored(&runtime, "archive"), ["globex"]);
 }
 
@@ -361,10 +358,7 @@ fn a_repeated_key_of_another_tenant_neither_blocks_nor_shows() {
             let runtime = jobs("MAX_ATTEMPTS 50", protection);
             let push = |tenant: &str| {
                 let sql = format!("QUEUE PUSH jobs {{org: '{tenant}', n: 3}} DEDUP 'k'");
-                field(
-                    &as_tenant(&runtime, tenant, &sql).expect("push"),
-                    "message_id",
-                )
+                field(&as_tenant(&runtime, tenant, &sql).expect(""), "message_id")
             };
             let globex = push("globex");
             if consumed {
@@ -373,8 +367,8 @@ fn a_repeated_key_of_another_tenant_neither_blocks_nor_shows() {
             }
             let acme = push("acme");
             assert_ne!(acme, globex);
-            assert_eq!(push("acme"), acme, "consumed: {consumed}");
-            assert_eq!(push("globex"), globex, "consumed: {consumed}");
+            assert_eq!(push("acme"), acme);
+            assert_eq!(push("globex"), globex);
             let expected = if consumed { 2 } else { 4 };
             assert_eq!(stored(&runtime, "jobs").len(), expected);
         }
@@ -393,16 +387,16 @@ fn transactions_of_two_tenants_may_use_the_same_key() {
         let run = |tenant: &str, sql: &str| as_tenant(&runtime, tenant, sql);
         for (connection, tenant) in [(71, "acme"), (72, second)] {
             on(connection, &|| {
-                run(tenant, "BEGIN").expect("begin");
+                run(tenant, "BEGIN").expect("");
                 let push = format!("QUEUE PUSH jobs {{org: '{tenant}', n: 3}} DEDUP 'k'");
-                run(tenant, &push).expect("push");
+                run(tenant, &push).expect("");
             });
         }
         on(71, &|| {
-            run("acme", "COMMIT").expect("first commit");
+            run("acme", "COMMIT").expect("");
         });
         on(72, &|| {
-            assert_eq!(run(second, "COMMIT").is_ok(), commits, "{second}");
+            assert_eq!(run(second, "COMMIT").is_ok(), commits);
         });
     }
 }
@@ -419,15 +413,15 @@ fn seek_on_a_protected_queue_needs_an_administrator_without_a_tenant() {
         let error = acting(role, tenant, || runtime.execute_query(seek))
             .expect_err("refused")
             .to_string();
-        assert!(error.contains("needs an administrator"), "{error}");
+        assert!(error.contains("needs an administrator"));
     }
     let read = "QUEUE READ jobs GROUP workers CONSUMER c COUNT 5";
     assert_eq!(owners(as_tenant(&runtime, "globex", read)), ["globex"]);
-    acting(Role::Admin, None, || runtime.execute_query(seek)).expect("administrator");
+    acting(Role::Admin, None, || runtime.execute_query(seek)).expect("");
     root(&runtime, &[seek]);
 
     let open = jobs("FANOUT", &[]);
-    as_tenant(&open, "acme", seek).expect("a queue without policies");
+    as_tenant(&open, "acme", seek).expect("");
 }
 
 #[test]
@@ -437,7 +431,7 @@ fn truncate_removes_every_message() {
         acting(Role::Admin, None, || {
             runtime.execute_query("TRUNCATE QUEUE jobs")
         })
-        .expect("truncate");
+        .expect("");
         assert!(stored(&runtime, "jobs").is_empty());
     }
 }
@@ -457,7 +451,7 @@ fn dead_letters_do_not_depend_on_the_policies_of_the_caller() {
         "globex",
         &format!("QUEUE NACK jobs WITH delivery_id = '{delivery}'"),
     )
-    .expect("nack");
+    .expect("");
     assert_eq!(stored(&runtime, "dead"), ["globex"]);
 
     let runtime = jobs(&format!("{options} LOCK_DEADLINE_MS 1"), &setup);
@@ -488,7 +482,7 @@ fn a_policy_with_a_subquery_protects_messages() {
         "insert into collection",
         "jobs",
     );
-    as_tenant(&runtime, "acme", "QUEUE PUSH jobs {org: 'acme', n: 3}").expect("push");
+    as_tenant(&runtime, "acme", "QUEUE PUSH jobs {org: 'acme', n: 3}").expect("");
     assert_eq!(
         owners(as_tenant(
             &runtime,
@@ -517,20 +511,17 @@ fn a_queue_without_policies_serves_every_message() {
         "acme",
         "QUEUE READ jobs GROUP workers CONSUMER c COUNT 1",
     )
-    .expect("read");
+    .expect("");
     let delivery = field(&read, "delivery_id");
     as_tenant(
         &runtime,
         "globex",
         &format!("QUEUE ACK jobs WITH delivery_id = '{delivery}'"),
     )
-    .expect("ack");
+    .expect("");
     let push = |tenant: &str| {
         let sql = format!("QUEUE PUSH jobs {{org: '{tenant}', n: 3}} DEDUP 'k'");
-        field(
-            &as_tenant(&runtime, tenant, &sql).expect("push"),
-            "message_id",
-        )
+        field(&as_tenant(&runtime, tenant, &sql).expect(""), "message_id")
     };
     assert_eq!(push("globex"), push("acme"));
     assert_eq!(
@@ -579,7 +570,7 @@ fn node_with_property(
 
 fn count(runtime: &RedDBRuntime, collection: &str) -> usize {
     let store = runtime.db().store();
-    let collection = store.get_collection(collection).expect("collection");
+    let collection = store.get_collection(collection).expect("");
     collection.count()
 }
 
@@ -592,12 +583,12 @@ fn edges_seen(runtime: &RedDBRuntime) -> usize {
 #[test]
 fn an_edge_of_a_new_node_must_satisfy_the_policy() {
     for versioned in [false, true] {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         root(&runtime, &["CREATE GRAPH net"]);
         if versioned {
             root(&runtime, &["ALTER TABLE net SET VERSIONED = true"]);
         }
-        let first = node_with_edges(&runtime, "a", None, &[]).expect("node");
+        let first = node_with_edges(&runtime, "a", None, &[]).expect("");
         root(
             &runtime,
             &[
@@ -612,17 +603,17 @@ fn an_edge_of_a_new_node_must_satisfy_the_policy() {
             })
         };
         let error = as_acme(&[first]).expect_err("edge").to_string();
-        assert!(error.contains("denied by row-level security"), "{error}");
-        assert_eq!(count(&runtime, "net"), 1, "versioned: {versioned}");
-        as_acme(&[]).expect("a node without edges");
-        assert_eq!(count(&runtime, "net"), 2, "versioned: {versioned}");
+        assert!(error.contains("denied by row-level security"));
+        assert_eq!(count(&runtime, "net"), 1);
+        as_acme(&[]).expect("");
+        assert_eq!(count(&runtime, "net"), 2);
     }
 }
 
 #[test]
 fn an_edge_of_a_new_node_belongs_to_its_tenant() {
     for versioned in [false, true] {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         root(
             &runtime,
             &[
@@ -637,15 +628,15 @@ fn an_edge_of_a_new_node_belongs_to_its_tenant() {
             acting(Role::Write, Some(tenant), || {
                 node_with_edges(&runtime, label, None, targets)
             })
-            .expect("node")
+            .expect("")
         };
         let first = in_tenant("acme", "a", &[]);
         let second = in_tenant("acme", "b", &[first]);
         in_tenant("acme", "c", &[first, second]);
-        node_with_edges(&runtime, "d", Some("acme"), &[first]).expect("node");
+        node_with_edges(&runtime, "d", Some("acme"), &[first]).expect("");
         for (tenant, expected) in [("acme", 4), ("globex", 0)] {
             let seen = acting(Role::Read, Some(tenant), || edges_seen(&runtime));
-            assert_eq!(seen, expected, "{tenant}, versioned: {versioned}");
+            assert_eq!(seen, expected);
         }
     }
 }
@@ -654,7 +645,7 @@ fn an_edge_of_a_new_node_belongs_to_its_tenant() {
 fn an_edge_of_a_new_node_gets_only_the_tenant_of_a_nested_property() {
     use reddb_server::storage::EntityData;
     for versioned in [false, true] {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         root(
             &runtime,
             &[
@@ -667,7 +658,7 @@ fn an_edge_of_a_new_node_gets_only_the_tenant_of_a_nested_property() {
         }
         let node = |json: &str, targets: &[_]| {
             let meta = Value::Json(json.as_bytes().to_vec());
-            node_with_property(&runtime, "a", Some(("meta", meta)), targets).expect("node")
+            node_with_property(&runtime, "a", Some(("meta", meta)), targets).expect("")
         };
         let first = acting(Role::Write, Some("acme"), || node(r#"{"note": "n"}"#, &[]));
         acting(Role::Write, Some("acme"), || {
@@ -675,7 +666,7 @@ fn an_edge_of_a_new_node_gets_only_the_tenant_of_a_nested_property() {
         });
         node(r#"{"note": "n", "org": "acme"}"#, &[first]);
         let store = runtime.db().store();
-        let graph = store.get_collection("net").expect("graph");
+        let graph = store.get_collection("net").expect("");
         let mut edges = 0;
         for entity in graph.query_all(|_| true) {
             let EntityData::Edge(edge) = &entity.data else {
@@ -683,20 +674,20 @@ fn an_edge_of_a_new_node_gets_only_the_tenant_of_a_nested_property() {
             };
             edges += 1;
             let Some(Value::Json(meta)) = edge.properties.get("meta") else {
-                panic!("versioned: {versioned}: {:?}", edge.properties);
+                panic!("{versioned} {:?}", edge.properties);
             };
-            let meta: serde_json::Value = serde_json::from_slice(meta).expect("json");
+            let meta: serde_json::Value = serde_json::from_slice(meta).expect("");
             assert_eq!(meta, serde_json::json!({"org": "acme"}));
-            assert_eq!(edge.properties.len(), 1, "{:?}", edge.properties);
+            assert_eq!(edge.properties.len(), 1);
         }
-        assert_eq!(edges, 2, "versioned: {versioned}");
+        assert_eq!(edges, 2);
     }
 }
 
 #[test]
 fn a_new_node_with_edges_cannot_name_another_tenant() {
     for versioned in [false, true] {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         root(
             &runtime,
             &[
@@ -712,19 +703,19 @@ fn a_new_node_with_edges_cannot_name_another_tenant() {
                 node_with_edges(&runtime, "a", org, targets)
             })
         };
-        let first = as_acme(None, &[]).expect("node");
+        let first = as_acme(None, &[]).expect("");
         as_acme(Some("globex"), &[first]).expect_err("another tenant");
-        assert_eq!(count(&runtime, "net"), 1, "versioned: {versioned}");
+        assert_eq!(count(&runtime, "net"), 1);
     }
 }
 
 #[test]
 fn a_node_without_policies_keeps_its_edges() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     root(&runtime, &["CREATE GRAPH net"]);
-    let first = node_with_edges(&runtime, "a", None, &[]).expect("node");
-    let second = node_with_edges(&runtime, "b", None, &[first]).expect("node");
-    node_with_edges(&runtime, "c", None, &[first, second]).expect("node");
+    let first = node_with_edges(&runtime, "a", None, &[]).expect("");
+    let second = node_with_edges(&runtime, "b", None, &[first]).expect("");
+    node_with_edges(&runtime, "c", None, &[first, second]).expect("");
     assert_eq!(edges_seen(&runtime), 3);
 }
 
@@ -738,7 +729,7 @@ fn a_graph_insert_must_satisfy_the_policy() {
             "ALTER TABLE net ENABLE ROW LEVEL SECURITY",
         ],
     ] {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         root(&runtime, &["CREATE GRAPH net"]);
         root(&runtime, protection);
         let nodes = "INSERT INTO net NODE (label, node_type, org) VALUES";
@@ -748,8 +739,8 @@ fn a_graph_insert_must_satisfy_the_policy() {
             "acme",
             &format!("{nodes} ('a', 'Item', 'acme'), ('b', 'Item', 'acme')"),
         )
-        .expect("own nodes");
-        as_tenant(&runtime, "acme", &format!("{edge} 'acme')")).expect("own edge");
+        .expect("");
+        as_tenant(&runtime, "acme", &format!("{edge} 'acme')")).expect("");
         for refused in [
             format!("{nodes} ('c', 'Item', 'globex')"),
             format!("{nodes} ('d', 'Item', 'acme'), ('e', 'Item', 'globex')"),
@@ -760,16 +751,15 @@ fn a_graph_insert_must_satisfy_the_policy() {
                 .to_string();
             assert!(
                 error.contains("insert into collection 'net' denied by row-level security")
-                    || error.contains("must match active tenant"),
-                "{error}"
+                    || error.contains("must match active tenant")
             );
         }
         let stored = runtime
             .db()
             .store()
             .get_collection("net")
-            .expect("graph")
+            .expect("")
             .count();
-        assert_eq!(stored, 3, "two nodes and one edge");
+        assert_eq!(stored, 3);
     }
 }

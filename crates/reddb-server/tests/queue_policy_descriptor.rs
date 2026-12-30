@@ -14,12 +14,12 @@ fn descriptor_for(runtime: &RedDBRuntime, queue: &str) -> reddb_server::Collecti
         .collections
         .into_iter()
         .find(|c| c.name == queue)
-        .expect("queue descriptor present in snapshot")
+        .expect("")
 }
 
 #[test]
 fn create_queue_defaults_land_on_descriptor_hot_fields() {
-    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE QUEUE q_defaults");
 
     let desc = descriptor_for(&rt, "q_defaults");
@@ -32,12 +32,12 @@ fn create_queue_defaults_land_on_descriptor_hot_fields() {
         desc.queue_in_flight_cap_per_group,
         Some(DEFAULT_QUEUE_IN_FLIGHT_CAP_PER_GROUP)
     );
-    assert!(desc.queue_dlq_target.is_none(), "DLQ unset → on-max drop");
+    assert!(desc.queue_dlq_target.is_none());
 }
 
 #[test]
 fn create_queue_with_all_policy_clauses_round_trips_to_descriptor() {
-    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec(
         "CREATE QUEUE q_full \
          MAX_ATTEMPTS 9 \
@@ -55,7 +55,7 @@ fn create_queue_with_all_policy_clauses_round_trips_to_descriptor() {
 
 #[test]
 fn alter_queue_mutates_each_policy_field_independently() {
-    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE QUEUE q_mut");
 
     rt.exec("ALTER QUEUE q_mut SET MAX_ATTEMPTS 11");
@@ -82,7 +82,7 @@ fn alter_queue_mutates_each_policy_field_independently() {
 
 #[test]
 fn descriptor_omits_queue_policy_fields_for_non_queue_collections() {
-    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE TABLE t (id INT PRIMARY KEY)");
 
     let desc = descriptor_for(&rt, "t");
@@ -95,8 +95,8 @@ fn descriptor_omits_queue_policy_fields_for_non_queue_collections() {
 
 #[test]
 fn alter_queue_rejects_dlq_equal_to_source() {
-    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE QUEUE q_self");
     let err = rt.exec_err("ALTER QUEUE q_self SET DLQ q_self");
-    assert!(err.to_string().contains("dead-letter queue"), "{err}");
+    assert!(err.to_string().contains("dead-letter queue"));
 }

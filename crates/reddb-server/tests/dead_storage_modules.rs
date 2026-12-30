@@ -31,48 +31,26 @@ fn unreachable_storage_modules_stay_retired() {
         "transaction/savepoint.rs",
         "unified/index/incremental.rs",
     ] {
-        assert!(
-            !root.join(retired).exists(),
-            "retired module remains: {}",
-            retired
-        );
+        assert!(!root.join(retired).exists());
     }
 
     for live in ["engine/prefetch.rs", "unified/visibility_map.rs"] {
-        assert!(
-            root.join(live).is_file(),
-            "live storage leaf is missing: {}",
-            live
-        );
+        assert!(root.join(live).is_file());
     }
 
     for shared in ["crc32.rs", "page.rs", "page_cache.rs", "freelist.rs"] {
-        assert!(
-            manifest
-                .join("../reddb-engine/src/storage")
-                .join(shared)
-                .is_file(),
-            "shared storage leaf is missing: {}",
-            shared
-        );
+        assert!(manifest
+            .join("../reddb-engine/src/storage")
+            .join(shared)
+            .is_file());
     }
 
-    assert!(
-        !manifest
-            .join("benches/cache_ring_contention_bench.rs")
-            .exists(),
-        "benchmark for the retired cache ring remains"
-    );
+    assert!(!manifest
+        .join("benches/cache_ring_contention_bench.rs")
+        .exists());
 
-    assert!(
-        !manifest.join("src/runtime/replica_queue_store.rs").exists(),
-        "retired replica queue adapter remains"
-    );
+    assert!(!manifest.join("src/runtime/replica_queue_store.rs").exists());
 
-    let hot_update = std::fs::read_to_string(root.join("engine/hot_update.rs"))
-        .expect("read HOT decision helper");
-    assert!(
-        !hot_update.contains("cfg(any())"),
-        "disabled HOT test module returned"
-    );
+    let hot_update = std::fs::read_to_string(root.join("engine/hot_update.rs")).expect("");
+    assert!(!hot_update.contains("cfg(any())"));
 }

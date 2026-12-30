@@ -23,11 +23,11 @@ pub fn open_runtime_with_options(options: RedDBOptions, context: &str) -> RedDBR
 pub fn ran_in_clean_process() -> bool {
     const CHILD: &str = "REDDB_TIER_TEST_CHILD";
     let thread = std::thread::current();
-    let name = thread.name().expect("named test thread");
+    let name = thread.name().expect("");
     if std::env::var(CHILD).as_deref() == Ok(name) {
         return false;
     }
-    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+    let output = std::process::Command::new(std::env::current_exe().expect(""))
         .args(["--exact", name])
         .env(CHILD, name)
         .env_remove("REDDB_META_JSON_SIDECAR")
@@ -36,12 +36,8 @@ pub fn ran_in_clean_process() -> bool {
         .env_remove("REDDB_SHM_PROVISION")
         .env_remove("REDDB_FOLD_DWB_INTO_WAL")
         .output()
-        .expect("run isolated tier test");
+        .expect("");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("1 passed"),
-        "{name}: {stdout}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success() && stdout.contains("1 passed"));
     true
 }

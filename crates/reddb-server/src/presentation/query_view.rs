@@ -204,9 +204,6 @@ mod tests {
         let (selected, count) =
             measure_allocations(|| filter_query_records(&records, &None, &None));
         assert_eq!(selected.len(), 1000);
-        assert_eq!(
-            count.allocs, 0,
-            "response selection must borrow unfiltered rows"
-        );
+        assert_eq!(count.allocs, 0);
     }
 }

@@ -1893,19 +1893,16 @@ mod spatial_cold_reopen_tests {
         rt.exec("DELETE FROM places WHERE doc_id = 1");
         rt.exec(r#"INSERT INTO places DOCUMENT VALUES ({"doc_id":-1,"loc":{"lat":-23.4202,"lon":-46.47}})"#);
         if paged {
-            assert!(
-                !manager.scan(None, |_| true).is_empty(),
-                "expected a resident overlay"
-            );
+            assert!(!manager.scan(None, |_| true).is_empty());
         }
         let current = read();
         assert_eq!(current.each_ref().map(Vec::len), [6, 6, 3, 6, 6]);
         assert_ne!(current[2], before[2]);
 
         set_current_connection_id(20);
-        assert_eq!(read(), before, "repeatable read, paged={paged}");
+        assert_eq!(read(), before);
         rt.exec("COMMIT");
-        assert_eq!(read(), current, "fresh snapshot, paged={paged}");
+        assert_eq!(read(), current);
         {
             let _guards = frame.install(&rt);
             assert!(rt
@@ -1914,7 +1911,7 @@ mod spatial_cold_reopen_tests {
             let reddb_rql::ast::QueryExpr::Table(query) =
                 reddb_rql::modes::parse_multi(SQL).unwrap()
             else {
-                panic!("expected a table query");
+                panic!();
             };
             assert!(rt
                 .existing_h3_filter_candidate_ids(
@@ -1955,7 +1952,7 @@ mod spatial_cold_reopen_tests {
 
     #[test]
     fn spatial_bbox_nearest_and_h3_cover_all_paged_rows_after_cold_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b52-spatial-cold-reopen.rdb");
         let opts = RedDBOptions::persistent(&path)
             .with_memory_budget(64 * 1024 * 1024)
@@ -1966,7 +1963,7 @@ mod spatial_cold_reopen_tests {
         let pad = "x".repeat(256);
 
         {
-            let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
+            let seed = RedDBRuntime::with_options(opts.clone()).expect("");
             seed.exec("CREATE DOCUMENT places_unindexed");
             seed.exec("CREATE DOCUMENT places_h3");
 
@@ -1986,22 +1983,16 @@ mod spatial_cold_reopen_tests {
                 seed.exec(&format!("INSERT INTO places_h3 DOCUMENT VALUES ({body})"));
             }
             seed.exec("CREATE INDEX idx_places_h3_loc ON places_h3 (loc) USING H3 (7)");
-            seed.checkpoint().expect("checkpoint");
+            seed.checkpoint().expect("");
         }
-        let mut rt = RedDBRuntime::with_options(opts).expect("cold reopen");
+        let mut rt = RedDBRuntime::with_options(opts).expect("");
         rt.stop_background_tasks_for_test();
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
 
         for col in ["places_unindexed", "places_h3"] {
-            let mgr = rt.db().store().get_collection(col).expect("collection");
-            assert!(
-                mgr.has_backing(),
-                "{col} must be backed by paged B-tree after cold reopen"
-            );
-            assert!(
-                mgr.scan(None, |_| true).is_empty(),
-                "{col} must have zero in-memory resident rows before queries"
-            );
+            let mgr = rt.db().store().get_collection(col).expect("");
+            assert!(mgr.has_backing());
+            assert!(mgr.scan(None, |_| true).is_empty());
         }
 
         let bbox_unindexed =
@@ -2014,52 +2005,30 @@ mod spatial_cold_reopen_tests {
         let radius_h3 =
             "SEARCH SPATIAL RADIUS -23.42 -46.47 2.0 COLLECTION places_h3 COLUMN loc LIMIT 50";
         let q1 = rt.exec(bbox_unindexed);
-        assert_eq!(
-            q1.result.records.len(),
-            15,
-            "first unindexed SEARCH SPATIAL BBOX after cold reopen must return all 15 paged rows"
-        );
+        assert_eq!(q1.result.records.len(), 15);
         let q2 = rt.exec(bbox_unindexed);
         assert_eq!(q2.result.records.len(), 15);
         let h3_bbox_cands =
             rt.h3_bbox_candidate_ids("places_h3", "loc", -23.44, -46.49, -23.40, -46.45);
-        assert!(
-            h3_bbox_cands.as_ref().is_some_and(|s| s.len() >= 15),
-            "H3 bbox index must yield candidates after cold reopen: {h3_bbox_cands:?}"
-        );
+        assert!(h3_bbox_cands.as_ref().is_some_and(|s| s.len() >= 15));
         let h3_bbox_res = rt.exec(bbox_h3);
-        assert_eq!(
-            h3_bbox_res.result.records.len(),
-            15,
-            "H3 SEARCH SPATIAL BBOX after cold reopen must return all 15 paged rows"
-        );
+        assert_eq!(h3_bbox_res.result.records.len(), 15);
         let h3_rad_res = rt.exec(radius_h3);
         assert_eq!(h3_rad_res.result.records.len(), 15);
         let nearest_u = rt.exec(nearest_unindexed);
-        assert_eq!(
-            nearest_u.result.records.len(),
-            5,
-            "unindexed SEARCH SPATIAL NEAREST after cold reopen must return 5 nearest rows"
-        );
+        assert_eq!(nearest_u.result.records.len(), 5);
         let rights = rt.spatial_read("places_h3", "loc").unwrap();
         let h3_near_cands = rt.h3_nearest_hits(&rights, "places_h3", "loc", -23.42, -46.47, 5);
-        assert!(
-            h3_near_cands.as_ref().is_some_and(|s| s.len() >= 5),
-            "H3 NEAREST ring expansion must resolve Document geo column after cold reopen"
-        );
+        assert!(h3_near_cands.as_ref().is_some_and(|s| s.len() >= 5));
         let nearest_i = rt.exec(nearest_h3);
-        assert_eq!(
-            nearest_i.result.records.len(),
-            5,
-            "H3 SEARCH SPATIAL NEAREST after cold reopen must return 5 nearest rows"
-        );
+        assert_eq!(nearest_i.result.records.len(), 5);
         let dists_u: Vec<f64> = nearest_u
             .result
             .records
             .iter()
             .map(|r| match r.get("distance_km") {
                 Some(Value::Float(d)) => *d,
-                other => panic!("expected distance float, got {other:?}"),
+                other => panic!("{other:?}"),
             })
             .collect();
         let dists_i: Vec<f64> = nearest_i
@@ -2068,7 +2037,7 @@ mod spatial_cold_reopen_tests {
             .iter()
             .map(|r| match r.get("distance_km") {
                 Some(Value::Float(d)) => *d,
-                other => panic!("expected distance float, got {other:?}"),
+                other => panic!("{other:?}"),
             })
             .collect();
         assert_eq!(dists_u, dists_i);

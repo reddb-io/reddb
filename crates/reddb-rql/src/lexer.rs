@@ -1464,7 +1464,7 @@ mod tests {
             let (text, skip) = match span.token {
                 TokenRef::Ident(s) | TokenRef::JsonLiteral(s) => (s, 0),
                 TokenRef::String(s) | TokenRef::QuotedIdent(s) => (s, 1),
-                TokenRef::Owned(_) => panic!("expected borrowed text"),
+                TokenRef::Owned(_) => panic!(),
             };
             let slice = &sql[span.start.offset as usize + skip..span.end.offset as usize - skip];
             assert!(std::ptr::eq(text, slice));
@@ -1488,7 +1488,7 @@ mod tests {
             for i in 0.. {
                 let expected = owned.next_token();
                 let actual = borrowed.next_token_ref().map(SpannedRef::into_owned);
-                assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{sql}");
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
                 if i % 3 == 0 {
                     let peeked = mixed.peek_token().cloned();
                     assert_eq!(format!("{peeked:?}"), format!("{expected:?}"));
@@ -1708,11 +1708,7 @@ mod tests {
     fn test_json_literal_unbalanced_eof() {
         let mut lexer = Lexer::new(r#"{"a":1"#);
         let err = lexer.tokenize().expect_err("expected unterminated error");
-        assert!(
-            err.message.contains("unterminated JSON object literal"),
-            "got: {}",
-            err.message
-        );
+        assert!(err.message.contains("unterminated JSON object literal"));
     }
 
     #[test]
@@ -2140,7 +2136,7 @@ mod tests {
 
         for (input, expected) in cases {
             let tokens = tokenize(input);
-            assert_eq!(tokens, vec![expected, Token::Eof], "{input}");
+            assert_eq!(tokens, vec![expected, Token::Eof]);
         }
     }
 

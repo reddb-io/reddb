@@ -5928,7 +5928,7 @@ mod tests {
 
     #[test]
     fn fast_indexed_point_lookup_honors_mvcc_ddl_null_and_cancellation() {
-        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime");
+        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         rt.exec(
             "CREATE TABLE fp_items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, title TEXT NOT NULL, payload TEXT NOT NULL)",
         );
@@ -5961,9 +5961,9 @@ mod tests {
             "created_at",
             "updated_at",
         ] {
-            assert!(star.result.columns.iter().any(|name| name == key), "{key}");
-            let value = star.result.records[0].get(key).expect("public field");
-            assert_eq!(r1.result.records[0].get(key), Some(value), "{key}");
+            assert!(star.result.columns.iter().any(|name| name == key));
+            let value = star.result.records[0].get(key).expect("");
+            assert_eq!(r1.result.records[0].get(key), Some(value));
         }
         let r2 = rt.exec_params(sql, &[Value::Integer(3)]);
         assert_eq!(
@@ -6016,18 +6016,15 @@ mod tests {
 
     #[test]
     fn hoisted_bulk_insert_uniqueness_and_medium_group_by_parity() {
-        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime");
+        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         rt.exec(
             "CREATE TABLE gb_items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL)",
         );
         let dup_batch = rt
             .exec_err("INSERT INTO gb_items (id, org_id, score) VALUES (1, 1, 10.0), (1, 2, 20.0)");
-        assert!(
-            dup_batch
-                .to_string()
-                .contains("batch insert violates uniqueness rule"),
-            "unexpected error: {dup_batch}"
-        );
+        assert!(dup_batch
+            .to_string()
+            .contains("batch insert violates uniqueness rule"));
 
         for base in (1..=2_000i64).step_by(500) {
             let mut vals = Vec::with_capacity(500);
@@ -6045,8 +6042,7 @@ mod tests {
             rt.exec_err("INSERT INTO gb_items (id, org_id, score) VALUES (500, 1, 99.0)");
         assert!(
             dup_existing.to_string().to_lowercase().contains("unique")
-                || dup_existing.to_string().to_lowercase().contains("primary"),
-            "unexpected error: {dup_existing}"
+                || dup_existing.to_string().to_lowercase().contains("primary")
         );
         let res = rt.exec(
             "SELECT org_id, COUNT(*) AS cnt, SUM(score) AS sum_s, AVG(score) AS avg_s \
@@ -6059,7 +6055,7 @@ mod tests {
             .iter()
             .map(|r| match r.get("cnt") {
                 Some(Value::Integer(n)) => *n,
-                other => panic!("unexpected cnt: {other:?}"),
+                other => panic!("{other:?}"),
             })
             .sum();
         assert_eq!(total_cnt, 2_000);
@@ -6067,7 +6063,7 @@ mod tests {
 
     #[test]
     fn sql_table_update_preserves_columnar_schema_and_direct_join_fast_path() {
-        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        let rt = RedDBRuntime::in_memory().expect("");
         rt.exec("CREATE TABLE upd_orgs (id BIGINT PRIMARY KEY, plan VARCHAR(32) NOT NULL)");
         rt.exec(
             "CREATE TABLE upd_items (\
@@ -6086,32 +6082,20 @@ mod tests {
         rt.exec("UPDATE upd_items SET score = 900.0 WHERE id = 3");
 
         let store = rt.db().store();
-        let mgr = store.get_collection("upd_items").expect("upd_items mgr");
-        let expected_schema = mgr.column_schema().expect("column schema");
+        let mgr = store.get_collection("upd_items").expect("");
+        let expected_schema = mgr.column_schema().expect("");
         let mut live_checked = 0usize;
         mgr.scan_for_each(None, |entity| {
             if entity.xmax != 0 {
                 return true;
             }
-            let row = entity
-                .data
-                .as_row()
-                .expect("SQL table row must remain EntityData::Row after UPDATE");
-            assert!(
-                row.named.is_none(),
-                "UPDATE must not downgrade columnar RowData into row.named HashMap: {:?}",
-                row.named
-            );
-            assert!(
-                row.get_field("key").is_none(),
-                "UPDATE must not inject synthetic 'key' column into SQL table"
-            );
-            assert!(
-                row.schema
-                    .as_ref()
-                    .is_some_and(|s| Arc::ptr_eq(s, &expected_schema)),
-                "UPDATE must preserve shared Arc<RowSchema>"
-            );
+            let row = entity.data.as_row().expect("");
+            assert!(row.named.is_none());
+            assert!(row.get_field("key").is_none());
+            assert!(row
+                .schema
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(s, &expected_schema)));
             live_checked += 1;
             true
         });
@@ -6121,8 +6105,8 @@ mod tests {
                 "SELECT id, score, title FROM upd_items WHERE id = $1",
                 &[Value::BigInt(1)],
             )
-            .expect("fast point lookup must stay eligible after UPDATE")
-            .expect("lookup ok");
+            .expect("")
+            .expect("");
         assert_eq!(fast.result.records.len(), 1);
         assert_eq!(
             fast.result.records[0].get("score"),
@@ -6138,12 +6122,12 @@ mod tests {
         for rec in &join.result.records {
             let plan = match rec.get("plan") {
                 Some(Value::Text(s)) => s.to_string(),
-                other => panic!("unexpected plan: {other:?}"),
+                other => panic!("{other:?}"),
             };
             let cnt = match rec.get("cnt") {
                 Some(Value::Integer(n)) => *n,
                 Some(Value::BigInt(n)) => *n,
-                other => panic!("unexpected cnt: {other:?}"),
+                other => panic!("{other:?}"),
             };
             by_plan.insert(plan, cnt);
         }
@@ -6153,7 +6137,7 @@ mod tests {
 
     #[test]
     fn a_write_that_holds_the_publication_fence_does_not_wait_for_the_checkpoint() {
-        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        let rt = RedDBRuntime::in_memory().expect("");
         rt.exec("CREATE TABLE owners (id BIGINT PRIMARY KEY)");
         rt.exec(
             "CREATE TABLE pets (id BIGINT PRIMARY KEY, owner BIGINT, FOREIGN KEY (owner) REFERENCES owners (id))",
@@ -6167,7 +6151,7 @@ mod tests {
         let (took, inserted) = std::thread::scope(|scope| {
             let held = locks.lock();
             let checkpoint = scope.spawn(|| {
-                let _gate = index_store.admit_checkpoint().expect("nobody is inside");
+                let _gate = index_store.admit_checkpoint().expect("");
                 let _fence = store.vault_publication_lock.lock();
             });
             let started = std::time::Instant::now();
@@ -6179,33 +6163,30 @@ mod tests {
             let inserted = rt.execute_query("INSERT INTO pets (id, owner) VALUES (7, 1)");
             let took = started.elapsed();
             drop(held);
-            checkpoint.join().expect("checkpoint");
+            checkpoint.join().expect("");
             (took, inserted)
         });
-        assert_eq!(inserted.expect("insert").affected_rows, 1);
-        assert!(
-            took < std::time::Duration::from_secs(3),
-            "the INSERT waited {took:?} for a checkpoint that waited for it"
-        );
+        assert_eq!(inserted.expect("").affected_rows, 1);
+        assert!(took < std::time::Duration::from_secs(3));
     }
 
     #[test]
     fn fast_point_lookup_stays_lock_free_on_untouched_rows_under_active_writer() {
-        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        let rt = RedDBRuntime::in_memory().expect("");
         rt.exec("CREATE TABLE conc_pk (id BIGINT PRIMARY KEY, name TEXT)");
         rt.exec("INSERT INTO conc_pk (id, name) VALUES (1, 'one'), (2, 'two')");
         let sql = "SELECT id, name FROM conc_pk WHERE id = $1";
         let warm = rt
             .try_fast_param_indexed_lookup(sql, &[Value::BigInt(2)])
-            .expect("warm fast path")
-            .expect("warm ok");
+            .expect("")
+            .expect("");
         assert_eq!(warm.result.records.len(), 1);
         let snap_mgr = rt.snapshot_manager();
         let active_xid = snap_mgr.begin();
         let hit = rt
             .try_fast_param_indexed_lookup(sql, &[Value::BigInt(2)])
-            .expect("unique PK lookup of untouched row must stay on fast path under active writer")
-            .expect("hit ok");
+            .expect("")
+            .expect("");
         assert_eq!(hit.result.records.len(), 1);
         assert_eq!(hit.result.records[0].get("name"), Some(&Value::text("two")));
         let snap_mgr_bg = Arc::clone(&snap_mgr);
@@ -6215,22 +6196,22 @@ mod tests {
             snap_mgr_bg.commit(active_xid);
         });
         assert!(snap_mgr.await_real_writers_of("conc_pk", std::time::Duration::from_secs(2)));
-        handle.join().expect("join writer");
+        handle.join().expect("");
         assert!(
             t0.elapsed() < std::time::Duration::from_millis(500),
-            "Condvar wakeup took unexpectedly long: {:?}",
+            "{:?}",
             t0.elapsed()
         );
     }
 
     #[test]
     fn serverless_paged_vacuum_full_after_updates_and_80pct_delete_shrinks_file() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = tempfile::tempdir().expect("");
         let db_path = tmp.path().join("svl_vac.rdb");
         let opts = crate::RedDBOptions::persistent(&db_path)
             .with_storage_profile(crate::StorageDeployPreset::Serverless.selection())
-            .expect("serverless profile");
-        let rt = RedDBRuntime::with_options(opts).expect("open serverless");
+            .expect("");
+        let rt = RedDBRuntime::with_options(opts).expect("");
 
         rt.exec(
             "CREATE TABLE sv_items (\
@@ -6257,7 +6238,7 @@ mod tests {
             ));
         }
         rt.exec("VACUUM FULL");
-        let size_full = std::fs::metadata(&db_path).expect("meta full").len();
+        let size_full = std::fs::metadata(&db_path).expect("").len();
 
         for i in 1..=30i64 {
             rt.exec(&format!(
@@ -6271,22 +6252,18 @@ mod tests {
         let cnt = rt.exec("SELECT COUNT(*) AS cnt FROM sv_items");
         assert_eq!(cnt.result.records[0].get("cnt"), Some(&Value::Integer(400)));
 
-        let size_after = std::fs::metadata(&db_path).expect("meta after").len();
-        assert!(
-            size_after < size_full,
-            "serverless VACUUM FULL after UPDATE + 80% DELETE must shrink .rdb \
-             (before={size_full} bytes, after={size_after} bytes)"
-        );
+        let size_after = std::fs::metadata(&db_path).expect("").len();
+        assert!(size_after < size_full);
     }
 
     #[test]
     fn embedded_write_through_concurrent_point_updates_coalesce_and_survive_cold_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("embedded_concurrent_upd.rdb");
         let opts = RedDBOptions::persistent(&db_path);
 
         {
-            let rt = Arc::new(RedDBRuntime::with_options(opts.clone()).expect("open embedded"));
+            let rt = Arc::new(RedDBRuntime::with_options(opts.clone()).expect(""));
             rt.exec(
                 "CREATE TABLE emb_items (\
                     id BIGINT PRIMARY KEY, \
@@ -6336,14 +6313,14 @@ mod tests {
                 }));
             }
             for h in handles {
-                h.join().expect("writer join");
+                h.join().expect("");
             }
             done.store(true, std::sync::atomic::Ordering::Release);
             for h in reader_handles {
-                h.join().expect("reader join");
+                h.join().expect("");
             }
         }
-        let rt = RedDBRuntime::with_options(opts).expect("cold reopen embedded");
+        let rt = RedDBRuntime::with_options(opts).expect("");
         for id in [1i64, 50, 100, 101, 150, 200] {
             let res = rt.exec(&format!(
                 "SELECT score, note FROM emb_items WHERE id = {id}"
@@ -6369,44 +6346,30 @@ mod tests {
                 Some(crate::storage::StorageDeployPreset::Serverless),
             ),
         ] {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let db_path = dir.path().join(format!("boot_{label}.rdb"));
             let mut opts = RedDBOptions::persistent(&db_path);
             if let Some(p) = preset {
-                opts = opts
-                    .with_storage_profile(p.selection())
-                    .expect("storage profile");
+                opts = opts.with_storage_profile(p.selection()).expect("");
             }
             {
-                let rt = RedDBRuntime::with_options(opts.clone()).expect("fresh boot");
+                let rt = RedDBRuntime::with_options(opts.clone()).expect("");
                 assert_eq!(
                     rt.db().store().get_config("storage.deploy.profile"),
-                    Some(Value::text(label)),
-                    "{label}: storage.deploy.profile must reflect active profile"
+                    Some(Value::text(label))
                 );
-                assert!(
-                    rt.db()
-                        .store()
-                        .get_config("ai.max_embedding_inputs")
-                        .is_some(),
-                    "{label}: ai config must be seeded"
-                );
-                assert!(
-                    rt.db().store().get_config("vcs.default_branch").is_some(),
-                    "{label}: vcs config must be seeded"
-                );
-                assert!(
-                    rt.db().store().get_config("durability.mode").is_some(),
-                    "{label}: critical matrix keys must be healed"
-                );
+                assert!(rt
+                    .db()
+                    .store()
+                    .get_config("ai.max_embedding_inputs")
+                    .is_some());
+                assert!(rt.db().store().get_config("vcs.default_branch").is_some());
+                assert!(rt.db().store().get_config("durability.mode").is_some());
                 for sys_col in ["red.config", "red.vault", "red.control_events"] {
-                    assert!(
-                        rt.db().collection_contract(sys_col).is_some(),
-                        "{label}: system contract {sys_col} must be persisted"
-                    );
+                    assert!(rt.db().collection_contract(sys_col).is_some());
                 }
             }
-            let reopened = RedDBRuntime::with_options(opts).expect("cold reopen");
+            let reopened = RedDBRuntime::with_options(opts).expect("");
             assert_eq!(
                 reopened.db().store().get_config("storage.deploy.profile"),
                 Some(Value::text(label))
@@ -6422,31 +6385,20 @@ mod tests {
                 .get_config("vcs.default_branch")
                 .is_some());
             for sys_col in ["red.config", "red.vault", "red.control_events"] {
-                assert!(
-                    reopened.db().collection_contract(sys_col).is_some(),
-                    "{label}: system contract {sys_col} must survive cold reopen"
-                );
+                assert!(reopened.db().collection_contract(sys_col).is_some());
             }
         }
     }
 
     #[test]
     fn wave3_canonical_key_and_change_event_stay_compact() {
-        assert!(
-            std::mem::size_of::<reddb_types::CanonicalKey>() <= 32,
-            "CanonicalKey regressed above 32B: {}",
-            std::mem::size_of::<reddb_types::CanonicalKey>()
-        );
-        assert!(
-            std::mem::size_of::<crate::replication::cdc::ChangeEvent>() <= 128,
-            "ChangeEvent regressed above 128B: {}",
-            std::mem::size_of::<crate::replication::cdc::ChangeEvent>()
-        );
+        assert!(std::mem::size_of::<reddb_types::CanonicalKey>() <= 32);
+        assert!(std::mem::size_of::<crate::replication::cdc::ChangeEvent>() <= 128);
     }
 
     #[test]
     fn fast_range_limit_with_tie_breaker_matches_full_executor_after_updates() {
-        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        let rt = RedDBRuntime::in_memory().expect("");
         rt.exec(
             "CREATE TABLE items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL, title TEXT NOT NULL)",
         );
@@ -6463,13 +6415,9 @@ mod tests {
         let params = [Value::BigInt(7), Value::Float(100.0), Value::Float(270.0)];
         let fast = rt
             .try_fast_param_range_limit_lookup(sql, &params)
-            .expect("composite range fast path must fire")
-            .expect("fast range ok");
-        assert!(
-            fast.result.stats.rows_scanned < 90,
-            "composite .rev() scan must stop early (scanned={})",
-            fast.result.stats.rows_scanned
-        );
+            .expect("")
+            .expect("");
+        assert!(fast.result.stats.rows_scanned < 90);
 
         let full = rt
             .exec(
@@ -6485,24 +6433,17 @@ mod tests {
             .enumerate()
         {
             for col in ["id", "title", "score"] {
-                assert_eq!(
-                    f_rec.get(col),
-                    e_rec.get(col),
-                    "row {idx} col {col} mismatch between fast range and full SQL"
-                );
+                assert_eq!(f_rec.get(col), e_rec.get(col));
             }
         }
         rt.exec("BEGIN");
-        assert!(
-            rt.try_fast_param_range_limit_lookup(sql, &params).is_none(),
-            "fast range path must yield inside explicit transaction"
-        );
+        assert!(rt.try_fast_param_range_limit_lookup(sql, &params).is_none());
         rt.exec("ROLLBACK");
     }
 
     #[test]
     fn fast_literal_in_lookup_matches_full_executor_and_rejects_not_in() {
-        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        let rt = RedDBRuntime::in_memory().expect("");
         rt.exec(
             "CREATE TABLE items (id BIGINT PRIMARY KEY, title TEXT NOT NULL, score DOUBLE PRECISION NOT NULL)",
         );
@@ -6515,10 +6456,7 @@ mod tests {
         rt.exec("UPDATE items SET title = 'changed-12' WHERE id = 12");
         rt.exec("DELETE FROM items WHERE id = 20");
         let in_sql = "SELECT id, title FROM items WHERE id IN (3, 12, 12, 20, 35, 999, 1)";
-        let fast = rt
-            .try_fast_literal_in_lookup(in_sql)
-            .expect("literal IN fast path must fire")
-            .expect("fast IN ok");
+        let fast = rt.try_fast_literal_in_lookup(in_sql).expect("").expect("");
         let mut fast_rows: Vec<(i64, String)> = fast
             .result
             .records
@@ -6527,7 +6465,7 @@ mod tests {
                 let id = extract_int_value(r.get("id").unwrap()).unwrap();
                 let title = match r.get("title").unwrap() {
                     Value::Text(s) => s.to_string(),
-                    other => panic!("expected text title, got {other:?}"),
+                    other => panic!("{other:?}"),
                 };
                 (id, title)
             })
@@ -6542,18 +6480,16 @@ mod tests {
                 (35, "t-35".to_string()),
             ]
         );
-        assert!(
-            rt.try_fast_literal_in_lookup("SELECT id, title FROM items WHERE id NOT IN (1, 2, 3)")
-                .is_none(),
-            "NOT IN must fall back to the full SQL executor"
-        );
+        assert!(rt
+            .try_fast_literal_in_lookup("SELECT id, title FROM items WHERE id NOT IN (1, 2, 3)")
+            .is_none());
         let not_in = rt.exec("SELECT id FROM items WHERE id NOT IN (1, 2, 3)");
         assert_eq!(not_in.result.records.len(), 46);
     }
 
     #[test]
     fn wave4_update_plan_cache_hits_and_bigint_point_update_preserves_columnar() {
-        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        let rt = RedDBRuntime::in_memory().expect("");
         rt.exec(
             "CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, note TEXT NOT NULL)",
         );
@@ -6563,11 +6499,7 @@ mod tests {
                 id * 100
             ));
         }
-        let manager = rt
-            .db()
-            .store()
-            .get_collection("accounts")
-            .expect("accounts");
+        let manager = rt.db().store().get_collection("accounts").expect("");
         let mut columnar_rows = 0usize;
         manager.for_each_entity(|e| {
             if let crate::storage::EntityData::Row(row) = &e.data {
@@ -6577,7 +6509,7 @@ mod tests {
             }
             true
         });
-        assert_eq!(columnar_rows, 20, "single-row INSERT must stay columnar");
+        assert_eq!(columnar_rows, 20);
         for id in 1..=10i64 {
             rt.exec(&format!(
                 "UPDATE accounts SET balance = {} WHERE (id = {id})",
@@ -6589,9 +6521,7 @@ mod tests {
         );
         assert_eq!(binds.len(), 2);
         let cache = rt.inner.query_cache.read();
-        let cached = cache
-            .peek(&shape)
-            .expect("normalized UPDATE shape must be cached (not bypassed as volatile)");
+        let cached = cache.peek(&shape).expect("");
         assert_eq!(cached.parameter_count, 2);
         drop(cache);
         let check = rt.exec("SELECT balance FROM accounts WHERE id = 7");
@@ -6604,10 +6534,9 @@ mod tests {
 
     #[test]
     fn wave_1_fast_point_lookup_works_on_checkpointed_persistent_table() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("wave_1_backed.rdb");
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path))
-            .expect("open persistent db");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
         rt.exec(
             "CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT NOT NULL, score INT NOT NULL)",
         );
@@ -6620,22 +6549,18 @@ mod tests {
         ));
         assert_eq!(inserted.affected_rows, 25);
 
-        rt.checkpoint()
-            .expect("checkpoint so table has paged backing");
+        rt.checkpoint().expect("");
 
-        let mgr = rt.db().store().get_collection("users").expect("users");
-        assert!(
-            mgr.has_backing(),
-            "checkpointed persistent table must have paged backing"
-        );
+        let mgr = rt.db().store().get_collection("users").expect("");
+        assert!(mgr.has_backing());
 
         let hit = rt
             .try_fast_param_indexed_lookup(
                 "SELECT id, name, score FROM users WHERE id = $1",
                 &[Value::Integer(17)],
             )
-            .expect("fast point lookup must run on backed table")
-            .expect("query ok");
+            .expect("")
+            .expect("");
         assert_eq!(hit.result.records.len(), 1);
         assert_eq!(
             hit.result.records[0].get("name"),
@@ -6649,8 +6574,8 @@ mod tests {
                 "SELECT id, score FROM users WHERE id = $1",
                 &[Value::Integer(17)],
             )
-            .expect("fast lookup after update")
-            .expect("ok");
+            .expect("")
+            .expect("");
         assert_eq!(
             updated.result.records[0].get("score"),
             Some(&Value::Integer(999))
@@ -6661,15 +6586,15 @@ mod tests {
                 "SELECT id FROM users WHERE id = $1",
                 &[Value::Integer(5)],
             )
-            .expect("fast lookup after delete")
-            .expect("ok");
+            .expect("")
+            .expect("");
         assert!(deleted.result.records.is_empty());
     }
 
     #[test]
     fn wave_1_concurrent_oltp_pk_reads_stay_linearizable_during_updates() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        let rt = std::sync::Arc::new(RedDBRuntime::in_memory().expect("in_memory"));
+        let rt = std::sync::Arc::new(RedDBRuntime::in_memory().expect(""));
         rt.exec(
             "CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, note TEXT NOT NULL)",
         );
@@ -6685,8 +6610,8 @@ mod tests {
                 "SELECT id, balance FROM accounts WHERE id = $1",
                 &[Value::Integer(1)],
             )
-            .expect("warm fast lookup")
-            .expect("ok");
+            .expect("")
+            .expect("");
         assert_eq!(warm.result.records.len(), 1);
 
         let stop = std::sync::Arc::new(AtomicBool::new(false));
@@ -6726,56 +6651,52 @@ mod tests {
                     ) {
                         Some(r) => {
                             hits_r.fetch_add(1, Ordering::Relaxed);
-                            r.expect("fast read ok")
+                            r.expect("")
                         }
                         None => rt_r.exec_params(
                             "SELECT id, balance FROM accounts WHERE id = $1",
                             &[Value::Integer(id)],
                         ),
                     };
-                    assert_eq!(
-                        res.result.records.len(),
-                        1,
-                        "existing PK row {id} must never disappear mid-update"
-                    );
+                    assert_eq!(res.result.records.len(), 1);
                     let got_id =
                         extract_int_value(res.result.records[0].get("id").unwrap()).unwrap();
                     let got_bal =
                         extract_int_value(res.result.records[0].get("balance").unwrap()).unwrap();
                     assert_eq!(got_id, id);
-                    assert!(got_bal >= 100, "balance must be monotonic >= 100");
+                    assert!(got_bal >= 100);
                 }
             }));
         }
 
         for r in readers {
-            r.join().expect("reader thread");
+            r.join().expect("");
         }
         stop.store(true, Ordering::Relaxed);
         for w in writers {
-            w.join().expect("writer thread");
+            w.join().expect("");
         }
         assert!(
             fast_hits.load(Ordering::Relaxed) > 1000,
-            "majority of concurrent PK reads must stay on fast path during updates, got {}",
+            "{}",
             fast_hits.load(Ordering::Relaxed)
         );
     }
 
     #[test]
     fn wave_2_fast_kv_command_roundtrip_and_fallback() {
-        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        let rt = RedDBRuntime::in_memory().expect("");
         rt.exec("CREATE KV cache_kv");
         let put_plain = rt
             .try_fast_kv_command("KV PUT cache_kv.user_42 = 'hello-plain'")
-            .expect("plain KV PUT hits fast path")
-            .expect("KV PUT succeeds");
+            .expect("")
+            .expect("");
         assert_eq!(put_plain.affected_rows, 1);
 
         let get_plain = rt
             .try_fast_kv_command("KV GET cache_kv.user_42")
-            .expect("plain KV GET hits fast path")
-            .expect("KV GET succeeds");
+            .expect("")
+            .expect("");
         assert_eq!(get_plain.result.records.len(), 1);
         assert_eq!(
             get_plain.result.records[0].get("value"),
@@ -6783,14 +6704,14 @@ mod tests {
         );
         let put_res = rt
             .try_fast_kv_command("KV PUT cache_kv.'user:42' = 'hello-world'")
-            .expect("quoted KV PUT hits fast path")
-            .expect("KV PUT succeeds");
+            .expect("")
+            .expect("");
         assert_eq!(put_res.affected_rows, 1);
 
         let get_res = rt
             .try_fast_kv_command("KV GET cache_kv.'user:42'")
-            .expect("quoted KV GET hits fast path")
-            .expect("KV GET succeeds");
+            .expect("")
+            .expect("");
         assert_eq!(get_res.result.records.len(), 1);
         assert_eq!(
             get_res.result.records[0].get("value"),
@@ -6806,10 +6727,7 @@ mod tests {
 
         rt.exec("KV PUT conf_kv_del.k = 'v'");
         let del = rt.exec("KV DELETE conf_kv_del.k");
-        assert_eq!(
-            del.affected_rows, 1,
-            "KV DELETE must match KV PUT for RQL keyword-token keys like `k`"
-        );
+        assert_eq!(del.affected_rows, 1);
         assert!(rt
             .try_fast_kv_command("KV PUT cache_kv.user_42 = 'v' TTL 60s")
             .is_none());
@@ -6821,7 +6739,7 @@ mod tests {
 
     #[test]
     fn wave_4a_fast_param_insert_and_fallback() {
-        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        let rt = RedDBRuntime::in_memory().expect("");
         rt.exec("CREATE TABLE fast_orders (id BIGINT PRIMARY KEY, amount BIGINT, status TEXT)");
         let sql = "INSERT INTO fast_orders (id, amount, status) VALUES ($1, $2, $3)";
         let first = rt.exec_params(
@@ -6834,7 +6752,7 @@ mod tests {
             sql,
             &[Value::Integer(1), Value::Integer(900), Value::text("paid")],
         );
-        assert!(dup.is_err(), "duplicate primary key must be rejected");
+        assert!(dup.is_err());
 
         let second = rt.exec_params(
             sql,
@@ -6858,10 +6776,7 @@ mod tests {
             sql,
             &[Value::Integer(3), Value::Integer(100), Value::text("open")],
         );
-        assert!(
-            dup_unique.is_err(),
-            "standalone unique index conflict must still be rejected"
-        );
+        assert!(dup_unique.is_err());
         let bad_params = rt.execute_query_with_params(sql, &[Value::Integer(4)]);
         assert!(bad_params.is_err());
         let with_ret = rt.exec_params(
@@ -6874,13 +6789,13 @@ mod tests {
 
     #[test]
     fn fast_param_insert_coalesces_concurrent_wal_durable_grouped_commits() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("fast_param_grouped.rdb");
         let options = crate::RedDBOptions::persistent(&db_path)
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
             .with_group_commit_window_ms(5)
             .with_group_commit_max_statements(32);
-        let rt = std::sync::Arc::new(RedDBRuntime::with_options(options).expect("open runtime"));
+        let rt = std::sync::Arc::new(RedDBRuntime::with_options(options).expect(""));
         rt.exec(
             "CREATE TABLE accounts (id BIGINT PRIMARY KEY, tenant TEXT, balance BIGINT, payload TEXT)",
         );
@@ -6923,7 +6838,7 @@ mod tests {
             }));
         }
         for h in handles {
-            h.join().expect("worker join");
+            h.join().expect("");
         }
         let burst_fsyncs = rt
             .db()
@@ -6938,19 +6853,16 @@ mod tests {
         );
         let total_writes = (WORKERS * ROWS_PER_WORKER) as u64;
         if burst_fsyncs > 0 {
-            assert!(
-                burst_fsyncs < total_writes,
-                "expected FastParamInsertPlan to coalesce grouped WAL fsyncs across 8 writers (burst_fsyncs={burst_fsyncs}, writes={total_writes})"
-            );
+            assert!(burst_fsyncs < total_writes);
         }
     }
 
     #[test]
     fn pk_striped_fast_param_insert_enforces_exact_single_winner_on_same_pk_race() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(dir.path().join("race_items.rdb"))
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
-        let rt = std::sync::Arc::new(RedDBRuntime::with_options(options).expect("open runtime"));
+        let rt = std::sync::Arc::new(RedDBRuntime::with_options(options).expect(""));
         rt.exec("CREATE TABLE race_items (id BIGINT PRIMARY KEY, worker TEXT, payload TEXT)");
         let sql = "INSERT INTO race_items (id, worker, payload) VALUES ($1, $2, $3)";
         let warm = rt.exec_params(
@@ -6987,27 +6899,18 @@ mod tests {
                         }
                         Err(err) => {
                             let msg = err.to_string().to_ascii_lowercase();
-                            assert!(
-                                msg.contains("unique") || msg.contains("primary key"),
-                                "expected uniqueness error on PK race, got: {err}"
-                            );
+                            assert!(msg.contains("unique") || msg.contains("primary key"));
                             losers_w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         }
                     }
                 }));
             }
             for h in handles {
-                h.join().expect("worker join");
+                h.join().expect("");
             }
-            assert_eq!(
-                winners.load(std::sync::atomic::Ordering::SeqCst),
-                1,
-                "round {round} must admit strictly 1 winner"
-            );
+            assert_eq!(winners.load(std::sync::atomic::Ordering::SeqCst), 1);
             assert_eq!(
                 losers.load(std::sync::atomic::Ordering::SeqCst),
-                WORKERS - 1,
-                "round {round} must reject strictly {} losers",
                 WORKERS - 1
             );
         }
@@ -7026,19 +6929,16 @@ mod tests {
                 Value::text("dup"),
             ],
         );
-        assert!(
-            dup_worker.is_err(),
-            "new standalone unique index must reject duplicate worker value"
-        );
+        assert!(dup_worker.is_err());
     }
 
     #[test]
     fn pk_striped_fast_param_insert_coalesces_under_caller_thread_xlog_flush() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let mut options = crate::RedDBOptions::persistent(dir.path().join("race_items.rdb"))
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
         options.group_commit.window_us_override = Some(0);
-        let rt = std::sync::Arc::new(RedDBRuntime::with_options(options).expect("open runtime"));
+        let rt = std::sync::Arc::new(RedDBRuntime::with_options(options).expect(""));
         rt.exec(
             "CREATE TABLE ledger_items (id BIGINT PRIMARY KEY, acct TEXT, amount BIGINT, memo TEXT)",
         );
@@ -7080,7 +6980,7 @@ mod tests {
             }));
         }
         for h in handles {
-            h.join().expect("join");
+            h.join().expect("");
         }
         let burst_fsyncs = rt
             .db()
@@ -7095,20 +6995,14 @@ mod tests {
         );
         let total_writes = (WORKERS * ROWS_PER_WORKER) as u64;
         #[cfg(not(debug_assertions))]
-        assert!(
-            burst_fsyncs > 0 && burst_fsyncs < total_writes,
-            "expected caller-thread XLogFlush leader election to coalesce fsyncs (burst_fsyncs={burst_fsyncs}, writes={total_writes})"
-        );
+        assert!(burst_fsyncs > 0 && burst_fsyncs < total_writes);
         #[cfg(debug_assertions)]
-        assert!(
-            burst_fsyncs > 0 && burst_fsyncs <= total_writes,
-            "expected caller-thread XLogFlush leader election to execute at most 1 fsync per write (burst_fsyncs={burst_fsyncs}, writes={total_writes})"
-        );
+        assert!(burst_fsyncs > 0 && burst_fsyncs <= total_writes);
     }
 
     #[test]
     fn fast_literal_batch_insert_handles_100_rows_types_escapes_and_clean_fallbacks() {
-        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime");
+        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         rt.exec(
             "CREATE TABLE lit_batch (\
                 id BIGINT PRIMARY KEY, \
@@ -7169,8 +7063,7 @@ mod tests {
         );
         assert!(
             dup.to_string().to_lowercase().contains("unique")
-                || dup.to_string().to_lowercase().contains("primary"),
-            "unexpected dup err: {dup}"
+                || dup.to_string().to_lowercase().contains("primary")
         );
         let esc_res = rt.exec(
             "INSERT INTO lit_batch (id, score, active, note) VALUES (101, 12.5, TRUE, 'a\\nb')",
@@ -7184,10 +7077,7 @@ mod tests {
         let expr_err = rt.exec_err(
             "INSERT INTO lit_batch (id, score, active, note) VALUES (104, 10.0 + 2.5, TRUE, 'x')",
         );
-        assert!(
-            expr_err.to_string().contains("Parse error"),
-            "unexpected expr err: {expr_err}"
-        );
+        assert!(expr_err.to_string().contains("Parse error"));
 
         let ret_res = rt
             .exec(
@@ -7208,12 +7098,12 @@ mod tests {
 
     #[test]
     fn parallel_distinct_pk_autocommit_updates_coalesce_and_same_pk_increments_are_exact() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("parallel_pk_updates.rdb");
         let mut options = crate::RedDBOptions::persistent(&path)
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
         options.group_commit.window_us_override = Some(0);
-        let rt = std::sync::Arc::new(RedDBRuntime::with_options(options).expect("open runtime"));
+        let rt = std::sync::Arc::new(RedDBRuntime::with_options(options).expect(""));
         rt.exec("CREATE TABLE accounts (id BIGINT PRIMARY KEY, val BIGINT, note TEXT)");
         for id in 1..=16_i64 {
             rt.exec_params(
@@ -7245,7 +7135,7 @@ mod tests {
             }));
         }
         for h in handles {
-            h.join().expect("distinct worker");
+            h.join().expect("");
         }
         let burst_fsyncs = rt
             .db()
@@ -7254,10 +7144,7 @@ mod tests {
             .saturating_sub(fsyncs_before);
         let total_updates = (WORKERS * ROUNDS) as u64;
         if burst_fsyncs > 0 {
-            assert!(
-                burst_fsyncs < total_updates,
-                "expected distinct-PK updates to coalesce fsyncs (burst_fsyncs={burst_fsyncs}, updates={total_updates})"
-            );
+            assert!(burst_fsyncs < total_updates);
         }
         for w in 0..WORKERS {
             let pk = (w + 1) as i64;
@@ -7284,13 +7171,12 @@ mod tests {
             }));
         }
         for h in handles2 {
-            h.join().expect("same pk worker");
+            h.join().expect("");
         }
         let final_same = rt.exec("SELECT val FROM accounts WHERE id = 16");
         assert_eq!(
             final_same.result.records[0].get("val"),
-            Some(&Value::BigInt((WORKERS * INC_ROUNDS) as i64)),
-            "same-PK concurrent increments must never lose an update"
+            Some(&Value::BigInt((WORKERS * INC_ROUNDS) as i64))
         );
     }
 
@@ -7301,13 +7187,13 @@ mod tests {
             .stack_size(8 * 1024 * 1024)
             .spawn(|| {
                 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-                let dir = tempfile::tempdir().expect("tempdir");
+                let dir = tempfile::tempdir().expect("");
                 let path = dir.path().join("b34_checkpoint_visibility.rdb");
                 let mut options = crate::RedDBOptions::persistent(&path)
                     .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
                 options.group_commit.window_us_override = Some(0);
                 let rt =
-                    std::sync::Arc::new(RedDBRuntime::with_options(options).expect("open runtime"));
+                    std::sync::Arc::new(RedDBRuntime::with_options(options).expect(""));
                 rt.exec(
                     "CREATE TABLE accounts (id BIGINT PRIMARY KEY, tenant TEXT, balance BIGINT)",
                 );
@@ -7346,14 +7232,12 @@ mod tests {
                                         );
                                     assert_eq!(
                                         res.result.records.len(),
-                                        1,
-                                        "B-34: committed row id={target_id} vanished during concurrent checkpoint!"
-                                    );
+                                        1);
                                     reads_c.fetch_add(1, Ordering::Relaxed);
                                     i += 1;
                                 }
                             })
-                            .expect("spawn reader"),
+                            .expect(""),
                     );
                 }
                 let ckpt_handle = {
@@ -7368,11 +7252,11 @@ mod tests {
                                 if stop_c.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                rt_c.checkpoint().expect("concurrent checkpoint");
+                                rt_c.checkpoint().expect("");
                                 std::thread::sleep(std::time::Duration::from_millis(5));
                             }
                         })
-                        .expect("spawn checkpoint")
+                        .expect("")
                 };
                 let mut writer_handles = Vec::with_capacity(WRITERS);
                 for w in 0..WRITERS {
@@ -7406,19 +7290,19 @@ mod tests {
                                     tuples.join(", ")
                                 ));
                             })
-                            .expect("spawn writer"),
+                            .expect(""),
                     );
                 }
 
                 for h in writer_handles {
-                    h.join().expect("writer");
+                    h.join().expect("");
                 }
                 stop_readers.store(true, Ordering::Relaxed);
-                ckpt_handle.join().expect("checkpoint thread");
+                ckpt_handle.join().expect("");
                 for h in reader_handles {
-                    h.join().expect("reader");
+                    h.join().expect("");
                 }
-                rt.checkpoint().expect("final checkpoint");
+                rt.checkpoint().expect("");
                 assert!(reads_done.load(Ordering::Relaxed) > 0);
                 for id in 0..200_i64 {
                     let res = rt
@@ -7426,7 +7310,7 @@ mod tests {
                             "SELECT id, tenant, balance FROM accounts WHERE id = $1",
                             &[Value::Integer(id)],
                         );
-                    assert_eq!(res.result.records.len(), 1, "missing seed row id={id}");
+                    assert_eq!(res.result.records.len(), 1);
                 }
                 for w in 0..WRITERS {
                     let base_id = 1_000 + (w as i64) * 100;
@@ -7437,23 +7321,23 @@ mod tests {
                                 "SELECT id, tenant, balance FROM accounts WHERE id = $1",
                                 &[Value::Integer(id)],
                             );
-                        assert_eq!(res.result.records.len(), 1, "missing writer row id={id}");
+                        assert_eq!(res.result.records.len(), 1);
                     }
                 }
             })
-            .expect("spawn b34 test")
+            .expect("")
             .join()
-            .expect("b34 test thread");
+            .expect("");
     }
 
     #[test]
     fn fast_param_insert_supports_multi_row_parameterized_batches() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("multi_param_batch.rdb");
         let options = crate::RedDBOptions::persistent(&path)
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
         {
-            let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+            let rt = RedDBRuntime::with_options(options.clone()).expect("");
             rt.exec("CREATE TABLE items (id BIGINT PRIMARY KEY, grp BIGINT, note TEXT)");
             let mut placeholders = Vec::with_capacity(20);
             let mut params = Vec::with_capacity(60);
@@ -7472,14 +7356,14 @@ mod tests {
             assert_eq!(res.engine, "runtime-dml-fast");
             assert_eq!(res.affected_rows, 20);
         }
-        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        let reopened = RedDBRuntime::with_options(options).expect("");
         let cnt = reopened.exec("SELECT COUNT(*) AS cnt FROM items");
         assert_eq!(cnt.result.records[0].get("cnt"), Some(&Value::Integer(20)));
     }
 
     #[test]
     fn try_fast_point_select_inline_hits_for_point_lookup_and_skips_writes_or_scans() {
-        let rt = RedDBRuntime::in_memory().expect("in-memory");
+        let rt = RedDBRuntime::in_memory().expect("");
         rt.exec("CREATE TABLE kv_pts (id BIGINT PRIMARY KEY, val TEXT)");
         rt.exec("INSERT INTO kv_pts (id, val) VALUES (7, 'lucky')");
 
@@ -7488,23 +7372,19 @@ mod tests {
                 "SELECT id, val FROM kv_pts WHERE id = $1",
                 &[Value::Integer(7)],
             )
-            .expect("point select must hit inline")
-            .expect("point select ok");
+            .expect("")
+            .expect("");
         assert_eq!(hit.result.records.len(), 1);
         assert_eq!(
             hit.result.records[0].get("val"),
             Some(&Value::Text("lucky".into()))
         );
-        assert!(
-            rt.try_fast_point_select_inline("UPDATE kv_pts SET val = 'x' WHERE id = 7", &[])
-                .is_none(),
-            "writes must return None from inline point select"
-        );
-        assert!(
-            rt.try_fast_point_select_inline("SELECT id, COUNT(*) FROM kv_pts GROUP BY id", &[])
-                .is_none(),
-            "GROUP BY scans must return None from inline point select"
-        );
+        assert!(rt
+            .try_fast_point_select_inline("UPDATE kv_pts SET val = 'x' WHERE id = 7", &[])
+            .is_none());
+        assert!(rt
+            .try_fast_point_select_inline("SELECT id, COUNT(*) FROM kv_pts GROUP BY id", &[])
+            .is_none());
     }
 
     #[test]
@@ -7512,7 +7392,7 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn(|| {
-                let dir = tempfile::tempdir().expect("tempdir");
+                let dir = tempfile::tempdir().expect("");
                 let path = dir.path().join("m14_mixed_oltp.rdb");
                 let options = crate::RedDBOptions::persistent(&path)
                     .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
@@ -7523,7 +7403,7 @@ mod tests {
 
                 {
                     let rt = std::sync::Arc::new(
-                        RedDBRuntime::with_options(options.clone()).expect("open"),
+                        RedDBRuntime::with_options(options.clone()).expect(""),
                     );
                     rt.exec(
                         "CREATE TABLE accounts (id BIGINT PRIMARY KEY, tenant TEXT NOT NULL, balance BIGINT NOT NULL)",
@@ -7542,9 +7422,7 @@ mod tests {
                         rt.resolve_fast_param_update_plan(
                             "UPDATE accounts SET balance = balance + $1 WHERE id = $2"
                         )
-                        .is_some(),
-                        "FastParamUpdatePlan must compile for accounts"
-                    );
+                        .is_some());
                     let param_probe = rt
                         .exec_params(
                             "UPDATE accounts SET balance = balance + $1 WHERE id = $2",
@@ -7583,23 +7461,19 @@ mod tests {
                                             );
                                         assert_eq!(
                                             res.result.records.len(),
-                                            1,
-                                            "row id={id} vanished during concurrent fast updates"
-                                        );
+                                            1);
                                         match res.result.records[0].get("balance") {
                                             Some(Value::BigInt(b) | Value::Integer(b)) => {
                                                 assert!(
-                                                    *b >= 1_000,
-                                                    "corrupt balance {b} for id={id}"
-                                                );
+                                                    *b >= 1_000);
                                             }
-                                            other => panic!("unexpected balance {other:?}"),
+                                            other => panic!("{other:?}"),
                                         }
                                         done_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                         i += 1;
                                     }
                                 })
-                                .expect("spawn reader"),
+                                .expect(""),
                         );
                     }
 
@@ -7634,16 +7508,16 @@ mod tests {
                                         }
                                     }
                                 })
-                                .expect("spawn writer"),
+                                .expect(""),
                         );
                     }
 
                     for h in writer_handles {
-                        h.join().expect("writer");
+                        h.join().expect("");
                     }
                     stop_readers.store(true, std::sync::atomic::Ordering::Relaxed);
                     for h in reader_handles {
-                        h.join().expect("reader");
+                        h.join().expect("");
                     }
                     assert!(reads_done.load(std::sync::atomic::Ordering::Relaxed) > 0);
 
@@ -7654,10 +7528,10 @@ mod tests {
                     let total = match sum_res.result.records[0].get("total") {
                         Some(Value::BigInt(v) | Value::Integer(v)) => *v,
                         Some(Value::Float(v)) => *v as i64,
-                        other => panic!("unexpected SUM(balance): {other:?}"),
+                        other => panic!("{other:?}"),
                     };
-                    assert_eq!(total, expected_sum, "lost update detected under concurrency");
-                    rt.checkpoint().expect("checkpoint");
+                    assert_eq!(total, expected_sum);
+                    rt.checkpoint().expect("");
                     let post_ckpt = rt
                         .exec_params(
                             "UPDATE accounts SET balance = balance + $1 WHERE id = $2",
@@ -7672,20 +7546,20 @@ mod tests {
                         );
                     assert_eq!(read_after.result.records.len(), 1);
                 }
-                let reopened = RedDBRuntime::with_options(options).expect("reopen");
+                let reopened = RedDBRuntime::with_options(options).expect("");
                 let expected_sum = ROWS * 1_000 + 2 + (WRITERS * UPDATES_PER_WRITER) as i64 + 10;
                 let sum_res = reopened
                     .exec("SELECT SUM(balance) AS total FROM accounts");
                 let total = match sum_res.result.records[0].get("total") {
                     Some(Value::BigInt(v) | Value::Integer(v)) => *v,
                     Some(Value::Float(v)) => *v as i64,
-                    other => panic!("unexpected reopen SUM(balance): {other:?}"),
+                    other => panic!("{other:?}"),
                 };
-                assert_eq!(total, expected_sum, "durable sum mismatch after reopen");
+                assert_eq!(total, expected_sum);
             })
-            .expect("spawn m14 mixed oltp test")
+            .expect("")
             .join()
-            .expect("m14 mixed oltp thread");
+            .expect("");
     }
 
     #[test]
@@ -7693,7 +7567,7 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn(|| {
-                let dir = tempfile::tempdir().expect("tempdir");
+                let dir = tempfile::tempdir().expect("");
                 let path = dir.path().join("m14_parallel_batch.rdb");
                 let options = crate::RedDBOptions::persistent(&path)
                     .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
@@ -7704,7 +7578,7 @@ mod tests {
 
                 {
                     let rt = std::sync::Arc::new(
-                        RedDBRuntime::with_options(options.clone()).expect("open"),
+                        RedDBRuntime::with_options(options.clone()).expect(""),
                     );
                     rt.exec(
                         "CREATE TABLE events (id BIGINT PRIMARY KEY, tenant TEXT NOT NULL, amount BIGINT NOT NULL)",
@@ -7763,19 +7637,17 @@ mod tests {
                                         }
                                     }
                                 })
-                                .expect("spawn batch worker"),
+                                .expect(""),
                         );
                     }
                     for h in handles {
-                        h.join().expect("batch worker");
+                        h.join().expect("");
                     }
                     assert!(
                         rt.execute_query(
                             "INSERT INTO events (id, tenant, amount) VALUES (90001, 't1', 10), (90001, 't2', 20)"
                         )
-                        .is_err(),
-                        "intra-batch duplicate PK must fail"
-                    );
+                        .is_err());
                     let leak = rt
                         .exec("SELECT id FROM events WHERE id = 90001");
                     assert_eq!(leak.result.records.len(), 0);
@@ -7783,9 +7655,7 @@ mod tests {
                         rt.execute_query(
                             "INSERT INTO events (id, tenant, amount) VALUES (90002, 't1', 10), (0, 't0', 99)"
                         )
-                        .is_err(),
-                        "duplicate PK against committed row must fail"
-                    );
+                        .is_err());
                     let leak2 = rt
                         .exec("SELECT id FROM events WHERE id = 90002");
                     assert_eq!(leak2.result.records.len(), 0);
@@ -7812,18 +7682,16 @@ mod tests {
                                         w_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     }
                                 })
-                                .expect("spawn race"),
+                                .expect(""),
                         );
                     }
                     for h in race_handles {
-                        h.join().expect("race thread");
+                        h.join().expect("");
                     }
                     assert_eq!(
                         wins.load(std::sync::atomic::Ordering::Relaxed),
-                        1,
-                        "exactly 1 competing duplicate batch must win"
-                    );
-                    rt.checkpoint().expect("checkpoint after parallel batches");
+                        1);
+                    rt.checkpoint().expect("");
                     let cnt = rt
                         .exec("SELECT COUNT(*) AS cnt FROM events");
                     assert_eq!(
@@ -7836,14 +7704,14 @@ mod tests {
                                 "SELECT id, amount FROM events WHERE id = $1",
                                 &[Value::Integer(id)],
                             );
-                        assert_eq!(res.result.records.len(), 1, "missing batch row id={id}");
+                        assert_eq!(res.result.records.len(), 1);
                         assert_eq!(
                             res.result.records[0].get("amount"),
                             Some(&Value::BigInt(id * 3))
                         );
                     }
                 }
-                let reopened = RedDBRuntime::with_options(options).expect("reopen");
+                let reopened = RedDBRuntime::with_options(options).expect("");
                 let cnt = reopened
                     .exec("SELECT COUNT(*) AS cnt FROM events");
                 assert_eq!(
@@ -7854,14 +7722,14 @@ mod tests {
                     .exec("SELECT tenant, COUNT(*) AS c FROM events GROUP BY tenant");
                 assert_eq!(gb.result.records.len(), 11);
             })
-            .expect("spawn m14 parallel batch test")
+            .expect("")
             .join()
-            .expect("m14 parallel batch thread");
+            .expect("");
     }
 
     #[test]
     fn m14_fast_param_update_fallbacks_preserve_semantics() {
-        let rt = RedDBRuntime::in_memory().expect("in-memory");
+        let rt = RedDBRuntime::in_memory().expect("");
         rt.exec(
             "CREATE TABLE acct (id BIGINT PRIMARY KEY, tenant TEXT NOT NULL, balance BIGINT NOT NULL)",
         );
@@ -7890,14 +7758,12 @@ mod tests {
             after_rb.result.records[0].get("balance"),
             Some(&Value::BigInt(100))
         );
-        assert!(
-            rt.execute_query_with_params(
+        assert!(rt
+            .execute_query_with_params(
                 "UPDATE acct SET balance = $1 WHERE id = $2",
                 &[Value::Null, Value::Integer(1)],
             )
-            .is_err(),
-            "NOT NULL violation must fail"
-        );
+            .is_err());
         let ret = rt.exec_params(
             "UPDATE acct SET balance = balance + $1 WHERE id = $2 RETURNING id, balance",
             &[Value::Integer(25), Value::Integer(1)],
@@ -7987,7 +7853,7 @@ mod tests {
         ) -> BTreeMap<i64, ReferenceRow> {
             let (snap, guard) = rt.snapshot_manager().fresh_retained_snapshot();
             let store = rt.db().store();
-            let manager = store.get_collection(table).expect("table exists");
+            let manager = store.get_collection(table).expect("");
             let schema = manager.column_schema();
             let schema_slice = schema.as_deref().map(Vec::as_slice);
             let mut out = BTreeMap::new();
@@ -7996,14 +7862,11 @@ mod tests {
                     if !snap.sees(entity.xmin, entity.xmax) {
                         return true;
                     }
-                    let row = entity.data.as_row().expect("table row");
-                    let id = as_i64(row_field(row, schema_slice, "id", 0)).expect("id");
-                    let tenant =
-                        as_text(row_field(row, schema_slice, "tenant", 1)).expect("tenant");
-                    let balance =
-                        as_i64(row_field(row, schema_slice, "balance", 2)).expect("balance");
-                    let version =
-                        as_i64(row_field(row, schema_slice, "version", 3)).expect("version");
+                    let row = entity.data.as_row().expect("");
+                    let id = as_i64(row_field(row, schema_slice, "id", 0)).expect("");
+                    let tenant = as_text(row_field(row, schema_slice, "tenant", 1)).expect("");
+                    let balance = as_i64(row_field(row, schema_slice, "balance", 2)).expect("");
+                    let version = as_i64(row_field(row, schema_slice, "version", 3)).expect("");
                     let prev = out.insert(
                         id,
                         ReferenceRow {
@@ -8017,13 +7880,10 @@ mod tests {
                             xmax: entity.xmax,
                         },
                     );
-                    assert!(
-                        prev.is_none(),
-                        "duplicate visible PK id={id} in reference snapshot"
-                    );
+                    assert!(prev.is_none());
                     true
                 })
-                .expect("scan collection across resident + backing");
+                .expect("");
             drop(guard);
             out
         }
@@ -8108,7 +7968,7 @@ mod tests {
             let mut options = RedDBOptions::persistent(path)
                 .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
             options.group_commit.window_us_override = Some(0);
-            let mut rt = RedDBRuntime::with_options(options.clone()).expect("open runtime");
+            let mut rt = RedDBRuntime::with_options(options.clone()).expect("");
             rt.stop_background_tasks_for_test();
             rt.exec(
                 "CREATE TABLE b34_accounts (id BIGINT PRIMARY KEY, tenant TEXT, balance BIGINT, version BIGINT)",
@@ -8129,7 +7989,7 @@ mod tests {
                 .name("m18-b34-main".into())
                 .stack_size(8 * 1024 * 1024)
                 .spawn(|| {
-                    let dir = tempfile::tempdir().expect("tempdir");
+                    let dir = tempfile::tempdir().expect("");
                     let path = dir.path().join("m18_b34.rdb");
                     let (rt, options) = seed_b34_runtime(&path);
                     let rt = Arc::new(rt);
@@ -8137,29 +7997,25 @@ mod tests {
                         .db()
                         .store()
                         .get_collection("b34_accounts")
-                        .expect("b34_accounts");
+                        .expect("");
                     assert!(
-                        !mgr.has_backing(),
-                        "table must start resident (no paged backing before first checkpoint)"
-                    );
+                        !mgr.has_backing());
                     let snap_v1 = capture_reference_snapshot(&rt, "b34_accounts");
                     let absent_pre = rt
                         .try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(9999)])
-                        .expect("absent pre-checkpoint lookup stays on fast path")
-                        .expect("absent pre-checkpoint ok");
+                        .expect("")
+                        .expect("");
                     B34PointLookupOracle::check_lookup(
                         9999,
                         &absent_pre,
                         &[&snap_v1],
                         "absent key pre-checkpoint",
                     )
-                    .expect("oracle: absent key pre-checkpoint");
+                    .expect("");
                     {
                         let row7_entity_id = snap_v1[&7].entity_id;
                         assert!(
-                            mgr.get_with(row7_entity_id, |_| ()).is_some(),
-                            "row 7 must start resident before checkpoint"
-                        );
+                            mgr.get_with(row7_entity_id, |_| ()).is_some());
 
                         let cfg = SimConfig::new("b34_candidate_ready_ckpt", 3401, "id=7")
                             .with_deadline(Duration::from_secs(5));
@@ -8174,10 +8030,10 @@ mod tests {
                             .stack_size(8 * 1024 * 1024)
                             .spawn(move || {
                                 rt_r.try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(7)])
-                                    .expect("lookup id=7 must remain on fast path")
-                                    .expect("lookup id=7 ok")
+                                    .expect("")
+                                    .expect("")
                             })
-                            .expect("spawn reader");
+                            .expect("");
 
                         let rt_c = Arc::clone(&rt);
                         let ckpt_thread = std::thread::Builder::new()
@@ -8187,59 +8043,55 @@ mod tests {
                                 assert_eq!(
                                     ckpt_actor
                                         .arrive(Point::BeforeCutover)
-                                        .expect("ckpt before cutover"),
+                                        .expect(""),
                                     Decision::Continue
                                 );
-                                rt_c.checkpoint().expect("real checkpoint");
+                                rt_c.checkpoint().expect("");
                                 assert_eq!(
                                     ckpt_actor
                                         .arrive(Point::BeforeVisibility)
-                                        .expect("ckpt finished"),
+                                        .expect(""),
                                     Decision::Continue
                                 );
                             })
-                            .expect("spawn checkpointer");
+                            .expect("");
                         ctrl.wait_for_parked(Step::new(0, Point::CandidateReady, 0))
-                            .expect("reader parked at CandidateReady");
+                            .expect("");
                         ctrl.expect_and_decide(
                             Step::new(1, Point::BeforeCutover, 0),
                             Decision::Continue,
                         )
-                        .expect("start checkpoint");
+                        .expect("");
                         ctrl.wait_for_parked(Step::new(1, Point::BeforeVisibility, 0))
-                            .expect("checkpoint completed");
+                            .expect("");
                         ctrl.expect_and_decide(
                             Step::new(1, Point::BeforeVisibility, 0),
                             Decision::Continue,
                         )
-                        .expect("finish checkpointer");
+                        .expect("");
 
                         assert!(
-                            mgr.has_backing(),
-                            "checkpoint must have installed paged backing"
-                        );
+                            mgr.has_backing());
                         assert!(
-                            mgr.get_with(row7_entity_id, |_| ()).is_none(),
-                            "checkpoint must have drained row 7 from growing/sealed into backing"
-                        );
+                            mgr.get_with(row7_entity_id, |_| ()).is_none());
                         ctrl.expect_and_decide(
                             Step::new(0, Point::CandidateReady, 0),
                             Decision::Continue,
                         )
-                        .expect("resume CandidateReady");
+                        .expect("");
                         ctrl.expect_and_decide(
                             Step::new(0, Point::ResidentMiss, 0),
                             Decision::Continue,
                         )
-                        .expect("observe ResidentMiss");
+                        .expect("");
                         ctrl.expect_and_decide(
                             Step::new(0, Point::BeforeBackingRetry, 0),
                             Decision::Continue,
                         )
-                        .expect("continue BeforeBackingRetry");
+                        .expect("");
 
-                        ckpt_thread.join().expect("join ckpt");
-                        let res = reader_thread.join().expect("join reader");
+                        ckpt_thread.join().expect("");
+                        let res = reader_thread.join().expect("");
                         rt.install_fast_lookup_sim_hook(None);
 
                         B34PointLookupOracle::check_lookup(
@@ -8248,7 +8100,7 @@ mod tests {
                             &[&snap_v1],
                             "Scenario A: CandidateReady -> checkpoint -> ResidentMiss -> BeforeBackingRetry",
                         )
-                        .expect("oracle: Scenario A");
+                        .expect("");
                         let trace = ctrl.trace("b34_scenario_a_ok");
                         let replay = ReplaySchedule::from_trace(&trace);
                         for (step, decision) in &trace.decisions {
@@ -8256,7 +8108,7 @@ mod tests {
                         }
                         replay
                             .verify_complete()
-                            .expect("Scenario A replay must pass");
+                            .expect("");
                     }
                     {
                         rt.exec(
@@ -8278,10 +8130,10 @@ mod tests {
                             .stack_size(8 * 1024 * 1024)
                             .spawn(move || {
                                 rt_r.try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(17)])
-                                    .expect("updated-key lookup must stay on fast path")
-                                    .expect("updated-key lookup ok")
+                                    .expect("")
+                                    .expect("")
                             })
-                            .expect("spawn reader B");
+                            .expect("");
 
                         let rt_w = Arc::clone(&rt);
                         let writer_thread = std::thread::Builder::new()
@@ -8291,61 +8143,59 @@ mod tests {
                                 assert_eq!(
                                     mutator_actor
                                         .arrive(Point::BeforeCutover)
-                                        .expect("w stage 1"),
+                                        .expect(""),
                                     Decision::Continue
                                 );
-                                rt_w.checkpoint().expect("checkpoint v1");
+                                rt_w.checkpoint().expect("");
                                 assert_eq!(
                                     mutator_actor
                                         .arrive(Point::BeforeCutover)
-                                        .expect("w stage 2"),
+                                        .expect(""),
                                     Decision::Continue
                                 );
                                 rt_w.exec(
                                     "UPDATE b34_accounts SET tenant = 'updated', balance = 999, version = 2 WHERE id = 17",
                                 );
-                                rt_w.checkpoint().expect("checkpoint v2");
+                                rt_w.checkpoint().expect("");
                                 assert_eq!(
                                     mutator_actor
                                         .arrive(Point::BeforeVisibility)
-                                        .expect("w done"),
+                                        .expect(""),
                                     Decision::Continue
                                 );
                             })
-                            .expect("spawn writer B");
+                            .expect("");
                         ctrl.wait_for_parked(Step::new(0, Point::CandidateReady, 0))
-                            .expect("reader B parked at CandidateReady(0)");
+                            .expect("");
                         ctrl.expect_and_decide(
                             Step::new(1, Point::BeforeCutover, 0),
                             Decision::Continue,
                         )
-                        .expect("run stage 1 checkpoint");
+                        .expect("");
                         ctrl.wait_for_parked(Step::new(1, Point::BeforeCutover, 1))
-                            .expect("stage 1 checkpoint completed");
+                            .expect("");
                         assert!(
-                            mgr.get_with(old_eid_17, |_| ()).is_none(),
-                            "old id=17 must have drained to backing"
-                        );
+                            mgr.get_with(old_eid_17, |_| ()).is_none());
                         ctrl.expect_and_decide(
                             Step::new(0, Point::CandidateReady, 0),
                             Decision::Continue,
                         )
-                        .expect("advance to ResidentMiss(0)");
+                        .expect("");
                         ctrl.wait_for_parked(Step::new(0, Point::ResidentMiss, 0))
-                            .expect("reader B parked at ResidentMiss(0)");
+                            .expect("");
                         ctrl.expect_and_decide(
                             Step::new(1, Point::BeforeCutover, 1),
                             Decision::Continue,
                         )
-                        .expect("run UPDATE + checkpoint");
+                        .expect("");
                         ctrl.wait_for_parked(Step::new(1, Point::BeforeVisibility, 0))
-                            .expect("UPDATE + checkpoint completed");
+                            .expect("");
                         ctrl.expect_and_decide(
                             Step::new(1, Point::BeforeVisibility, 0),
                             Decision::Continue,
                         )
-                        .expect("finish writer B");
-                        writer_thread.join().expect("join writer B");
+                        .expect("");
+                        writer_thread.join().expect("");
 
                         let snap_after_upd = capture_reference_snapshot(&rt, "b34_accounts");
                         assert_eq!(snap_after_upd[&17].version, 2);
@@ -8354,29 +8204,29 @@ mod tests {
                             Step::new(0, Point::ResidentMiss, 0),
                             Decision::Continue,
                         )
-                        .expect("resume ResidentMiss(0)");
+                        .expect("");
                         ctrl.expect_and_decide(
                             Step::new(0, Point::BeforeBackingRetry, 0),
                             Decision::Continue,
                         )
-                        .expect("resume BeforeBackingRetry(0)");
+                        .expect("");
                         ctrl.expect_and_decide(
                             Step::new(0, Point::CandidateReady, 1),
                             Decision::Continue,
                         )
-                        .expect("attempt 1 CandidateReady(1)");
+                        .expect("");
                         ctrl.expect_and_decide(
                             Step::new(0, Point::ResidentMiss, 1),
                             Decision::Continue,
                         )
-                        .expect("attempt 1 ResidentMiss(1)");
+                        .expect("");
                         ctrl.expect_and_decide(
                             Step::new(0, Point::BeforeBackingRetry, 1),
                             Decision::Continue,
                         )
-                        .expect("attempt 1 BeforeBackingRetry(1)");
+                        .expect("");
 
-                        let res_upd = reader_thread.join().expect("join reader B");
+                        let res_upd = reader_thread.join().expect("");
                         rt.install_fast_lookup_sim_hook(None);
 
                         B34PointLookupOracle::check_lookup(
@@ -8385,7 +8235,7 @@ mod tests {
                             &[&snap_after_upd],
                             "Scenario B: ResidentMiss -> concurrent UPDATE + checkpoint -> retry v2",
                         )
-                        .expect("oracle: Scenario B updated key");
+                        .expect("");
                     }
                     {
                         rt.exec(
@@ -8405,10 +8255,10 @@ mod tests {
                             .stack_size(8 * 1024 * 1024)
                             .spawn(move || {
                                 rt_r.try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(18)])
-                                    .expect("deleted-key lookup must stay on fast path")
-                                    .expect("deleted-key lookup ok")
+                                    .expect("")
+                                    .expect("")
                             })
-                            .expect("spawn reader C");
+                            .expect("");
 
                         let rt_w = Arc::clone(&rt);
                         let writer_thread = std::thread::Builder::new()
@@ -8418,73 +8268,71 @@ mod tests {
                                 assert_eq!(
                                     mutator_actor
                                         .arrive(Point::BeforeCutover)
-                                        .expect("c stage 1"),
+                                        .expect(""),
                                     Decision::Continue
                                 );
-                                rt_w.checkpoint().expect("checkpoint id=18 to backing");
+                                rt_w.checkpoint().expect("");
                                 assert_eq!(
                                     mutator_actor
                                         .arrive(Point::BeforeCutover)
-                                        .expect("c stage 2"),
+                                        .expect(""),
                                     Decision::Continue
                                 );
                                 rt_w.exec("DELETE FROM b34_accounts WHERE id = 18");
-                                rt_w.checkpoint().expect("checkpoint delete id=18");
+                                rt_w.checkpoint().expect("");
                                 assert_eq!(
                                     mutator_actor
                                         .arrive(Point::BeforeVisibility)
-                                        .expect("c done"),
+                                        .expect(""),
                                     Decision::Continue
                                 );
                             })
-                            .expect("spawn writer C");
+                            .expect("");
                         ctrl.wait_for_parked(Step::new(0, Point::CandidateReady, 0))
-                            .expect("reader C parked CandidateReady");
+                            .expect("");
                         ctrl.expect_and_decide(
                             Step::new(1, Point::BeforeCutover, 0),
                             Decision::Continue,
                         )
-                        .expect("checkpoint id=18");
+                        .expect("");
                         ctrl.wait_for_parked(Step::new(1, Point::BeforeCutover, 1))
-                            .expect("checkpoint id=18 done");
+                            .expect("");
                         ctrl.expect_and_decide(
                             Step::new(0, Point::CandidateReady, 0),
                             Decision::Continue,
                         )
-                        .expect("resume CandidateReady");
+                        .expect("");
                         ctrl.expect_and_decide(
                             Step::new(0, Point::ResidentMiss, 0),
                             Decision::Continue,
                         )
-                        .expect("pass ResidentMiss");
+                        .expect("");
                         ctrl.wait_for_parked(Step::new(0, Point::BeforeBackingRetry, 0))
-                            .expect("reader C parked at BeforeBackingRetry(0)");
+                            .expect("");
                         ctrl.expect_and_decide(
                             Step::new(1, Point::BeforeCutover, 1),
                             Decision::Continue,
                         )
-                        .expect("run DELETE + checkpoint");
+                        .expect("");
                         ctrl.wait_for_parked(Step::new(1, Point::BeforeVisibility, 0))
-                            .expect("DELETE + checkpoint done");
+                            .expect("");
                         ctrl.expect_and_decide(
                             Step::new(1, Point::BeforeVisibility, 0),
                             Decision::Continue,
                         )
-                        .expect("finish writer C");
-                        writer_thread.join().expect("join writer C");
+                        .expect("");
+                        writer_thread.join().expect("");
 
                         let snap_after_del = capture_reference_snapshot(&rt, "b34_accounts");
                         assert!(
-                            !snap_after_del.contains_key(&18),
-                            "id=18 must be absent from reference snapshot after DELETE"
-                        );
+                            !snap_after_del.contains_key(&18));
                         ctrl.expect_and_decide(
                             Step::new(0, Point::BeforeBackingRetry, 0),
                             Decision::Continue,
                         )
-                        .expect("resume BeforeBackingRetry(0)");
+                        .expect("");
 
-                        let res_del = reader_thread.join().expect("join reader C");
+                        let res_del = reader_thread.join().expect("");
                         rt.install_fast_lookup_sim_hook(None);
 
                         B34PointLookupOracle::check_lookup(
@@ -8493,27 +8341,27 @@ mod tests {
                             &[&snap_after_del],
                             "Scenario C: BeforeBackingRetry -> concurrent DELETE + checkpoint",
                         )
-                        .expect("oracle: Scenario C deleted key");
+                        .expect("");
                     }
                     let snap_pre_reopen = capture_reference_snapshot(&rt, "b34_accounts");
                     let absent_post = rt
                         .try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(9999)])
-                        .expect("absent post-checkpoint lookup stays on fast path")
-                        .expect("absent post-checkpoint ok");
+                        .expect("")
+                        .expect("");
                     B34PointLookupOracle::check_lookup(
                         9999,
                         &absent_post,
                         &[&snap_pre_reopen],
                         "absent key post-checkpoint",
                     )
-                    .expect("oracle: absent key post-checkpoint");
+                    .expect("");
                     drop(mgr);
                     drop(rt);
                     let mut reopened =
-                        RedDBRuntime::with_options(options).expect("reopen runtime");
+                        RedDBRuntime::with_options(options).expect("");
                     reopened.stop_background_tasks_for_test();
                     let snap_reopen = capture_reference_snapshot(&reopened, "b34_accounts");
-                    assert_eq!(snap_reopen.len(), 17, "expected 16 seeded + id=17 (id=18 deleted)");
+                    assert_eq!(snap_reopen.len(), 17);
                     assert_eq!(snap_reopen[&17].tenant, "updated");
                     assert_eq!(snap_reopen[&17].balance, 999);
                     assert_eq!(snap_reopen[&17].version, 2);
@@ -8522,20 +8370,20 @@ mod tests {
                     for key in (1..=18i64).chain(std::iter::once(9999i64)) {
                         let res = reopened
                             .try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(key)])
-                            .expect("reopen lookup stays on fast path")
-                            .expect("reopen lookup ok");
+                            .expect("")
+                            .expect("");
                         B34PointLookupOracle::check_lookup(
                             key,
                             &res,
                             &[&snap_reopen],
                             &format!("Scenario E reopen id={key}"),
                         )
-                        .expect("oracle: reopen full row & version parity");
+                        .expect("");
                     }
                 })
-                .expect("spawn m18 b34 thread")
+                .expect("")
                 .join()
-                .expect("m18 b34 thread panicked");
+                .expect("");
         }
 
         #[test]
@@ -8544,7 +8392,7 @@ mod tests {
                 .name("m18-b34-neg".into())
                 .stack_size(8 * 1024 * 1024)
                 .spawn(|| {
-                    let dir = tempfile::tempdir().expect("tempdir");
+                    let dir = tempfile::tempdir().expect("");
                     let path = dir.path().join("m18_b34_neg.rdb");
                     let (rt, _options) = seed_b34_runtime(&path);
                     let rt = Arc::new(rt);
@@ -8562,10 +8410,10 @@ mod tests {
                         .stack_size(8 * 1024 * 1024)
                         .spawn(move || {
                             rt_r.try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(7)])
-                                .expect("stale negative control stays on fast path")
-                                .expect("fast path returned Ok")
+                                .expect("")
+                                .expect("")
                         })
-                        .expect("spawn neg reader");
+                        .expect("");
 
                     let rt_c = Arc::clone(&rt);
                     let ckpt_thread = std::thread::Builder::new()
@@ -8573,70 +8421,65 @@ mod tests {
                         .stack_size(8 * 1024 * 1024)
                         .spawn(move || {
                             assert_eq!(
-                                ckpt_actor
-                                    .arrive(Point::BeforeCutover)
-                                    .expect("neg ckpt start"),
+                                ckpt_actor.arrive(Point::BeforeCutover).expect(""),
                                 Decision::Continue
                             );
-                            rt_c.checkpoint().expect("neg real checkpoint");
+                            rt_c.checkpoint().expect("");
                             assert_eq!(
-                                ckpt_actor
-                                    .arrive(Point::BeforeVisibility)
-                                    .expect("neg ckpt done"),
+                                ckpt_actor.arrive(Point::BeforeVisibility).expect(""),
                                 Decision::Continue
                             );
                         })
-                        .expect("spawn neg ckpt");
+                        .expect("");
                     ctrl.wait_for_parked(Step::new(0, Point::CandidateReady, 0))
-                        .expect("neg reader parked CandidateReady");
+                        .expect("");
                     ctrl.expect_and_decide(
                         Step::new(1, Point::BeforeCutover, 0),
                         Decision::Continue,
                     )
-                    .expect("run neg checkpoint");
+                    .expect("");
                     ctrl.wait_for_parked(Step::new(1, Point::BeforeVisibility, 0))
-                        .expect("neg checkpoint done");
+                        .expect("");
                     ctrl.expect_and_decide(
                         Step::new(1, Point::BeforeVisibility, 0),
                         Decision::Continue,
                     )
-                    .expect("finish neg ckpt");
+                    .expect("");
                     ctrl.expect_and_decide(
                         Step::new(0, Point::CandidateReady, 0),
                         Decision::Continue,
                     )
-                    .expect("resume neg CandidateReady");
-                    ctrl.expect_and_decide(Step::new(0, Point::ResidentMiss, 0), Decision::Continue)
-                        .expect("pass neg ResidentMiss");
+                    .expect("");
+                    ctrl.expect_and_decide(
+                        Step::new(0, Point::ResidentMiss, 0),
+                        Decision::Continue,
+                    )
+                    .expect("");
                     ctrl.expect_and_decide(
                         Step::new(0, Point::BeforeBackingRetry, 0),
                         Decision::StopBeforeNextStage,
                     )
-                    .expect("inject stale pre-loop has_backing skip");
+                    .expect("");
 
-                    ckpt_thread.join().expect("join neg ckpt");
-                    let buggy_res = reader_thread.join().expect("join neg reader");
+                    ckpt_thread.join().expect("");
+                    let buggy_res = reader_thread.join().expect("");
                     rt.install_fast_lookup_sim_hook(None);
 
-                    assert!(
-                        buggy_res.result.records.is_empty(),
-                        "stale pre-loop has_backing negative control must reproduce empty 0-row miss"
-                    );
+                    assert!(buggy_res.result.records.is_empty());
                     let err = B34PointLookupOracle::check_lookup(
                         7,
                         &buggy_res,
                         &[&snap_v1],
                         "neg: stale pre-loop has_backing",
                     )
-                    .expect_err("negative control: stale pre-loop has_backing MUST trip B-34 oracle");
-                    assert!(
-                        err.contains("missing committed row id=7"),
-                        "unexpected oracle error: {err}"
+                    .expect_err(
+                        "negative control: stale pre-loop has_backing MUST trip B-34 oracle",
                     );
+                    assert!(err.contains("missing committed row id=7"));
                     let row8 = rt
                         .try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(8)])
-                        .expect("read id=8")
-                        .expect("ok");
+                        .expect("")
+                        .expect("");
                     let swap_err = B34PointLookupOracle::check_lookup(
                         7,
                         &row8,
@@ -8644,14 +8487,11 @@ mod tests {
                         "neg: swapped row 8 for key 7",
                     )
                     .expect_err("negative control: swapped row MUST trip B-34 oracle");
-                    assert!(
-                        swap_err.contains("row/version mismatch"),
-                        "unexpected swapped-row oracle error: {swap_err}"
-                    );
+                    assert!(swap_err.contains("row/version mismatch"));
                 })
-                .expect("spawn m18 b34 neg thread")
+                .expect("")
                 .join()
-                .expect("m18 b34 neg thread panicked");
+                .expect("");
         }
     }
 
@@ -8681,14 +8521,14 @@ mod tests {
                     total_batches: usize,
                     workers: usize,
                 ) -> CaseSummary {
-                    let dir = tempfile::tempdir().expect("tempdir");
+                    let dir = tempfile::tempdir().expect("");
                     let path = dir.path().join(format!("b35a_{label}.rdb"));
                     let mut options = RedDBOptions::persistent(&path)
                         .with_memory_budget(4096 * 1024 * 1024)
                         .with_bounded_disk_residency(true)
                         .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
                     options.group_commit.window_us_override = Some(0);
-                    let mut rt = RedDBRuntime::with_options(options.clone()).expect("open runtime");
+                    let mut rt = RedDBRuntime::with_options(options.clone()).expect("");
                     rt.stop_background_tasks_for_test();
                     rt.exec(
                         "CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant TEXT, balance INTEGER, payload TEXT)",
@@ -8710,17 +8550,17 @@ mod tests {
                         ));
                     }
                     if force_ckpt_after_seed {
-                        rt.checkpoint().expect("forced baseline checkpoint");
+                        rt.checkpoint().expect("");
                     }
                     if reopen_after_ckpt {
                         drop(rt);
-                        rt = RedDBRuntime::with_options(options).expect("reopen runtime");
+                        rt = RedDBRuntime::with_options(options).expect("");
                         rt.stop_background_tasks_for_test();
                     }
                     let _ = take_republished_collections();
                     let ckpts_before = rt.checkpoints_completed_for_test();
                     let store = rt.db().store();
-                    let mgr = store.get_collection("accounts").expect("accounts");
+                    let mgr = store.get_collection("accounts").expect("");
                     let backing_before = mgr.has_backing();
                     let idx_store = rt.index_store_ref();
                     let pk_idx = idx_store.unique_indexes("accounts");
@@ -8730,17 +8570,13 @@ mod tests {
                     let pre_disjoint =
                         pk_handle.precheck_published_packed(&disjoint_key, &[(0, 8)]);
                     assert!(
-                        matches!(pre_disjoint, PublishedPackedPrecheck::CleanAtGeneration(_)),
-                        "{label}: expected CleanAtGeneration for disjoint PK, got {pre_disjoint:?}"
-                    );
+                        matches!(pre_disjoint, PublishedPackedPrecheck::CleanAtGeneration(_)));
                     assert!(
                         !pk_handle.any_key_present_packed_with_precheck(
                             &disjoint_key,
                             &[(0, 8)],
                             pre_disjoint,
-                        ),
-                        "{label}: disjoint PK must not be reported present"
-                    );
+                        ));
                     let existing_key = (42i64).to_le_bytes();
                     let pre_existing =
                         pk_handle.precheck_published_packed(&existing_key, &[(0, 8)]);
@@ -8749,9 +8585,7 @@ mod tests {
                             &existing_key,
                             &[(0, 8)],
                             pre_existing,
-                        ),
-                        "{label}: existing PK id=42 must be reported present"
-                    );
+                        ));
                     let start_id = seed_batches * 100 + 1;
                     let mut sqls: Vec<String> = Vec::with_capacity(total_batches);
                     for b in 0..total_batches {
@@ -8789,12 +8623,12 @@ mod tests {
                                     }
                                     lats
                                 })
-                                .expect("spawn"),
+                                .expect(""),
                         );
                     }
                     let mut all_lats = Vec::with_capacity(total_batches);
                     for h in handles {
-                        all_lats.extend(h.join().expect("join"));
+                        all_lats.extend(h.join().expect(""));
                     }
                     let elapsed = started.elapsed().as_secs_f64();
                     all_lats.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -8820,17 +8654,13 @@ mod tests {
                     assert!(
                         dup_err.to_string().to_lowercase().contains("duplicate")
                             || dup_err.to_string().to_lowercase().contains("unique")
-                            || dup_err.to_string().to_lowercase().contains("primary key"),
-                        "{label}: unexpected duplicate error: {dup_err}"
-                    );
+                            || dup_err.to_string().to_lowercase().contains("primary key"));
                     let expected_total = (seed_batches + total_batches) * 100;
                     let count_res = rt
                         .exec("SELECT COUNT(*) AS n FROM accounts");
                     assert_eq!(
                         count_res.result.records[0].get("n").unwrap().display_string(),
-                        expected_total.to_string(),
-                        "{label}: total row count mismatch"
-                    );
+                        expected_total.to_string());
                     let expected_t07 = (1..=expected_total).filter(|i| i % 16 == 7).count();
                     let tenant_res = rt
                         .exec("SELECT COUNT(*) AS n FROM accounts WHERE tenant = 't-07'");
@@ -8839,9 +8669,7 @@ mod tests {
                             .get("n")
                             .unwrap()
                             .display_string(),
-                        expected_t07.to_string(),
-                        "{label}: secondary index idx_accounts_tenant count mismatch"
-                    );
+                        expected_t07.to_string());
                     let last_id = expected_total as i64;
                     for check_id in [42i64, last_id] {
                         let pt = rt
@@ -8851,9 +8679,7 @@ mod tests {
                             );
                         assert_eq!(
                             pt.result.records.len(),
-                            1,
-                            "{label}: point lookup missing id={check_id}"
-                        );
+                            1);
                     }
 
                     CaseSummary {
@@ -8869,34 +8695,17 @@ mod tests {
                 let reopened = run_case("reopened_50b_w4", 160, true, true, 50, 4);
                 let scale4 = run_case("scale4_32800_post_pub_240b_w8", 328, true, false, 240, 8);
                 assert!(
-                    published.p50_ms <= virgin.p50_ms * 3.0 + 15.0,
-                    "post-publication batch latency cliff: published p50={:.2}ms ({:.0}/s) vs virgin p50={:.2}ms ({:.0}/s)",
-                    published.p50_ms,
-                    published.rows_per_s,
-                    virgin.p50_ms,
-                    virgin.rows_per_s
-                );
+                    published.p50_ms <= virgin.p50_ms * 3.0 + 15.0);
                 assert!(
-                    reopened.p50_ms <= virgin.p50_ms * 4.0 + 20.0,
-                    "cold-reopen batch latency cliff: reopened p50={:.2}ms ({:.0}/s) vs virgin p50={:.2}ms",
-                    reopened.p50_ms,
-                    reopened.rows_per_s,
-                    virgin.p50_ms
-                );
+                    reopened.p50_ms <= virgin.p50_ms * 4.0 + 20.0);
                 assert!(
-                    scale4.republished.is_empty(),
-                    "scale4 post-publication load triggered full republishes: {:?}",
-                    scale4.republished
-                );
+                    scale4.republished.is_empty());
                 assert!(
-                    scale4.ckpts <= 2,
-                    "expected <= 2 amortized volume checkpoints across 24k post-pub rows, got {}",
-                    scale4.ckpts
-                );
+                    scale4.ckpts <= 2);
             })
-            .expect("spawn b35a regression")
+            .expect("")
             .join()
-            .expect("b35a regression panicked");
+            .expect("");
     }
 
     #[test]
@@ -8912,7 +8721,7 @@ mod tests {
                     crate::api::DurabilityMode::WalDurableGrouped,
                     crate::api::DurabilityMode::Strict,
                 ] {
-                    let dir = tempfile::tempdir().expect("tempdir");
+                    let dir = tempfile::tempdir().expect("");
                     let path = dir.path().join(format!("m15_slice2_{mode:?}.rdb"));
                     let mut options = RedDBOptions::persistent(&path)
                         .with_memory_budget(256 * 1024 * 1024)
@@ -8923,7 +8732,7 @@ mod tests {
                     let expected_sum: i64 = (1..=3_200i64).map(|id| id * 7).sum();
                     {
                         let rt = Arc::new(
-                            RedDBRuntime::with_options(options.clone()).expect("open runtime"),
+                            RedDBRuntime::with_options(options.clone()).expect(""),
                         );
                         rt.exec(
                             "CREATE TABLE ledger (id INTEGER PRIMARY KEY, tenant TEXT, amount INTEGER, note TEXT)",
@@ -8955,13 +8764,13 @@ mod tests {
                                             assert_eq!(res.affected_rows, 100);
                                         }
                                     })
-                                    .expect("spawn wave1"),
+                                    .expect(""),
                             );
                         }
                         for h in handles {
-                            h.join().expect("join wave1");
+                            h.join().expect("");
                         }
-                        rt.checkpoint().expect("baseline checkpoint");
+                        rt.checkpoint().expect("");
                         let _ = take_republished_collections();
                         let mut handles = Vec::new();
                         for w in 0..8usize {
@@ -9020,49 +8829,39 @@ mod tests {
                                             }
                                         }
                                     })
-                                    .expect("spawn wave2"),
+                                    .expect(""),
                             );
                         }
                         for h in handles {
-                            h.join().expect("join wave2");
+                            h.join().expect("");
                         }
                         assert!(
                             rt.execute_query(
                                 "INSERT INTO ledger (id, tenant, amount, note) VALUES (9001,'t-1',1,'a'),(9002,'t-2',2,'b'),(9001,'t-1',3,'dup')"
                             )
-                            .is_err(),
-                            "intra-batch duplicate final row must be rejected"
-                        );
+                            .is_err());
                         assert!(
                             rt.execute_query(
                                 "INSERT INTO ledger (id, tenant, amount, note) VALUES (9003,'t-1',1,'a'),(42,'t-2',2,'cold-dup')"
                             )
-                            .is_err(),
-                            "duplicate colliding with published base must be rejected"
-                        );
-                        rt.checkpoint().expect("post-wave2 sparse checkpoint");
+                            .is_err());
+                        rt.checkpoint().expect("");
                         let republished: Vec<String> = take_republished_collections()
                             .into_iter()
                             .filter(|entry| entry.starts_with("ledger:"))
                             .collect();
                         assert!(
-                            republished.is_empty(),
-                            "mode={mode:?}: preframed proofs triggered full republish: {republished:?}"
-                        );
+                            republished.is_empty());
                     }
-                    let reopened = RedDBRuntime::with_options(options).expect("reopen");
+                    let reopened = RedDBRuntime::with_options(options).expect("");
                     let count = reopened
                         .exec("SELECT COUNT(*) AS n, SUM(amount) AS s FROM ledger");
                     assert_eq!(
                         count.result.records[0].get("n").unwrap().display_string(),
-                        "3200",
-                        "mode={mode:?}: reopen COUNT(*) mismatch"
-                    );
+                        "3200");
                     assert_eq!(
                         count.result.records[0].get("s").unwrap().display_string(),
-                        expected_sum.to_string(),
-                        "mode={mode:?}: reopen SUM(amount) mismatch"
-                    );
+                        expected_sum.to_string());
                     let tenant_cnt = reopened
                         .exec("SELECT COUNT(*) AS n FROM ledger WHERE tenant = 't-3'");
                     assert_eq!(
@@ -9070,19 +8869,17 @@ mod tests {
                             .get("n")
                             .unwrap()
                             .display_string(),
-                        "400",
-                        "mode={mode:?}: reopen tenant index count mismatch"
-                    );
+                        "400");
                 }
             })
-            .expect("spawn m15 slice2 diff")
+            .expect("")
             .join()
-            .expect("m15 slice2 diff panicked");
+            .expect("");
     }
 
     #[test]
     fn b44_reopen_preserves_fast_pk_lookup_and_declared_schema_alignment() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         for (label, mode) in [
             ("embedded_no_ckpt", 0u8),
             ("embedded_with_ckpt", 1u8),
@@ -9093,7 +8890,7 @@ mod tests {
             let path = dir.path().join(format!("{label}.rdb"));
             let open_opts = || -> crate::api::RedDBOptions {
                 match mode {
-                    0 | 1 => crate::api::RedDBOptions::embedded_single_file(&path).expect("opts"),
+                    0 | 1 => crate::api::RedDBOptions::embedded_single_file(&path).expect(""),
                     2 | 3 => crate::api::RedDBOptions::persistent(&path),
                     _ => {
                         let mut o = crate::api::RedDBOptions::persistent(&path)
@@ -9103,7 +8900,7 @@ mod tests {
                     }
                 }
             };
-            let rt = RedDBRuntime::with_options(open_opts()).expect("open");
+            let rt = RedDBRuntime::with_options(open_opts()).expect("");
             rt.exec(
                 "CREATE TABLE bench (id INTEGER PRIMARY KEY, grp INTEGER, val DOUBLE, payload TEXT)",
             );
@@ -9119,16 +8916,12 @@ mod tests {
                 ));
             }
             if matches!(mode, 1 | 3 | 4) {
-                rt.checkpoint().expect("checkpoint");
+                rt.checkpoint().expect("");
             }
             let query = "SELECT id, grp, val, payload FROM bench WHERE id = $1";
             let verify = |phase: &str, runtime: &RedDBRuntime| -> f64 {
                 let fast = runtime.try_fast_param_indexed_lookup(query, &[Value::Integer(42)]);
-                let res = fast
-                    .unwrap_or_else(|| {
-                        panic!("B-44 regression [{label}:{phase}]: fast param PK lookup missed")
-                    })
-                    .expect("fast lookup ok");
+                let res = fast.unwrap_or_else(|| panic!("{label} {phase}")).expect("");
                 assert_eq!(res.result.records.len(), 1);
                 let rec = &res.result.records[0];
                 assert_eq!(rec.get("id"), Some(&Value::Integer(42)));
@@ -9139,10 +8932,8 @@ mod tests {
                     .try_fast_literal_indexed_lookup(
                         "SELECT id, grp, val, payload FROM bench WHERE id = 77",
                     )
-                    .unwrap_or_else(|| {
-                        panic!("B-44 regression [{label}:{phase}]: fast literal PK lookup missed")
-                    })
-                    .expect("literal ok");
+                    .unwrap_or_else(|| panic!("{label} {phase}"))
+                    .expect("");
                 assert_eq!(lit.result.records[0].get("id"), Some(&Value::Integer(77)));
                 assert_eq!(
                     lit.result.records[0].get("grp"),
@@ -9161,25 +8952,19 @@ mod tests {
             };
             let before_us = verify("before", &rt);
             drop(rt);
-            let reopened = RedDBRuntime::with_options(open_opts()).expect("reopen");
+            let reopened = RedDBRuntime::with_options(open_opts()).expect("");
             if matches!(mode, 0 | 1 | 2) {
-                let mgr = reopened
-                    .db()
-                    .store()
-                    .get_collection("bench")
-                    .expect("bench");
-                let declared = mgr.column_schema().expect("declared schema");
+                let mgr = reopened.db().store().get_collection("bench").expect("");
+                let declared = mgr.column_schema().expect("");
                 assert_eq!(declared.as_slice(), &["id", "grp", "val", "payload"]);
                 let mut checked = 0usize;
                 mgr.for_each_entity(|entity| {
                     if let Some(row) = entity.data.as_row() {
                         assert!(row.named.is_none());
-                        assert!(
-                            row.schema
-                                .as_ref()
-                                .is_some_and(|s| Arc::ptr_eq(s, &declared)),
-                            "[{label}] recovered row schema must align with declared schema Arc"
-                        );
+                        assert!(row
+                            .schema
+                            .as_ref()
+                            .is_some_and(|s| Arc::ptr_eq(s, &declared)));
                         checked += 1;
                     }
                     checked < 16
@@ -9192,13 +8977,13 @@ mod tests {
                     "UPDATE bench SET grp = $1 WHERE id = $2",
                     &[Value::Integer(999), Value::Integer(42)],
                 )
-                .unwrap_or_else(|| panic!("B-44 [{label}]: fast param update missed after reopen"))
-                .expect("fast update ok");
+                .unwrap_or_else(|| panic!("{label}"))
+                .expect("");
             assert_eq!(upd.affected_rows, 1);
             let after_upd = reopened
                 .try_fast_param_indexed_lookup(query, &[Value::Integer(42)])
-                .expect("fast hit after update")
-                .expect("ok");
+                .expect("")
+                .expect("");
             assert_eq!(
                 after_upd.result.records[0].get("grp"),
                 Some(&Value::Integer(999))
@@ -9217,7 +9002,7 @@ mod tests {
 
     #[test]
     fn m14_published_single_pass_point_read_eliminates_duplicate_primary_btree_lookup() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("m14_part2_published.rdb");
         let open_opts = || {
             let mut o =
@@ -9226,7 +9011,7 @@ mod tests {
             o
         };
         {
-            let rt = RedDBRuntime::with_options(open_opts()).expect("open");
+            let rt = RedDBRuntime::with_options(open_opts()).expect("");
             rt.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, payload TEXT)");
             rt.exec("CREATE INDEX idx_items_grp ON items USING HASH (grp)");
 
@@ -9247,22 +9032,22 @@ mod tests {
                 "INSERT INTO items (id, grp, payload) VALUES ($1, $2, $3)",
                 &[Value::Integer(5000), Value::Integer(5000), Value::text(big)],
             );
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().expect("");
         }
 
-        let rt = std::sync::Arc::new(RedDBRuntime::with_options(open_opts()).expect("reopen"));
+        let rt = std::sync::Arc::new(RedDBRuntime::with_options(open_opts()).expect(""));
         let pk_sql = "SELECT id, grp, payload FROM items WHERE id = $1";
         let grp_sql = "SELECT id, grp, payload FROM items WHERE grp = $1";
         let warm = rt
             .try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(420)])
-            .expect("warm fast hit")
-            .expect("warm ok");
+            .expect("")
+            .expect("");
         assert_eq!(warm.result.records.len(), 1);
         assert_eq!(warm.result.records[0].get("id"), Some(&Value::Integer(420)));
         let (fast_res, fast_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
             rt.try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(420)])
-                .expect("fast hit")
-                .expect("fast ok")
+                .expect("")
+                .expect("")
         });
         assert_eq!(fast_res.result.records.len(), 1);
         assert_eq!(
@@ -9270,43 +9055,35 @@ mod tests {
             Some(&Value::text("item-payload-0420"))
         );
 
-        let manager = rt.db().store().get_collection("items").expect("items");
+        let manager = rt.db().store().get_collection("items").expect("");
         let pk_idx_name = rt
             .index_store_ref()
             .find_hash_index_for_column("items", "id")
-            .expect("pk hash idx")
+            .expect("")
             .hash_lookup_name()
             .to_string();
         let pk_handle = rt
             .index_store_ref()
             .hash
             .index_handle("items", &pk_idx_name)
-            .expect("pk handle");
+            .expect("");
         let (_, double_probe_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
             let ids = pk_handle
                 .lookup_owned_direct(&420i64.to_le_bytes())
-                .expect("legacy lookup_owned_direct");
+                .expect("");
             assert_eq!(ids.len(), 1);
-            let row = manager
-                .try_get(ids[0], usize::MAX)
-                .expect("second try_get")
-                .expect("row");
+            let row = manager.try_get(ids[0], usize::MAX).expect("").expect("");
             assert_eq!(row.id, ids[0]);
         });
         eprintln!(
             "M-14 Part 2 published PK logical_page_reads: single_pass={} vs double_probe={}",
             fast_metrics.logical_page_reads, double_probe_metrics.logical_page_reads
         );
-        assert!(
-            fast_metrics.logical_page_reads < double_probe_metrics.logical_page_reads,
-            "single-pass lookup ({}) must do strictly fewer page reads than double lookup ({})",
-            fast_metrics.logical_page_reads,
-            double_probe_metrics.logical_page_reads
-        );
+        assert!(fast_metrics.logical_page_reads < double_probe_metrics.logical_page_reads);
         let big_res = rt
             .try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(5000)])
-            .expect("oversized fast hit")
-            .expect("oversized ok");
+            .expect("")
+            .expect("");
         assert_eq!(big_res.result.records.len(), 1);
         assert_eq!(
             big_res.result.records[0]
@@ -9319,18 +9096,18 @@ mod tests {
         );
         let miss = rt
             .try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(999_999)])
-            .expect("miss fast hit")
-            .expect("miss ok");
+            .expect("")
+            .expect("");
         assert!(miss.result.records.is_empty());
         let small_grp = rt
             .try_fast_param_indexed_lookup(grp_sql, &[Value::Integer(10)])
-            .expect("small grp fast hit")
-            .expect("small grp ok");
+            .expect("")
+            .expect("");
         assert_eq!(small_grp.result.records.len(), 4);
         let large_grp = rt
             .try_fast_param_indexed_lookup(grp_sql, &[Value::Integer(9000)])
-            .expect("large grp fast hit")
-            .expect("large grp ok");
+            .expect("")
+            .expect("");
         assert_eq!(large_grp.result.records.len(), 12);
         rt.exec("UPDATE items SET payload = 'updated-420' WHERE id = 420");
         rt.exec("DELETE FROM items WHERE id = 421");
@@ -9338,21 +9115,21 @@ mod tests {
 
         let upd_res = rt
             .try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(420)])
-            .expect("updated fast hit")
-            .expect("updated ok");
+            .expect("")
+            .expect("");
         assert_eq!(
             upd_res.result.records[0].get("payload"),
             Some(&Value::text("updated-420"))
         );
         let del_res = rt
             .try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(421)])
-            .expect("deleted fast hit")
-            .expect("deleted ok");
+            .expect("")
+            .expect("");
         assert!(del_res.result.records.is_empty());
         let new_grp = rt
             .try_fast_param_indexed_lookup(grp_sql, &[Value::Integer(10)])
-            .expect("grp with overlay insert")
-            .expect("grp ok");
+            .expect("")
+            .expect("");
         assert_eq!(new_grp.result.records.len(), 5);
         let handles: Vec<_> = (0..8usize)
             .map(|tid| {
@@ -9367,29 +9144,29 @@ mod tests {
                             }
                             let res = rt
                                 .try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(id)])
-                                .expect("concurrent fast hit")
-                                .expect("concurrent ok");
+                                .expect("")
+                                .expect("");
                             assert_eq!(res.result.records.len(), 1);
                             assert_eq!(res.result.records[0].get("id"), Some(&Value::Integer(id)));
                         }
                     })
-                    .expect("spawn reader")
+                    .expect("")
             })
             .collect();
         for h in handles {
-            h.join().expect("reader join");
+            h.join().expect("");
         }
     }
 
     #[test]
     fn b72a_txn_prepared_insert_hits_fast_path_persists_and_enforces_mvcc() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b72a_txn_fast_insert.rdb");
 
         let rt = RedDBRuntime::with_options(
-            crate::RedDBOptions::embedded_single_file(&db_path).expect("embedded options"),
+            crate::RedDBOptions::embedded_single_file(&db_path).expect(""),
         )
-        .expect("runtime");
+        .expect("");
         rt.exec(
             "CREATE TABLE items (id INTEGER PRIMARY KEY, tag TEXT NOT NULL, val TEXT, n INTEGER NOT NULL)",
         );
@@ -9411,8 +9188,8 @@ mod tests {
             assert_eq!(res.engine, "runtime-dml-fast");
         }
         let (total_hits, tx_hits) = fast_param_insert_test_counters();
-        assert_eq!(total_hits, 100, "all 100 rows must hit typed fast path");
-        assert_eq!(tx_hits, 100, "all 100 rows must execute in tx fast path");
+        assert_eq!(total_hits, 100);
+        assert_eq!(tx_hits, 100);
         let ryw_cnt = rt.exec("SELECT COUNT(*) AS n FROM items");
         assert_eq!(
             ryw_cnt.result.records[0].get("n"),
@@ -9433,19 +9210,18 @@ mod tests {
         let other_cnt = rt.exec("SELECT COUNT(*) AS n FROM items");
         assert_eq!(
             other_cnt.result.records[0].get("n"),
-            Some(&Value::Integer(0)),
-            "uncommitted transactional fast inserts must stay invisible to other connections"
+            Some(&Value::Integer(0))
         );
         super::mvcc::set_current_connection_id(prev_conn);
 
         rt.exec("COMMIT");
-        rt.checkpoint().expect("checkpoint after tx 1");
+        rt.checkpoint().expect("");
         drop(rt);
 
         let rt2 = RedDBRuntime::with_options(
-            crate::RedDBOptions::embedded_single_file(&db_path).expect("reopen options"),
+            crate::RedDBOptions::embedded_single_file(&db_path).expect(""),
         )
-        .expect("reopen runtime");
+        .expect("");
         let after_reopen = rt2.exec("SELECT COUNT(*) AS n, SUM(n) AS total FROM items");
         assert_eq!(
             after_reopen.result.records[0].get("n"),
@@ -9479,10 +9255,7 @@ mod tests {
                 Value::Integer(0),
             ],
         );
-        assert!(
-            dup_cold.is_err(),
-            "duplicate against cold-backed PK must fail"
-        );
+        assert!(dup_cold.is_err());
         let (total2, tx2) = fast_param_insert_test_counters();
         assert_eq!(total2, 101);
         assert_eq!(tx2, 101);
@@ -9497,7 +9270,7 @@ mod tests {
 
     #[test]
     fn b72a_txn_prepared_insert_pk_conflict_rollback_savepoint_and_readonly() {
-        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime");
+        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         rt.exec(
             "CREATE TABLE entries (id INTEGER PRIMARY KEY, code TEXT NOT NULL, val INTEGER NOT NULL)",
         );
@@ -9528,8 +9301,7 @@ mod tests {
         assert!(
             err.to_string().to_ascii_lowercase().contains("unique")
                 || err.to_string().to_ascii_lowercase().contains("primary")
-                || err.to_string().to_ascii_lowercase().contains("duplicate"),
-            "unexpected constraint error: {err}"
+                || err.to_string().to_ascii_lowercase().contains("duplicate")
         );
         let mid_cnt = rt.exec("SELECT COUNT(*) AS n FROM entries");
         assert_eq!(
@@ -9553,8 +9325,7 @@ mod tests {
         let after_rb = rt.exec("SELECT COUNT(*) AS n FROM entries");
         assert_eq!(
             after_rb.result.records[0].get("n"),
-            Some(&Value::Integer(0)),
-            "ROLLBACK must leave 0 rows"
+            Some(&Value::Integer(0))
         );
         rt.exec("BEGIN");
         rt.exec_params(
@@ -9611,15 +9382,14 @@ mod tests {
                 || ro_err
                     .to_string()
                     .to_ascii_lowercase()
-                    .contains("read-only"),
-            "expected ReadOnly error, got: {ro_err}"
+                    .contains("read-only")
         );
         rt.exec("ROLLBACK");
     }
 
     #[test]
     fn b72a_txn_prepared_insert_schema_change_invalidation_negative_control() {
-        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime");
+        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         rt.exec("CREATE TABLE drift (id INTEGER PRIMARY KEY, val TEXT NOT NULL)");
         let insert_sql = "INSERT INTO drift (id, val) VALUES ($1, $2)";
         reset_fast_param_insert_test_counters();
@@ -9654,17 +9424,11 @@ mod tests {
             insert_sql,
             &[Value::Integer(1), Value::text("not-an-integer")],
         );
-        assert!(
-            type_err.is_err(),
-            "recreated table with INTEGER column must reject text"
-        );
+        assert!(type_err.is_err());
         rt.exec_params(insert_sql, &[Value::Integer(1), Value::Integer(42)]);
         let uniq_err =
             rt.execute_query_with_params(insert_sql, &[Value::Integer(2), Value::Integer(42)]);
-        assert!(
-            uniq_err.is_err(),
-            "recreated table UNIQUE(val) must reject duplicate val"
-        );
+        assert!(uniq_err.is_err());
         rt.exec("COMMIT");
 
         let recreated = rt.exec("SELECT id, val FROM drift");
@@ -9677,7 +9441,7 @@ mod tests {
 
     #[test]
     fn b80a_document_fast_point_lookup_and_token_guards() {
-        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime");
+        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         rt.exec("CREATE DOCUMENT items_doc");
         rt.exec(
             r#"INSERT INTO items_doc DOCUMENT VALUES ({"doc_id":"a1","region":"us","score":10,"meta":{"id":"m1","tier":"gold"}})"#,
@@ -9692,13 +9456,13 @@ mod tests {
             "SELECT doc_id, region, score, meta.tier, missing FROM items_doc WHERE doc_id = $1";
         let (epoch, token) = rt
             .resolve_prepared_fast_select_token(sql)
-            .expect("no transient err")
-            .expect("compiled doc token");
+            .expect("")
+            .expect("");
         assert_eq!(epoch, rt.ddl_epoch());
         let (cols, rows, is_doc) = rt
             .try_execute_prepared_fast_select_token(token.as_ref(), &[Value::text("a1")])
-            .expect("fast path hit")
-            .expect("ok");
+            .expect("")
+            .expect("");
         assert!(is_doc);
         let col_names: Vec<&str> = cols.iter().map(AsRef::as_ref).collect();
         assert_eq!(
@@ -9715,12 +9479,12 @@ mod tests {
         let nested_sql = "SELECT doc_id, meta.tier AS tier FROM items_doc WHERE meta.id = $1";
         let (_, nested_token) = rt
             .resolve_prepared_fast_select_token(nested_sql)
-            .expect("no transient err")
-            .expect("compiled nested doc token");
+            .expect("")
+            .expect("");
         let (ncols, nrows, nis_doc) = rt
             .try_execute_prepared_fast_select_token(nested_token.as_ref(), &[Value::text("m2")])
-            .expect("nested fast path hit")
-            .expect("ok");
+            .expect("")
+            .expect("");
         assert!(nis_doc);
         assert_eq!(ncols[0].as_ref(), "doc_id");
         assert_eq!(ncols[1].as_ref(), "tier");
@@ -9736,25 +9500,19 @@ mod tests {
         );
         assert_eq!(fast_point_lookup_test_counters(), (3, 3));
         rt.exec("DROP INDEX idx_items_doc_id ON items_doc");
-        assert!(
-            rt.try_execute_prepared_fast_select_token(token.as_ref(), &[Value::text("a1")])
-                .is_none(),
-            "stale token after DROP INDEX must decline"
-        );
-        assert!(
-            rt.resolve_prepared_fast_select_token(sql)
-                .expect("ok")
-                .is_none(),
-            "unindexed DOCUMENT query must not compile fast token"
-        );
+        assert!(rt
+            .try_execute_prepared_fast_select_token(token.as_ref(), &[Value::text("a1")])
+            .is_none());
+        assert!(rt
+            .resolve_prepared_fast_select_token(sql)
+            .expect("")
+            .is_none());
         rt.exec("CREATE TABLE pii_guard (id INTEGER PRIMARY KEY, email TEXT MASKED WITH EMAIL)");
         rt.exec("INSERT INTO pii_guard (id, email) VALUES (1, 'bob@example.com')");
-        assert!(
-            rt.resolve_prepared_fast_select_token("SELECT id, email FROM pii_guard WHERE id = $1")
-                .expect("ok")
-                .is_none(),
-            "masked table must never compile fast-select token"
-        );
+        assert!(rt
+            .resolve_prepared_fast_select_token("SELECT id, email FROM pii_guard WHERE id = $1")
+            .expect("")
+            .is_none());
         super::execution_context::set_anonymous_request(true);
         let masked_res = rt.exec_params(
             "SELECT id, email FROM pii_guard WHERE id = $1",
@@ -9763,8 +9521,7 @@ mod tests {
         super::execution_context::set_anonymous_request(false);
         assert_ne!(
             masked_res.result.records[0].get("email"),
-            Some(&Value::text("bob@example.com")),
-            "anonymous caller must receive masked PII value"
+            Some(&Value::text("bob@example.com"))
         );
     }
 
@@ -9790,8 +9547,7 @@ mod tests {
                     for start in 0..=len.min(9) {
                         assert_eq!(
                             find_quote_or_backslash_swar(&buf, start),
-                            ref_find_quote_or_backslash(&buf, start),
-                            "SWAR mismatch len={len} target_pos={target_pos} start={start}"
+                            ref_find_quote_or_backslash(&buf, start)
                         );
                         swar_cases += 1;
                     }
@@ -9834,7 +9590,7 @@ mod tests {
                         "INSERT INTO items (id, body, score, ok, opt) VALUES (42, '{raw_lit}', 3.5, TRUE, NULL), (-7, '{raw_lit}', -1.25e2, FALSE, NULL)"
                     );
                     let parsed = parse_fast_literal_batch_insert(&sql)
-                        .unwrap_or_else(|| panic!("expected parse for: {raw_lit}"));
+                        .unwrap_or_else(|| panic!("{raw_lit}"));
                     assert_eq!(parsed.table, "items");
                     assert_eq!(parsed.columns, vec!["id", "body", "score", "ok", "opt"]);
                     assert_eq!(parsed.rows.len(), 2);
@@ -9858,7 +9614,7 @@ mod tests {
             body.insert_str(offset, "''🚀東京''");
             let expected = body.replace("''", "'");
             let sql = format!("INSERT INTO big (id, payload) VALUES (1, '{body}')");
-            let parsed = parse_fast_literal_batch_insert(&sql).expect("8 KiB parse");
+            let parsed = parse_fast_literal_batch_insert(&sql).expect("");
             assert_eq!(parsed.rows[0][1], Value::text(expected));
             parse_cases += 1;
         }
@@ -9867,10 +9623,7 @@ mod tests {
                 let lead = "q".repeat(pad);
                 let mid = if prefix_quote { "''" } else { "" };
                 let sql = format!("INSERT INTO esc (id, body) VALUES (1, '{lead}{mid}\\n_tail')");
-                assert!(
-                    parse_fast_literal_batch_insert(&sql).is_none(),
-                    "backslash must decline at pad={pad} prefix_quote={prefix_quote}"
-                );
+                assert!(parse_fast_literal_batch_insert(&sql).is_none());
                 parse_cases += 1;
             }
         }
@@ -9886,10 +9639,7 @@ mod tests {
             "INSERT INTO t (id, s) VALUES (1, 'ok') /* comment */",
             "INSERT INTO t (id, s) VALUES (999999999999999999999999, 'ok')",
         ] {
-            assert!(
-                parse_fast_literal_batch_insert(bad).is_none(),
-                "must decline: {bad}"
-            );
+            assert!(parse_fast_literal_batch_insert(bad).is_none());
             parse_cases += 1;
         }
         assert!(parse_cases >= 640);

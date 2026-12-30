@@ -15,7 +15,7 @@ struct MatrixRow<'a> {
 #[test]
 fn iam_policy_coverage_matrix_has_no_relevant_not_covered_gaps() {
     let rows = parse_matrix_rows();
-    assert!(!rows.is_empty(), "coverage matrix should have rows");
+    assert!(!rows.is_empty());
 
     let mut seen_keys = HashSet::new();
     let mut failures = Vec::new();
@@ -72,11 +72,7 @@ fn iam_policy_coverage_matrix_has_no_relevant_not_covered_gaps() {
         }
     }
 
-    assert!(
-        failures.is_empty(),
-        "IAM policy coverage matrix validation failed:\n{}",
-        failures.join("\n")
-    );
+    assert!(failures.is_empty());
 }
 
 fn required_relevant_keys() -> &'static [(&'static str, &'static str, &'static str)] {
@@ -127,7 +123,7 @@ fn parse_matrix_rows() -> Vec<MatrixRow<'static>> {
 fn parse_row(line: &'static str) -> MatrixRow<'static> {
     let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
 
-    assert_eq!(cells.len(), 6, "matrix row should have 6 cells: {line}");
+    assert_eq!(cells.len(), 6);
 
     MatrixRow {
         path: cells[0],

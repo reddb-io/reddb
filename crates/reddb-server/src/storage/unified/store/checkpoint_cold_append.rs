@@ -1757,28 +1757,21 @@ mod lock_order_tests {
         let (at_trees, waiting) = mpsc::channel();
         std::thread::scope(|scope| {
             let reader = scope.spawn(move || {
-                go.recv_timeout(LIMIT).expect("publication did not start");
+                go.recv_timeout(LIMIT).expect("");
                 AT_TREES.set(Some(at_trees));
                 let _ = store
                     .prepare_sparse_cold_delta("docs", &docs, 8 << 20)
                     .unwrap();
-                assert!(
-                    AT_TREES.take().is_none(),
-                    "preparation skipped the tree map"
-                );
+                assert!(AT_TREES.take().is_none());
             });
             let waiting = std::rc::Rc::new(waiting);
             let closed = std::rc::Rc::clone(&waiting);
             super::super::set_checkpoint_hook(move || {
                 start.send(()).unwrap();
-                waiting
-                    .recv_timeout(LIMIT)
-                    .expect("reader never reached the tree map");
+                waiting.recv_timeout(LIMIT).expect("");
             });
             super::super::impl_pages::TREES_CLOSED_HOOK.set(Some(Box::new(move || {
-                closed
-                    .recv_timeout(LIMIT)
-                    .expect("reader never waited for the tree map");
+                closed.recv_timeout(LIMIT).expect("");
             })));
             runtime.checkpoint().unwrap();
             reader.join().unwrap();
@@ -1836,16 +1829,11 @@ mod catalog_count_tests {
                 while cursor.next_record(1024 * 1024)?.is_some() {
                     physical += 1;
                 }
-                assert_eq!(
-                    view.total_entities(),
-                    physical,
-                    "wrong count at root {}",
-                    view.root_page()
-                );
+                assert_eq!(view.total_entities(), physical, "{}", view.root_page());
                 Ok(())
             })
             .unwrap()
-            .expect("expected a disk base");
+            .expect("");
     }
 
     #[derive(Clone, Copy)]
@@ -1919,11 +1907,7 @@ mod catalog_count_tests {
         assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
         drop(rt);
         let report = crate::storage::compact::scrub_paged(&path).unwrap();
-        assert!(
-            report.trees.findings.is_empty(),
-            "{:?}",
-            report.trees.findings
-        );
+        assert!(report.trees.findings.is_empty());
         assert!(report.assets_verified);
         assert_eq!(report.unclassified_pages, 0);
         let reopened = open(&path);

@@ -27,27 +27,19 @@ fn cluster() -> Vec<topo::ClusterMember> {
 fn hint_is_surfaced_per_node_and_normalised() {
     let db = PersistentDbPath::new("issue_804_surface");
     let rt = db.open_runtime();
-    let outcome = topo::refresh(&rt, &cluster()).expect("refresh topology");
-    let doc = topo::build_graph_doc(&rt, outcome.cache_status(), true).expect("build graph doc");
+    let outcome = topo::refresh(&rt, &cluster()).expect("");
+    let doc = topo::build_graph_doc(&rt, outcome.cache_status(), true).expect("");
 
-    assert_eq!(doc.nodes.len(), 4, "one node per member");
+    assert_eq!(doc.nodes.len(), 4);
     for node in &doc.nodes {
-        let hint = node
-            .hint
-            .unwrap_or_else(|| panic!("node {} should carry a hint", node.id));
-        assert!(
-            (0.0..=1.0).contains(&hint.x) && (0.0..=1.0).contains(&hint.y),
-            "node {} hint ({}, {}) must be normalised to [0,1]²",
-            node.id,
-            hint.x,
-            hint.y
-        );
+        let hint = node.hint.unwrap_or_else(|| panic!("{}", node.id));
+        assert!((0.0..=1.0).contains(&hint.x) && (0.0..=1.0).contains(&hint.y));
     }
     let json = doc.to_json();
-    let node0 = json["nodes"].as_array().expect("nodes array")[0]
+    let node0 = json["nodes"].as_array().expect("")[0]
         .as_object()
-        .expect("node object");
-    assert!(node0.contains_key("hint"), "JSON node carries hint");
+        .expect("");
+    assert!(node0.contains_key("hint"));
 }
 
 #[test]
@@ -56,53 +48,43 @@ fn identical_cluster_across_reload_yields_identical_hints() {
 
     let first: Vec<(String, (f64, f64))> = {
         let rt = db.open_runtime();
-        let outcome = topo::refresh(&rt, &cluster()).expect("first refresh");
-        let doc =
-            topo::build_graph_doc(&rt, outcome.cache_status(), true).expect("first graph doc");
+        let outcome = topo::refresh(&rt, &cluster()).expect("");
+        let doc = topo::build_graph_doc(&rt, outcome.cache_status(), true).expect("");
         doc.nodes
             .iter()
             .map(|n| {
-                let h = n.hint.expect("hint present");
+                let h = n.hint.expect("");
                 (n.id.clone(), (h.x, h.y))
             })
             .collect()
     };
     let rt = db.open_runtime();
-    let outcome = topo::refresh(&rt, &cluster()).expect("second refresh");
-    let doc = topo::build_graph_doc(&rt, outcome.cache_status(), true).expect("second graph doc");
+    let outcome = topo::refresh(&rt, &cluster()).expect("");
+    let doc = topo::build_graph_doc(&rt, outcome.cache_status(), true).expect("");
     let second: Vec<(String, (f64, f64))> = doc
         .nodes
         .iter()
         .map(|n| {
-            let h = n.hint.expect("hint present");
+            let h = n.hint.expect("");
             (n.id.clone(), (h.x, h.y))
         })
         .collect();
 
-    assert_eq!(
-        first, second,
-        "identical clusters across a reload must produce identical hints"
-    );
+    assert_eq!(first, second);
 }
 
 #[test]
 fn hint_is_optional_and_omitted_when_disabled() {
     let db = PersistentDbPath::new("issue_804_optional");
     let rt = db.open_runtime();
-    let outcome = topo::refresh(&rt, &cluster()).expect("refresh topology");
-    let doc = topo::build_graph_doc(&rt, outcome.cache_status(), false).expect("build graph doc");
+    let outcome = topo::refresh(&rt, &cluster()).expect("");
+    let doc = topo::build_graph_doc(&rt, outcome.cache_status(), false).expect("");
 
-    assert!(
-        doc.nodes.iter().all(|n| n.hint.is_none()),
-        "no node carries a hint when the embedding is disabled"
-    );
+    assert!(doc.nodes.iter().all(|n| n.hint.is_none()));
 
     let json = doc.to_json();
-    for node in json["nodes"].as_array().expect("nodes array") {
-        let obj = node.as_object().expect("node object");
-        assert!(
-            !obj.contains_key("hint"),
-            "the optional hint field is omitted when disabled"
-        );
+    for node in json["nodes"].as_array().expect("") {
+        let obj = node.as_object().expect("");
+        assert!(!obj.contains_key("hint"));
     }
 }

@@ -87,9 +87,7 @@ fn insert_legacy_index_descriptor(rt: &RedDBRuntime, name: &str, method: &str) {
             ..Default::default()
         }),
     );
-    store
-        .insert_auto("red_index_registry", entity)
-        .expect("legacy descriptor fixture insert must succeed");
+    store.insert_auto("red_index_registry", entity).expect("");
 }
 
 #[test]
@@ -97,15 +95,11 @@ fn h3_index_builds_and_surfaces_in_introspection() {
     let rt = RedDBRuntime::in_memory().unwrap();
     seed_places(&rt);
     rt.exec("CREATE INDEX idx_loc ON places (loc) USING H3");
-    let (kind, entries) =
-        show_index(&rt, "places", "idx_loc").expect("idx_loc must appear in red.show_indexes");
-    assert_eq!(kind, "H3", "index kind must render as H3");
-    assert_eq!(entries, 3, "H3 index must cover all 3 existing geo rows");
+    let (kind, entries) = show_index(&rt, "places", "idx_loc").expect("");
+    assert_eq!(kind, "H3");
+    assert_eq!(entries, 3);
 
-    assert!(
-        !show_index_kinds(&rt).iter().any(|kind| kind == "RTREE"),
-        "catalog views must not advertise the retired RTREE method"
-    );
+    assert!(!show_index_kinds(&rt).iter().any(|kind| kind == "RTREE"));
 }
 
 #[test]
@@ -113,8 +107,7 @@ fn h3_index_accepts_explicit_resolution() {
     let rt = RedDBRuntime::in_memory().unwrap();
     seed_places(&rt);
     rt.exec("CREATE INDEX idx_loc12 ON places (loc) USING H3 (12)");
-    let (kind, entries) =
-        show_index(&rt, "places", "idx_loc12").expect("idx_loc12 must appear in introspection");
+    let (kind, entries) = show_index(&rt, "places", "idx_loc12").expect("");
     assert_eq!(kind, "H3");
     assert_eq!(entries, 3);
 }
@@ -126,18 +119,12 @@ fn h3_index_write_path_is_single_btree_key_update() {
     rt.exec("CREATE INDEX idx_loc ON places (loc) USING H3");
     rt.exec("INSERT INTO places (id, loc) VALUES (4, '40.7128,-74.0060')");
     let (_, after_insert) = show_index(&rt, "places", "idx_loc").unwrap();
-    assert_eq!(after_insert, 4, "insert must add exactly one B-tree key");
+    assert_eq!(after_insert, 4);
     rt.exec("UPDATE places SET loc = '35.6895,139.6917' WHERE id = 1");
     let (_, after_update) = show_index(&rt, "places", "idx_loc").unwrap();
-    assert_eq!(
-        after_update, 4,
-        "a point move is a single B-tree key update — no per-point growth"
-    );
+    assert_eq!(after_update, 4);
 
-    assert!(
-        !show_index_kinds(&rt).iter().any(|kind| kind == "RTREE"),
-        "H3 write-path maintenance must not surface a retired RTREE index"
-    );
+    assert!(!show_index_kinds(&rt).iter().any(|kind| kind == "RTREE"));
 }
 
 #[test]
@@ -150,29 +137,18 @@ fn h3_index_survives_restart_rebuilt_from_catalog() {
         rt.exec("CREATE INDEX idx_loc ON places (loc) USING H3 (10)");
         let (kind, entries) = show_index(&rt, "places", "idx_loc").unwrap();
         assert_eq!(kind, "H3");
-        assert_eq!(entries, 3, "pre-restart sanity");
+        assert_eq!(entries, 3);
     }
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
 
     let total = rt.exec("SELECT * FROM places");
-    assert_eq!(
-        total.result.records.len(),
-        3,
-        "table data must survive restart"
-    );
+    assert_eq!(total.result.records.len(), 3);
 
-    let (kind, entries) = show_index(&rt, "places", "idx_loc")
-        .expect("H3 index must be rehydrated into introspection after restart");
-    assert_eq!(kind, "H3", "rehydrated index must still be H3 kind");
-    assert_eq!(
-        entries, 3,
-        "rehydrated H3 index must be rebuilt over all 3 rows from the catalog"
-    );
+    let (kind, entries) = show_index(&rt, "places", "idx_loc").expect("");
+    assert_eq!(kind, "H3");
+    assert_eq!(entries, 3);
 
-    assert!(
-        !show_index_kinds(&rt).iter().any(|kind| kind == "RTREE"),
-        "rehydrated catalog must not advertise RTREE"
-    );
+    assert!(!show_index_kinds(&rt).iter().any(|kind| kind == "RTREE"));
 }
 
 const GEO_CORPUS: &[(i64, &str)] = &[
@@ -207,7 +183,7 @@ fn spatial_rows(rt: &RedDBRuntime, query: &str) -> Vec<(u64, u64)> {
         .map(|r| {
             let id = match r.get("entity_id") {
                 Some(Value::UnsignedInteger(n)) => *n,
-                other => panic!("missing entity_id: {other:?}"),
+                other => panic!("{other:?}"),
             };
             let dist = match r.get("distance_km") {
                 Some(Value::Float(f)) => f.to_bits(),
@@ -221,14 +197,14 @@ fn spatial_rows(rt: &RedDBRuntime, query: &str) -> Vec<(u64, u64)> {
 fn text_field<'a>(record: &'a reddb::storage::query::UnifiedRecord, field: &str) -> &'a str {
     match record.get(field) {
         Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected {field} text field, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
 fn float_field(record: &reddb::storage::query::UnifiedRecord, field: &str) -> f64 {
     match record.get(field) {
         Some(Value::Float(value)) => *value,
-        other => panic!("expected {field} float field, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
@@ -240,7 +216,7 @@ fn geo_distance_select_signature(rt: &RedDBRuntime, query: &str) -> Vec<(i64, u6
         .map(|record| {
             let id = match record.get("id") {
                 Some(Value::Integer(value)) => *value,
-                other => panic!("expected id integer field, got {other:?} in {record:?}"),
+                other => panic!("{other:?} {record:?}"),
             };
             let dist = float_field(record, "dist").to_bits();
             (id, dist)
@@ -263,10 +239,8 @@ fn explain_ops(rt: &RedDBRuntime, query: &str) -> Vec<String> {
 fn uint_field(record: &reddb::storage::query::UnifiedRecord, field: &str) -> u64 {
     match record.get(field) {
         Some(Value::UnsignedInteger(value)) => *value,
-        Some(Value::Integer(value)) => {
-            u64::try_from(*value).unwrap_or_else(|_| panic!("{field} must be non-negative"))
-        }
-        other => panic!("expected {field} uint field, got {other:?} in {record:?}"),
+        Some(Value::Integer(value)) => u64::try_from(*value).unwrap_or_else(|_| panic!("{field}")),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
@@ -278,7 +252,7 @@ fn result_message(res: &reddb::runtime::RuntimeQueryResult) -> String {
         .and_then(|record| record.get("message"))
     {
         Some(Value::Text(message)) => message.to_string(),
-        other => panic!("missing message row: {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -294,11 +268,7 @@ fn assert_h3_parity(create_index: &str, queries: &[String]) {
     let baseline: Vec<Vec<(u64, u64)>> = queries.iter().map(|q| spatial_rows(&rt, q)).collect();
     rt.exec(create_index);
     for (q, expected) in queries.iter().zip(&baseline) {
-        assert_eq!(
-            &spatial_rows(&rt, q),
-            expected,
-            "H3 ring scan diverged from full scan for: {q}"
-        );
+        assert_eq!(&spatial_rows(&rt, q), expected);
     }
 }
 
@@ -306,9 +276,7 @@ fn seed_document_geo_corpus(collection: &str) -> RedDBRuntime {
     let rt = RedDBRuntime::in_memory().unwrap();
     rt.exec(&format!("CREATE DOCUMENT {collection}"));
     for (id, loc) in GEO_CORPUS {
-        let (lat, lon) = loc
-            .split_once(',')
-            .unwrap_or_else(|| panic!("invalid test coordinate: {loc}"));
+        let (lat, lon) = loc.split_once(',').unwrap_or_else(|| panic!("{loc}"));
         let gps_location = if id % 2 == 0 {
             format!(r#"{{"type":"Point","coordinates":[{lon},{lat}]}}"#)
         } else {
@@ -347,11 +315,7 @@ fn assert_h3_document_parity(create_index: &str, queries: &[String]) {
     let baseline: Vec<Vec<(u64, u64)>> = queries.iter().map(|q| spatial_rows(&rt, q)).collect();
     rt.exec(create_index);
     for (q, expected) in queries.iter().zip(&baseline) {
-        assert_eq!(
-            &spatial_rows(&rt, q),
-            expected,
-            "document H3 route diverged from full scan for: {q}"
-        );
+        assert_eq!(&spatial_rows(&rt, q), expected);
     }
 }
 
@@ -360,11 +324,7 @@ fn assert_polygon_parity(create_index: &str, queries: &[String]) {
     let baseline: Vec<Vec<u64>> = queries.iter().map(|q| spatial_entity_ids(&rt, q)).collect();
     rt.exec(create_index);
     for (q, expected) in queries.iter().zip(&baseline) {
-        assert_eq!(
-            &spatial_entity_ids(&rt, q),
-            expected,
-            "H3 polygon cover diverged from full scan for: {q}"
-        );
+        assert_eq!(&spatial_entity_ids(&rt, q), expected);
     }
 }
 
@@ -375,11 +335,7 @@ fn assert_h3_geo_distance_select_parity(rt: &RedDBRuntime, create_index: &str, q
         .collect();
     rt.exec(create_index);
     for (q, expected) in queries.iter().zip(&baseline) {
-        assert_eq!(
-            &geo_distance_select_signature(rt, q),
-            expected,
-            "indexed GEO_DISTANCE predicate diverged from scan for: {q}"
-        );
+        assert_eq!(&geo_distance_select_signature(rt, q), expected);
     }
 }
 
@@ -393,41 +349,21 @@ fn spatial_full_scan_reads_document_body_column() {
         &rt,
         "SEARCH SPATIAL RADIUS 38.76 -77.15 10.0 COLLECTION events COLUMN gpsLocation",
     );
-    assert_eq!(
-        radius.len(),
-        1,
-        "RADIUS must read gpsLocation from the document body"
-    );
-    assert_eq!(
-        radius[0].1,
-        0.0_f64.to_bits(),
-        "exact centre hit must report zero distance"
-    );
+    assert_eq!(radius.len(), 1);
+    assert_eq!(radius[0].1, 0.0_f64.to_bits());
 
     let bbox = spatial_rows(
         &rt,
         "SEARCH SPATIAL BBOX 38.75 -77.16 38.77 -77.14 COLLECTION events COLUMN gpsLocation",
     );
-    assert_eq!(
-        bbox.len(),
-        1,
-        "BBOX must read gpsLocation from the document body"
-    );
+    assert_eq!(bbox.len(), 1);
 
     let nearest = spatial_rows(
         &rt,
         "SEARCH SPATIAL NEAREST 38.76 -77.15 K 5 COLLECTION events COLUMN gpsLocation",
     );
-    assert_eq!(
-        nearest.len(),
-        1,
-        "NEAREST must read gpsLocation from the document body"
-    );
-    assert_eq!(
-        nearest[0].1,
-        0.0_f64.to_bits(),
-        "exact centre nearest hit must report zero distance"
-    );
+    assert_eq!(nearest.len(), 1);
+    assert_eq!(nearest[0].1, 0.0_f64.to_bits());
 }
 
 #[test]
@@ -442,16 +378,8 @@ fn spatial_reads_document_body_with_the_reported_literals() {
         &rt,
         "SEARCH SPATIAL RADIUS 38.76000000 -77.15000000 10.0 COLLECTION events COLUMN gpsLocation",
     );
-    assert_eq!(
-        radius.len(),
-        1,
-        "the exact literals from #1866 must resolve to a point"
-    );
-    assert_eq!(
-        radius[0].1,
-        0.0_f64.to_bits(),
-        "exact centre hit must report zero distance"
-    );
+    assert_eq!(radius.len(), 1);
+    assert_eq!(radius[0].1, 0.0_f64.to_bits());
 }
 
 #[test]
@@ -492,11 +420,7 @@ fn h3_cell_projects_and_groups_row_geopoints() {
         .iter()
         .map(|record| (uint_field(record, "cell"), uint_field(record, "events")))
         .collect::<Vec<_>>();
-    assert_eq!(
-        rows,
-        vec![(expected_dc_cell, 2), (expected_ny_cell, 1)],
-        "NULL row cells must drop out of GROUP BY"
-    );
+    assert_eq!(rows, vec![(expected_dc_cell, 2), (expected_ny_cell, 1)]);
 }
 
 #[test]
@@ -594,10 +518,7 @@ fn h3_parent_rolls_child_cells_up_to_documented_parent() {
         .filter(|(cell, _)| reddb::geo::h3::cell_to_parent(*cell, 4) == expected_dc_region)
         .map(|(_, count)| count)
         .sum::<u64>();
-    assert_eq!(
-        dc_child_total, 3,
-        "rollup count should equal the sum of child-cell counts"
-    );
+    assert_eq!(dc_child_total, 3);
 }
 
 #[test]
@@ -611,12 +532,12 @@ fn h3_cell_and_parent_reject_invalid_resolutions() {
         "SELECT H3_PARENT(H3_CELL(gpsLocation, 9), 16) AS region, COUNT(*) AS events FROM events GROUP BY region",
     ] {
         let err = match rt.execute_query(query) {
-            Ok(_) => panic!("invalid H3 resolution should reject: {query}"),
+            Ok(_) => panic!("{query}"),
             Err(err) => err,
         };
         let msg = err.to_string();
-        assert!(msg.contains("H3 resolution"), "{msg}");
-        assert!(msg.contains("0..=15"), "{msg}");
+        assert!(msg.contains("H3 resolution"));
+        assert!(msg.contains("0..=15"));
     }
 }
 
@@ -646,10 +567,7 @@ fn geo_distance_predicate_projects_and_orders_row_geopoint() {
     assert_eq!(text_field(&res.result.records[0], "name"), "centre");
     assert_eq!(float_field(&res.result.records[0], "dist"), 0.0);
     assert_eq!(text_field(&res.result.records[1], "name"), "near");
-    assert!(
-        (float_field(&res.result.records[1], "dist") - 1.111_949_266).abs() < 0.000_001,
-        "near distance should be the worked haversine value"
-    );
+    assert!((float_field(&res.result.records[1], "dist") - 1.111_949_266).abs() < 0.000_001);
 }
 
 #[test]
@@ -680,10 +598,7 @@ fn h3_accelerates_geo_distance_row_predicate_with_parity_and_explain() {
         "EXPLAIN SELECT id FROM places \
          WHERE GEO_DISTANCE(loc, 48.8566, 2.3522) < 5.0",
     );
-    assert!(
-        scan_ops.iter().all(|op| op != "geo_h3_index_seek"),
-        "unindexed plan must not advertise H3 geo acceleration: {scan_ops:?}"
-    );
+    assert!(scan_ops.iter().all(|op| op != "geo_h3_index_seek"));
 
     let indexed = seed_geo_corpus("places");
     indexed.exec("CREATE INDEX idx_loc ON places (loc) USING H3");
@@ -692,10 +607,7 @@ fn h3_accelerates_geo_distance_row_predicate_with_parity_and_explain() {
         "EXPLAIN SELECT id FROM places \
          WHERE GEO_DISTANCE(loc, 48.8566, 2.3522) < 5.0",
     );
-    assert!(
-        indexed_ops.iter().any(|op| op == "geo_h3_index_seek"),
-        "indexed GEO_DISTANCE predicate should explain the H3 route: {indexed_ops:?}"
-    );
+    assert!(indexed_ops.iter().any(|op| op == "geo_h3_index_seek"));
 }
 
 #[test]
@@ -737,10 +649,7 @@ fn geo_distance_predicate_resolves_document_body_and_dotted_path() {
     assert_eq!(text_field(&dotted.result.records[0], "name"), "centre");
     assert_eq!(float_field(&dotted.result.records[0], "dist"), 0.0);
     assert_eq!(text_field(&dotted.result.records[1], "name"), "near");
-    assert!(
-        (float_field(&dotted.result.records[1], "dist") - 1.111_949_266).abs() < 0.000_001,
-        "near dotted-path distance should be the worked haversine value"
-    );
+    assert!((float_field(&dotted.result.records[1], "dist") - 1.111_949_266).abs() < 0.000_001);
 }
 
 #[test]
@@ -770,16 +679,13 @@ fn spatial_full_scan_document_column_discriminates_geo_fields() {
         &rt,
         "SEARCH SPATIAL RADIUS 40.7 -74.0 1.0 COLLECTION couriers COLUMN current",
     );
-    assert_eq!(current.len(), 1, "COLUMN current must hit the near field");
+    assert_eq!(current.len(), 1);
 
     let home = spatial_rows(
         &rt,
         "SEARCH SPATIAL RADIUS 40.7 -74.0 1.0 COLLECTION couriers COLUMN home",
     );
-    assert!(
-        home.is_empty(),
-        "COLUMN home must not be overridden by the near current field"
-    );
+    assert!(home.is_empty());
 }
 
 #[test]
@@ -794,16 +700,8 @@ fn spatial_full_scan_document_column_resolves_dotted_path() {
         &rt,
         "SEARCH SPATIAL NEAREST 38.76 -77.15 K 5 COLLECTION events COLUMN location.gps",
     );
-    assert_eq!(
-        nearest.len(),
-        1,
-        "dotted COLUMN path must resolve into the document body"
-    );
-    assert_eq!(
-        nearest[0].1,
-        0.0_f64.to_bits(),
-        "exact dotted-path hit must report zero distance"
-    );
+    assert_eq!(nearest.len(), 1);
+    assert_eq!(nearest[0].1, 0.0_f64.to_bits());
 }
 
 #[test]
@@ -821,10 +719,7 @@ fn spatial_full_scan_skips_non_geo_named_document_values() {
         &rt,
         "SEARCH SPATIAL RADIUS 38.76 -77.15 10.0 COLLECTION events COLUMN gpsLocation",
     );
-    assert!(
-        hits.is_empty(),
-        "non-geo, missing, non-Point GeoJSON, and malformed Point values must be skipped"
-    );
+    assert!(hits.is_empty());
 }
 
 #[test]
@@ -841,21 +736,14 @@ fn spatial_full_scan_document_column_accepts_geojson_point_lon_lat_order() {
         &rt,
         "SEARCH SPATIAL RADIUS 38.76 -77.15 10.0 COLLECTION events COLUMN gpsLocation",
     );
-    assert_eq!(dc.len(), 1, "GeoJSON Point must use [lon, lat] order");
+    assert_eq!(dc.len(), 1);
 
     let swapped = spatial_rows(
         &rt,
         "SEARCH SPATIAL RADIUS -77.15 38.76 10.0 COLLECTION events COLUMN gpsLocation",
     );
-    assert_eq!(
-        swapped.len(),
-        1,
-        "the mirrored fixture proves swapped coordinates land elsewhere"
-    );
-    assert!(
-        dc[0].0 < swapped[0].0,
-        "the first inserted document is the DC point; a swapped implementation returns the mirror"
-    );
+    assert_eq!(swapped.len(), 1);
+    assert!(dc[0].0 < swapped[0].0);
 }
 
 #[test]
@@ -958,16 +846,13 @@ fn spatial_row_named_column_wins_and_missing_column_uses_legacy_fallback() {
         &rt,
         "SEARCH SPATIAL RADIUS 38.76 -77.15 1.0 COLLECTION vehicles COLUMN home",
     );
-    assert_eq!(home.len(), 1, "resolvable named row column must hit");
+    assert_eq!(home.len(), 1);
 
     let current = spatial_rows(
         &rt,
         "SEARCH SPATIAL RADIUS 38.76 -77.15 1.0 COLLECTION vehicles COLUMN live_loc",
     );
-    assert!(
-        current.is_empty(),
-        "legacy any-geo fallback must not override a resolvable row column"
-    );
+    assert!(current.is_empty());
 
     rt.exec("CREATE TABLE fallback_places (id INT, loc GEOPOINT)");
     rt.exec("INSERT INTO fallback_places (id, loc) VALUES (1, '38.76,-77.15')");
@@ -975,11 +860,7 @@ fn spatial_row_named_column_wins_and_missing_column_uses_legacy_fallback() {
         &rt,
         "SEARCH SPATIAL RADIUS 38.76 -77.15 1.0 COLLECTION fallback_places COLUMN missing_geo",
     );
-    assert_eq!(
-        missing.len(),
-        1,
-        "legacy any-geo fallback must remain for row entities when COLUMN is absent"
-    );
+    assert_eq!(missing.len(), 1);
 }
 
 #[test]
@@ -990,23 +871,15 @@ fn h3_document_body_repro_backfills_existing_documents() {
         r#"INSERT INTO events DOCUMENT VALUES ({"gpsLocation":{"type":"Point","coordinates":[-77.15,38.76]}})"#,
     );
     rt.exec("CREATE INDEX idx_loc ON events (gpsLocation) USING H3");
-    let (kind, entries) = show_index(&rt, "events", "idx_loc")
-        .expect("document H3 index must appear in red.show_indexes");
+    let (kind, entries) = show_index(&rt, "events", "idx_loc").expect("");
     assert_eq!(kind, "H3");
-    assert_eq!(
-        entries, 1,
-        "document H3 backfill must index the existing body field"
-    );
+    assert_eq!(entries, 1);
     let hits = spatial_rows(
         &rt,
         "SEARCH SPATIAL RADIUS 38.76 -77.15 10.0 COLLECTION events COLUMN gpsLocation",
     );
-    assert_eq!(hits.len(), 1, "the #1866 document repro must return a hit");
-    assert_eq!(
-        hits[0].1,
-        0.0_f64.to_bits(),
-        "exact GeoJSON Point document hit must report zero distance"
-    );
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].1, 0.0_f64.to_bits());
 }
 
 #[test]
@@ -1020,10 +893,7 @@ fn h3_document_body_indexes_live_inserts() {
     );
 
     let (_, entries) = show_index(&rt, "events", "idx_loc").unwrap();
-    assert_eq!(
-        entries, 1,
-        "document H3 live maintenance must index inserts after CREATE INDEX"
-    );
+    assert_eq!(entries, 1);
     let hits = spatial_rows(
         &rt,
         "SEARCH SPATIAL RADIUS 38.76 -77.15 10.0 COLLECTION events COLUMN gpsLocation",
@@ -1046,20 +916,13 @@ fn h3_document_geojson_point_lon_lat_order_is_adversarial() {
         &rt,
         "SEARCH SPATIAL RADIUS 38.76 -77.15 10.0 COLLECTION events COLUMN gpsLocation",
     );
-    assert_eq!(
-        correct.len(),
-        1,
-        "H3 index must encode coordinates[1] as latitude and coordinates[0] as longitude"
-    );
+    assert_eq!(correct.len(), 1);
 
     let mirrored = spatial_rows(
         &rt,
         "SEARCH SPATIAL RADIUS -77.15 38.76 10.0 COLLECTION events COLUMN gpsLocation",
     );
-    assert!(
-        mirrored.is_empty(),
-        "a swapped implementation would index this point near the mirrored continent"
-    );
+    assert!(mirrored.is_empty());
 }
 
 #[test]
@@ -1075,30 +938,23 @@ fn h3_document_body_update_delete_and_missing_value_lifecycle() {
     rt.exec("CREATE INDEX idx_loc ON events (gpsLocation) USING H3");
 
     let (_, entries) = show_index(&rt, "events", "idx_loc").unwrap();
-    assert_eq!(
-        entries, 1,
-        "missing and non-geo document values must be absent from H3"
-    );
+    assert_eq!(entries, 1);
 
     rt.exec(
         r#"UPDATE events SET gpsLocation = JSON_PARSE('{"lat":40.7,"lon":-74.0}') WHERE name = 'moving'"#,
     );
-    assert!(
-        spatial_rows(
-            &rt,
-            "SEARCH SPATIAL RADIUS 38.76 -77.15 1.0 COLLECTION events COLUMN gpsLocation",
-        )
-        .is_empty(),
-        "document UPDATE must remove the old H3 cell"
-    );
+    assert!(spatial_rows(
+        &rt,
+        "SEARCH SPATIAL RADIUS 38.76 -77.15 1.0 COLLECTION events COLUMN gpsLocation",
+    )
+    .is_empty());
     assert_eq!(
         spatial_rows(
             &rt,
             "SEARCH SPATIAL RADIUS 40.7 -74.0 1.0 COLLECTION events COLUMN gpsLocation",
         )
         .len(),
-        1,
-        "document UPDATE must insert the new H3 cell"
+        1
     );
 
     rt.exec(
@@ -1110,19 +966,15 @@ fn h3_document_body_update_delete_and_missing_value_lifecycle() {
             "SEARCH SPATIAL RADIUS 38.76 -77.15 1.0 COLLECTION events COLUMN gpsLocation",
         )
         .len(),
-        1,
-        "a document that gains a valid geo field must appear in H3"
+        1
     );
 
     rt.exec("DELETE FROM events WHERE name = 'moving'");
-    assert!(
-        spatial_rows(
-            &rt,
-            "SEARCH SPATIAL RADIUS 40.7 -74.0 1.0 COLLECTION events COLUMN gpsLocation",
-        )
-        .is_empty(),
-        "document DELETE must remove the H3 index entry"
-    );
+    assert!(spatial_rows(
+        &rt,
+        "SEARCH SPATIAL RADIUS 40.7 -74.0 1.0 COLLECTION events COLUMN gpsLocation",
+    )
+    .is_empty());
 }
 
 #[test]
@@ -1136,12 +988,12 @@ fn h3_document_body_dotted_path_backfills_and_searches() {
     rt.exec("CREATE INDEX idx_loc ON events (location.gps) USING H3");
 
     let (_, entries) = show_index(&rt, "events", "idx_loc").unwrap();
-    assert_eq!(entries, 1, "dotted document H3 path must backfill");
+    assert_eq!(entries, 1);
     let hits = spatial_rows(
         &rt,
         "SEARCH SPATIAL RADIUS 38.76 -77.15 1.0 COLLECTION events COLUMN location.gps",
     );
-    assert_eq!(hits.len(), 1, "dotted document H3 path must search");
+    assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].1, 0.0_f64.to_bits());
 }
 
@@ -1276,7 +1128,7 @@ fn spatial_ties_keep_one_order_at_every_limit_with_and_without_h3() {
                 .then_with(|| left.0.cmp(&right.0))
         });
         let circles: HashSet<u64> = by_distance[..NEAR_ROWS].iter().map(|row| row.1).collect();
-        assert_eq!(circles.len(), 2, "each circle must be one exact tie");
+        assert_eq!(circles.len(), 2);
         let mut by_id: Vec<u64> = by_distance[..NEAR_ROWS].iter().map(|row| row.0).collect();
         by_id.sort_unstable();
 
@@ -1286,7 +1138,7 @@ fn spatial_ties_keep_one_order_at_every_limit_with_and_without_h3() {
             }
             for limit in 1..=NEAR_ROWS {
                 let context = format!("{route}, {far_rows} far rows, limit {limit}");
-                assert_eq!(nearest(limit), by_distance[..limit], "NEAREST, {context}");
+                assert_eq!(nearest(limit), by_distance[..limit]);
                 assert_eq!(
                     spatial_rows(
                         &rt,
@@ -1295,8 +1147,7 @@ fn spatial_ties_keep_one_order_at_every_limit_with_and_without_h3() {
                              COLLECTION places COLUMN loc LIMIT {limit}"
                         )
                     ),
-                    by_distance[..limit],
-                    "RADIUS, {context}"
+                    by_distance[..limit]
                 );
                 for area in [
                     "BBOX -0.01 -0.01 0.01 0.01",
@@ -1310,8 +1161,7 @@ fn spatial_ties_keep_one_order_at_every_limit_with_and_without_h3() {
                                  COLLECTION places COLUMN loc LIMIT {limit}"
                             )
                         ),
-                        by_id[..limit],
-                        "{area}, {context}"
+                        by_id[..limit]
                     );
                 }
             }
@@ -1332,10 +1182,7 @@ fn h3_nearest_finds_a_closer_row_two_rings_away() {
     let expected = spatial_rows(&rt, query);
     assert_eq!(expected.len(), 1);
     let distance_km = f64::from_bits(expected[0].1);
-    assert!(
-        (0.160..0.170).contains(&distance_km),
-        "the full scan must return the closest row, got {distance_km} km"
-    );
+    assert!((0.160..0.170).contains(&distance_km));
 
     rt.exec("CREATE INDEX idx ON places (loc) USING H3");
     assert_eq!(spatial_rows(&rt, query), expected);
@@ -1383,18 +1230,10 @@ fn spatial_within_polygon_reads_document_body_column_with_and_without_h3() {
 
     let q = "SEARCH SPATIAL WITHIN POLYGON ((38.70 -77.20), (38.80 -77.20), (38.80 -77.05), (38.70 -77.05)) COLLECTION couriers COLUMN current";
     let baseline = spatial_entity_ids(&rt, q);
-    assert_eq!(
-        baseline.len(),
-        1,
-        "full scan must read only the named document body field"
-    );
+    assert_eq!(baseline.len(), 1);
 
     rt.exec("CREATE INDEX idx_current ON couriers (current) USING H3");
-    assert_eq!(
-        spatial_entity_ids(&rt, q),
-        baseline,
-        "indexed document polygon search must match full scan"
-    );
+    assert_eq!(spatial_entity_ids(&rt, q), baseline);
 }
 
 #[test]
@@ -1419,9 +1258,7 @@ fn spatial_within_polygon_rejects_degenerate_and_antimeridian_inputs() {
             .exec_err(sql);
         let msg = err.to_string();
         assert!(
-            msg.contains(needle),
-            "expected {needle:?} in error message, got {msg:?}"
-        );
+            msg.contains(needle));
     }
 }
 
@@ -1457,7 +1294,7 @@ fn int_ids(rt: &RedDBRuntime, query: &str) -> Vec<i64> {
         .iter()
         .map(|record| match record.get("id") {
             Some(Value::Integer(value)) => *value,
-            other => panic!("expected id integer field, got {other:?} in {record:?}"),
+            other => panic!("{other:?} {record:?}"),
         })
         .collect()
 }
@@ -1518,11 +1355,7 @@ fn geo_within_predicate_composes_with_filters_projections_and_order_by() {
              ORDER BY name"
         ),
     );
-    assert_eq!(
-        selected,
-        ["ada", "bo", "gus"],
-        "geofence membership must intersect with the ordinary predicates"
-    );
+    assert_eq!(selected, ["ada", "bo", "gus"]);
 
     let limited = names(
         &rt,
@@ -1532,11 +1365,7 @@ fn geo_within_predicate_composes_with_filters_projections_and_order_by() {
              ORDER BY name DESC LIMIT 2"
         ),
     );
-    assert_eq!(
-        limited,
-        ["gus", "di"],
-        "ORDER BY / LIMIT apply on top of the predicate"
-    );
+    assert_eq!(limited, ["gus", "di"]);
 
     let negated = names(
         &rt,
@@ -1546,11 +1375,7 @@ fn geo_within_predicate_composes_with_filters_projections_and_order_by() {
              ORDER BY name"
         ),
     );
-    assert_eq!(
-        negated,
-        ["eve", "fen"],
-        "NOT over the predicate returns exactly the entities outside the fence"
-    );
+    assert_eq!(negated, ["eve", "fen"]);
 }
 
 #[test]
@@ -1562,27 +1387,15 @@ fn geo_within_predicate_composes_over_documents_with_keyword_column() {
            AND status = 'available' \
          ORDER BY name"
     );
-    assert_eq!(
-        names(&rt, &query),
-        ["ada", "bo"],
-        "the document body field `current` must survive the keyword token"
-    );
+    assert_eq!(names(&rt, &query), ["ada", "bo"]);
 
     rt.exec("CREATE INDEX idx_current ON couriers (current) USING H3");
-    assert_eq!(
-        names(&rt, &query),
-        ["ada", "bo"],
-        "indexed document route must match the full scan"
-    );
+    assert_eq!(names(&rt, &query), ["ada", "bo"]);
     let home_only = names(
         &rt,
         &format!("SELECT name FROM couriers WHERE GEO_WITHIN(home, {GEOFENCE_POLYGON})"),
     );
-    assert_eq!(
-        home_only,
-        ["hal"],
-        "the predicate reads the named field, not any geo field"
-    );
+    assert_eq!(home_only, ["hal"]);
 }
 
 #[test]
@@ -1604,11 +1417,7 @@ fn geo_within_predicate_indexed_and_scan_routes_are_identical() {
     let baseline: Vec<Vec<i64>> = queries.iter().map(|q| int_ids(&rt, q)).collect();
     rt.exec("CREATE INDEX idx ON couriers (loc) USING H3 (15)");
     for (query, expected) in queries.iter().zip(&baseline) {
-        assert_eq!(
-            &int_ids(&rt, query),
-            expected,
-            "H3-accelerated GEO_WITHIN diverged from the scan for: {query}"
-        );
+        assert_eq!(&int_ids(&rt, query), expected);
     }
 }
 
@@ -1638,17 +1447,8 @@ fn geo_within_predicate_agrees_with_within_polygon_verb() {
         .map(|id| id.to_string())
         .collect();
 
-        assert!(
-            !verb_hits.is_empty(),
-            "the shared corpus must produce hits, indexed={}",
-            create_index.is_some()
-        );
-        assert_eq!(
-            predicate_hits,
-            verb_hits,
-            "predicate and verb must share one inside-test, indexed={}",
-            create_index.is_some()
-        );
+        assert!(!verb_hits.is_empty());
+        assert_eq!(predicate_hits, verb_hits);
     }
 }
 
@@ -1659,10 +1459,7 @@ fn geo_within_explain_distinguishes_accelerated_from_scan_plans() {
         &unindexed,
         &format!("EXPLAIN SELECT id FROM couriers WHERE GEO_WITHIN(loc, {GEOFENCE_POLYGON})"),
     );
-    assert!(
-        scan_ops.iter().all(|op| op != "geo_h3_index_seek"),
-        "an unindexed column must keep the scan path: {scan_ops:?}"
-    );
+    assert!(scan_ops.iter().all(|op| op != "geo_h3_index_seek"));
 
     let indexed = seed_geofence_rows();
     indexed.exec("CREATE INDEX idx ON couriers (loc) USING H3 (9)");
@@ -1670,27 +1467,18 @@ fn geo_within_explain_distinguishes_accelerated_from_scan_plans() {
         &indexed,
         &format!("EXPLAIN SELECT id FROM couriers WHERE GEO_WITHIN(loc, {GEOFENCE_POLYGON})"),
     );
-    assert!(
-        indexed_ops.iter().any(|op| op == "geo_h3_index_seek"),
-        "an indexed constant polygon must explain the H3 route: {indexed_ops:?}"
-    );
+    assert!(indexed_ops.iter().any(|op| op == "geo_h3_index_seek"));
     let non_constant_ops = explain_ops(
         &indexed,
         "EXPLAIN SELECT id FROM couriers \
          WHERE GEO_WITHIN(loc, POLYGON((id -77.20), (38.80 -77.20), (38.80 -77.05)))",
     );
-    assert!(
-        non_constant_ops.iter().all(|op| op != "geo_h3_index_seek"),
-        "a non-constant polygon must keep the scan path: {non_constant_ops:?}"
-    );
+    assert!(non_constant_ops.iter().all(|op| op != "geo_h3_index_seek"));
     let negated_ops = explain_ops(
         &indexed,
         &format!("EXPLAIN SELECT id FROM couriers WHERE NOT GEO_WITHIN(loc, {GEOFENCE_POLYGON})"),
     );
-    assert!(
-        negated_ops.iter().all(|op| op != "geo_h3_index_seek"),
-        "a negated predicate must keep the scan path: {negated_ops:?}"
-    );
+    assert!(negated_ops.iter().all(|op| op != "geo_h3_index_seek"));
 }
 
 #[test]
@@ -1705,10 +1493,7 @@ fn geo_within_predicate_rejects_degenerate_and_antimeridian_polygons() {
             "SELECT id FROM couriers WHERE GEO_WITHIN(loc, {polygon})"
         ));
         let message = err.to_string();
-        assert!(
-            message.contains(needle),
-            "expected {needle:?} in error message, got {message:?}"
-        );
+        assert!(message.contains(needle));
     }
 }
 
@@ -1717,33 +1502,17 @@ fn bare_spatial_index_defaults_to_h3() {
     let rt = RedDBRuntime::in_memory().unwrap();
     seed_places(&rt);
     rt.exec("CREATE INDEX idx_loc ON places (loc) USING SPATIAL");
-    let (kind, entries) = show_index(&rt, "places", "idx_loc")
-        .expect("generic spatial index must appear in red.show_indexes");
-    assert_eq!(
-        kind, "H3",
-        "a bare/generic spatial index must default to H3"
-    );
-    assert_eq!(
-        entries, 3,
-        "the H3 default must build over all existing rows"
-    );
+    let (kind, entries) = show_index(&rt, "places", "idx_loc").expect("");
+    assert_eq!(kind, "H3");
+    assert_eq!(entries, 3);
 
-    assert!(
-        !show_index_kinds(&rt).iter().any(|kind| kind == "RTREE"),
-        "the default spatial index must not advertise the retired RTREE method"
-    );
+    assert!(!show_index_kinds(&rt).iter().any(|kind| kind == "RTREE"));
     let hits = spatial_rows(
         &rt,
         "SEARCH SPATIAL RADIUS 48.8566 2.3522 5.0 COLLECTION places COLUMN loc",
     );
-    assert!(
-        !hits.is_empty(),
-        "SEARCH SPATIAL must return hits through the defaulted H3 index"
-    );
-    assert!(
-        hits.iter().any(|(_, dist)| *dist == 0.0_f64.to_bits()),
-        "SEARCH SPATIAL must find the Paris centre point (0 km) via the H3 default"
-    );
+    assert!(!hits.is_empty());
+    assert!(hits.iter().any(|(_, dist)| *dist == 0.0_f64.to_bits()));
 }
 
 #[test]
@@ -1753,16 +1522,10 @@ fn explicit_rtree_is_rejected_with_didactic_message() {
 
     let err = rt.exec_err("CREATE INDEX idx_r ON places (loc) USING RTREE");
     let msg = err.to_string();
-    assert!(msg.contains("USING RTREE was removed"), "{msg}");
-    assert!(msg.contains("Use USING H3"), "{msg}");
-    assert!(
-        msg.contains("CREATE INDEX idx_loc ON events (gpsLocation) USING H3"),
-        "{msg}"
-    );
-    assert!(
-        show_index(&rt, "places", "idx_r").is_none(),
-        "rejected RTREE DDL must not register a catalog entry"
-    );
+    assert!(msg.contains("USING RTREE was removed"));
+    assert!(msg.contains("Use USING H3"));
+    assert!(msg.contains("CREATE INDEX idx_loc ON events (gpsLocation) USING H3"));
+    assert!(show_index(&rt, "places", "idx_r").is_none());
 }
 
 #[test]
@@ -1770,10 +1533,7 @@ fn h3_radius_uses_disk_btree_not_rtree() {
     let rt = seed_geo_corpus("places");
     rt.exec("CREATE INDEX idx ON places (loc) USING H3");
     let _ = rt.exec("SEARCH SPATIAL RADIUS 48.8566 2.3522 5.0 COLLECTION places COLUMN loc");
-    assert!(
-        !show_index_kinds(&rt).iter().any(|kind| kind == "RTREE"),
-        "an H3 radius query must not create or advertise a retired RTREE index"
-    );
+    assert!(!show_index_kinds(&rt).iter().any(|kind| kind == "RTREE"));
 }
 
 fn spatial_hit_keys(rt: &RedDBRuntime, collection: &str, query: &str) -> HashSet<String> {
@@ -1785,11 +1545,11 @@ fn spatial_hit_keys(rt: &RedDBRuntime, collection: &str, query: &str) -> HashSet
         .map(|r| {
             let id = match r.get("entity_id") {
                 Some(Value::UnsignedInteger(n)) => EntityId::new(*n),
-                other => panic!("missing entity_id: {other:?}"),
+                other => panic!("{other:?}"),
             };
             let entity = store
                 .get(collection, id)
-                .unwrap_or_else(|| panic!("spatial hit entity {id:?} must exist"));
+                .unwrap_or_else(|| panic!("{id:?}"));
             stable_spatial_key(&entity)
         })
         .collect()
@@ -1801,7 +1561,7 @@ fn stable_spatial_key(entity: &UnifiedEntity) -> String {
             .get_field("id")
             .or_else(|| row.get_field("name"))
             .map(stable_value_key)
-            .expect("spatial row has an id or name"),
+            .expect(""),
         EntityData::Node(node) => node
             .properties
             .get("name")
@@ -1826,10 +1586,7 @@ fn stable_value_key(value: &Value) -> String {
 }
 
 fn assert_subset(full_scan: &HashSet<String>, indexed: &HashSet<String>, label: &str) {
-    assert!(
-        full_scan.is_subset(indexed),
-        "{label}: full-scan hits {full_scan:?} must be a subset of indexed-route hits {indexed:?}"
-    );
+    assert!(full_scan.is_subset(indexed));
 }
 
 #[test]
@@ -1842,30 +1599,24 @@ fn graph_node_h3_index_is_maintained_after_public_insert_update_delete() {
         "INSERT INTO places NODE (label, node_type, name, loc) \
          VALUES ('city', 'city', 'paris', {lat: 48.8566, lon: 2.3522})",
     );
-    assert!(
-        spatial_hit_keys(
-            &rt,
-            "places",
-            "SEARCH SPATIAL RADIUS 48.8566 2.3522 0.1 COLLECTION places COLUMN loc"
-        )
-        .contains("paris"),
-        "single-row INSERT NODE after CREATE INDEX must be searchable through H3"
-    );
+    assert!(spatial_hit_keys(
+        &rt,
+        "places",
+        "SEARCH SPATIAL RADIUS 48.8566 2.3522 0.1 COLLECTION places COLUMN loc"
+    )
+    .contains("paris"));
 
     rt.exec(
         "INSERT INTO places NODE (label, node_type, name, loc) VALUES \
          ('city', 'city', 'rome', {lat: 41.9028, lon: 12.4964}), \
          ('city', 'city', 'singapore', {lat: 1.3521, lon: 103.8198})",
     );
-    assert!(
-        spatial_hit_keys(
-            &rt,
-            "places",
-            "SEARCH SPATIAL RADIUS 41.9028 12.4964 0.1 COLLECTION places COLUMN loc"
-        )
-        .contains("rome"),
-        "multi-row INSERT NODE after CREATE INDEX must be searchable through H3"
-    );
+    assert!(spatial_hit_keys(
+        &rt,
+        "places",
+        "SEARCH SPATIAL RADIUS 41.9028 12.4964 0.1 COLLECTION places COLUMN loc"
+    )
+    .contains("rome"));
 
     rt.exec("UPDATE places NODES SET loc = {lat: 35.6895, lon: 139.6917} WHERE name = 'rome'");
     let old_rome = spatial_hit_keys(
@@ -1873,30 +1624,21 @@ fn graph_node_h3_index_is_maintained_after_public_insert_update_delete() {
         "places",
         "SEARCH SPATIAL RADIUS 41.9028 12.4964 0.1 COLLECTION places COLUMN loc",
     );
-    assert!(
-        !old_rome.contains("rome"),
-        "UPDATE NODES must remove the old H3 cell"
-    );
-    assert!(
-        spatial_hit_keys(
-            &rt,
-            "places",
-            "SEARCH SPATIAL RADIUS 35.6895 139.6917 0.1 COLLECTION places COLUMN loc"
-        )
-        .contains("rome"),
-        "UPDATE NODES must insert the new H3 cell"
-    );
+    assert!(!old_rome.contains("rome"));
+    assert!(spatial_hit_keys(
+        &rt,
+        "places",
+        "SEARCH SPATIAL RADIUS 35.6895 139.6917 0.1 COLLECTION places COLUMN loc"
+    )
+    .contains("rome"));
 
     rt.exec("DELETE FROM places WHERE name = 'paris'");
-    assert!(
-        !spatial_hit_keys(
-            &rt,
-            "places",
-            "SEARCH SPATIAL RADIUS 48.8566 2.3522 0.1 COLLECTION places COLUMN loc"
-        )
-        .contains("paris"),
-        "DELETE must remove the node from the H3 index"
-    );
+    assert!(!spatial_hit_keys(
+        &rt,
+        "places",
+        "SEARCH SPATIAL RADIUS 48.8566 2.3522 0.1 COLLECTION places COLUMN loc"
+    )
+    .contains("paris"));
 }
 
 #[derive(Clone, Copy)]
@@ -1964,9 +1706,7 @@ fn update_spatial_item(rt: &RedDBRuntime, kind: SpatialEntityKind, name: &str, l
 }
 
 fn geo_json_expr(loc: &str) -> String {
-    let (lat, lon) = loc
-        .split_once(',')
-        .unwrap_or_else(|| panic!("invalid test coordinate: {loc}"));
+    let (lat, lon) = loc.split_once(',').unwrap_or_else(|| panic!("{loc}"));
     format!("{{lat: {lat}, lon: {lon}}}")
 }
 
@@ -2042,13 +1782,7 @@ fn retired_rtree_descriptors_are_dropped_on_load() {
         insert_legacy_index_descriptor(&rt, "idx_legacy_rtree", "rtree");
     }
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
-    assert!(
-        show_index(&rt, "places", "idx_legacy_spatial").is_none(),
-        "legacy spatial descriptor must be dropped during load"
-    );
-    assert!(
-        show_index(&rt, "places", "idx_legacy_rtree").is_none(),
-        "legacy rtree descriptor must be dropped during load"
-    );
+    assert!(show_index(&rt, "places", "idx_legacy_spatial").is_none());
+    assert!(show_index(&rt, "places", "idx_legacy_rtree").is_none());
     assert!(rt.exec("SELECT * FROM places").result.records.len() == 3);
 }

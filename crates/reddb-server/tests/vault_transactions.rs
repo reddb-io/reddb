@@ -62,12 +62,11 @@ fn open_with_durability(
     let options = RedDBOptions::persistent(path)
         .with_durability_mode(durability)
         .with_storage_profile(profile)
-        .expect("persistent profile");
-    let runtime = RedDBRuntime::with_options(options).expect("runtime");
-    let pager = runtime.db().store().pager().cloned().expect("pager");
+        .expect("");
+    let runtime = RedDBRuntime::with_options(options).expect("");
+    let pager = runtime.db().store().pager().cloned().expect("");
     let auth = Arc::new(
-        AuthStore::with_vault_certificate(AuthConfig::default(), pager, CERTIFICATE)
-            .expect("vault"),
+        AuthStore::with_vault_certificate(AuthConfig::default(), pager, CERTIFICATE).expect(""),
     );
     auth.ensure_vault_secret_key();
     runtime.set_auth_store(auth);
@@ -83,7 +82,7 @@ fn reveal(runtime: &RedDBRuntime, path: &str) -> Value {
         .result
         .records[0]
         .get("value")
-        .expect("revealed value")
+        .expect("")
         .clone()
 }
 
@@ -95,9 +94,9 @@ fn history_length(runtime: &RedDBRuntime, path: &str) -> usize {
 
 fn batches(path: &Path) -> Vec<Vec<Vec<u8>>> {
     WalReader::open(reddb_file::layout::unified_wal_path(path))
-        .expect("WAL")
+        .expect("")
         .iter()
-        .filter_map(|record| match record.expect("WAL record").1 {
+        .filter_map(|record| match record.expect("").1 {
             WalRecord::TxCommitBatch { actions, .. } => Some(actions),
             _ => None,
         })
@@ -107,7 +106,7 @@ fn batches(path: &Path) -> Vec<Vec<Vec<u8>>> {
 #[test]
 fn secret_commit_reads_own_writes_and_publishes_only_after_commit() {
     let _scope = Scope::new();
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory.path().join("commit.rdb"), false);
     execute(&runtime, "SET SECRET token = 'original'");
     execute(&runtime, "CREATE TABLE probes (id INT, token TEXT)");
@@ -131,7 +130,7 @@ fn secret_commit_reads_own_writes_and_publishes_only_after_commit() {
     assert_eq!(
         masked.result.records[0]
             .get("value")
-            .expect("value")
+            .expect("")
             .display_string(),
         "***"
     );
@@ -168,7 +167,7 @@ fn secret_commit_reads_own_writes_and_publishes_only_after_commit() {
 #[test]
 fn secret_rollback_discards_put_rotate_delete_and_history() {
     let _scope = Scope::new();
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory.path().join("rollback.rdb"), false);
     execute(&runtime, "CREATE VAULT app");
     execute(&runtime, "VAULT PUT app.token = 'original' TAGS ['base']");
@@ -208,7 +207,7 @@ fn secret_rollback_discards_put_rotate_delete_and_history() {
 #[test]
 fn vault_savepoint_rollback_discards_versions_and_watch_events_including_released_children() {
     let _scope = Scope::new();
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory.path().join("savepoints.rdb"), false);
     execute(&runtime, "SET SECRET token = 'original'");
     let before_events = runtime
@@ -242,7 +241,7 @@ fn vault_savepoint_rollback_discards_versions_and_watch_events_including_release
 #[test]
 fn vault_reads_observe_snapshot_and_read_committed_isolation() {
     let _scope = Scope::new();
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory.path().join("isolation.rdb"), false);
     execute(&runtime, "SET SECRET token = 'original'");
     for (begin, expected) in [
@@ -265,7 +264,7 @@ fn vault_reads_observe_snapshot_and_read_committed_isolation() {
 #[test]
 fn concurrent_vault_commits_are_first_committer_wins_for_existing_and_absent_keys() {
     let _scope = Scope::new();
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory.path().join("conflicts.rdb"), false);
     execute(&runtime, "SET SECRET existing = 'original'");
     for key in ["existing", "absent"] {
@@ -290,7 +289,7 @@ fn concurrent_vault_commits_are_first_committer_wins_for_existing_and_absent_key
             .collect();
         let outcomes: Vec<_> = handles
             .into_iter()
-            .map(|handle| handle.join().expect("writer"))
+            .map(|handle| handle.join().expect(""))
             .collect();
         assert_eq!(
             outcomes.iter().filter(|(_, result)| result.is_ok()).count(),
@@ -299,12 +298,12 @@ fn concurrent_vault_commits_are_first_committer_wins_for_existing_and_absent_key
         let winner = outcomes
             .iter()
             .find(|(_, result)| result.is_ok())
-            .expect("winner")
+            .expect("")
             .0;
         let loser = outcomes
             .iter()
             .find(|(_, result)| result.is_err())
-            .expect("conflict")
+            .expect("")
             .1
             .as_ref()
             .expect_err("conflict");
@@ -323,7 +322,7 @@ fn concurrent_vault_commits_are_first_committer_wins_for_existing_and_absent_key
 #[test]
 fn autocommit_conflict_aborts_all_staged_vault_and_table_writes() {
     let _scope = Scope::new();
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     for operational in [false, true] {
         let path = directory
             .path()
@@ -349,9 +348,7 @@ fn autocommit_conflict_aborts_all_staged_vault_and_table_writes() {
             .execute_query("VAULT REVEAL red.vault.other")
             .is_err());
         assert_eq!(execute(&runtime, "SELECT id FROM markers").result.len(), 0);
-        runtime
-            .checkpoint()
-            .expect("checkpoint aborted mixed transaction");
+        runtime.checkpoint().expect("");
         drop(runtime);
         clear_current_connection_id();
         let recovered = open(&path, operational);
@@ -369,7 +366,7 @@ fn autocommit_conflict_aborts_all_staged_vault_and_table_writes() {
 #[test]
 fn tenant_local_vault_write_sets_do_not_conflict_or_cross_scopes() {
     let _scope = Scope::new();
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory.path().join("tenants.rdb"), false);
     for (connection, tenant) in [(71, "acme"), (72, "other")] {
         set_current_connection_id(connection);
@@ -395,7 +392,7 @@ fn tenant_local_vault_write_sets_do_not_conflict_or_cross_scopes() {
 #[test]
 fn vault_and_table_commit_use_one_wal_batch_and_recover_together() {
     let _scope = Scope::new();
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("atomic.rdb");
     {
         let runtime = open(&path, true);
@@ -406,15 +403,11 @@ fn vault_and_table_commit_use_one_wal_batch_and_recover_together() {
         execute(&runtime, "BEGIN");
         execute(&runtime, "INSERT INTO markers (id) VALUES (81)");
         execute(&runtime, "SET SECRET token = 'committed'");
-        assert_eq!(
-            batches(&path).len(),
-            before,
-            "no WAL publication before commit"
-        );
+        assert_eq!(batches(&path).len(), before);
         execute(&runtime, "COMMIT");
         let after = batches(&path);
         assert_eq!(after.len(), before + 1);
-        let actions = after.last().expect("commit batch");
+        let actions = after.last().expect("");
         for collection in ["markers", "red.vault"] {
             assert!(actions.iter().any(|action| action
                 .windows(collection.len())
@@ -439,7 +432,7 @@ fn vault_and_table_commit_use_one_wal_batch_and_recover_together() {
 #[test]
 fn checkpoint_and_backup_exclude_pending_vault_versions_after_runtime_drop() {
     let _scope = Scope::new();
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     for operational in [false, true] {
         let path = directory
             .path()
@@ -449,7 +442,7 @@ fn checkpoint_and_backup_exclude_pending_vault_versions_after_runtime_drop() {
             execute(&runtime, "SET SECRET token = 'original'");
             let before = runtime
                 .export_vault_collection_records("red.vault")
-                .expect("dump");
+                .expect("");
             set_current_connection_id(91);
             execute(&runtime, "BEGIN");
             execute(&runtime, "SET SECRET token = 'abandoned'");
@@ -457,12 +450,10 @@ fn checkpoint_and_backup_exclude_pending_vault_versions_after_runtime_drop() {
             assert_eq!(
                 runtime
                     .export_vault_collection_records("red.vault")
-                    .expect("pending dump"),
+                    .expect(""),
                 before
             );
-            runtime
-                .checkpoint()
-                .expect("checkpoint while transaction remains open");
+            runtime.checkpoint().expect("");
         }
         clear_current_connection_id();
         let recovered = open(&path, operational);
@@ -480,13 +471,13 @@ fn checkpoint_and_backup_exclude_pending_vault_versions_after_runtime_drop() {
 #[test]
 fn returning_a_connection_to_the_pool_aborts_its_vault_transaction() {
     let _scope = Scope::new();
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory.path().join("disconnect.rdb"), false);
     execute(&runtime, "SET SECRET token = 'original'");
     let before_events = runtime
         .vault_watch_events_since("red.vault", "token", 0, 100)
         .len();
-    let connection = runtime.acquire().expect("lease");
+    let connection = runtime.acquire().expect("");
     let id = connection.id();
     set_current_connection_id(id);
     execute(&runtime, "BEGIN");
@@ -501,7 +492,7 @@ fn returning_a_connection_to_the_pool_aborts_its_vault_transaction() {
         Value::text("other-session")
     );
     execute(&runtime, "COMMIT");
-    let next = runtime.acquire().expect("reused lease");
+    let next = runtime.acquire().expect("");
     assert_eq!(next.id(), id);
     set_current_connection_id(next.id());
     assert_eq!(reveal(&runtime, "red.vault.token"), Value::text("original"));
@@ -528,7 +519,7 @@ fn returning_a_connection_to_the_pool_aborts_its_vault_transaction() {
 #[test]
 fn serializable_vault_absence_and_listing_reads_prevent_write_skew() {
     let _scope = Scope::new();
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     for listing in [false, true] {
         let runtime = open(
             &directory.path().join(format!("serializable-{listing}.rdb")),
@@ -571,7 +562,7 @@ fn serializable_vault_absence_and_listing_reads_prevent_write_skew() {
 #[test]
 fn committed_vault_tombstones_survive_checkpoint_and_restart() {
     let _scope = Scope::new();
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     for operational in [false, true] {
         let path = directory.path().join(format!("deleted-{operational}.rdb"));
         {
@@ -581,7 +572,7 @@ fn committed_vault_tombstones_survive_checkpoint_and_restart() {
             execute(&runtime, "BEGIN");
             execute(&runtime, "DELETE SECRET token");
             execute(&runtime, "COMMIT");
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
         }
         clear_current_connection_id();
         let recovered = open(&path, operational);
@@ -597,7 +588,7 @@ fn committed_vault_tombstones_survive_checkpoint_and_restart() {
 #[test]
 fn strict_vault_commit_is_wal_durable_before_checkpoint() {
     let _scope = Scope::new();
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("strict.rdb");
     let runtime = open_with_durability(&path, true, reddb_server::api::DurabilityMode::Strict);
     execute(&runtime, "SET SECRET token = 'original'");
@@ -611,7 +602,7 @@ fn strict_vault_commit_is_wal_durable_before_checkpoint() {
         reveal(&runtime, "red.vault.token"),
         Value::text("committed")
     );
-    runtime.checkpoint().expect("checkpoint");
+    runtime.checkpoint().expect("");
     drop(runtime);
     clear_current_connection_id();
     let recovered = open_with_durability(&path, true, reddb_server::api::DurabilityMode::Strict);
@@ -624,7 +615,7 @@ fn strict_vault_commit_is_wal_durable_before_checkpoint() {
 #[test]
 fn strict_replay_preserves_autocommit_changes_after_transaction_commit() {
     let _scope = Scope::new();
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("strict-replay.rdb");
     {
         let runtime = open_with_durability(&path, true, reddb_server::api::DurabilityMode::Strict);

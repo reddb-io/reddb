@@ -203,8 +203,8 @@ fn interrupted_dwb_recovery_preserves_rows_indexes_and_progress() {
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         child(
             Path::new(&path),
-            &std::env::var(CHILD_STAGE).expect("stage"),
-            &std::env::var(CHILD_FAULT).expect("fault"),
+            &std::env::var(CHILD_STAGE).expect(""),
+            &std::env::var(CHILD_FAULT).expect(""),
         );
     }
     for fault in [
@@ -215,39 +215,26 @@ fn interrupted_dwb_recovery_preserves_rows_indexes_and_progress() {
         "clear-partial",
         "clear-sync",
     ] {
-        let directory = tempfile::tempdir().expect("isolated recovery fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("recovery.rdb");
         run_child(&path, "seed", fault);
         let wal_path = reddb_file::layout::unified_wal_path(&path);
-        let wal = std::fs::read(&wal_path).expect("committed WAL evidence");
-        let bytes = std::fs::read(&path).expect("staged catalog");
-        let start =
-            usize::try_from(reddb_engine::storage::pager_io::dwb_zone_offset()).expect("offset");
+        let wal = std::fs::read(&wal_path).expect("");
+        let bytes = std::fs::read(&path).expect("");
+        let start = usize::try_from(reddb_engine::storage::pager_io::dwb_zone_offset()).expect("");
         let frame = &bytes[start..start + reddb_engine::storage::pager_io::DWB_ZONE_BYTES];
-        let entries =
-            reddb_file::decode_paged_dwb_frame(frame).expect("complete durable DWB frame");
-        assert!(
-            entries.iter().any(|entry| {
-                entry.page_id >= reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE
-                    && Page::from_bytes(entry.page).page_type().ok()
-                        == Some(crate::storage::engine::PageType::Header)
-            }),
-            "catalog recovery must be exercised"
-        );
+        let entries = reddb_file::decode_paged_dwb_frame(frame).expect("");
+        assert!(entries.iter().any(|entry| {
+            entry.page_id >= reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE
+                && Page::from_bytes(entry.page).page_type().ok()
+                    == Some(crate::storage::engine::PageType::Header)
+        }));
         for _ in 0..if fault.starts_with("home-") { 2 } else { 1 } {
             run_child(&path, "recover", fault);
-            assert_eq!(
-                std::fs::read(&wal_path).expect("WAL after failed recovery"),
-                wal,
-                "failed recovery must retain its WAL evidence: {fault}"
-            );
+            assert_eq!(std::fs::read(&wal_path).expect(""), wal);
             if fault.starts_with("home-") {
-                let after = std::fs::read(&path).expect("DWB after failed home write");
-                assert_eq!(
-                    &after[start..start + frame.len()],
-                    frame,
-                    "DWB must not be consumed before home pages sync: {fault}"
-                );
+                let after = std::fs::read(&path).expect("");
+                assert_eq!(&after[start..start + frame.len()], frame);
             }
         }
         run_child(&path, "verify", fault);

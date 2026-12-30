@@ -223,11 +223,7 @@ mod tests {
             );
             assert_eq!(topo.epoch, 42);
             assert_eq!(topo.primary, primary_ep());
-            assert!(
-                topo.replicas.is_empty(),
-                "anonymous must never see replicas, got {:?}",
-                topo.replicas
-            );
+            assert!(topo.replicas.is_empty());
         }
     }
 
@@ -365,7 +361,7 @@ mod tests {
             &lag_default(),
         );
         let bytes = encode_topology(&topo);
-        let decoded = decode_topology(&bytes).expect("decode").expect("v1");
+        let decoded = decode_topology(&bytes).expect("").expect("");
         assert_eq!(decoded, topo);
     }
 
@@ -381,9 +377,7 @@ mod tests {
             &lag_default(),
         );
         let field = encode_topology_for_hello_ack(&topo);
-        let decoded = decode_topology_from_hello_ack(&field)
-            .expect("decode")
-            .expect("v1");
+        let decoded = decode_topology_from_hello_ack(&field).expect("").expect("");
         assert_eq!(decoded, topo);
     }
 }

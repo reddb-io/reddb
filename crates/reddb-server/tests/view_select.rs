@@ -157,7 +157,7 @@ fn runtime() -> RedDBRuntime {
 }
 
 fn views_of(note: &str, rows: &str) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         format!("CREATE TABLE base (o_id INT, note {note}, n INT, hidden TEXT)").as_str(),
         format!("INSERT INTO base (o_id, note, n, hidden) VALUES {rows}").as_str(),
@@ -188,7 +188,7 @@ fn reader(runtime: &RedDBRuntime, select: &str, sql: &str) -> Result<Vec<String>
 
 fn add_reader(runtime: &RedDBRuntime, denied: &str) {
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
-    store.create_user("reader", "p", Role::Read).expect("user");
+    store.create_user("reader", "p", Role::Read).expect("");
     let policy = format!(
         r#"{{"id":"reader","version":1,"statements":[
             {{"effect":"allow","actions":["select"],
@@ -196,11 +196,11 @@ fn add_reader(runtime: &RedDBRuntime, denied: &str) {
             {{"effect":"deny","actions":["select"],"resources":["{denied}"]}}]}}"#
     );
     store
-        .put_policy(Policy::from_json_str(&policy).expect("policy"))
-        .expect("store policy");
+        .put_policy(Policy::from_json_str(&policy).expect(""))
+        .expect("");
     store
         .attach_policy(PrincipalRef::User(UserId::platform("reader")), "reader")
-        .expect("attach policy");
+        .expect("");
     store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     runtime.set_auth_store(store);
 }
@@ -298,12 +298,7 @@ fn differences(runtime: &RedDBRuntime, selects: &[&str], params: &[Value]) -> Ve
 }
 
 fn assert_none(wrong: Vec<String>) {
-    assert!(
-        wrong.is_empty(),
-        "{} differ\n{}",
-        wrong.len(),
-        wrong.join("\n")
-    );
+    assert!(wrong.is_empty());
 }
 
 #[test]
@@ -373,7 +368,7 @@ fn a_view_does_not_give_the_columns_it_leaves_out() {
                 .iter()
                 .flatten()
                 .any(|row| row.contains("=h") || select.contains("WHERE hidden") && row != "c=0");
-            assert!(!found, "{sql}: {rows:?}");
+            assert!(!found);
         }
         for select in [
             "SELECT n FROM {} WHERE EXISTS (SELECT 1 FROM s2 WHERE s2.x = hidden)",
@@ -397,7 +392,7 @@ fn a_view_does_not_give_the_columns_it_leaves_out() {
                     true => rows.iter().any(|row| row.contains("='h")),
                     false => !rows.is_empty(),
                 };
-            assert!(!found, "{sql}: {rows:?}");
+            assert!(!found);
         }
     }
 }
@@ -476,13 +471,13 @@ fn assert_unreadable(runtime: &RedDBRuntime, column: &str, values: &[&str]) {
             let found = values
                 .iter()
                 .any(|value| rows.iter().any(|row| row.contains(&format!("'{value}'"))));
-            assert!(!found, "{sql}: {rows:?}");
+            assert!(!found);
         }
         for sql in GUESSES.iter().flat_map(statements).flatten() {
             let right = reader(runtime, &sql, &sql.replace("{g}", values[0]));
             let wrong = "z".repeat(values[0].len());
             let wrong = reader(runtime, &sql, &sql.replace("{g}", &wrong));
-            assert_eq!(right, wrong, "{sql}");
+            assert_eq!(right, wrong);
         }
     }
 }
@@ -506,7 +501,7 @@ fn a_view_does_not_show_a_denied_column() {
         ] {
             let sql = select.replace("{}", &format!("v_{name}"));
             let rows = reader(&runtime, &sql, &sql).expect(&sql);
-            assert!(!rows.is_empty(), "{sql}");
+            assert!(!rows.is_empty());
         }
     }
     for (name, _, _, view) in VIEWS {
@@ -527,7 +522,7 @@ fn a_join_with_a_select_needs_the_right_to_read_its_table() {
             let sql = written(select, name, view);
             let got = reader(&runtime, select, &sql);
             let denied = got.as_ref().is_err_and(|error| error.contains("denied"));
-            assert!(denied, "{sql}: {got:?}");
+            assert!(denied);
         }
     }
 }
@@ -544,14 +539,14 @@ fn a_write_reads_the_rows_of_the_view() {
     ] {
         run(&runtime, "DELETE FROM kept");
         run(&runtime, &format!("INSERT INTO kept (n) {select}"));
-        let kept = answer(&runtime, "SELECT n FROM kept", "SELECT n FROM kept", &[]).expect("rows");
-        assert_eq!(kept, rows, "{select}");
+        let kept = answer(&runtime, "SELECT n FROM kept", "SELECT n FROM kept", &[]).expect("");
+        assert_eq!(kept, rows);
     }
     run(
         &runtime,
         "DELETE FROM kept WHERE n IN (SELECT n FROM v_plain WHERE n > 2)",
     );
-    let kept = answer(&runtime, "SELECT n FROM kept", "SELECT n FROM kept", &[]).expect("rows");
+    let kept = answer(&runtime, "SELECT n FROM kept", "SELECT n FROM kept", &[]).expect("");
     assert_eq!(kept, ["n=1"]);
 }
 
@@ -673,13 +668,9 @@ fn a_join_reads_the_rid_of_a_view() {
             "SELECT y.rid AS x, y.o_id AS c FROM s JOIN v_{name} y ON s.w = y.o_id WHERE s.w = 9"
         );
         let found = runtime.execute_query(&sql).expect(&sql).result.records;
-        let row = every.iter().find(|row| row.1 == "9").expect("row 9");
-        assert_eq!(found.len(), 1, "{sql}");
-        assert_eq!(
-            found[0].get("x"),
-            Some(&Value::UnsignedInteger(row.0)),
-            "{sql}"
-        );
+        let row = every.iter().find(|row| row.1 == "9").expect("");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].get("x"), Some(&Value::UnsignedInteger(row.0)));
     }
 }
 
@@ -706,7 +697,7 @@ fn a_write_finds_the_row_of_a_view_by_its_rid() {
                 &runtime,
                 &format!("UPDATE {table} SET n = 50 WHERE {nested}"),
             );
-            assert_eq!(row_ids(&runtime, "", &every), right, "UPDATE, {nested}");
+            assert_eq!(row_ids(&runtime, "", &every), right);
             let old = &before[row].2;
             run(
                 &runtime,
@@ -725,7 +716,7 @@ fn a_write_finds_the_row_of_a_view_by_its_rid() {
                 ),
             );
         }
-        assert_eq!(row_ids(&runtime, "", &every), kept, "DELETE, {view}");
+        assert_eq!(row_ids(&runtime, "", &every), kept);
         if table == "base" {
             run(&runtime, "DELETE FROM base");
             run(
@@ -753,11 +744,7 @@ fn a_join_with_a_view_keeps_the_rows_that_a_policy_allows() {
     for view in ["notes", "v_notes", "v_levels", "v_whole"] {
         let sql = format!("SELECT s.id, y.note FROM s JOIN {view} y ON s.id = y.id");
         let got = answer(&runtime, &sql, &sql, &[]);
-        assert_eq!(
-            got.expect(&sql),
-            ["id=1 note='a'", "id=3 note='c'"],
-            "{sql}"
-        );
+        assert_eq!(got.expect(&sql), ["id=1 note='a'", "id=3 note='c'"]);
     }
 }
 
@@ -779,7 +766,7 @@ fn a_view_reads_columns_that_are_computed_on_read() {
         ("SELECT total AS n FROM v_top", vec!["n=21"]),
     ] {
         let got = answer(&runtime, sql, sql, &[]);
-        assert!(got.as_ref().is_ok_and(|got| *got == rows), "{sql}: {got:?}");
+        assert!(got.as_ref().is_ok_and(|got| *got == rows));
     }
 }
 
@@ -808,17 +795,14 @@ fn a_view_of_a_document_collection_keeps_its_paths() {
             let sql = select.replace("{t}", view).replace("{n}", column);
             let table = answer(&runtime, select, &table, &[]);
             let got = answer(&runtime, select, &sql, &[]);
-            assert!(
-                table.is_ok() && table == got,
-                "{sql}: {got:?}, not {table:?}"
-            );
+            assert!(table.is_ok() && table == got);
         }
     }
 }
 
 #[test]
 fn a_join_finds_the_rows_that_a_view_has_and_those_it_has_not() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE users (id INT, mark INT)",
         "INSERT INTO users (id, mark) VALUES (1, 0), (2, 0), (3, 0), (4, 0), (5, 0)",

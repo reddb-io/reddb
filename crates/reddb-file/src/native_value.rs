@@ -1083,7 +1083,7 @@ mod skip_and_project_tests {
             let Value::Vector(values) =
                 read_native_value_with_budget(&bytes, &mut pos, required).unwrap()
             else {
-                panic!("expected vector");
+                panic!();
             };
             assert_eq!(pos, end);
             assert!(values
@@ -1218,23 +1218,20 @@ mod skip_and_project_tests {
                 let decoded = NativeReader::new(buf, &mut pos_read)
                     .with_reference_names(names)
                     .value()
-                    .unwrap_or_else(|e| panic!("{label} decode idx={i} failed: {e}"));
-                assert_eq!(&decoded, expected, "{label} decoded mismatch idx={i}");
+                    .unwrap_or_else(|e| panic!("{label} {i} {e}"));
+                assert_eq!(&decoded, expected);
 
                 NativeReader::new(buf, &mut pos_skip)
                     .with_reference_names(names)
                     .skip_value()
-                    .unwrap_or_else(|e| panic!("{label} skip idx={i} failed: {e}"));
-                assert_eq!(
-                    pos_skip, pos_read,
-                    "{label} skip offset mismatch idx={i} ({expected:?})"
-                );
+                    .unwrap_or_else(|e| panic!("{label} {i} {e}"));
+                assert_eq!(pos_skip, pos_read);
 
                 let got_f64 = NativeReader::new(buf, &mut pos_f64)
                     .with_reference_names(names)
                     .read_aggregate_f64()
-                    .unwrap_or_else(|e| panic!("{label} agg_f64 idx={i} failed: {e}"));
-                assert_eq!(pos_f64, pos_read, "{label} agg_f64 offset mismatch idx={i}");
+                    .unwrap_or_else(|e| panic!("{label} {i} {e}"));
+                assert_eq!(pos_f64, pos_read);
                 let exp_f64 = match expected {
                     Value::Integer(n) => Some(*n as f64),
                     Value::UnsignedInteger(n) => Some(*n as f64),
@@ -1244,16 +1241,13 @@ mod skip_and_project_tests {
                     Value::Boolean(b) => Some(if *b { 1.0 } else { 0.0 }),
                     _ => None,
                 };
-                assert_eq!(
-                    got_f64, exp_f64,
-                    "{label} agg_f64 value mismatch idx={i} ({expected:?})"
-                );
+                assert_eq!(got_f64, exp_f64);
 
                 let got_grp = NativeReader::new(buf, &mut pos_grp)
                     .with_reference_names(names)
                     .read_borrowed_group_value()
-                    .unwrap_or_else(|e| panic!("{label} grp idx={i} failed: {e}"));
-                assert_eq!(pos_grp, pos_read, "{label} grp offset mismatch idx={i}");
+                    .unwrap_or_else(|e| panic!("{label} {i} {e}"));
+                assert_eq!(pos_grp, pos_read);
                 match expected {
                     Value::Null => assert_eq!(got_grp, BorrowedGroupValue::Null),
                     Value::Boolean(b) => assert_eq!(got_grp, BorrowedGroupValue::Bool(*b)),
@@ -1367,10 +1361,7 @@ mod skip_and_project_tests {
             let mut tls_buf = Vec::new();
             write_native_value(&mut tls_buf, &value);
             let oneshot_buf = oneshot_encode(&value);
-            assert_eq!(
-                tls_buf, oneshot_buf,
-                "TLS Zstd level-3 output diverged from oneshot at seed={seed}"
-            );
+            assert_eq!(tls_buf, oneshot_buf);
             if matches!(tls_buf.first(), Some(0x85 | 0x86)) {
                 compressed_hits += 1;
             } else {
@@ -1379,12 +1370,12 @@ mod skip_and_project_tests {
             let mut pos = 0usize;
             let decoded = NativeReader::new(&tls_buf, &mut pos)
                 .value()
-                .unwrap_or_else(|e| panic!("round-trip decode failed at seed={seed}: {e}"));
+                .unwrap_or_else(|e| panic!("{seed} {e}"));
             assert_eq!(pos, tls_buf.len());
-            assert_eq!(decoded, value, "round-trip mismatch at seed={seed}");
+            assert_eq!(decoded, value);
         }
-        assert!(compressed_hits > 400, "expected compressed payloads");
-        assert!(uncompressed_hits > 200, "expected uncompressed payloads");
+        assert!(compressed_hits > 400);
+        assert!(uncompressed_hits > 200);
         std::thread::scope(|scope| {
             for tid in 0..4usize {
                 scope.spawn(move || {
@@ -1405,23 +1396,15 @@ mod skip_and_project_tests {
             Value::text("{\"thread_id\":\"t-1\",\"payload\":\"0123456789abcdef\"}".repeat(200));
         let large_blob = Value::Blob(
             (0..8192usize)
-                .map(|i| u8::try_from((i / 8) & 0x3F).expect("invariant: masked byte fits u8"))
+                .map(|i| u8::try_from((i / 8) & 0x3F).expect(""))
                 .collect(),
         );
         let mut text_wire = Vec::new();
         write_native_value(&mut text_wire, &large_text);
-        assert_eq!(
-            text_wire.first().copied(),
-            Some(0x85),
-            "expected >= 4 KiB text to encode with Zstd tag 0x85"
-        );
+        assert_eq!(text_wire.first().copied(), Some(0x85));
         let mut blob_wire = Vec::new();
         write_native_value(&mut blob_wire, &large_blob);
-        assert_eq!(
-            blob_wire.first().copied(),
-            Some(0x86),
-            "expected >= 4 KiB blob to encode with Zstd tag 0x86"
-        );
+        assert_eq!(blob_wire.first().copied(), Some(0x86));
         let mut deep_array = Value::Array(vec![
             large_text.clone(),
             large_blob.clone(),
@@ -1500,30 +1483,21 @@ mod skip_and_project_tests {
                 let decoded = NativeReader::new(buf, &mut pos_read)
                     .with_reference_names(names)
                     .value()
-                    .unwrap_or_else(|e| panic!("{label} decode idx={idx} failed: {e}"));
-                assert_eq!(&decoded, expected, "{label} decode mismatch idx={idx}");
+                    .unwrap_or_else(|e| panic!("{label} {idx} {e}"));
+                assert_eq!(&decoded, expected);
 
                 NativeReader::new(buf, &mut pos_skip)
                     .with_reference_names(names)
                     .skip_value()
-                    .unwrap_or_else(|e| panic!("{label} skip_value idx={idx} failed: {e}"));
-                assert_eq!(
-                    pos_skip, pos_read,
-                    "{label} skip_value offset mismatch idx={idx}"
-                );
+                    .unwrap_or_else(|e| panic!("{label} {idx} {e}"));
+                assert_eq!(pos_skip, pos_read);
 
                 let skipped_tag = NativeReader::new(buf, &mut pos_skip_tag)
                     .with_reference_names(names)
                     .skip_value_and_tag()
-                    .unwrap_or_else(|e| panic!("{label} skip_value_and_tag idx={idx} failed: {e}"));
-                assert_eq!(
-                    skipped_tag, expected_tag,
-                    "{label} skip_value_and_tag tag mismatch idx={idx}"
-                );
-                assert_eq!(
-                    pos_skip_tag, pos_read,
-                    "{label} skip_value_and_tag offset mismatch idx={idx}"
-                );
+                    .unwrap_or_else(|e| panic!("{label} {idx} {e}"));
+                assert_eq!(skipped_tag, expected_tag);
+                assert_eq!(pos_skip_tag, pos_read);
             }
             assert_eq!(pos_read, buf.len());
             assert_eq!(pos_skip, buf.len());
@@ -1536,20 +1510,17 @@ mod skip_and_project_tests {
         for tag in 0xd6_u8..=0xd8_u8 {
             let mut inline_ref = vec![tag];
             let name = b"inline_collection";
-            write_varu32(
-                &mut inline_ref,
-                u32::try_from(name.len()).expect("invariant: short test name"),
-            );
+            write_varu32(&mut inline_ref, u32::try_from(name.len()).expect(""));
             inline_ref.extend_from_slice(name);
             crate::native_store::write_native_varu64(&mut inline_ref, 42);
             let mut pos_read = 0usize;
             let mut pos_skip = 0usize;
             let _ = NativeReader::new(&inline_ref, &mut pos_read)
                 .value()
-                .expect("invariant: inline compact ref decodes");
+                .expect("");
             let skipped_tag = NativeReader::new(&inline_ref, &mut pos_skip)
                 .skip_value_and_tag()
-                .expect("invariant: inline compact ref skips");
+                .expect("");
             assert_eq!(skipped_tag, tag);
             assert_eq!(pos_skip, pos_read);
             assert_eq!(pos_skip, inline_ref.len());
@@ -1562,30 +1533,22 @@ mod skip_and_project_tests {
             let mut buf = vec![compressed_tag];
             write_varu32(&mut buf, 8192);
             let garbage = [0xDE_u8, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04];
-            write_varu32(
-                &mut buf,
-                u32::try_from(garbage.len()).expect("invariant: short garbage frame"),
-            );
+            write_varu32(&mut buf, u32::try_from(garbage.len()).expect(""));
             buf.extend_from_slice(&garbage);
             let sentinel_offset = buf.len();
             write_native_value(&mut buf, &Value::Integer(42));
 
             let mut read_pos = 0usize;
-            assert!(
-                NativeReader::new(&buf, &mut read_pos).value().is_err(),
-                "full decode must reject corrupt zstd payload for tag {compressed_tag:#x}"
-            );
+            assert!(NativeReader::new(&buf, &mut read_pos).value().is_err());
 
             let mut skip_pos = 0usize;
             let tag = NativeReader::new(&buf, &mut skip_pos)
                 .skip_value_and_tag()
-                .expect("invariant: skip_value must bypass zstd decompression");
+                .expect("");
             assert_eq!(tag, compressed_tag);
             assert_eq!(skip_pos, sentinel_offset);
 
-            let sentinel = NativeReader::new(&buf, &mut skip_pos)
-                .value()
-                .expect("invariant: sentinel after skipped zstd frame decodes");
+            let sentinel = NativeReader::new(&buf, &mut skip_pos).value().expect("");
             assert_eq!(sentinel, Value::Integer(42));
             assert_eq!(skip_pos, buf.len());
         }
@@ -1593,8 +1556,8 @@ mod skip_and_project_tests {
 
     #[test]
     fn skip_value_enforces_nesting_limit_and_rejects_truncation() {
-        let max_depth = usize::try_from(reddb_types::utils::json::JSON_MAX_NESTING_DEPTH)
-            .expect("invariant: nesting depth fits in usize");
+        let max_depth =
+            usize::try_from(reddb_types::utils::json::JSON_MAX_NESTING_DEPTH).expect("");
         let mut valid_nested = Vec::with_capacity(max_depth * 2 + 1);
         for _ in 0..max_depth {
             valid_nested.push(28);
@@ -1605,10 +1568,10 @@ mod skip_and_project_tests {
         let mut skip_pos = 0usize;
         let _ = NativeReader::new(&valid_nested, &mut read_pos)
             .value()
-            .expect("invariant: nesting at exact max depth decodes");
+            .expect("");
         NativeReader::new(&valid_nested, &mut skip_pos)
             .skip_value()
-            .expect("invariant: nesting at exact max depth skips");
+            .expect("");
         assert_eq!(skip_pos, read_pos);
         let mut too_deep = Vec::with_capacity((max_depth + 1) * 2 + 1);
         for _ in 0..=max_depth {

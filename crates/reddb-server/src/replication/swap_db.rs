@@ -199,7 +199,7 @@ mod tests {
         assert_eq!(*old, vec![1, 2, 3]);
         assert!(!db.is_rebootstrapping());
         assert_eq!(*db.read_noncausal(), vec![9, 9, 9, 9]);
-        assert_eq!(*db.read_causal().expect("causal ok"), vec![9, 9, 9, 9]);
+        assert_eq!(*db.read_causal().expect(""), vec![9, 9, 9, 9]);
     }
 
     #[test]
@@ -230,7 +230,7 @@ mod tests {
             db.begin_rebootstrap();
             assert!(db.read_causal().is_err());
             db.complete_rebootstrap(n);
-            assert_eq!(*db.read_causal().expect("ok"), n);
+            assert_eq!(*db.read_causal().expect(""), n);
         }
     }
 }

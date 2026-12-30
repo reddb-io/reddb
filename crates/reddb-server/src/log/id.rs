@@ -106,8 +106,8 @@ mod tests {
         let a = gen.next();
         let b = gen.next();
         let c = gen.next();
-        assert!(b.raw() > a.raw(), "b > a");
-        assert!(c.raw() > b.raw(), "c > b");
+        assert!(b.raw() > a.raw());
+        assert!(c.raw() > b.raw());
     }
 
     #[test]
@@ -116,7 +116,7 @@ mod tests {
         let id = gen.next();
         let ts_us = id.timestamp_us();
         let now = now_micros();
-        assert!((now - ts_us) < 1_000_000, "within 1 second");
+        assert!((now - ts_us) < 1_000_000);
     }
 
     #[test]
@@ -153,9 +153,9 @@ mod tests {
         let mut deduped = ids.clone();
         deduped.sort();
         deduped.dedup();
-        assert_eq!(ids.len(), deduped.len(), "no collisions in 10K IDs");
+        assert_eq!(ids.len(), deduped.len());
         for i in 1..ids.len() {
-            assert!(ids[i] > ids[i - 1], "monotonic at index {}", i);
+            assert!(ids[i] > ids[i - 1]);
         }
     }
 
@@ -185,10 +185,6 @@ mod tests {
         let mut deduped = all_ids.clone();
         deduped.sort();
         deduped.dedup();
-        assert_eq!(
-            all_ids.len(),
-            deduped.len(),
-            "no collisions across 10 threads × 1000 IDs"
-        );
+        assert_eq!(all_ids.len(), deduped.len());
     }
 }
