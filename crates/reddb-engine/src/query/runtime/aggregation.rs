@@ -1808,13 +1808,11 @@ mod histogram_aggregate_tests {
         let blob_a = run_region(&region_a);
         let blob_b = run_region(&region_b);
         let blob_c = run_region(&region_c);
-
         let mut all_samples = Vec::new();
         all_samples.extend_from_slice(&region_a);
         all_samples.extend_from_slice(&region_b);
         all_samples.extend_from_slice(&region_c);
         let combined_blob = run_region(&all_samples);
-
         let merge_proj = hist_merge_proj("hist");
         let merge_plan = CompiledAggPlan::compile(std::slice::from_ref(&merge_proj))
             .expect("compile merge plan");
@@ -1831,7 +1829,6 @@ mod histogram_aggregate_tests {
         )
         .expect("merge ok")
         .expect("merge value");
-
         assert_eq!(merged_blob, combined_blob);
         assert_eq!(
             evaluate_histogram_function("HISTOGRAM_COUNT", std::slice::from_ref(&merged_blob)),
@@ -1878,7 +1875,6 @@ mod histogram_aggregate_tests {
         let projections = [proj_a.clone(), proj_b.clone()];
         let plan = CompiledAggPlan::compile(&projections).expect("plan");
         assert!(plan.first_histogram_error().is_none());
-
         let empty = SlottedAggState::new(&plan);
         assert_eq!(
             try_aggregate_projection_result_with_host(&TestHost, &proj_a, &empty, &plan),
@@ -1888,7 +1884,6 @@ mod histogram_aggregate_tests {
             try_aggregate_projection_result_with_host(&TestHost, &proj_b, &empty, &plan),
             Ok(Some(("b".to_string(), Value::Null)))
         );
-
         let mut st = SlottedAggState::new(&plan);
         for (slot, _) in plan.proj_slots.iter().zip(&projections) {
             st.accumulate(&TestHost, slot, Value::Float(-5.0));
@@ -1925,7 +1920,6 @@ mod histogram_aggregate_tests {
             &bad_plan
         )
         .is_err());
-
         let no_bounds = hist_state_proj("latency_ms", &[]);
         let no_bounds_plan =
             CompiledAggPlan::compile(std::slice::from_ref(&no_bounds)).expect("plan");
@@ -1937,7 +1931,6 @@ mod histogram_aggregate_tests {
         let too_many_plan =
             CompiledAggPlan::compile(std::slice::from_ref(&too_many)).expect("plan");
         assert!(too_many_plan.first_histogram_error().is_some());
-
         let ok_proj = hist_state_proj("latency_ms", &["10", "50"]);
         let ok_plan = CompiledAggPlan::compile(std::slice::from_ref(&ok_proj)).expect("plan");
         let mut nan_state = SlottedAggState::new(&ok_plan);
@@ -1946,7 +1939,6 @@ mod histogram_aggregate_tests {
             &TestHost, &ok_proj, &nan_state, &ok_plan
         )
         .is_err());
-
         let merge_proj = hist_merge_proj("h");
         let merge_plan = CompiledAggPlan::compile(std::slice::from_ref(&merge_proj)).expect("plan");
 
@@ -1988,7 +1980,6 @@ mod histogram_aggregate_tests {
             &merge_plan,
         )
         .is_err());
-
         let mut left = SlottedAggState::new(&merge_plan);
         left.accumulate(
             &TestHost,

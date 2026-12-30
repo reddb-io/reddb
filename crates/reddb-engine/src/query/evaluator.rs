@@ -2225,7 +2225,6 @@ mod tests {
             args,
             span: Span::synthetic(),
         };
-
         let empty = ExplicitBucketHistogram::new(vec![10.0, 50.0, 100.0]).expect("empty hist");
         let empty_blob = Value::Blob(empty.encode_binary());
         assert_eq!(
@@ -2255,7 +2254,6 @@ mod tests {
             .expect("empty count"),
             Value::Integer(0)
         );
-
         assert_eq!(
             evaluate(
                 &call(
@@ -2283,7 +2281,6 @@ mod tests {
             .expect("null count"),
             Value::Null
         );
-
         let mut populated =
             ExplicitBucketHistogram::new(vec![10.0, 50.0, 100.0]).expect("populated hist");
         for obs in [5.0, 10.0, 30.0, 80.0] {
@@ -2317,7 +2314,6 @@ mod tests {
             .expect("p50"),
             Value::Float(populated.quantile(0.5).expect("q").expect("some"))
         );
-
         let corrupt = Value::Blob(b"NOPE_BAD_HIST".to_vec());
         for bad_expr in [
             call(

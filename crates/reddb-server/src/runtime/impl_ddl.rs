@@ -5527,7 +5527,6 @@ mod tests {
                 })
                 .collect()
         };
-
         {
             let rt = RedDBRuntime::with_options(options.clone()).expect("open");
             rt.exec(
@@ -6044,7 +6043,6 @@ mod tests {
             opts.bounded_disk_residency = true;
             opts
         };
-
         {
             let rt = RedDBRuntime::with_options(make_opts()).expect("open");
             rt.exec("CREATE COLLECTION docs KIND document");
@@ -6610,7 +6608,6 @@ mod tests {
             RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(&db_path))
                 .expect("open persistent runtime")
         };
-
         {
             let rt = open_rt();
             rt.execute_query(
@@ -6629,7 +6626,6 @@ mod tests {
                 .vector_partition_by("plain_vecs")
                 .expect("read plain partition_by")
                 .is_empty());
-
             assert!(rt
                 .execute_query("CREATE VECTOR bad_empty DIM 4 METRIC cosine PARTITION BY ()")
                 .is_err());
@@ -6639,7 +6635,6 @@ mod tests {
                 )
                 .is_err());
         }
-
         {
             let rt = open_rt();
             assert_eq!(
@@ -6653,7 +6648,6 @@ mod tests {
                 .is_empty());
             rt.checkpoint().expect("checkpoint");
         }
-
         {
             let rt = open_rt();
             assert_eq!(
@@ -6669,7 +6663,6 @@ mod tests {
                 .is_empty());
             rt.checkpoint().expect("checkpoint after drop");
         }
-
         {
             let rt = open_rt();
             assert!(rt

@@ -293,7 +293,17 @@ impl LiveClusterCoordinator {
         let Ok(collection) = CollectionId::new(&name) else {
             return;
         };
-        let owner_move = next_rebalance_move(&self.catalog.read(), &collection, peers);
+        let draining = self.draining_peers.read().clone();
+        let active_peers: Vec<String> = peers
+            .iter()
+            .filter(|id| !draining.contains(*id))
+            .cloned()
+            .collect();
+        if active_peers.is_empty() {
+            state.displaced.lock().insert(name);
+            return;
+        }
+        let owner_move = next_rebalance_move(&self.catalog.read(), &collection, &active_peers);
         let progressed = if let Some((rid, target)) = owner_move {
             match self.rebalance_range_online(&name, rid, &target).await {
                 Ok(_) => true,
@@ -307,7 +317,10 @@ impl LiveClusterCoordinator {
                 return;
             }
             let mut moved = Vec::new();
-            if self.rebalance_hot_mirrors(None, peers, &mut moved, 1).await {
+            if self
+                .rebalance_hot_mirrors(None, &active_peers, &mut moved, 1)
+                .await
+            {
                 return;
             }
             !moved.is_empty()

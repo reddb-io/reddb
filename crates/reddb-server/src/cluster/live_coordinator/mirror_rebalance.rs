@@ -166,22 +166,28 @@ fn replacement(
 fn next_mirror_move(
     catalog: &ShardOwnershipCatalog,
     peers: &[String],
+    draining: &BTreeSet<String>,
     filter: Option<&str>,
     attempted: &BTreeMap<String, BTreeSet<u64>>,
     domains: &FailureDomains,
     spread_key: Option<&str>,
 ) -> Option<(ClusterBackfillRangeRequest, RangeOwnership)> {
+    let draining_ids: BTreeSet<NodeIdentity> =
+        draining.iter().map(|id| node_identity_for_id(id)).collect();
     let mut copies: BTreeMap<_, usize> = peers
         .iter()
         .map(|id| (node_identity_for_id(id), 0))
         .collect();
+    for id in &draining_ids {
+        copies.entry(id.clone()).or_insert(0);
+    }
     for range in catalog.entries() {
         *copies.get_mut(range.owner())? += 1;
         for id in range.hot_mirror_replicas() {
             *copies.get_mut(id)? += 1;
         }
     }
-    let mut best_score = (false, 1);
+    let mut best_score = (false, false, 1usize);
     let mut best = None;
     for range in catalog.entries() {
         let name = range.collection().as_str();
@@ -192,18 +198,26 @@ fn next_mirror_move(
             continue;
         }
         for from in range.hot_mirror_replicas().iter().rev() {
+            let from_draining = draining_ids.contains(from);
             let candidate = copies
                 .iter()
-                .filter(|(id, _)| range.role_of(id) == RangeRole::NoCopy)
+                .filter(|(id, _)| {
+                    !draining_ids.contains(*id) && range.role_of(id) == RangeRole::NoCopy
+                })
                 .filter_map(|(to, load)| {
-                    let improves = domains.move_score_with_spread(range, from, to, spread_key)?;
+                    let improves = match domains.move_score_with_spread(range, from, to, spread_key)
+                    {
+                        Some(improves) => improves,
+                        None if from_draining && spread_key.is_none() => false,
+                        None => return None,
+                    };
                     Some((to, improves, *load))
                 })
                 .min_by_key(|(_, improves, load)| (!improves, *load));
             let Some((to, improves, load)) = candidate else {
                 continue;
             };
-            let score = (improves, copies[from].saturating_sub(load));
+            let score = (from_draining, improves, copies[from].saturating_sub(load));
             if score <= best_score {
                 continue;
             }
@@ -324,7 +338,17 @@ impl LiveClusterCoordinator {
         let mut attempted = BTreeMap::new();
         for _ in 0..limit {
             self.sync_from_supervisor_log();
-            if self.peers.read().values().filter(|p| !p.is_witness).count() != peers.len() {
+            let draining = self.draining_peers.read().clone();
+            let (total_data_peers, active_data_peers) = {
+                let peer_map = self.peers.read();
+                let total = peer_map.values().filter(|p| !p.is_witness).count();
+                let active = peer_map
+                    .values()
+                    .filter(|p| !p.is_witness && !draining.contains(&p.node_id))
+                    .count();
+                (total, active)
+            };
+            if peers.len() != active_data_peers && peers.len() != total_data_peers {
                 return false;
             }
             if self.supervisor.is_control_leader() {
@@ -341,6 +365,7 @@ impl LiveClusterCoordinator {
             let Some((req, expected)) = next_mirror_move(
                 &self.catalog.read(),
                 peers,
+                &draining,
                 filter,
                 &attempted,
                 &self.failure_domains.read(),
@@ -424,6 +449,12 @@ impl LiveClusterCoordinator {
             .peer_info(&req.target_node_id)
             .filter(|p| !p.is_witness && !p.grpc_addr.is_empty())
             .ok_or_else(stale)?;
+        if self.is_member_draining(&target.node_id) {
+            return Err(RedDBError::InvalidOperation(format!(
+                "cannot place hot mirror on draining member `{}`",
+                target.node_id
+            )));
+        }
         if range.owner() != &self.local_identity
             || range.version().value() != req.expected_catalog_version
             || self.range_uses_endpoint(&range, &target.grpc_addr)
@@ -1106,8 +1137,9 @@ mod tests {
         );
         catalog.apply_update(range).unwrap();
         let moves = BTreeMap::new();
+        let no_draining = BTreeSet::new();
         let (req, updated) =
-            next_mirror_move(&catalog, &peers, None, &moves, &domains, None).unwrap();
+            next_mirror_move(&catalog, &peers, &no_draining, None, &moves, &domains, None).unwrap();
         assert_eq!(req.replace_mirror_id, "b");
         assert_eq!(req.target_node_id, "d");
         assert!(domains
@@ -1118,7 +1150,63 @@ mod tests {
             )
             .is_none());
         catalog.apply_update(updated).unwrap();
-        assert!(next_mirror_move(&catalog, &peers, None, &moves, &domains, None).is_none());
+        assert!(
+            next_mirror_move(&catalog, &peers, &no_draining, None, &moves, &domains, None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn next_mirror_move_excludes_draining_targets_and_prioritizes_draining_sources() {
+        let peers = ["a", "b", "c", "d"].map(str::to_owned);
+        let domains =
+            FailureDomains::parse_strict("a=zone=z1;b=zone=z2;c=zone=z3;d=zone=z3").unwrap();
+        let mut catalog = ShardOwnershipCatalog::new();
+        let range = RangeOwnership::establish(
+            CollectionId::new("orders").unwrap(),
+            RangeId::new(1),
+            ShardKeyMode::Hash,
+            RangeBounds::new(RangeBound::Min, RangeBound::Max).unwrap(),
+            node_identity_for_id("a"),
+            ["b", "c"].map(node_identity_for_id),
+            PlacementMetadata::with_replication_factor(3),
+        );
+        catalog.apply_update(range).unwrap();
+        let moves = BTreeMap::new();
+
+        let draining_d = BTreeSet::from(["d".to_owned()]);
+        assert!(next_mirror_move(
+            &catalog,
+            &peers,
+            &draining_d,
+            None,
+            &moves,
+            &domains,
+            Some("zone"),
+        )
+        .is_none());
+
+        let draining_c = BTreeSet::from(["c".to_owned()]);
+        let (req, updated) = next_mirror_move(
+            &catalog,
+            &peers,
+            &draining_c,
+            None,
+            &moves,
+            &domains,
+            Some("zone"),
+        )
+        .expect("draining mirror c must be evacuated to d");
+        assert_eq!(req.replace_mirror_id, "c");
+        assert_eq!(req.target_node_id, "d");
+        assert_eq!(
+            updated.role_of(&node_identity_for_id("c")),
+            RangeRole::NoCopy
+        );
+        assert_eq!(
+            updated.role_of(&node_identity_for_id("d")),
+            RangeRole::Replica
+        );
     }
 
     #[test]
@@ -1139,12 +1227,27 @@ mod tests {
         }
         let mut attempted = BTreeMap::new();
         let domains = FailureDomains::default();
-        assert!(
-            next_mirror_move(&catalog, &peers[..3], None, &attempted, &domains, None).is_none()
-        );
-        let (req, updated) =
-            next_mirror_move(&catalog, &peers, Some("orders"), &attempted, &domains, None)
-                .expect("filtered mirror move");
+        let no_draining = BTreeSet::new();
+        assert!(next_mirror_move(
+            &catalog,
+            &peers[..3],
+            &no_draining,
+            None,
+            &attempted,
+            &domains,
+            None
+        )
+        .is_none());
+        let (req, updated) = next_mirror_move(
+            &catalog,
+            &peers,
+            &no_draining,
+            Some("orders"),
+            &attempted,
+            &domains,
+            None,
+        )
+        .expect("filtered mirror move");
         assert_eq!(req.collection, "orders");
         assert_eq!(req.target_node_id, "d");
         let old = catalog
@@ -1162,12 +1265,27 @@ mod tests {
         let degraded = old.update_replicas([from.clone()]);
         assert!(replacement(&degraded, &from, &node_identity_for_id("d")).is_none());
         attempted.insert(req.collection, BTreeSet::from([req.range_id]));
-        assert!(
-            next_mirror_move(&catalog, &peers, Some("orders"), &attempted, &domains, None)
-                .is_none()
-        );
+        assert!(next_mirror_move(
+            &catalog,
+            &peers,
+            &no_draining,
+            Some("orders"),
+            &attempted,
+            &domains,
+            None
+        )
+        .is_none());
         catalog.apply_update(updated).expect("swap");
-        assert!(next_mirror_move(&catalog, &peers, None, &attempted, &domains, None).is_some());
+        assert!(next_mirror_move(
+            &catalog,
+            &peers,
+            &no_draining,
+            None,
+            &attempted,
+            &domains,
+            None
+        )
+        .is_some());
     }
 
     struct B33bBackfillOracle;

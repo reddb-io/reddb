@@ -11607,7 +11607,6 @@ mod indexed_aggregate_tests {
             .expect("create regional_histograms");
         rt.execute_query("CREATE TABLE empty_metrics (region TEXT, latency_ms DOUBLE)")
             .expect("create empty_metrics");
-
         for val in [4.0, 9.5, 12.0, 48.0, 120.0] {
             rt.execute_query(&format!(
                 "INSERT INTO raw_metrics (region, latency_ms) VALUES ('us-east', {val})"
@@ -11631,7 +11630,6 @@ mod indexed_aggregate_tests {
         }
         rt.execute_query("INSERT INTO raw_metrics (region, latency_ms) VALUES ('us-east', NULL)")
             .expect("insert null");
-
         let combined = rt
             .execute_query(
                 "SELECT \
@@ -11644,7 +11642,6 @@ mod indexed_aggregate_tests {
             .expect("combined query");
         assert_eq!(combined.result.records.len(), 1);
         let combined_row = &combined.result.records[0];
-
         rt.execute_query(
             "INSERT INTO regional_histograms (region, hist) \
              SELECT region, HISTOGRAM_STATE(latency_ms, 10, 50, 100, 500) \
@@ -11653,7 +11650,6 @@ mod indexed_aggregate_tests {
         .expect("populate regional_histograms");
         rt.execute_query("DROP TABLE raw_metrics")
             .expect("drop raw_metrics");
-
         let merged = rt
             .execute_query(
                 "SELECT \
@@ -11672,7 +11668,6 @@ mod indexed_aggregate_tests {
         assert_eq!(merged_row.get("mean_ms"), combined_row.get("mean_ms"));
         assert_eq!(merged_row.get("p50"), combined_row.get("p50"));
         assert_eq!(merged_row.get("p95"), combined_row.get("p95"));
-
         let empty_agg = rt
             .execute_query(
                 "SELECT \
@@ -11694,7 +11689,6 @@ mod indexed_aggregate_tests {
             empty_agg.result.records[0].get("empty_p50"),
             Some(&Value::Null)
         );
-
         let empty_rhb = ExplicitBucketHistogram::new(vec![10.0, 50.0])
             .expect("empty hist")
             .encode_binary();
@@ -11720,7 +11714,6 @@ mod indexed_aggregate_tests {
             empty_scalar.result.records[0].get("c"),
             Some(&Value::Integer(0))
         );
-
         assert!(rt
             .execute_query("SELECT HISTOGRAM_STATE(latency_ms, 100, 50) FROM empty_metrics")
             .is_err());
@@ -11730,14 +11723,12 @@ mod indexed_aggregate_tests {
                  FROM empty_metrics GROUP BY region"
             )
             .is_err());
-
         assert!(rt
             .execute_query("SELECT HISTOGRAM_QUANTILE(hist, -0.1) FROM regional_histograms")
             .is_err());
         assert!(rt
             .execute_query("SELECT HISTOGRAM_QUANTILE(hist, 1.5) FROM regional_histograms")
             .is_err());
-
         let mut mismatched =
             ExplicitBucketHistogram::new(vec![10.0, 60.0, 100.0, 500.0]).expect("mismatched hist");
         mismatched.observe(25.0).expect("observe mismatched");
@@ -11755,7 +11746,6 @@ mod indexed_aggregate_tests {
                 .contains("incompatible histogram bound"),
             "unexpected error: {mismatch_err}"
         );
-
         rt.execute_query("CREATE TABLE corrupt_rhb (h BLOB)")
             .expect("create corrupt_rhb");
         rt.execute_query_with_params(

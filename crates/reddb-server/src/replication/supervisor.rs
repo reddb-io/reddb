@@ -482,6 +482,7 @@ pub struct SupervisorNode {
     cluster_coordinator: Mutex<Option<Weak<crate::cluster::LiveClusterCoordinator>>>,
     peer_channels: Mutex<HashMap<String, tonic::transport::Channel>>,
     dynamic_peers: Mutex<Vec<SupervisorPeer>>,
+    removed_peers: Mutex<HashSet<String>>,
     cached_cp_commit_index: AtomicU64,
     outbound_auth: ReplicaRequestAuth,
     shutdown: Arc<AtomicBool>,
@@ -654,6 +655,7 @@ impl SupervisorNode {
             cluster_coordinator: Mutex::new(None),
             peer_channels: Mutex::new(HashMap::new()),
             dynamic_peers: Mutex::new(Vec::new()),
+            removed_peers: Mutex::new(HashSet::new()),
             cached_cp_commit_index: AtomicU64::new(initial_cp_commit_index),
             outbound_auth,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -763,6 +765,7 @@ impl SupervisorNode {
             cluster_coordinator: Mutex::new(None),
             peer_channels: Mutex::new(HashMap::new()),
             dynamic_peers: Mutex::new(Vec::new()),
+            removed_peers: Mutex::new(HashSet::new()),
             cached_cp_commit_index: AtomicU64::new(initial_cp_commit_index),
             outbound_auth,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -780,14 +783,23 @@ impl SupervisorNode {
     }
 
     pub(crate) fn is_voter(&self, id: &str) -> bool {
-        self.inventory_id.is_none() || self.config.peers.iter().any(|p| p.id == id)
+        if self.inventory_id.is_some() {
+            return self.config.peers.iter().any(|p| p.id == id);
+        }
+        !self.removed_peers.lock().contains(id)
     }
 
     pub fn remote_peers(&self) -> Vec<SupervisorPeer> {
-        let mut out = self.config.remote_peers();
+        let removed = self.removed_peers.lock();
+        let mut out: Vec<SupervisorPeer> = self
+            .config
+            .remote_peers()
+            .into_iter()
+            .filter(|p| !removed.contains(&p.id))
+            .collect();
         let dyn_peers = self.dynamic_peers.lock();
         for peer in dyn_peers.iter() {
-            if peer.id == self.config.node_id {
+            if peer.id == self.config.node_id || removed.contains(&peer.id) {
                 continue;
             }
             if let Some(existing) = out.iter_mut().find(|p| p.id == peer.id) {
@@ -804,6 +816,7 @@ impl SupervisorNode {
         if peer.id == self.config.node_id {
             return;
         }
+        self.removed_peers.lock().remove(&peer.id);
         {
             let mut dyn_peers = self.dynamic_peers.lock();
             if let Some(existing) = dyn_peers.iter_mut().find(|p| p.id == peer.id) {
@@ -816,6 +829,47 @@ impl SupervisorNode {
         if self.inventory_id.is_none() {
             let mut tracker = self.tracker.lock();
             tracker.peer_last_seen.insert(peer.id, Instant::now());
+        }
+        self.wake.notify_waiters();
+    }
+
+    pub fn remove_dynamic_peer(&self, node_id: &str) {
+        if node_id.is_empty() || node_id == self.config.node_id {
+            return;
+        }
+        let mut addrs_to_evict = Vec::new();
+        for peer in &self.config.peers {
+            if peer.id == node_id {
+                addrs_to_evict.push(peer.addr.clone());
+            }
+        }
+        {
+            let mut dyn_peers = self.dynamic_peers.lock();
+            for peer in dyn_peers.iter() {
+                if peer.id == node_id {
+                    addrs_to_evict.push(peer.addr.clone());
+                }
+            }
+            dyn_peers.retain(|p| p.id != node_id);
+        }
+        if self.inventory_id.is_none() {
+            self.removed_peers.lock().insert(node_id.to_owned());
+        }
+        for addr in addrs_to_evict {
+            self.evict_peer_channel(&addr);
+        }
+        {
+            let mut tracker = self.tracker.lock();
+            tracker.peer_last_seen.remove(node_id);
+            tracker.peer_lease_clock.remove(node_id);
+            tracker.peer_heartbeat_seq.remove(node_id);
+            tracker.peer_watermark_requested_at.remove(node_id);
+            tracker.peer_control_match_index.remove(node_id);
+            tracker.peer_delta_rejects.remove(node_id);
+            tracker.peer_requires_full_control_log.remove(node_id);
+            tracker
+                .peer_range_watermarks
+                .retain(|(peer, _, _), _| peer != node_id);
         }
         self.wake.notify_waiters();
     }
@@ -5360,5 +5414,54 @@ mod tests {
             ),
             interval
         );
+    }
+
+    #[tokio::test]
+    async fn remove_dynamic_peer_clears_peer_channel_and_tracker_state() {
+        let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let cfg = SupervisorConfig::from_failover_profile(
+            "node-1",
+            "http://127.0.0.1:56101",
+            vec![SupervisorPeer::data("node-2", "http://127.0.0.1:56102")],
+            FailoverProfile::AGGRESSIVE,
+        );
+        let sup = SupervisorNode::new_data(rt, cfg);
+        let dyn_addr = "http://127.0.0.1:56103".to_string();
+        sup.add_dynamic_peer(SupervisorPeer::data("node-3", &dyn_addr));
+        let channel = Endpoint::from_shared(dyn_addr.clone())
+            .expect("valid endpoint")
+            .connect_lazy();
+        sup.peer_channels.lock().insert(dyn_addr.clone(), channel);
+        {
+            let mut tracker = sup.tracker.lock();
+            tracker
+                .peer_last_seen
+                .insert("node-3".into(), Instant::now());
+            tracker
+                .peer_range_watermarks
+                .insert(("node-3".into(), "orders".into(), 1), (1, 42, 1, false));
+            tracker
+                .peer_control_match_index
+                .insert("node-3".into(), (1, 7));
+        }
+
+        assert!(sup.remote_peers().iter().any(|p| p.id == "node-3"));
+        sup.remove_dynamic_peer("node-3");
+
+        assert!(!sup.remote_peers().iter().any(|p| p.id == "node-3"));
+        assert!(!sup.is_voter("node-3"));
+        assert!(!sup.peer_channels.lock().contains_key(&dyn_addr));
+        let tracker = sup.tracker.lock();
+        assert!(!tracker.peer_last_seen.contains_key("node-3"));
+        assert!(!tracker
+            .peer_range_watermarks
+            .keys()
+            .any(|(peer, _, _)| peer == "node-3"));
+        assert!(!tracker.peer_control_match_index.contains_key("node-3"));
+        drop(tracker);
+
+        sup.remove_dynamic_peer("node-2");
+        assert!(!sup.remote_peers().iter().any(|p| p.id == "node-2"));
+        assert!(!sup.is_voter("node-2"));
     }
 }

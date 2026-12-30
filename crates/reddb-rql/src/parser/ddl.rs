@@ -3217,13 +3217,11 @@ mod tests {
                 other => panic!("expected CreateVector for {sql}, got {other:?}"),
             }
         };
-
         let plain = parse_vector("CREATE VECTOR embeddings DIM 4 METRIC cosine");
         assert_eq!(plain.name, "embeddings");
         assert_eq!(plain.dimension, 4);
         assert_eq!(plain.metric, DistanceMetric::Cosine);
         assert!(plain.partition_by.is_empty());
-
         let multi = parse_vector(
             "CREATE VECTOR agent_memories DIM 4 METRIC cosine PARTITION BY (org_id, space_id)",
         );
@@ -3231,15 +3229,12 @@ mod tests {
         assert_eq!(multi.dimension, 4);
         assert_eq!(multi.metric, DistanceMetric::Cosine);
         assert_eq!(multi.partition_by, vec!["org_id", "space_id"]);
-
         let single_paren = parse_vector("CREATE VECTOR mem DIM 8 partition by (org_id)");
         assert_eq!(single_paren.metric, DistanceMetric::Cosine);
         assert_eq!(single_paren.partition_by, vec!["org_id"]);
-
         let single_bare = parse_vector("CREATE VECTOR mem DIM 8 METRIC l2 PARTITION BY org_id");
         assert_eq!(single_bare.metric, DistanceMetric::L2);
         assert_eq!(single_bare.partition_by, vec!["org_id"]);
-
         for invalid in [
             "CREATE VECTOR v DIM 4 METRIC cosine PARTITION BY ()",
             "CREATE VECTOR v DIM 4 METRIC cosine PARTITION BY",
